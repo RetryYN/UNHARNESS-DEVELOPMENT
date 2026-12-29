@@ -27,6 +27,14 @@ for tick in serve(host, source, permits, stop, interval=30):
 
 CI 失敗の調査には `scope` の許可に `Incident(repository, number, base, head, workflow, job)` を結び付けます。照合に失敗したら該当する調査だけ保留します。原因が判明したら既存の差戻し手順で修正と再検査を選び、新版について独立判定をやり直します。失敗を根拠に書き込み権限を増やしません。
 
+## 受領・差戻し・合流・計画改訂と進捗の同期
+
+進行役はこれらのイベントを受け取った時と交代・再接続時に、[進捗の再計算](../../tools/progress_sync.py)の `refresh(host, repo, links, get)` を呼びます。通知の欠落を補う巡回も同じ処理を使います。`host` は最新の作業計画・依頼・実行状態を読んだもの、`repo` は対象リポジトリ、`get` は [Issue 収集](../../tools/issue_intake.py)と同じページ取得対応の読取関数です。
+
+- 記録担当が作業 ID ごとに `repo, number, head, run, recipient` を `links` に登録します。`run` は `development.identity` で依頼と計画を固定した実行です。PR が不要と確認した作業に限り `None` を指定し、ボードの状態を使います。登録漏れ、番号の重複、照合不能は未確認とし、独立作業の再計算を続けます。
+- 原本と照合した現在の `decision` にリポジトリ・番号・head・run、当該 PR の基準版 `base`、原記録の `ref`、`verified` と結果の `kind` を記録します。査読合格は `reviewed` と `valid`、差戻しは `rejected`、受領は `received` と `recipient, commit` を使います。撤回時は古い判定を取り下げます。合流コミットが現在の main またはその祖先で、受領と一致したときに完了とします。権限の期限切れだけで過去の受領は取り消しません。[入力と再現例](../../tools/test_progress_sync.py)を参照してください。
+- `remaining` はボードの未完作業、`roadmap.unplanned` は対象段階とその前提のうち作業が未登録の機能です。再計算は割当・起票・書き込み・合流を実行しません。再取得が必要な場合や `preview` が `None` の場合は投稿しません。反映直前に進行役が Issue #1 の更新日時と本文等の照合値を `issue_updated`・`issue_digest` と突き合わせ、公開確認した差分だけを委任範囲で反映します。
+
 ## 記録を採点する
 
 `python3 -B tools/supervisor_metrics.py PLAN.json OBSERVATIONS.json` は[合成例](../../tools/test_supervisor_metrics.py)と同じ形式の確認済み記録を読みます。対象3件、構成、受け手を開始前に固定します。時刻は同一の時計によるミリ秒です。`windows` は重ならない観測区間で、`eligible` は独立作業と適任者の一対一の対応、`running` は実際に着手して動いている作業です。未観測の時間や並列機会がない場合を区別します。

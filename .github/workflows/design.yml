@@ -20,6 +20,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # For PRs this fetches the synthetic merge and its real parents.
+          fetch-depth: 2
+      - name: Inspect submitted identity and text for private data
+        env:
+          UNHARNESS_SUBMITTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 -I -B tools/check_public.py --ci-tip
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'

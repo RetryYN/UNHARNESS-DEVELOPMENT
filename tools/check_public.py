@@ -1,5 +1,7 @@
 """Offline pre-publication checks for this text-only tree. Never echo suspect input."""
 import argparse
+import base64
+import binascii
 from collections import Counter
 import hashlib
 import html
@@ -65,6 +67,27 @@ def normalized(value):
     raise ValueError("too many encoding layers")
 
 
+ENCODED = re.compile(r"(?<![a-zA-Z0-9+/_-])[a-zA-Z0-9+/_-]{12,}={0,2}")
+
+
+def encoded_address(text):
+    """Inspect common Base64 text fields without printing or recursively expanding them."""
+    for match in ENCODED.finditer(text):
+        try:
+            raw = base64.b64decode(match[0] + "===", altchars=b"-_")
+        except binascii.Error:
+            continue
+        if b"\x40" in raw:
+            # Ordinary identifiers can decode to random non-text bytes.
+            try:
+                value = raw.decode("utf8")
+            except UnicodeError:
+                continue
+            if SPACED.search(value) or HANDLE.search(value):
+                return True
+    return False
+
+
 def inspect_text(value, path=""):
     """Test the original as well as decoded text. Paths and headers get no selector exemptions."""
     issues = set()
@@ -75,7 +98,7 @@ def inspect_text(value, path=""):
     for text in (value,) if value == decoded else (value, decoded):
         if "\0" in value or text.startswith("version https://git-lfs.github.com/spec/"):
             issues.add("binary-or-pointer")
-        if "mailto" + ":" in text.lower() or SPACED.search(text):
+        if "mailto" + ":" in text.lower() or SPACED.search(text) or encoded_address(text):
             issues.add("address")
         for match in HANDLE.finditer(text):
             token = match[0]
@@ -95,6 +118,10 @@ def regular(path):
     mode = path.lstat()
     return not (stat.S_ISLNK(mode.st_mode) or getattr(mode, "st_file_attributes", 0) &
                 getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def private_part(part):
+    return part in PRIVATE or part.startswith(".env") or part.endswith((".pem", ".key", ".sqlite", ".db", ".log"))
 
 
 def snapshot(root):
@@ -119,7 +146,7 @@ def snapshot(root):
             names.add(folded)
             issues.update(inspect_text(name))
             part = folded.split("/")[-1]
-            if part in PRIVATE or part.startswith(".env") or part.endswith((".pem", ".key", ".sqlite", ".db", ".log")):
+            if private_part(part):
                 issues["private-path"] += 1
                 continue
             mode = path.lstat()
@@ -143,8 +170,9 @@ def snapshot(root):
     return files, issues
 
 
-def local_git(root):
-    if not (root / ".git").is_dir() or not regular(root / ".git"):
+def local_git(root, *, push=False, tip_only=False):
+    control = root / ".git"
+    if not regular(control) or not (control.is_dir() or (push and control.is_file())):
         raise ValueError("ordinary checkout required")
 
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
@@ -154,9 +182,14 @@ def local_git(root):
         return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=root,
                                        input=data, env=env, stderr=subprocess.DEVNULL)
 
-    if Path(os.fsdecode(git("rev-parse", "--absolute-git-dir").rstrip())).resolve() != (root / ".git").resolve():
+    if Path(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip())).resolve() != root.resolve():
+        raise ValueError("wrong work tree")
+    actual = Path(os.fsdecode(git("rev-parse", "--absolute-git-dir").rstrip())).resolve()
+    if control.is_dir() and actual != control.resolve():
         raise ValueError("wrong local repository")
-    if git("rev-parse", "--is-shallow-repository").strip() != b"false" or (root / ".git/info/grafts").exists():
+    common = Path(os.fsdecode(git("rev-parse", "--path-format=absolute", "--git-common-dir").rstrip()))
+    if (not tip_only and git("rev-parse", "--is-shallow-repository").strip() != b"false"
+            or (common / "info/grafts").exists() or "GIT_GRAFT_FILE" in env or "GIT_SHALLOW_FILE" in env):
         raise ValueError("incomplete or rewritten history")
     return git
 
@@ -188,9 +221,30 @@ def initial(root, files):
         raise ValueError("checkout differs from initial commit")
 
 
-def history(root):
-    """Inspect all refs and reachable versions. Deleting a file later cannot hide an earlier leak."""
-    git = local_git(root)
+def push_refs(stream, width):
+    """Parse Git's pre-push input. A raw object ID need not have any local ref."""
+    zero = "0" * width
+    for line in stream:
+        if len(line) > 65536 or not line.endswith(b"\n"):
+            raise ValueError("malformed push")
+        src, oid, dest, old = line[:-1].decode("utf8").split(" ")
+        if (not src or not dest.startswith("refs/") or
+                any(len(h) != width or not re.fullmatch("[0-9a-f]+", h) for h in (oid, old))):
+            raise ValueError("invalid update")
+        if oid == zero:
+            if src != "(delete)" or old == zero:
+                raise ValueError("ambiguous deletion")
+            continue  # Permit removal of an existing ref, including one with a bad name.
+        if src == "(delete)":
+            raise ValueError("ambiguous source")
+        yield oid, dest
+
+
+def history(root, *, updates=None, tip=None):
+    """Audit all local refs, exactly the outgoing objects, or a single submitted CI tip."""
+    if updates is not None and tip is not None:
+        raise ValueError("ambiguous scan")
+    git = local_git(root, push=updates is not None, tip_only=tip is not None)
     issues = Counter()
 
     def metadata(kind, oid, roles):
@@ -205,8 +259,24 @@ def history(root):
         issues.update(inspect_text(raw))
         return headers
 
-    for ref in git("for-each-ref", "--format=%(objectname) %(objecttype) %(refname)").decode("utf8").splitlines():
-        oid, kind, name = ref.split(" ", 2)
+    if updates is not None:
+        algorithm = git("rev-parse", "--show-object-format").decode("ascii").strip()
+        refs = push_refs(updates, {"sha1": 40, "sha256": 64}[algorithm])
+    elif tip is not None:
+        # A PR checkout points to a synthetic merge. Check the real submitted parent.
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", tip):
+            raise ValueError("missing source commit")
+        head = git("rev-parse", "HEAD").decode("ascii").strip()
+        if tip != head and git("rev-parse", "--verify", "HEAD^2").decode("ascii").strip() != tip:
+            raise ValueError("wrong source commit")
+        refs = [(tip, "")]
+    else:
+        refs = (line.split(" ", 1) for line in
+                git("for-each-ref", "--format=%(objectname) %(refname)").decode("utf8").splitlines())
+
+    tips = set()
+    for oid, name in refs:
+        kind = git("cat-file", "-t", oid).decode("ascii").strip()
         issues.update(inspect_text(name))
         if name.startswith("refs/replace/"):
             raise ValueError("replacement ref")
@@ -218,9 +288,22 @@ def history(root):
             kind = git("cat-file", "-t", oid).decode("ascii").strip()
         if kind != "commit":
             raise ValueError("non-commit ref")
+        tips.add(oid)
+
+    if tip is not None:
+        commits = [tip]
+    elif updates is not None:
+        if not tips:
+            return issues
+        data = "".join(oid + "\n" for oid in sorted(tips)).encode("ascii")
+        commits = git("rev-list", "--stdin", data=data).decode("ascii").splitlines()
+        if not tips.issubset(commits):
+            raise ValueError("missing source commits")
+    else:
+        commits = git("rev-list", "--all", "HEAD").decode("ascii").splitlines()
 
     seen = set()
-    for commit in git("rev-list", "--all", "HEAD").decode("ascii").splitlines():
+    for commit in commits:
         metadata("commit", commit, ("author", "committer"))
         pending = []
         for entry in git("ls-tree", "-rlz", "--full-tree", commit).split(b"\0")[:-1]:
@@ -233,6 +316,13 @@ def history(root):
                 continue
             seen.add(key)
             name = raw_path.decode("utf8")
+            folded = unicodedata.normalize("NFKC", name).casefold()
+            if any(private_part(part) for part in folded.split("/")):
+                issues["private-path"] += 1
+            if name not in SPECIAL and Path(name).suffix not in TEXT:
+                issues["unsupported"] += 1
+            if "\\" in name or any(ord(c) < 32 for c in name):
+                issues["path"] += 1
             issues.update(inspect_text(name))
             pending.append((oid, name, int(length)))
         # Read each unique path/blob only once. Bound each batch even on large histories.
@@ -263,21 +353,32 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--initial", action="store_true", help="require one parentless main commit with blank emails")
     mode.add_argument("--history", action="store_true", help="scan all reachable versions and identities")
+    mode.add_argument("--pre-push", action="store_true", help="read outgoing Git updates on standard input")
+    mode.add_argument("--ci-tip", action="store_true", help="inspect the checkout and its submitted commit only")
     args = parser.parse_args(argv)
     try:
-        files, issues = snapshot(ROOT)
-        if args.history:
-            issues.update(history(ROOT))
+        if args.pre_push:
+            # The installed checker lives in Git's private hooks directory, outside the checkout.
+            issues = history(Path.cwd(), updates=sys.stdin.buffer)
+        else:
+            files, issues = snapshot(ROOT)
+            if args.history:
+                issues.update(history(ROOT))
+            if args.ci_tip:
+                issues.update(history(ROOT, tip=os.environ.get("UNHARNESS_SUBMITTED_SHA", "")))
         if issues:
             print("Blocked:", ", ".join(f"{key}={issues[key]}" for key in sorted(issues)))
             return 1
         if args.initial:
             initial(ROOT, files)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         print("Blocked: incomplete scan or invalid repository state")
         return 1
+    if args.pre_push:
+        print("Checked outgoing history and destination names")
+        return 0
     detail = " and the initial commit" if args.initial else " and reachable history" if args.history else ""
-    print(f"Checked {len(files)} text files" + detail)
+    print(f"Checked {len(files)} text files" + (" and submitted tip" if args.ci_tip else detail))
     return 0
 
 

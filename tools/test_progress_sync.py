@@ -189,6 +189,14 @@ class Progress(unittest.TestCase):
             with self.assertRaises(ValueError):
                 refresh()
 
+    def test_absent_body_holds_only_the_preview(self):
+        self.renumber_pr()
+        held = self.refresh(body=None)
+        self.assertIsNone(held["preview"])
+        self.assertIn("missing issue body", held["preview_hold"])
+        self.assertEqual(held["states"], {"A": "check_independent_review"})
+        self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+
     def test_mixed_legacy_body_holds_publication_until_manual_migration(self):
         self.renumber_pr()
         begin, end = current_state.BEGIN, current_state.END

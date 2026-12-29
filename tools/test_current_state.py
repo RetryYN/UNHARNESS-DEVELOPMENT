@@ -109,6 +109,15 @@ class Render(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaisesRegex(PlacementError, reason):
                 place(body, block)
 
+    def test_replacement_uses_the_slot_ending_and_rejects_invalid_generated_input(self):
+        slot = f"{BEGIN}\n{END}"
+        block = generated(["report"])
+        body = "keep\r\n" + slot
+        self.assertEqual(place(body, block), "keep\r\n" + block)
+        for broken in (block.replace("report", "edited"), block.replace(END, ""), slot):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                place(body, broken)
+
     def test_records_of_another_shape_are_unknown(self):
         for broken in (dict(timing="未確認"), dict(integration="未確認")):
             with self.subTest(broken):

@@ -127,6 +127,8 @@ def _markers(lines):
 
 def place(body, block):
     """Replace only verified generated lines, or fill an explicitly empty slot."""
+    if not isinstance(body, str):
+        raise PlacementError("missing issue body; prepare an empty slot")
     raw = body.split("\n")
     lines = [line.removesuffix("\r") for line in raw]
     found = _markers(lines)

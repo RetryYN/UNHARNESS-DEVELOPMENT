@@ -51,7 +51,10 @@ def observe_actions(get, number, base, head):
                         for p in run["pull_requests"]), f"{name}: wrong workflow or revision")
         completed = check["status"] == run["status"] == "completed"
         outcome = check["conclusion"] if completed and check["conclusion"] == run["conclusion"] else None
-        jobs[name] = {"id": check["id"], "outcome": outcome}
+        # A timed-out job can belong to a failed run. Preserve the exact agreement
+        # required for merge while exposing both completed results to the planner.
+        jobs[name] = {"id": check["id"], "outcome": outcome,
+                      "conclusions": (check["conclusion"], run["conclusion"]) if completed else None}
     return jobs
 
 

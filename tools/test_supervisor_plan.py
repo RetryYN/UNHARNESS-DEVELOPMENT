@@ -49,6 +49,60 @@ class Planning(unittest.TestCase):
         fixture.pr["head"]["sha"] = "0"*40
         self.assertEqual(route()["action"], "refresh")
 
+    def test_finished_abnormal_checks_request_only_current_attempt_investigation(self):
+        fixture = api.Gate()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+
+        def read(url):
+            return fixture.api[url.removeprefix(f"repos/{REPO}/")]
+
+        def route():
+            result = supervisor.ci_route(REPO, 1, BASE, HEAD, read)
+            return result["action"], result["jobs"]
+
+        job, run = fixture.checks[1], fixture.api["actions/runs/2"]
+        for outcome in ("cancelled", "timed_out", "failure", "action_required",
+                        "startup_failure", "stale", "skipped", "neutral"):
+            with self.subTest(outcome=outcome):
+                job["conclusion"] = run["conclusion"] = outcome
+                self.assertEqual(route(), ("investigate", {"regression": 2}))
+                with self.assertRaises(ValueError):
+                    fixture.check(fixture.writers, fixture.approval)
+        for job["conclusion"], run["conclusion"] in (("timed_out", "failure"), ("skipped", "success")):
+            self.assertEqual(route(), ("investigate", {"regression": 2}))
+        job["conclusion"] = run["conclusion"] = "cancelled"
+        for state in ("queued", "in_progress"):
+            run["status"] = state
+            self.assertEqual(route(), ("check_ci", {}))
+        run["status"] = "completed"
+        fixture.pr["draft"] = True
+        self.assertEqual(route(), ("investigate", {"regression": 2}))
+        fixture.pr["head"]["sha"] = "0"*40
+        self.assertEqual(route(), ("refresh", {}))
+
+    def test_superseded_cancellation_never_starts_investigation(self):
+        fixture = api.Gate()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        job, run = fixture.checks[1], fixture.api["actions/runs/2"]
+        job["conclusion"] = run["conclusion"] = "cancelled"
+        # The run remains bound to the old PR revision even as a new head arrives.
+        run["pull_requests"] = [dict(fixture.pr, head={"sha": HEAD})]
+
+        def read(url):
+            row = fixture.api[url.removeprefix(f"repos/{REPO}/")]
+            if url.endswith("actions/runs/2"):
+                fixture.pr["head"]["sha"] = "f"*40
+            return row
+
+        result = supervisor.ci_route(REPO, 1, BASE, HEAD, read)
+        self.assertEqual((result["action"], result["jobs"]), ("refresh", {}))
+        fixture.pr["head"]["sha"] = HEAD
+        run["pull_requests"][0]["head"]["sha"] = "e"*40
+        result = supervisor.ci_route(REPO, 1, BASE, HEAD, read)
+        self.assertEqual((result["action"], result["jobs"]), ("unavailable", {}))
+
     def test_race_during_ci_lookup(self):
         fixture = api.Gate()
         fixture.setUp()

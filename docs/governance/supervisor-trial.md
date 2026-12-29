@@ -6,7 +6,7 @@
 
 `python3 -B tools/supervisor_plan.py HOST.json --phase 2` は [ホスト制御の入力](../../tools/development.py) の `board` と `free`、ロードマップの実装順から前提を含む残作業を再計算します。`remaining` はボード上で未完の機能、`unplanned` は対応する作業が見つからない機能です。`proposals` には前提と受入試験を含めます。ボードの完了は合流や受入の証明にはなりません。
 
-`--pr OWNER/REPO 番号 BASE HEAD` を追加すると GitHub CLI で該当版の実行元と CI の結果を読みます。両方の版は省略しない Git の識別子です。失敗したジョブは `investigate`、計測中や不一致は `check_ci`、判定不能は `unavailable`、対象の変更は `refresh` です。下書きでも失敗を調査できます。両方の検査が成功した公開 PR は[独立査読と合流判定](review-records.md#合流時の照合)へ回します。外部への書き込みは行いません。
+`--pr OWNER/REPO 番号 BASE HEAD` を追加すると GitHub CLI で該当版の実行元と CI の結果を読みます。両方の版は省略しない Git の識別子です。現行版の必須ジョブが取消し・時間切れ・失敗などで終了した場合は、下書きでも該当ジョブを `investigate` に回します。ジョブと実行全体の両方で終了を確認します。時間切れと実行全体の失敗、必須ジョブのスキップと実行全体の成功も調査対象です。実行待ち・進行中・結果の矛盾は `check_ci`、照合不能は `unavailable` です。取得中に対象版が変われば `refresh` とし、旧版の自動取消しでは調査を開始しません。両方の検査が成功した公開 PR は[独立査読と合流判定](review-records.md#合流時の照合)へ回します。外部への書き込みは行いません。
 
 ## 許可済みの工程を供給する
 

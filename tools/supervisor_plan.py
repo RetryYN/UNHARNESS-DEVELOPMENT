@@ -46,6 +46,18 @@ def plan(board, free, phase=2):
                 faults=faults)
 
 
+def _incident(row):
+    results = row["conclusions"]
+    if not results:
+        return False
+    job, run = results
+    # Require two terminal signals from the same verified attempt. A skipped
+    # required job can leave the overall workflow green.
+    abnormal = ("failure", "cancelled", "timed_out", "action_required", "startup_failure",
+                "stale", "skipped", "neutral")
+    return job in abnormal and (run in abnormal or (job in ("skipped", "neutral") and run == "success"))
+
+
 def ci_route(repository, number, base, head, read_api=evidence.github):
     """Failures open investigation, never a write operation. Bind work to the exact CI attempt."""
     require(re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repository)
@@ -72,7 +84,7 @@ def ci_route(repository, number, base, head, read_api=evidence.github):
             return dict(version, action="refresh", jobs={})
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         return dict(version, action="unavailable", jobs={})
-    failed = {name: row["id"] for name, row in jobs.items() if row["outcome"] == "failure"}
+    failed = {name: row["id"] for name, row in jobs.items() if _incident(row)}
     if failed:
         return dict(version, action="investigate", jobs=failed)
     if state == "draft":

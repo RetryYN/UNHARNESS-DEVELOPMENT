@@ -54,6 +54,324 @@ class Metrics(unittest.TestCase):
         self.assertEqual(report["capacity"], dict(unassigned_ms=12, dispatch_wait_ms={"A": 2, "B": 10, "C": 2},
                          unknown_ms=0, possible_ms=18, parallel_ms=8, parallel_rate=8/18))
         self.assertEqual([r["active_ms"] for r in report["changes"].values()], [16, 16, 16])
+        self.assertEqual(report["changes"]["A"]["phase_active_ms"], [1, 5])
+
+    def test_only_running_in_each_production_phase_counts(self):
+        # A starts at 2, fails at 3, repairs at 7, passes CI at 12 and completes at 18.
+        for runs, expected in (
+            ([(12, 18)], [0, 0]), ([(7, 12)], [0, 5]), ([(2, 7), (12, 18)], [1, 0]),
+            ([(2, 3), (11, 12)], [1, 1]),
+        ):
+            with self.subTest(runs=runs):
+                plan, records = example("live")
+                records["windows"] = [
+                    dict(begin=i, end=i+1, eligible={"A": "w1", "B": "w2", "C": "w3"},
+                         running=["B", "C"] + (["A"] if any(a <= i < b for a, b in runs) else []))
+                    for i in range(100)]
+                report = metrics.measure(plan, records)
+                row = report["changes"]["A"]
+                self.assertGreater(row["active_ms"], 0)
+                self.assertEqual(row["phase_active_ms"], expected)
+                self.assertEqual(report["live_confirmed"], all(expected))
+                self.assertEqual((report["autonomous"], report["planned"]), (2 + all(expected), 3))
+
+    def test_repeating_evidence_cannot_count_late_work_in_either_order(self):
+        for first in ("checked", "reviewed"):
+            for late in (True, False):
+                with self.subTest(first=first, late=late):
+                    plan, records = example("live")
+                    events = records["changes"]["A"]["events"]
+                    del events[2:4]  # No repair.
+                    early = next(e for e in events if e["kind"] == first)
+                    events.insert(2, early | dict(at=10 if late else 11, ref="first"))
+                    records["windows"][1]["running"] = []  # A runs from 10 to 18.
+                    report = metrics.measure(plan, records)
+                    self.assertEqual(report["live_confirmed"], not late)
+                    self.assertEqual(report["changes"]["A"]["phase_active_ms"], [0 if late else 1])
+
+    def test_repair_needs_fresh_checks_and_independent_review(self):
+        for index in (4, 5):
+            plan, records = example("live")
+            events = records["changes"]["A"]["events"]
+            events.insert(3, events.pop(index) | dict(at=6))
+            self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[4], events[5] = events[5] | dict(at=11), events[4]
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_a_second_repair_cannot_cover_an_idle_first_repair(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[4:4] = [dict(kind="rejected", at=8, ref="reject"),
+                       dict(kind="repair_started", at=9, ref="fix-again")]
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+        records["windows"][1:2] = [
+            records["windows"][1] | dict(end=7),
+            records["windows"][1] | dict(begin=7, running=[])]
+        row = metrics.measure(plan, records)["changes"]["A"]
+        self.assertEqual(row["phase_active_ms"], [1, 0, 2])
+        self.assertEqual(row["state"], "no-observed-repair")
+        del events[5]
+        self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+
+    def test_recommit_does_not_extend_a_phase_for_the_same_content(self):
+        for repair in (False, True):
+            for first in ("checked", "reviewed"):
+                for changed in ("head", "tree"):
+                    with self.subTest(repair=repair, first=first, changed=changed):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        early = next(e for e in events if e["kind"] == first)
+                        if not repair:
+                            del events[2:4]
+                        at = 8 if repair else 5
+                        events.insert(-4, early | {"at": at, "ref": "earlier", changed: "e"*40})
+                        row = records["windows"][1]
+                        records["windows"][1:2] = [
+                            row | dict(end=at, running=["A"] if repair else []),
+                            row | dict(begin=at)]
+                        if repair:
+                            records["windows"][1:2] = [row | dict(end=3),
+                                                        row | dict(begin=3, end=at, running=[])]
+                        out = metrics.measure(plan, records)
+                        self.assertFalse(out["live_confirmed"])
+                        self.assertEqual(out["changes"]["A"]["phase_active_ms"], [1, 0] if repair else [0])
+
+    def test_repair_ignores_prior_phase_signals_not_current_ones(self):
+        for signal in ("failed", "rejected", "checked", "reviewed", "revoked"):
+            plan, records = example("live")
+            events = records["changes"]["A"]["events"]
+            old = dict(head="e"*40, tree="f"*40)
+            events[2].update(old)
+            late = dict(old, kind=signal, at=16, ref="late", independent=True, expires=30)
+            events.insert(-2, late)
+            self.assertTrue(metrics.measure(plan, records)["live_confirmed"], signal)
+            late.update(head=events[-2]["head"], tree=events[-2]["tree"])
+            if signal in ("failed", "rejected", "revoked"):
+                self.assertFalse(metrics.measure(plan, records)["live_confirmed"], signal)
+
+    def test_late_objection_to_the_delivered_content_survives_a_retry(self):
+        for signal in ("rejected", "failed", "revoked"):
+            for tagged in (True, False):
+                for changed in (None, "head", "tree", "both"):
+                    with self.subTest(signal=signal, tagged=tagged, changed=changed):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        old = {k: "e"*40 if changed in (k, "both") else events[4][k]
+                               for k in ("head", "tree")}
+                        events[2].update(old)
+                        for event in events[4:]:
+                            event["phase_ref"] = events[3]["ref"]
+                        late = dict(old, kind=signal, ref="late", at=16)
+                        if tagged:
+                            late["phase_ref"] = events[1]["ref"]
+                        events.insert(-2, late)
+                        self.assertEqual(metrics.measure(plan, records)["live_confirmed"], changed == "both")
+                        if changed == "both":
+                            continue
+                        events.remove(late)
+                        events.insert(-1, late | dict(at=19))
+                        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_repair_after_early_or_late_objection_to_same_artifact(self):
+        for kind in ("failed", "rejected"):
+            for at in (9, 11):
+                for tagged in (False, True):
+                    for signal in ("checked", "reviewed"):
+                        with self.subTest(kind=kind, at=at, tagged=tagged, signal=signal):
+                            plan, records = example("live")
+                            events = records["changes"]["A"]["events"]
+                            old = dict(head="c"*40, tree="d"*40)
+                            events[2].update(old)
+                            result = dict(old, kind=signal, ref="again", at=10, head="e"*40,
+                                          phase_ref=events[3]["ref"], independent=True, expires=30)
+                            late = dict(old, kind=kind, ref="late", at=at)
+                            if tagged:
+                                late["phase_ref"] = events[1]["ref"]
+                            final = events[4:]
+                            events[4:] = sorted([result, late], key=lambda row: row["at"])
+                            waiting = metrics.measure(plan, records)["changes"]["A"]
+                            self.assertEqual(waiting["state"], "repair")
+                            self.assertEqual(waiting["pending_repair_ms"], 100-at)
+                            events.append(dict(kind="repair_started", ref="again-fix", at=11))
+                            events.extend(final)
+                            report = metrics.measure(plan, records)
+                            self.assertTrue(report["live_confirmed"])
+                            row = report["changes"]["A"]
+                            self.assertEqual(row["repair_ms"], [4, 11-at])
+                            self.assertEqual(row["phase_active_ms"], [1, min(10, at)-7, 1])
+
+    def test_late_objection_to_superseded_recheck_does_not_block_delivery(self):
+        for kind in ("failed", "rejected", "revoked"):
+            for tagged in (False, True):
+                plan, records = example("live")
+                events = records["changes"]["A"]["events"]
+                old = dict(head="e"*40, tree="f"*40)
+                events[2].update(old)
+                events.insert(4, dict(old, kind="checked", ref="again", at=9, phase_ref=events[3]["ref"]))
+                late = dict(old, kind=kind, at=16, ref="late")
+                if tagged:
+                    late["phase_ref"] = events[1]["ref"]
+                events.insert(-2, late)
+                self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_interleaved_obsolete_verdicts_cannot_invalidate_a_replacement(self):
+        # Both signals for O can arrive around the first signal for X.
+        for kind in ("failed", "rejected", "revoked"):
+            for source in (None, 1, 3):
+                for first in ("checked", "reviewed"):
+                    for order in ("OOXN", "OXON", "OXNO", "OOXXN"):
+                        with self.subTest(kind=kind, source=source, first=first, order=order):
+                            plan, records = example("live")
+                            events = records["changes"]["A"]["events"]
+                            old = dict(head="e"*40, tree="f"*40)
+                            events[2].update(old)
+                            pair = sorted(events[4:6], key=lambda e: e["kind"] != first)
+                            signals = {"X": list(pair), "O": [e | old for e in pair],
+                                       "N": [dict(old, kind=kind)]}
+                            if source:
+                                signals["N"][0]["phase_ref"] = events[source]["ref"]
+                            stream = order + "X" * (2-order.count("X"))
+                            events[4:6] = []
+                            for at, side in enumerate(stream, 8):
+                                event = signals[side].pop(0)
+                                if side != "N":
+                                    event["phase_ref"] = events[3]["ref"]
+                                events.insert(-2, event | dict(at=at, ref=f"signal-{at}"))
+                            self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_reused_result_needs_phase_on_each_signal_in_both_orders(self):
+        for reverse in (False, True):
+            for missing in (4, 5, 6, 7):
+                for changed in ("head", "tree", None):
+                    with self.subTest(reverse=reverse, missing=missing, changed=changed):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        events[2].update({k: "e"*40 if k == changed else events[4][k]
+                                          for k in ("head", "tree")})
+                        if reverse:
+                            events[4], events[5] = events[5] | dict(at=12), events[4] | dict(at=15)
+                        for event in events[4:]:
+                            event["phase_ref"] = events[3]["ref"]
+                        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+                        events[missing].pop("phase_ref")
+                        out = metrics.measure(plan, records)
+                        self.assertEqual((out["autonomous"], out["planned"]), (2, 3))
+                        self.assertFalse(out["live_confirmed"])
+
+    def test_unmatched_legacy_revocation_still_identifies_the_old_output(self):
+        for reverse in (False, True):
+            for changed in (None, "head", "tree"):
+                for missing in (0, 1, 2, 3, None):
+                    with self.subTest(reverse=reverse, changed=changed, missing=missing):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        if reverse:
+                            events[4], events[5] = events[5] | dict(at=12), events[4] | dict(at=15)
+                        finals = events[4:]
+                        old = {k: "e"*40 if k == changed else finals[0][k] for k in ("head", "tree")}
+                        events[2]["at"] = 5
+                        events.insert(2, dict(old, kind="revoked", at=3, ref="withdraw"))
+                        for final in finals:
+                            final["phase_ref"] = "A-repair_started"
+                        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+                        for final in (finals if missing is None else [finals[missing]]):
+                            final.pop("phase_ref")
+                        out = metrics.measure(plan, records)
+                        self.assertEqual((out["autonomous"], out["planned"]), (2, 3))
+                        self.assertFalse(out["live_confirmed"])
+
+    def test_late_identification_of_an_earlier_artifact_binds_every_retry(self):
+        for kind in ("checked", "reviewed", "rejected", "failed", "revoked"):
+            for changed in (None, "head", "tree"):
+                for at in ((9, 13, 16, 20) if kind in ("checked", "reviewed", "revoked") else (9,)):
+                    for missing in (0, 1, 2, 3):
+                        with self.subTest(kind=kind, changed=changed, at=at, missing=missing):
+                            plan, records = example("live")
+                            events = records["changes"]["A"]["events"]
+                            finals = events[4:]
+                            old = {k: "e"*40 if k == changed else finals[0][k] for k in ("head", "tree")}
+                            events.insert(4, dict(old, kind=kind, ref="old", at=at, phase_ref=events[1]["ref"],
+                                                  independent=True, expires=30))
+                            phase = events[3]["ref"]
+                            if kind in ("failed", "rejected"):
+                                phase = "third"
+                                events[5:5] = [dict(kind="failed", ref="second", at=10),
+                                               dict(kind="repair_started", ref=phase, at=11)]
+                            events.sort(key=lambda event: event["at"])
+                            for final in finals:
+                                final["phase_ref"] = phase
+                            # A matching revocation after approval requires a fresh review.
+                            if kind == "revoked" and at > 15:
+                                self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+                                continue
+                            self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+                            finals[missing].pop("phase_ref")
+                            self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_only_known_earlier_attempts_can_be_discarded(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        late = dict(kind="rejected", at=9, ref="late", phase_ref=events[1]["ref"])
+        events.insert(4, late)
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+        late.update(head=events[5]["head"], tree=events[5]["tree"])
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+        late.update(head="e"*40, tree="f"*40)
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+        for ref in ("unknown", events[3]["ref"]):
+            late["phase_ref"] = ref
+            self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_retry_on_identical_revision_needs_current_attempt_evidence(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[2].update(head=events[4]["head"], tree=events[4]["tree"])
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+        for event in events[4:]:
+            event["phase_ref"] = events[3]["ref"]
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+        events[-1]["phase_ref"] = events[1]["ref"]
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_previous_check_cannot_shorten_the_wrong_repair(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[4:4] = [dict(kind="checked", head="e"*40, tree="f"*40, at=8, ref="old"),
+                       dict(kind="rejected", head="d"*40, tree="c"*40, at=10, ref="rejected"),
+                       dict(kind="repair_started", at=11, ref="fix-again")]
+        row = records["windows"][1]
+        records["windows"][1:2] = [row | dict(end=3), row | dict(begin=3, end=8, running=[]),
+                                    row | dict(begin=8)]
+        report = metrics.measure(plan, records)
+        self.assertEqual(report["changes"]["A"]["phase_active_ms"], [1, 2, 1])
+        self.assertTrue(report["live_confirmed"])
+
+    def test_changed_target_and_result_after_completion(self):
+        for index in (1, 3, 4, 5, 6, 7):
+            plan, records = example("live")
+            records["changes"]["A"]["events"][index]["target"] = "base-B"
+            self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[-1:-1] = [events[4] | dict(at=19, ref="changed", tree="f"*40),
+                         events[4] | dict(at=20, ref="restored")]
+        self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+
+    def test_assisted_receipt_also_needs_unique_observed_work(self):
+        plan, records = example("live")
+        a, b, c = (records["changes"][k]["events"] for k in "ABC")
+        for events in (a, b):
+            events.append(dict(kind="intervention", at=99, ref=events[0]["ref"]+"-help"))
+        for event in b[4:-1]:
+            event["tree"] = c[-1]["tree"]
+        records["windows"][1]["running"] = []
+        result = metrics.measure(plan, records)["changes"]
+        self.assertEqual(result["A"]["state"], "no-observed-work")
+        self.assertEqual(result["B"]["state"], "duplicate-result")
+        self.assertEqual(result["B"]["interventions"], 1)
+        self.assertEqual(result["C"]["state"], "duplicate-result")
 
     def test_guidance_example(self):
         plan, records = example("live")

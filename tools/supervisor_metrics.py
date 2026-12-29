@@ -58,6 +58,43 @@ def trace(plan, item, run, end, seen, claims):
             and all(run[k] == item[k] for k in ("request", "target")), "changed-trial")
     start = failed = checked = reviewed = completed = received = None
     repairs, interventions = [], 0
+    phases, first_evidence = [], {}
+    phase, previous, retired, observed = None, set(), set(), set()
+
+    delayed = {}
+    # Index explicit provenance across the whole trace, even if a result arrived
+    # after completion. This only tightens attribution, never grants approval.
+    bound = {}
+    for event in run["events"]:
+        if event["kind"] in ("checked", "reviewed", "failed", "rejected", "revoked"):
+            if "phase_ref" in event and "head" in event and "tree" in event:
+                bound.setdefault(event["phase_ref"], set()).add((event["head"], event["tree"]))
+
+    def overlaps(version, versions):
+        return any(version[0] == head or version[1] == tree for head, tree in versions)
+
+    def cutoff(version, fallback):
+        # A re-commit of the same tree is not new work. For a versioned
+        # failure, unrelated earlier checks cannot shorten its work window.
+        return min((at for (head, tree), at in first_evidence.items()
+                    if version is None or version[0] == head or version[1] == tree), default=fallback)
+
+    def candidate():
+        # While CI and review disagree, an old counterpart arriving late cannot
+        # make an earlier artifact current. Both signals must agree for delivery.
+        waiting = (checked, reviewed and reviewed[0])
+        return next((v for v in reversed(first_evidence) if v in waiting), None)
+
+    def fail(event, version):
+        nonlocal failed, checked, reviewed
+        require(completed is None, "failed-after-completion")
+        if failed is None:
+            failed = event["at"]
+            phases.append((phase_start, min(failed, cutoff(version, failed))))
+        checked = reviewed = None
+        if event["kind"] == "failed":
+            claims.pop(item["id"], None)
+
     last = plan["fixed_ms"]
     for event in run["events"]:
         kind, when, ref = event["kind"], stamp(event["at"]), event["ref"]
@@ -67,33 +104,76 @@ def trace(plan, item, run, end, seen, claims):
             continue  # Retransmission of the same observation.
         seen[ref] = item["id"], event
         require(last <= when <= end and when > plan["fixed_ms"], "invalid-clock")
+        require(all(event.get(k, run[k]) == run[k] for k in ("request", "target")), "changed-trial")
         last = when
         if received is not None and kind != "intervention":
             raise ValueError("changed-after-receipt")
+        version = None
+        if kind in ("checked", "reviewed", "completed", "received") or (
+                kind in ("failed", "rejected", "revoked") and ("head" in event or "tree" in event)):
+            version = event["head"], event["tree"]
+            require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) for v in version),
+                    "invalid-version")
+        reused = version is not None and overlaps(version, retired)
+        if kind in ("completed", "received"):
+            require(event.get("phase_ref", None if reused else phase) == phase, "wrong-phase")
+        if kind in ("failed", "rejected", "checked", "reviewed", "revoked"):
+            source = event.get("phase_ref", phase)
+            require(source == phase or source in previous, "unknown-phase")
+            # Even an unmatched withdrawal identifies the output of an attempt.
+            if version is not None:
+                observed.add(version)
+            result = kind in ("checked", "reviewed")
+            legacy = "phase_ref" not in event and reused
+            if result:
+                # Each approval must identify its own attempt. A tagged CI result
+                # cannot bind an untagged review of the same output, or vice versa.
+                if source != phase or legacy:
+                    continue
+            elif version is not None:
+                active = candidate()
+                if kind == "revoked":
+                    if not reviewed or not overlaps(version, [reviewed[0]]):
+                        continue  # Revoke only a matching review.
+                elif (source != phase or legacy or overlaps(version, first_evidence)) and (
+                        not active or not overlaps(version, [active])):
+                    # A later check may identify this objection as relevant again.
+                    delayed.setdefault(version, event)
+                    continue
         if kind == "intervention":
             interventions += 1
         elif kind in ("decision", "reserved"):
             continue  # Planned decision or booking. Neither proves work started.
         elif kind == "started":
             require(start is None, "duplicate-start")
-            start = when
+            start = phase_start = when
+            phase = ref
         elif start is None:
             raise ValueError("not-started")
-        elif kind == "failed":
-            failed = when if failed is None else failed
-            checked = reviewed = None
-            if completed is None:
-                claims.pop(item["id"], None)
+        elif kind in ("failed", "rejected"):
+            fail(event, version)
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")
             repairs.append(when - failed)
+            retired.update(bound.get(phase, ()))
+            previous.add(phase)
+            phase, phase_start = ref, when
+            delayed.clear()
+            retired.update(observed)
+            observed.clear()
+            checked = reviewed = None  # A late result cannot validate a repair that has yet to start.
+            first_evidence.clear()
             failed = None
-        elif kind in ("revoked", "rejected"):
+        elif kind == "revoked":
             reviewed = None
         elif kind in ("checked", "reviewed", "completed", "received"):
-            version = event["head"], event["tree"]
-            require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) for v in version),
-                    "invalid-version")
+            require(completed is None or completed[0] == version, "recheck")
+            if kind in ("completed", "received"):
+                require(not overlaps(version, delayed), "unresolved-objection")
+            if kind in ("checked", "reviewed"):
+                # CI and review can finish in either order. Repeating either one
+                # cannot extend the time available to produce this same result.
+                first_evidence.setdefault(version, when)
             if kind == "checked":
                 checked = version
                 # A new check replaces a provisional result. Once delivered, a later
@@ -107,6 +187,7 @@ def trace(plan, item, run, end, seen, claims):
                 require(completed is None, "duplicate-completion")
                 require(checked == version and reviewed and reviewed[0] == version
                         and when < reviewed[1] and failed is None, "premature-completion")
+                phases.append((phase_start, cutoff(version, when)))
                 completed = version, when
             else:
                 require(completed and received is None and completed[0] == version
@@ -116,28 +197,37 @@ def trace(plan, item, run, end, seen, claims):
                 received = when
         else:
             raise ValueError("unknown-event")
+        if kind in ("checked", "reviewed") and delayed:
+            active = candidate()
+            for prior, objection in list(delayed.items()):
+                if active and overlaps(active, [prior]):
+                    fail(objection, active)
+                    del delayed[prior]
     state = ("unobserved" if run["complete"] is not True else "not-started" if start is None
              else "repair" if failed is not None else "check" if not checked
              else "review" if not reviewed or reviewed[0] != checked or not received and reviewed[1] <= end
-             else "recheck" if completed and checked != completed[0]
              else "deliver" if not completed else "receive" if not received
              else "assisted" if interventions else "autonomous")
     report = dict(state=state, started_ms=start, interventions=interventions, repair_ms=repairs,
                   pending_repair_ms=end - failed if failed is not None else None,
                   receipt_ms=received - completed[1] if received else None,
                   pending_receipt_ms=end - completed[1] if completed and not received else None)
-    return report, completed[1] if completed else None
+    return report, (completed[1], phases) if completed else None
 
 
 def reconcile_activity(results, completions, claims, windows):
     """Match actual execution to each change, then disqualify every colliding claim."""
-    for key, stop in completions.items():
+    for key, (stop, phases) in completions.items():
         row = results[key]
-        start = row["started_ms"]
-        row["active_ms"] = sum(max(0, min(stop, w["end"]) - max(start, w["begin"]))
-                               for w in windows if key in w["running"])
-        if not row["active_ms"] and row["state"] == "autonomous":
-            row["state"] = "no-observed-work"
+        running = [(w["begin"], w["end"]) for w in windows if key in w["running"]]
+
+        def active(start, end):
+            return sum(max(0, min(end, right) - max(start, left)) for left, right in running)
+
+        row["active_ms"] = active(row["started_ms"], stop)
+        observed = row["phase_active_ms"] = [active(*phase) for phase in phases]
+        if row["state"] in ("autonomous", "assisted") and not all(observed):
+            row["state"] = "no-observed-work" if not observed[0] else "no-observed-repair"
     # Different commits can carry identical content. Neither first nor last wins.
     owners = {}
     for key, version in claims.items():
@@ -146,7 +236,7 @@ def reconcile_activity(results, completions, claims, windows):
     for keys in owners.values():
         if len(keys) > 1:
             for key in keys:
-                if results[key]["state"] == "autonomous":
+                if results[key]["state"] in ("autonomous", "assisted"):
                     results[key]["state"] = "duplicate-result"
 
 

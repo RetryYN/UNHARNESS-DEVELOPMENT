@@ -1,0 +1,41 @@
+{
+  "goal": {"id": "G-demo-order", "version": 3, "title": "合成の注文受付画面を利用者が試せる状態にする"},
+  "now": "2026-12-29T03:00:00Z",
+  "stale_after_seconds": 900,
+  "steps": [{"id": "S1", "title": "設計の確定"}, {"id": "S2", "title": "実装と検査"}, {"id": "S3", "title": "試用と公開判断"}],
+  "conditions": [
+    {"id": "C1", "step": "S1", "text": "画面の設計が合意されている", "accepted": {"goal_version": 3, "evidence": "E1"}},
+    {"id": "C2", "step": "S2", "text": "注文の保存が試験に合格する", "accepted": {"goal_version": 3, "evidence": "E2"}},
+    {"id": "C3", "step": "S2", "text": "決済エラーでも二重注文にならない", "accepted": null},
+    {"id": "C4", "step": "S2", "text": "入力項目が設計と一致する", "accepted": {"goal_version": 2, "evidence": "E3"}},
+    {"id": "C5", "step": "S3", "text": "試用者が注文を完了できる", "accepted": null}
+  ],
+  "works": [
+    {"id": "W1", "lane": "main", "condition": "C3", "title": "決済エラー時の再送を直す", "owner": "実装A", "goal_version": 3,
+      "observed_at": "2026-12-29T02:58:00Z", "due": "2026-12-29T01:00:00Z", "next": {"owner": "査読A", "action": "結合試験の通過後に査読"},
+      "facts": {"started": {"evidence": "E4"}, "waiting_on": {"what": "結合試験（CI）の順番待ち", "evidence": "E5"}}},
+    {"id": "W2", "lane": "parallel", "condition": "C5", "title": "注文履歴の保存期間を決める", "owner": "実装B", "goal_version": 3,
+      "observed_at": "2026-12-29T02:55:00Z", "due": null, "next": {"owner": "依頼者", "action": "保存期間を選ぶ"},
+      "facts": {"question": {"open": true, "id": "Q1", "version": "2", "text": "注文履歴を何日保存しますか。", "impact": "試用の開始条件と削除処理。ほかの作業は進められます。", "options": ["30日（削除処理が先に必要）", "365日（保存量が増える）"], "evidence": "E6"}}},
+    {"id": "W3", "lane": "parallel", "condition": "C5", "title": "試用環境を準備する", "owner": "実装C", "goal_version": 3,
+      "observed_at": "2026-12-29T02:57:00Z", "due": null, "next": null,
+      "facts": {"recovery": {"by": "実装C", "action": "切れた検査用の接続をつなぎ直しています", "evidence": "E7"}}},
+    {"id": "W4", "lane": "parallel", "condition": "C5", "title": "試用者向けの説明を書く", "owner": null, "goal_version": 3,
+      "observed_at": "2026-12-29T02:59:00Z", "due": null, "next": {"owner": "実装D", "action": "説明の下書きに着手"},
+      "facts": {"ready": {"candidate": "実装D", "evidence": "E8"}}},
+    {"id": "W5", "lane": "parallel", "condition": "C4", "title": "入力項目を再確認する", "owner": "査読B", "goal_version": 2,
+      "observed_at": "2026-12-29T02:59:00Z", "due": null, "next": null, "facts": {"started": {"evidence": "E3"}}},
+    {"id": "W6", "lane": "parallel", "condition": "C5", "title": "表示速度を測る", "owner": "実装E", "goal_version": 3,
+      "observed_at": null, "due": null, "next": null, "facts": {}}
+  ],
+  "evidence": {
+    "E1": {"text": "設計の査読が合格（合成）", "observed_at": "2026-12-27T01:00:00Z"},
+    "E2": {"text": "保存の試験12件が合格（合成）", "observed_at": "2026-12-28T05:00:00Z"},
+    "E3": {"text": "ゴール版2の入力項目の確認記録（合成）", "observed_at": "2026-12-26T02:00:00Z"},
+    "E4": {"text": "実装Aの着手記録（合成）", "observed_at": "2026-12-28T23:00:00Z"},
+    "E5": {"text": "CIの受付番号はあり、開始記録はまだない（合成）", "observed_at": "2026-12-29T02:58:00Z"},
+    "E6": {"text": "未回答の質問 Q1 版2 がある（合成）", "observed_at": "2026-12-29T02:55:00Z"},
+    "E7": {"text": "接続切れの検出と、再接続を始めた記録（合成）", "observed_at": "2026-12-29T02:57:00Z"},
+    "E8": {"text": "依存はなく、実装Dが空いている（合成）", "observed_at": "2026-12-29T02:59:00Z"}
+  }
+}

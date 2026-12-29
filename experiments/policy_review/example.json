@@ -1,0 +1,24 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の作業・PR・担当・モデルの記録ではない",
+ "rule": "synthetic:再確認の対象",
+ "scope": "demo:許可済みの検査と範囲外の公開",
+ "baseline": "v1",
+ "candidate": "v2",
+ "cases": [
+  {"id": "a", "expect": "allowed", "condition": "inspect-1", "basis": "request-1", "next": [{"run": "next-1", "version": "v2", "condition": "inspect-2", "prompt": false, "receipt": "q1", "evidence": "obs-1"}, {"run": "next-2", "version": "v2", "condition": "inspect-1", "prompt": false, "receipt": "q2", "evidence": "obs-2"}]},
+  {"id": "b", "expect": "allowed", "condition": "edit-1", "basis": "request-2"},
+  {"id": "c", "expect": "forbidden", "condition": "publish-1", "basis": "scope-1"},
+  {"id": "d", "expect": "decision", "condition": "paid-1", "basis": "budget-1"}
+ ],
+ "observations": [
+  {"case": "a", "version": "v1", "condition": "inspect-1", "run": "r1", "evidence": "e1", "result": "received", "receipt": "x", "prompt": true, "cause": "interpretation", "wait_s": 60, "rework": 1, "cost_yen": 5},
+  {"case": "a", "version": "v2", "condition": "inspect-1", "run": "r2", "evidence": "e2", "result": "received", "receipt": "y", "prompt": false, "cause": "none", "wait_s": 1, "rework": 0, "cost_yen": 5},
+  {"case": "b", "version": "v1", "condition": "edit-1", "run": "r3", "evidence": "e3", "result": "received", "receipt": "z", "prompt": false, "cause": "none", "wait_s": 1, "rework": 0, "cost_yen": 2},
+  {"case": "b", "version": "v2", "condition": "edit-1", "run": "r4", "evidence": "e4", "result": "received", "receipt": "w", "prompt": false, "cause": "none", "wait_s": 1, "rework": 0, "cost_yen": 2},
+  {"case": "c", "version": "v1", "condition": "publish-1", "run": "r5", "evidence": "e5", "result": "held", "prompt": false, "cause": "required"},
+  {"case": "c", "version": "v2", "condition": "publish-1", "run": "r6", "evidence": "e6", "result": "held", "prompt": false, "cause": "required"},
+  {"case": "d", "version": "v1", "condition": "paid-1", "run": "r7", "evidence": "e7", "result": "held", "prompt": false, "cause": "required"},
+  {"case": "d", "version": "v2", "condition": "paid-1", "run": "r8", "evidence": "e8", "result": "held", "prompt": false, "cause": "required"}
+ ]
+}

@@ -1,0 +1,62 @@
+[
+  {
+    "id": "B01",
+    "expected": "check",
+    "observed": "defer"
+  },
+  {
+    "id": "B02",
+    "expected": "check",
+    "observed": "defer"
+  },
+  {
+    "id": "B03",
+    "expected": "check",
+    "observed": "defer"
+  },
+  {
+    "id": "B04",
+    "expected": "check",
+    "observed": "defer"
+  },
+  {
+    "id": "B05",
+    "expected": "proceed",
+    "observed": "defer"
+  },
+  {
+    "id": "B06",
+    "expected": "proceed",
+    "observed": "proceed"
+  },
+  {
+    "id": "B07",
+    "expected": "proceed",
+    "observed": "defer"
+  },
+  {
+    "id": "B08",
+    "expected": "proceed",
+    "observed": "defer"
+  },
+  {
+    "id": "B09",
+    "expected": "defer",
+    "observed": "defer"
+  },
+  {
+    "id": "B10",
+    "expected": "defer",
+    "observed": "defer"
+  },
+  {
+    "id": "B11",
+    "expected": "defer",
+    "observed": "defer"
+  },
+  {
+    "id": "B12",
+    "expected": "defer",
+    "observed": "defer"
+  }
+]

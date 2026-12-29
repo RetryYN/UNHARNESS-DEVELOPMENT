@@ -1,0 +1,144 @@
+"""Independent static check of deployment references. No network, execution or release verdict."""
+import argparse
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import stat
+from urllib.parse import unquote
+
+# A line contributes at most one finding per category. Match tokens rather than a
+# particular URL prefix: SSH, API, remote slugs and escaped generator text all count.
+TOKENS = re.compile(
+    r"(?<![a-z0-9_-])(?:"
+    r"(?P<pack>demo_agent-harness-pack)|(?P<project>demo_agent-harness)|"
+    r"(?P<canary>demo-agent-consumer-canary)|(?P<owner>example-source)|"
+    r"(?P<temporary>demoapp-migration)|(?P<override>demo_agent_update_check_remote)"
+    r")(?![a-z0-9_-])", re.IGNORECASE | re.ASCII)
+CREDITS = re.compile(r"^(license|notice|copying|authors|copyright)(\.(txt|md|rst))?$")
+SECRET = re.compile(r"^(\.env(\..*)?|\.npmrc|\.netrc|id_rsa|.*\.(pem|key|p12|sqlite|db|log))$")
+SOURCE = {".ts", ".js", ".sh", ".cjs", ".mjs", ".ps1", ".cmd", ".py", ".tsx", ".bash"}
+MAX_BYTES = 16 * 1024 * 1024
+
+
+def file_role(path):
+    parts = path.lower().split("/")
+    name = parts[-1]
+    dirs = set(parts[:-1])
+    if CREDITS.fullmatch(name) or name == ".gitkeep":
+        return None
+    if ".demo-agent" in dirs and dirs & {"audit", "memory", "review", "evidence", "handover"}:
+        return None
+    if name == "package.json":
+        return "manifest"
+    if "workflows" in dirs or "actions" in dirs:
+        return "workflow"
+    if "templates" in dirs or "template" in name or name.startswith(("distribution", "consumer-ci-")):
+        return "generator"
+    if name in {"agents.md", "claude.md", "skill.md"} or dirs & {".claude", ".codex", "skills"}:
+        return "instruction"
+    if "fixtures" in dirs:
+        return "fixture"
+    if dirs & {"tests", "test", "__tests__"} or re.search(r"\.(?:spec|test)\.[cm]?[jt]sx?$", name):
+        return None
+    if "scripts" in dirs or "hooks" in dirs:
+        return "script"
+    if "cache" in dirs or "cache" in name:
+        return "cache"
+    if Path(name).suffix in SOURCE:
+        return "runtime"
+    if "docs" in dirs or name.endswith((".md", ".rst")):
+        return None
+    return "configuration"
+
+
+def entries(directory):
+    for item in sorted(directory.iterdir(), key=lambda p: p.name):
+        mode = item.lstat().st_mode
+        if item.name.casefold() == ".git" or item.is_symlink() or getattr(item, "is_junction", lambda: False)():
+            raise ValueError("Use a clean export without Git metadata or links")
+        if stat.S_ISDIR(mode):
+            yield from entries(item)
+        elif stat.S_ISREG(mode):
+            yield item
+        else:
+            raise ValueError("Non-regular input")
+
+
+def categories(line):
+    # Decode URL encoding once and account for literal separators within generated text.
+    text = unquote(line) if "%" in line else line
+    if "+" in text:
+        text = re.sub(r"""['"`]\s*\+\s*['"`]""", "", text)
+    hits = {m.lastgroup for m in TOKENS.finditer(text)}
+    if hits & {"pack", "project", "canary"}:
+        hits.discard("owner")
+    return sorted(hits)
+
+
+def scan(root):
+    root = Path(root)
+    if not root.is_dir() or any(p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+                                for p in (root, *root.parents)):
+        raise ValueError("Expected a regular directory")
+    findings, unsupported, reasons = [], [], []
+    files = manifests = skipped = 0
+    for path in entries(root):
+        rel = path.relative_to(root).as_posix()
+        role = file_role(rel)
+        if not role:
+            skipped += 1
+            continue
+        if SECRET.fullmatch(path.name.lower()) or path.stat().st_size > MAX_BYTES:
+            unsupported.append({"path": rel, "reason": "sensitive-or-oversize"})
+            continue
+        try:
+            content = path.read_bytes().decode("utf-8-sig")
+        except UnicodeDecodeError:
+            unsupported.append({"path": rel, "reason": "non-utf8"})
+            continue
+        if ("\0" in content and path.suffix.lower() not in SOURCE
+                or content.startswith("version https://git-lfs.github.com/spec/v1")):
+            unsupported.append({"path": rel, "reason": "binary-or-lfs"})
+            continue
+        if role == "manifest":
+            try:
+                obj = json.loads(content)
+                if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj["name"]:
+                    raise ValueError
+                manifests += 1
+            except (ValueError, RecursionError):
+                unsupported.append({"path": rel, "reason": "invalid-manifest"})
+        files += 1
+        for line, text in enumerate(content.splitlines(), 1):
+            for category in categories(text):
+                findings.append({"path": rel, "line": line, "role": role, "category": category})
+    if not manifests:
+        reasons.append("no-valid-manifest")
+    if unsupported:
+        reasons.append("uninspected-input")
+    if findings:
+        reasons.append("legacy-or-temporary-reference")
+    summary = {"by_role": dict(Counter(x["role"] for x in findings)),
+               "by_category": dict(Counter(x["category"] for x in findings)),
+               "hits": len(findings), "hit_files": len({x["path"] for x in findings}),
+               "manifests": manifests, "out_of_scope": skipped}
+    return {"schema": "destinations/v1", "scope": "static-references-only", "files": files,
+            "state": "blocked" if findings else "review" if reasons else "no-static-hits",
+            "summary": summary, "findings": findings, "unsupported": unsupported, "reasons": reasons}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", required=True, type=Path)
+    args = parser.parse_args()
+    try:
+        result = scan(args.root)
+    except (ValueError, OSError, RecursionError) as error:
+        result = {"state": "error", "reason": type(error).__name__}
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return 2 if result["state"] == "error" else int(result["state"] != "no-static-hits")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

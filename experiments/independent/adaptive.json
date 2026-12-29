@@ -1,0 +1,477 @@
+{
+  "original": {
+    "fixed3": {
+      "windows": 128,
+      "tasks": 15552,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.883,
+      "errorP95": 4,
+      "commits": 2427,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    },
+    "batchOnly": {
+      "windows": 128,
+      "tasks": 15552,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.852,
+      "errorP95": 4,
+      "commits": 2425,
+      "faster": 2,
+      "slower": 0,
+      "worst": 0
+    },
+    "fifo": {
+      "windows": 128,
+      "tasks": 15552,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.852,
+      "errorP95": 4,
+      "commits": 2425,
+      "faster": 2,
+      "slower": 0,
+      "worst": 0
+    },
+    "eco": {
+      "windows": 128,
+      "tasks": 15552,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.844,
+      "errorP95": 3,
+      "commits": 2217,
+      "faster": 11,
+      "slower": 88,
+      "worst": 1
+    },
+    "deferRefresh": {
+      "windows": 128,
+      "tasks": 15552,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.852,
+      "errorP95": 4,
+      "commits": 2425,
+      "faster": 2,
+      "slower": 0,
+      "worst": 0
+    }
+  },
+  "fresh": {
+    "fixed3": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 19,
+      "mae": 0.924,
+      "errorP95": 4,
+      "commits": 9621,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    },
+    "batchOnly": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 19,
+      "mae": 0.828,
+      "errorP95": 4,
+      "commits": 9665,
+      "faster": 21,
+      "slower": 2,
+      "worst": 1
+    },
+    "fifo": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 19,
+      "mae": 0.828,
+      "errorP95": 4,
+      "commits": 9665,
+      "faster": 21,
+      "slower": 2,
+      "worst": 1
+    },
+    "eco": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 19,
+      "mae": 0.893,
+      "errorP95": 3,
+      "commits": 8786,
+      "faster": 39,
+      "slower": 344,
+      "worst": 2
+    },
+    "deferRefresh": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 19,
+      "mae": 0.828,
+      "errorP95": 4,
+      "commits": 9665,
+      "faster": 21,
+      "slower": 2,
+      "worst": 1
+    }
+  },
+  "validation": {
+    "fixed3": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.826,
+      "errorP95": 4,
+      "commits": 9579,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    },
+    "batchOnly": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.797,
+      "errorP95": 4,
+      "commits": 9641,
+      "faster": 18,
+      "slower": 7,
+      "worst": 1
+    },
+    "fifo": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.797,
+      "errorP95": 4,
+      "commits": 9641,
+      "faster": 18,
+      "slower": 7,
+      "worst": 1
+    },
+    "eco": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.863,
+      "errorP95": 3,
+      "commits": 8802,
+      "faster": 34,
+      "slower": 349,
+      "worst": 1
+    },
+    "deferRefresh": {
+      "windows": 512,
+      "tasks": 62208,
+      "p95": 15,
+      "p99": 18,
+      "mae": 0.797,
+      "errorP95": 4,
+      "commits": 9641,
+      "faster": 18,
+      "slower": 7,
+      "worst": 1
+    }
+  },
+  "mixed": {
+    "fixed3": {
+      "windows": 64,
+      "tasks": 10240,
+      "p95": 10,
+      "p99": 11,
+      "commits": 1732,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    },
+    "batchOnly": {
+      "windows": 64,
+      "tasks": 10240,
+      "p95": 10,
+      "p99": 11,
+      "commits": 1732,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    },
+    "fifo": {
+      "windows": 64,
+      "tasks": 10240,
+      "p95": 10,
+      "p99": 11,
+      "commits": 1732,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    },
+    "eco": {
+      "windows": 64,
+      "tasks": 10240,
+      "p95": 10,
+      "p99": 11,
+      "commits": 1731,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    },
+    "deferRefresh": {
+      "windows": 64,
+      "tasks": 10240,
+      "p95": 10,
+      "p99": 11,
+      "commits": 1732,
+      "faster": 0,
+      "slower": 0,
+      "worst": 0
+    }
+  },
+  "pressure": {
+    "fixed3": {
+      "left": 40,
+      "peak": 40,
+      "commits": 27,
+      "lastDrain": 186,
+      "lastComplete": 186,
+      "frontP95": 39,
+      "allP95": 72,
+      "peakHeld": 0
+    },
+    "batchOnly": {
+      "left": 40,
+      "peak": 40,
+      "commits": 35,
+      "lastDrain": 186,
+      "lastComplete": 186,
+      "frontP95": 39,
+      "allP95": 72,
+      "peakHeld": 0
+    },
+    "fifo": {
+      "left": 13,
+      "peak": 40,
+      "commits": 28,
+      "lastDrain": 191,
+      "lastComplete": 191,
+      "frontP95": 42,
+      "allP95": 68,
+      "peakHeld": 42
+    },
+    "eco": {
+      "left": 13,
+      "peak": 40,
+      "commits": 28,
+      "lastDrain": 191,
+      "lastComplete": 191,
+      "frontP95": 42,
+      "allP95": 68,
+      "peakHeld": 42
+    },
+    "deferRefresh": {
+      "left": 10,
+      "peak": 40,
+      "commits": 28,
+      "lastDrain": 190,
+      "lastComplete": 190,
+      "frontP95": 44,
+      "allP95": 67,
+      "peakHeld": 90
+    }
+  },
+  "wider": {
+    "fifo": [
+      {
+        "left": 5,
+        "peak": 41,
+        "commits": 28,
+        "lastDrain": 191,
+        "lastComplete": 191,
+        "frontP95": 43,
+        "allP95": 67,
+        "peakHeld": 42
+      },
+      {
+        "left": 0,
+        "peak": 42,
+        "commits": 27,
+        "lastDrain": 179,
+        "lastComplete": 179,
+        "frontP95": 43,
+        "allP95": 67,
+        "peakHeld": 42
+      }
+    ],
+    "deferRefresh": [
+      {
+        "left": 2,
+        "peak": 41,
+        "commits": 28,
+        "lastDrain": 190,
+        "lastComplete": 190,
+        "frontP95": 44,
+        "allP95": 67,
+        "peakHeld": 90
+      },
+      {
+        "left": 0,
+        "peak": 42,
+        "commits": 27,
+        "lastDrain": 179,
+        "lastComplete": 179,
+        "frontP95": 45,
+        "allP95": 66,
+        "peakHeld": 78
+      }
+    ]
+  },
+  "phaseLeft": {
+    "fixed3": [
+      0,
+      0,
+      0,
+      0,
+      18,
+      18,
+      18,
+      22,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40
+    ],
+    "batchOnly": [
+      0,
+      0,
+      0,
+      0,
+      10,
+      18,
+      18,
+      28,
+      28,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40
+    ],
+    "fifo": [
+      0,
+      0,
+      0,
+      0,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      31,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40
+    ],
+    "eco": [
+      0,
+      0,
+      0,
+      0,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      31,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40
+    ],
+    "deferRefresh": [
+      0,
+      0,
+      0,
+      0,
+      10,
+      10,
+      10,
+      10,
+      10,
+      10,
+      10,
+      28,
+      40,
+      40,
+      40,
+      40,
+      40,
+      40
+    ]
+  },
+  "variable": {
+    "fixed3": {
+      "total": 507,
+      "improve": 0,
+      "worse": 0,
+      "worst": 0,
+      "screenSlower": 0
+    },
+    "batchOnly": {
+      "total": 498,
+      "improve": 2,
+      "worse": 2,
+      "worst": 6,
+      "screenSlower": 5
+    },
+    "fifo": {
+      "total": 439,
+      "improve": 8,
+      "worse": 2,
+      "worst": 4,
+      "screenSlower": 52
+    },
+    "eco": {
+      "total": 448,
+      "improve": 8,
+      "worse": 2,
+      "worst": 4,
+      "screenSlower": 52
+    },
+    "deferRefresh": {
+      "total": 410,
+      "improve": 9,
+      "worse": 1,
+      "worst": 2,
+      "screenSlower": 51
+    }
+  }
+}

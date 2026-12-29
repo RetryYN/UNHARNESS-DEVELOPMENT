@@ -1,0 +1,60 @@
+{
+  "mode": "synthetic-assistants/real-stdio",
+  "trace": [
+    [
+      "read",
+      2,
+      "claude",
+      "done"
+    ],
+    [
+      "edit1",
+      1,
+      "claude",
+      "done"
+    ],
+    [
+      "review1",
+      1,
+      "ag",
+      "fail"
+    ],
+    [
+      "edit2",
+      1,
+      "claude",
+      "done"
+    ],
+    [
+      "review2",
+      1,
+      "ag",
+      "pass"
+    ]
+  ],
+  "bookings": 12,
+  "simulated_usage": 22,
+  "directions": 6,
+  "runs": 11,
+  "after_stop": {
+    "editor_exited": true,
+    "late_rejected": true,
+    "entries": [
+      "first",
+      "second"
+    ],
+    "first": "ag",
+    "successor": "claude",
+    "reviewer": "codex",
+    "additional_bookings": 3,
+    "additional_simulated_usage": 5
+  },
+  "source": "synthetic-peers",
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

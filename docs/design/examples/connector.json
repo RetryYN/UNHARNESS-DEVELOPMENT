@@ -1,0 +1,13 @@
+{
+  "project": "複数リポジトリで使う接続部品の入替え",
+  "profile": "Advanced",
+  "reason": "新しい接続部品の権限・復旧を隔離環境で確認する。提供側と利用側の検査機を共用する。",
+  "features": ["F-003", "F-006", "F-009"],
+  "risks": ["cross_repo", "component", "permissions"],
+  "omit": {"research": "同一版と利用条件を確認した既存の比較を参照でき、選定の前提に差がない。"},
+  "after": {"integrate": ["test"]},
+  "groups": [
+    ["scope", "spec"], ["design"], ["red", "build"], ["test"], ["integrate"],
+    ["recovery"], ["observe"], ["audit"], ["judge"], ["feedback"]
+  ]
+}

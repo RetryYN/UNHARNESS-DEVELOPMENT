@@ -1,0 +1,10 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の作業・PR・担当・モデルの記録ではない",
+ "source": {"issue": "synthetic:policy-review"},
+ "before": {"from": "2030-01-01", "until": "2030-01-08", "advanced": 50, "eligible": 60, "lanes": {"alpha": [18, 20], "beta": [27, 30], "gamma": [5, 10]}},
+ "after": {"from": "2030-01-08", "until": "2030-01-09", "advanced": 10, "eligible": 12, "lanes": {"alpha": [4, 4], "beta": [6, 8], "gamma": null}},
+ "watch": {"candidates": 40, "classification": {"human_decision": 20, "false_positive": 8, "unnecessary_confirmation": 6, "actual_denial": 3, "invented_condition": 2, "investigate": 1}, "review": 9, "repeat_questions": 3, "distinct_waits": 6, "needed_prompt": 5, "needed_maintenance_notice": 1, "same_condition_opportunities": null},
+ "inventory": {"total": 20, "initial_candidates": 12, "disposition": {"narrow_scope": 8, "align": 4, "keep": 6, "unknown_origin": 2}, "causes": {"overgeneralization": 5, "copy_drift": 4, "expired": 3}},
+ "limitations": ["合成の集計。担当の成績や条項の効果は示さない", "同じ条件の再試行機会は不明"]
+}

@@ -1,0 +1,77 @@
+"""Synthetic subscription observations. No provider processes or actual account data."""
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from allowance import Ledger, Policy, Window
+from subscription_limits import read_ag, read_codex, reading
+
+
+WEEK = Window("org", "billing", "bound-account", "shared", "weekly", 0, 604800000, "bp")
+W1 = dict(usedPercent=16.001, windowDurationMins=10080, resetsAt=604800)
+W2 = dict(window="weekly", remaining_fraction=.51239, reset_time="1970-01-08T00:00:00Z")
+
+
+def ag(*groups):
+    return dict(status="SUCCESS", command=dict(name="usage", data=dict(groups=list(groups))),
+                response="private")
+
+
+class Limits(unittest.TestCase):
+    def test_codex_only_uses_exact_bucket_and_discards_reset_credits(self):
+        bucket = dict(limitId="codex", primary=W1, credits={"available": 100}, planType="private")
+        source = dict(rateLimitsByLimitId={"codex": bucket, "other": dict(limitId="other")},
+                      rateLimits=dict(limitId="codex", primary=dict(W1, usedPercent=0)),
+                      rateLimitResetCredits="private", accountId="private")
+        got = read_codex(source, "codex", 10)
+        self.assertEqual(reading(got, "primary", WEEK, 200).remaining, 8399)
+        self.assertNotIn("private", repr(got))
+        self.assertEqual(read_codex(dict(source, rateLimitsByLimitId={}), "codex", 10)["status"], "missing")
+        self.assertEqual(read_codex(dict(rateLimits=bucket), "codex", 10), got)
+        self.assertEqual(read_codex(dict(rateLimits=bucket), "other", 10)["status"], "missing")
+
+    def test_ag_distinct_groups_five_hour_and_weekly_units(self):
+        five = dict(window="5h", remaining_fraction=1, reset_time="1970-01-01T05:00:00+00:00")
+        snapshot = ag(dict(name="private", buckets=[W2, five]), dict(name="other", buckets=[dict(W2, remaining_fraction=0)]))
+        result = read_ag(snapshot, "private", 10)
+        self.assertNotIn("private", repr(result))
+        short = replace(WEEK, kind="session", end=18000000)
+        self.assertEqual(reading(result, "weekly", WEEK, 100).remaining, 5123)
+        self.assertEqual(reading(result, "5h", short, 100).remaining, 10000)
+        self.assertEqual(reading(read_ag(snapshot, "other", 10), "weekly", WEEK, 100).remaining, 0)
+        self.assertIsNone(reading(read_ag(snapshot, "missing", 10), "weekly", WEEK, 100).remaining)
+        for w in (short, replace(WEEK, unit="calls"), replace(WEEK, start=1)):
+            with self.assertRaises(ValueError):
+                reading(result, "weekly", w, 100)
+
+    def test_partial_or_malformed_snapshot_cannot_supply_free_capacity(self):
+        for value in (True, -1, 1.01, "1", None, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                read_ag(ag(dict(name="a", buckets=[dict(W2, remaining_fraction=value)])), "a", 10)
+        group = dict(name="a", buckets=[W2])
+        for data in (ag(group, group), ag(dict(name="a", buckets=[W2, W2])),
+                     dict(ag(group), status="FAIL"), dict(ag(group), command=dict(name="task"))):
+            with self.assertRaises(ValueError):
+                read_ag(data, "a", 10)
+        partial = read_ag(ag(dict(name="a", buckets=[dict(W2, reset_time=None)])), "a", 10)
+        with self.assertRaises(ValueError):
+            reading(partial, "weekly", WEEK, 100)
+        for bad in (dict(resetsAt=True), dict(windowDurationMins=0), dict(usedPercent=101)):
+            with self.assertRaises(ValueError):
+                read_codex(dict(rateLimits=dict(limitId="codex", primary=W1 | bad)), "codex", 10)
+
+    def test_explicit_denial_retained_and_stale_usage_cannot_enable_reservations(self):
+        bucket = dict(limitId="codex", primary=W1)
+        with TemporaryDirectory() as folder:
+            ledger = Ledger(Path(folder) / "local")
+            ledger.configure(WEEK, Policy(protect=True))
+            def observe(t, **fields):
+                snap = read_codex(dict(rateLimits=bucket) | fields, "codex", t)
+                ledger.observe(WEEK, reading(snap, "primary", WEEK, 100))
+                return ledger.balance(WEEK, t)
+            self.assertTrue(observe(1, ordinaryUsageAllowed=False).blocked)
+            self.assertTrue(observe(2, rateLimits=dict(bucket, rateLimitReachedType="usageLimit")).blocked)
+            self.assertEqual(observe(3).available, 8399)
+            self.assertTrue(ledger.balance(WEEK, 100).blocked)
+            self.assertIsNone(ledger.forecast(WEEK, 1, 100))

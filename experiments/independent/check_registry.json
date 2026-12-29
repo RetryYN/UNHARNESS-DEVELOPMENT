@@ -1,0 +1,70 @@
+{
+  "design": {
+    "command": "tools/check_vmodel_docs.py",
+    "starts": 1,
+    "destinations": 2,
+    "state": "received"
+  },
+  "python": "3.12.16",
+  "node": "v24.12.0",
+  "groups": {
+    "tools": {
+      "files": 35,
+      "support": [
+        "tools/test_workers.py"
+      ],
+      "registered": 726,
+      "events": 726,
+      "registered_sha256": "4eab614269237eb3968ec9b95b7bfdb4da7af4cfbc3e0a2bc7a65f135ed15f4e",
+      "observed_sha256": "4eab614269237eb3968ec9b95b7bfdb4da7af4cfbc3e0a2bc7a65f135ed15f4e",
+      "outcomes": {
+        "pass": 726
+      },
+      "verdict": "observed"
+    },
+    "design_cycle": {
+      "files": 9,
+      "support": [],
+      "registered": 62,
+      "events": 62,
+      "registered_sha256": "f3e00224a888c9029c0f5defcec52d341504796366fdda47c0356ebf901225e0",
+      "observed_sha256": "f3e00224a888c9029c0f5defcec52d341504796366fdda47c0356ebf901225e0",
+      "outcomes": {
+        "pass": 62
+      },
+      "verdict": "observed"
+    },
+    "unharness": {
+      "files": 6,
+      "support": [],
+      "registered": 33,
+      "events": 33,
+      "registered_sha256": "e9811c9ed2083a98bbf2f2f2e3f6be8e6ca6689fa4348425d5066d8f5ec0d296",
+      "observed_sha256": "e9811c9ed2083a98bbf2f2f2e3f6be8e6ca6689fa4348425d5066d8f5ec0d296",
+      "outcomes": {
+        "pass": 33
+      },
+      "verdict": "observed",
+      "names_sha256": "fa9331ee5bffc6f412a07f71ea1c852c790aef1463dc23cd6ba9d4e9de26406a"
+    },
+    "insight": {
+      "files": 4,
+      "support": [],
+      "registered": 35,
+      "events": 35,
+      "registered_sha256": "c76232bbf31254ac23db8a2b38a849f33611a6c1f15962e6a6e161015a533b49",
+      "observed_sha256": "c76232bbf31254ac23db8a2b38a849f33611a6c1f15962e6a6e161015a533b49",
+      "outcomes": {
+        "pass": 35
+      },
+      "verdict": "observed"
+    }
+  },
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

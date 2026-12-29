@@ -1,0 +1,55 @@
+{
+  "system": "Linux",
+  "python": "3.12.16",
+  "sqlite": "3.55.0",
+  "mcp": "1.29.0",
+  "checks": {
+    "checkout": {
+      "state": "passed",
+      "worktree_changes": false,
+      "seconds": 0.379
+    },
+    "design": {
+      "state": "passed",
+      "exit_code": 0,
+      "seconds": 0.122
+    },
+    "cli": {
+      "state": "passed",
+      "requests": 3,
+      "launches": 1,
+      "exit_code": 0,
+      "seconds": 0.73
+    },
+    "python_runtime": {
+      "state": "passed",
+      "directory": "unharness",
+      "pattern": "test_*.py",
+      "tests": 180,
+      "skipped": 0,
+      "exit_code": 0,
+      "seconds": 15.977
+    },
+    "gui_regression": {
+      "state": "passed",
+      "directory": "experiments/independent/",
+      "pattern": "test_gui_*.py",
+      "tests": 216,
+      "skipped": 0,
+      "exit_code": 0,
+      "seconds": 13.0
+    },
+    "checkout_end": {
+      "state": "passed",
+      "seconds": 0.007
+    }
+  },
+  "status": "passed",
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

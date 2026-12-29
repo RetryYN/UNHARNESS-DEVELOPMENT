@@ -1,0 +1,29 @@
+{
+  "synthetic": true,
+  "selected": 7,
+  "review": {
+    "stale_passes_unbound": 5,
+    "stale_passes_bound": 0,
+    "same_count_swap": "invalid-check",
+    "review_missing": "independent-evidence-missing"
+  },
+  "ids_sha256": "ed0a985a7dce30f604838a5602903bf48cbbb70a80d90a6222e58314ce60fc9d",
+  "groups": {
+    "pipeline": 3,
+    "plugin": 2,
+    "installed": 2
+  },
+  "lost": 1,
+  "added": 1,
+  "missing_required_exit": {
+    "packages/example-addon/test/type_names.test.ts": 2
+  },
+  "source": "synthetic-revisions",
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

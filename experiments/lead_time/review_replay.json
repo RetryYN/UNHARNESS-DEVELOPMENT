@@ -1,0 +1,23 @@
+{
+ "synthetic": true,
+ "status": "合成データ。実在の作業・PR・担当・モデルの記録ではない。予測精度には使わない。sha は「PR番号と版の番号」の繰返し",
+ "publish_released": "02:05:00",
+ "prs": {
+  "101": {"kind": "design", "needs": null, "merged_at": "02:12:00"},
+  "102": {"kind": "impl", "needs": "101", "merged_at": "02:25:00"},
+  "103": {"kind": "design", "needs": null, "merged_at": "02:18:00"}
+ },
+ "other_case": {"pr": "104", "passed": "1041104110411041104110411041104110411041", "requested": "1042104210421042104210421042104210421042", "current": "1043104310431043104310431043104310431043"},
+ "judgments": [
+  {"pr": "103", "at": "01:00:00", "sha": "1031103110311031103110311031103110311031", "verdict": "FLAG", "findings": 1, "change": "initial", "diff": null, "ci": "failure", "ci_ok_at": null},
+  {"pr": "101", "at": "01:05:00", "sha": "1011101110111011101110111011101110111011", "verdict": "FLAG", "findings": 2, "change": "initial", "diff": null, "ci": "failure", "ci_ok_at": null},
+  {"pr": "102", "at": "01:06:00", "sha": "1021102110211021102110211021102110211021", "verdict": "PASS", "findings": 0, "change": "initial", "diff": null, "ci": "failure", "ci_ok_at": null},
+  {"pr": "101", "at": "01:20:00", "sha": "1012101210121012101210121012101210121012", "verdict": "PASS", "findings": 0, "change": "fix", "diff": [2, 9, 1, 0], "ci": "failure", "ci_ok_at": null},
+  {"pr": "102", "at": "01:21:00", "sha": "1022102210221022102210221022102210221022", "verdict": "PASS", "findings": 0, "change": "carried_fix", "diff": [2, 9, 1, 0], "ci": "failure", "ci_ok_at": null},
+  {"pr": "103", "at": "01:25:00", "sha": "1032103210321032103210321032103210321032", "verdict": "FLAG", "findings": 1, "change": "fix", "diff": [1, 4, 2, 0], "ci": "failure", "ci_ok_at": null},
+  {"pr": "101", "at": "01:40:00", "sha": "1013101310131013101310131013101310131013", "verdict": "PASS", "findings": 0, "change": "status", "diff": [1, 1, 1, 0], "ci": "success", "ci_ok_at": "02:10:00"},
+  {"pr": "103", "at": "01:45:00", "sha": "1033103310331033103310331033103310331033", "verdict": "PASS", "findings": 0, "change": "fix", "diff": [1, 3, 3, 0], "ci": "failure", "ci_ok_at": null},
+  {"pr": "102", "at": "01:50:00", "sha": "1023102310231023102310231023102310231023", "verdict": "PASS", "findings": 0, "change": "subject", "diff": [0, 0, 0, 0], "ci": "success", "ci_ok_at": "02:20:00"},
+  {"pr": "103", "at": "01:55:00", "sha": "1034103410341034103410341034103410341034", "verdict": "PASS", "findings": 0, "change": "status", "diff": [1, 1, 1, 0], "ci": "success", "ci_ok_at": "02:15:00"}
+ ]
+}

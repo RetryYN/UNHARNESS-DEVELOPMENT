@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "隔離ブラウザ試験専用。通常の開発とCIでは不要",
+  "dependencies": {
+    "axe-core": "4.10.3",
+    "playwright-core": "1.56.1"
+  }
+}

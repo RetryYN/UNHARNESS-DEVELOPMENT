@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>共通エンジンで設計を試す ｜ UNHARNESS</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#132f42;--sub:#456075;--line:#d6e2e7;--green:#006951;--amber:#974114}
+body{margin:0;background:#f2f6f7;color:var(--ink);font:14px/1.65 system-ui,"Yu Gothic UI",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+main,.top{max-width:1060px;margin:auto;padding:21px 26px}
+header{background:#102636}
+.flex,.top,.options{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.flex,.top{justify-content:space-between}
+.top{padding-block:14px;color:#b7f2d8;font-size:13px}
+.top b{font:700 15px monospace;letter-spacing:.06em;color:white}
+h1,h2,h3,p,pre{margin:0}
+h1{font-size:clamp(20px,3.3vw,30px)}
+h2{font-size:17px}
+h3{font-size:14px;margin:12px 0 5px}
+p,small{color:var(--sub);font-size:13px}
+button,label,summary{cursor:pointer}
+button,label{display:inline-flex;align-items:center;justify-content:center;min-height:36px;border:1px solid #b6cbd4;border-radius:7px;padding:5px 11px;background:white;color:var(--ink);font:inherit}
+button:hover,label:hover{border-color:var(--green)}
+:focus-visible{outline:3px solid #b95503;outline-offset:3px}
+#picker{margin:14px 0 10px}
+#picker button{font-weight:bold;min-width:110px;min-height:40px}
+button[aria-pressed=true]{background:var(--green);color:white;border-color:var(--green)}
+input{margin:0 6px 0 0;width:16px;height:16px;accent-color:var(--green)}
+label:has(:checked){background:#e5f6ef;border-color:#8ac7b9;color:#005943}
+#outages label:has(:checked){background:#fff3df;border-color:#deaf83;color:var(--amber)}
+#outages input{accent-color:var(--amber)}
+#cuts button,#reset{font-size:13px}
+.grid{display:grid;gap:14px;grid-template-columns:1fr 1fr;margin-top:14px}
+section{min-width:0;border:1px solid var(--line);border-radius:13px;background:white;padding:17px 20px}
+#decision{background:#153548;color:white;padding:14px 18px;border-radius:10px;margin-top:12px}
+#status{font-size:21px;color:#ffcc8f}
+#status[data-state=ready]{color:#a9f6d3}
+#decision p{color:#d2e1e9}
+#decision button{border-color:#bad3df;background:transparent;color:white}
+#routes,#limit,#errors,.box{margin-top:10px}
+.route,.fact{border-top:1px solid var(--line);padding:7px 0}
+.route:first-child{border:none}
+.ok{color:var(--green)}
+.warn,#errors{color:var(--amber)}
+details{margin-top:10px}
+summary{font-weight:650;color:#165c71}
+details[open] summary{margin-bottom:7px}
+#process{margin-top:14px}
+#phase{margin:10px 0}
+#gap{font-weight:bold}
+#proof{background:#f1f6f8;padding:10px 13px;border-radius:7px;margin:12px 0}
+#proof details{margin:4px 0 0}
+#proof p{padding-top:4px}
+#process label{font-size:13px}
+#proof summary{font-size:13px}
+#coverage{font-weight:bold;font-size:16px}
+#pyramids{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px;align-items:start}
+#pyramids details{margin:0;min-width:0;padding:11px 13px;background:#f1f6f8;border-radius:7px}
+#pyramids summary span{float:right;font-weight:500;font-size:12px}
+#pyramids h3{margin:9px 0 3px}
+table{border-collapse:collapse;width:100%;margin:10px 0}
+td,th{text-align:right;border-bottom:1px solid var(--line);padding:7px 3px}
+th:first-child{text-align:left}
+thead th{font-size:12px;color:var(--sub)}
+pre{white-space:pre-wrap;font-size:12px;padding:8px;background:#f1f6f8}
+footer{margin-top:15px}
+@media(max-width:740px){
+main,.top{padding:12px}
+.grid,#pyramids{grid-template-columns:1fr;gap:10px}
+section,#decision{padding:13px}
+#picker button{flex:1;min-width:0;padding:5px 6px;font-size:13px}
+button,label{font-size:13px;min-height:39px}
+.options{gap:6px}
+td,th{font-size:12px}
+thead th{font-size:11px}
+}
+</style>
+<header><div class="top"><b>UNHARNESS / LAB</b>オフライン検証</div></header>
+<main>
+<h1>案件を替えて共通エンジンを試す</h1>
+<p>カートリッジを選び、証拠や経路の条件を変えてみてください。実際の処理は開始しません。</p>
+<div id="picker" class="options" role="group" aria-label="カートリッジ"></div>
+<div id="errors"></div>
+<div id="lab" hidden>
+<div class="flex"><h2 id="title"></h2><small id="version"></small></div>
+<p id="note"></p>
+<div id="decision" class="flex">
+<div aria-live="polite"><b id="status"></b><p id="reason"></p></div>
+<button id="reset">初期状態に戻す</button>
+</div>
+<div class="grid">
+<section>
+<h2>対象と版が一致する証拠</h2>
+<p>チェックを外すと、その証拠がない場合の判定に替わります。</p>
+<div id="evidence"></div>
+<p class="box" id="sample"></p>
+</section>
+<section>
+<h2>経路の障害を試す</h2>
+<p>使えない条件にチェックします。一つの経路で必要な条件がすべてそろえば通れる簡易判定です。</p>
+<div class="options box" id="outages"></div>
+<div id="routes"></div>
+<details><summary>全経路を止める最小の組合せを試す</summary>
+<p>選ぶと、その組合せだけが使えない状態に切り替わります。</p>
+<div class="options box" id="cuts"></div>
+</details>
+</section>
+</div>
+<section id="process">
+<div class="flex"><h2>PDCAと四つのピラミッド</h2><span id="coverage"></span></div>
+<div class="flex" id="phase"><p id="plan"></p><label><input id="release" type="checkbox">配備まで計画した場合を試す</label></div>
+<p class="warn" id="gap" aria-live="polite"></p>
+<div id="proof">
+<b id="contrast"></b>
+<details><summary>反例と再送の判定を確認する</summary><div id="cases"></div></details>
+</div>
+<p>各領域を開くと、担当工程や設計後に確かめることが分かります。記入数は設計の正しさや実運用の合格率を示しません。</p>
+<div id="pyramids"></div>
+<p class="box" id="outside"></p>
+<details><summary>計画した工程の順序</summary><ol id="order"></ol></details>
+</section>
+<div class="grid">
+<section>
+<h2>流量のシミュレーション</h2>
+<p>固定した負荷条件での計算値です。上のチェックとは独立しています。単位はMBです。</p>
+<table><thead><tr><th>条件</th><th>流入</th><th>到達</th><th>廃棄</th><th>残量</th><th>最大滞留</th></tr></thead><tbody id="flows"></tbody></table>
+</section>
+<section>
+<div class="flex"><h2>隔離環境での照合</h2><b id="probe"></b></div>
+<p id="limits" class="box"></p>
+<details id="record"><summary>観測記録を開く</summary><pre id="observed"></pre></details>
+<h3>今回の検証範囲</h3><p id="limit"></p>
+</section>
+</div>
+</div>
+<footer><p>モデル上で条件が成立しても、運用の許可や製品の受入は別途確認します。ここでの操作は保存されません。</p></footer>
+</main>
+<script>
+const data = /*CARTRIDGE_DATA*/
+const $=id=>document.getElementById(id)
+function add(parent,tag,text,style){
+  const node=document.createElement(tag)
+  if(text!=null) node.textContent=text
+  if(style) node.className=style
+  parent.append(node)
+  return node
+}
+function select(parent,text,selected){
+  const label=add(parent,'label')
+  const box=add(label,'input')
+  box.type='checkbox'
+  box.checked=selected
+  label.append(text)
+  return box
+}
+function explore(pack){
+  const bits=[], counts=[], outages=new Map()
+  const label=id=>Object.hasOwn(pack.labels,id)?pack.labels[id]:id
+  const paths=Object.entries(pack.routes)
+  for(const id of ['evidence','outages','cuts']) $(id).replaceChildren()
+  for(const rule of pack.rules){
+    const header=add($('evidence'),'h3',rule.label+'　')
+    const counter=add(header,'span')
+    const row=add($('evidence'),'div',null,'options')
+    const group=rule.keys.map(key=>select(row,key,true))
+    bits.push(...group)
+    counts.push({rule,counter,group})
+  }
+  for(const id of new Set(paths.flatMap(([,needs])=>needs))) {
+    const box=select($('outages'),label(id),false)
+    box.value=id
+    outages.set(id,box)
+  }
+  for(const cut of pack.cuts){
+    add($('cuts'),'button',cut.map(label).join(' ＋ ')).onclick=()=>{
+      for(const [id,box] of outages) box.checked=cut.includes(id)
+      refresh()
+    }
+  }
+  if(!pack.cuts.length)add($('cuts'),'p','条件数が多いため、最小停止条件は未列挙です。')
+  $('sample').textContent=!pack.samples.length?'証拠の数が多いため、全組合せの事前計算は行っていません。':'障害がない場合の証拠の組合せ '+pack.samples.length+'通りを事前に計算しました。'
+  function refresh(){
+    const mask=bits.reduce((n,b,i)=>n+(b.checked?2**i:0),0)
+    const sample=pack.samples.find(row=>row.mask===mask)
+    const missing=[]
+    for(const {rule,counter,group} of counts){
+      const n=group.filter(b=>b.checked).length
+      counter.textContent=n+'件 ／ 必要 '+rule.minimum+'件'
+      counter.className=n>=rule.minimum?'ok':'warn'
+      if(n<rule.minimum) missing.push(rule.label+' あと'+(rule.minimum-n)+'件')
+    }
+    const possible=[]
+    $('routes').replaceChildren()
+    for(const [id,needs] of paths){
+      const absent=needs.filter(k=>outages.get(k).checked)
+      if(!absent.length) possible.push(id)
+      const div=add($('routes'),'div',null,'route')
+      add(div,'b',id+(absent.length?'　停止':'　利用可'),absent.length?'warn':'ok')
+      add(div,'p',absent.length?'復旧が必要　'+absent.map(label).join('・'):'必要条件　'+needs.map(label).join('・'))
+    }
+    if(!possible.length) missing.push('いずれかの経路を復旧')
+    const state=!sample?'unverified':sample.status==='ready'&&possible.length?'ready':'hold'
+    $('status').dataset.state=state
+    $('status').textContent=pack.action+'　'+({ready:'条件成立',hold:'保留',unverified:'未確認'})[state]
+    $('reason').textContent=state==='ready'?'利用できる経路　'+possible.join('・'):missing.join(' ／ ')||'判定記録を確認してください。'
+  }
+  $('evidence').onchange=$('outages').onchange=refresh
+  $('reset').onclick=()=>{
+    for(const b of bits) b.checked=true
+    for(const b of outages.values()) b.checked=false
+    refresh()
+  }
+  refresh()
+}
+function planView(plan){
+  const {steps,groups,design:d}=plan
+  const name=k=>k.startsWith('risk:')?({component:'部品交換',permissions:'権限変更',release:'配備',external:'外部作用',billing:'課金',irreversible:'不可逆'}[k.slice(5)]??k):steps[k]?.name??k
+  const gap=d.gaps.length
+  $('coverage').textContent='設計の記入 '+d.filled.length+' / '+d.required.length+'項目　未記入 '+gap
+  $('gap').textContent=gap?'未記入　'+d.gaps.map(k=>d.obligations[k].label+' → '+name(d.obligations[k].step)).join(' ／ '):''
+  $('coverage').className=gap?'warn':'ok'
+  $('plan').textContent=plan.profile+'　'+groups.length+'工程　'+Object.keys(steps).length+'部品　計画上の確認 '+d.pending.length+'件'
+  const known={release:'配備',monitor:'稼働と利用効果',audit:'独立監査',recovery:'復旧予行',integrate:'結合試験'}
+  $('outside').textContent=d.outside?.length?'今回の計画外・未判定　'+d.outside.map(k=>known[k]??k).join('・'):''
+  $('order').replaceChildren()
+  for(const group of groups) add($('order'),'li',group.map(name).join('・'))
+  $('pyramids').replaceChildren()
+  for(const area of [...new Set(Object.values(steps).map(s=>s.area))].sort()){
+    const detail=add($('pyramids'),'details')
+    const rows=d.required.map(id=>d.obligations[id]).filter(r=>steps[r.step]?.area===area)
+    const pending=d.pending.filter(p=>(steps[p.step]?.area??p.area)===area)
+    const summary=add(detail,'summary',area)
+    add(summary,'span',rows.length?'設計 '+rows.length+'項目':'確認 '+pending.length+'件')
+    add(detail,'p',groups.flat().filter(k=>steps[k].area===area).map(name).join('・'))
+    for(const r of rows){
+      const div=add(detail,'div',null,'fact')
+      add(div,'b',r.label+(r.fact?'':'　未記入'),r.fact?'ok':'warn')
+      add(div,'div',r.fact||'決める内容を追記します。')
+      add(div,'small',name(r.step)+'　'+[r.why].flat().map(name).join('・'))
+    }
+    for(const p of pending){
+      add(detail,'h3',name(p.step))
+      add(detail,'div',p.question)
+      add(detail,'small','参照する設計　'+p.checks.map(k=>d.obligations[k].label).join(' ／ '))
+      for(const [why,step] of Object.entries(p.back||{}))
+        add(detail,'p',why+' → '+name(step))
+    }
+  }
+}
+function render(pack){
+  for(const b of $('picker').children) b.setAttribute('aria-pressed',String(b.value===pack.id))
+  $('lab').hidden=false
+  $('title').textContent=pack.title
+  $('version').textContent='カートリッジ版 '+pack.revision
+  $('note').textContent=pack.note
+  explore(pack)
+  const option=$('release')
+  option.checked=Object.hasOwn(pack.plan.steps,'release')
+  option.disabled=!!pack.releasePlan.error||option.checked
+  option.onchange=()=>planView(option.checked&&!option.disabled?pack.releasePlan:pack.plan)
+  option.onchange()
+  if(pack.releasePlan.error) $('gap').textContent+='　配備を含む試算は保留　'+pack.releasePlan.error
+  const count=pack.checks.filter(c=>c.match).length
+  $('contrast').textContent='モデル上の期待と一致　'+count+' / '+pack.checks.length+'件　　再送と版変更　'+(pack.replay.match?'一致':'不一致')
+  $('contrast').className=count===pack.checks.length&&pack.replay.match?'ok':'warn'
+  $('cases').replaceChildren()
+  const verdict={ready:'条件成立',hold:'保留',recorded:'記録',replay:'重複記録なし',stale:'旧版を拒否',deny:'拒否'}
+  for(const c of pack.checks)add($('cases'),'p',c.label+'　期待 '+verdict[c.expected]+' ／ 判定 '+verdict[c.actual],c.match?'':'warn')
+  add($('cases'),'p','共通条件の停止から復旧、再送、版変更まで　'+pack.replay.states.map(x=>verdict[x]).join(' → '))
+  add($('cases'),'p','実験内で記録した対象版　'+pack.replay.revisions.join('、')+'。外部処理は実行しません。')
+  $('flows').replaceChildren()
+  for(const row of pack.flows){
+    const tr=add($('flows'),'tr')
+    add(tr,'th',row.label).scope='row'
+    for(const k of ['total','delivered','dropped','pending','peak']) add(tr,'td',row[k],k==='dropped'&&row[k]>0?'warn':'')
+  }
+  const probe=pack.probe
+  $('probe').textContent=({matched:'一致',mismatch:'不一致',unverified:'未検証'})[probe.status]??'未検証'
+  $('probe').className=probe.status==='matched'?'ok':'warn'
+  $('limits').textContent=probe.limits
+  $('record').hidden=!probe.observed||!Object.keys(probe.observed).length
+  $('record').open=false
+  $('observed').textContent=JSON.stringify(probe.observed,null,2)??''
+  $('limit').textContent=pack.limit
+}
+for(const [id,error] of Object.entries(data.errors)) add($('errors'),'div',id+' のみ保留　'+error)
+for(const pack of data.items){
+  const button=add($('picker'),'button',pack.id.toUpperCase())
+  button.value=pack.id
+  button.onclick=()=>render(pack)
+}
+if(data.items.length) render(data.items[0])
+</script>
+</html>

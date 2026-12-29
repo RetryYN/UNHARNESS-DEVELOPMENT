@@ -1,0 +1,10 @@
+{
+  "自己開発": {"section": "A 自己開発", "stage": "A"},
+  "横断開発とMCP": {"section": "B 横断開発とMCP", "stage": "B"},
+  "本体試用と単独利用": {"section": "C 本体試用と単独利用", "stage": "C"},
+  "移管と終了判断": {"section": "D 正式移管と終了判断", "stage": "D", "alternatives": ["終了判断"]},
+  "契約と開発支援": {"section": "販売と開発機能", "stage": "開発", "alternatives": ["販売"]},
+  "複数製品と利用枠": {"section": "製品連携と共有枠", "stage": "連携", "alternatives": ["利用枠"]},
+  "遠隔操作と実行担当": {"section": "スマホと複数PC", "stage": "端末"},
+  "クラウドと移植性": {"section": "クラウド移行と実行性能", "stage": "移行", "alternatives": ["有料実行", "高速化"]}
+}

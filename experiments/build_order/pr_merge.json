@@ -1,0 +1,13 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の作業・PR・担当・モデルの記録ではない",
+ "case": "pr-merge-static",
+ "sources": ["synthetic:pr-merge-static"],
+ "rows": [
+  {"id": "gate-judge", "part": "review-merge-gate", "version": "synthetic-1", "entry": "CLI pr-merge", "guarantee": "合流前の判定", "needs": [], "evidence": ["synthetic:pr-merge-static/gate-judge"], "introduced": null, "shipped": null, "first_used": null, "enables": [], "frees": [], "used_by": [], "lost_when": "前提の部品が消える", "restore": "直前の構成へ戻す", "removal": "keep", "counterexample": "前提を先に外すと保証が切れる", "maps_to": [], "basis": "record"},
+  {"id": "merge-executor", "part": "run-pr-merge", "version": "synthetic-1", "entry": "CLI pr-merge", "guarantee": "許可済み操作の実行", "needs": [["gate-judge"]], "evidence": ["synthetic:pr-merge-static/merge-executor"], "introduced": null, "shipped": null, "first_used": null, "enables": [], "frees": ["gate-reexport"], "used_by": [], "lost_when": "前提の部品が消える", "restore": "直前の構成へ戻す", "removal": "keep", "counterexample": "前提を先に外すと保証が切れる", "maps_to": [], "basis": "record"},
+  {"id": "gate-reexport", "part": "review-merge-gate", "version": "synthetic-1", "entry": "CLI pr-merge", "guarantee": "CLIがrunPrMergeを呼べる", "needs": [["merge-executor"]], "evidence": ["synthetic:pr-merge-static/gate-reexport"], "introduced": null, "shipped": null, "first_used": null, "enables": [], "frees": [], "used_by": ["pr-merge-cli", "unknown:3ファイル外の旧窓口の利用者"], "lost_when": "前提の部品が消える", "restore": "直前の構成へ戻す", "removal": "replace_then_remove", "counterexample": "前提を先に外すと保証が切れる", "maps_to": [], "basis": "record"},
+  {"id": "cli-direct-import", "part": "cli-pr-merge", "version": "synthetic-1", "entry": "CLI pr-merge", "guarantee": "CLIがrunPrMergeを呼べる", "needs": [["merge-executor"]], "evidence": ["synthetic:pr-merge-static/cli-direct-import"], "introduced": null, "shipped": null, "first_used": null, "enables": [], "frees": [], "used_by": [], "lost_when": "前提の部品が消える", "restore": "直前の構成へ戻す", "removal": "keep", "counterexample": "前提を先に外すと保証が切れる", "maps_to": [], "basis": "assumed"},
+  {"id": "pr-merge-cli", "part": "cli-pr-merge", "version": "synthetic-1", "entry": "CLI pr-merge", "guarantee": "pr-mergeコマンドが動く", "needs": [["gate-reexport"], ["cli-direct-import"]], "evidence": ["synthetic:pr-merge-static/pr-merge-cli"], "introduced": null, "shipped": null, "first_used": null, "enables": [], "frees": [], "used_by": [], "lost_when": "前提の部品が消える", "restore": "直前の構成へ戻す", "removal": "keep", "counterexample": "前提を先に外すと保証が切れる", "maps_to": [], "basis": "record"}
+ ]
+}

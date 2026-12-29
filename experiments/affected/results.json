@@ -1,0 +1,325 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の試験結果・版・作業の記録ではない。計測値は含まない",
+ "control": {
+  "tests": [
+   "tools/test_next_work.py::Synthetic.test_a",
+   "tools/test_next_work.py::Synthetic.test_b",
+   "tools/test_next_work.py::Synthetic.test_c",
+   "tools/test_next_work.py::Synthetic.test_d",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_c",
+   "experiments/process_review/test_review.py::Synthetic.test_a",
+   "experiments/process_review/test_review.py::Synthetic.test_b",
+   "experiments/process_review/test_review.py::Synthetic.test_c",
+   "experiments/process_review/test_review.py::Synthetic.test_d",
+   "experiments/process_review/test_review.py::Synthetic.test_e"
+  ]
+ },
+ "merge-example": {
+  "base": "8888888888888888888888888888888888888888",
+  "head": "9999999999999999999999999999999999999999",
+  "changed": {},
+  "needed": [
+   "experiments/issuer/trial.test.ts",
+   "tools/test_next_work.py"
+  ]
+ },
+ "tools/process_plan.py": {
+  "base": "1111111111111111111111111111111111111111",
+  "head": "2222222222222222222222222222222222222222",
+  "changed": {
+   "tools/test_next_work.py::Synthetic.test_a": "error",
+   "experiments/process_review/test_review.py::Synthetic.test_a": "fail",
+   "experiments/process_review/test_review.py::Synthetic.test_b": "fail"
+  },
+  "needed": [
+   "experiments/process_review/test_review.py",
+   "tools/test_next_work.py"
+  ],
+  "projects": {
+   "nx": [
+    "experiments-process_review",
+    "tools"
+   ],
+   "missing": [
+    "tools"
+   ]
+  },
+  "counts": {
+   "full": 12,
+   "needed": 9,
+   "nx": 12,
+   "missing": 7
+  },
+  "missing": {
+   "full": [],
+   "needed": [],
+   "nx": [],
+   "missing": [
+    "experiments/process_review/test_review.py::Synthetic.test_a",
+    "experiments/process_review/test_review.py::Synthetic.test_b"
+   ]
+  },
+  "extra": {
+   "full": 9,
+   "needed": 6,
+   "nx": 9,
+   "missing": 6
+  },
+  "nx_only": 3,
+  "needed_only": 0,
+  "fallback": 12
+ },
+ "docs/design/examples/next-work.json": {
+  "base": "1111111111111111111111111111111111111111",
+  "head": "3333333333333333333333333333333333333333",
+  "changed": {
+   "tools/test_next_work.py::Synthetic.test_b": "fail",
+   "tools/test_next_work.py::Synthetic.test_c": "fail",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_a": "error"
+  },
+  "needed": [
+   "tools/test_next_work.py"
+  ],
+  "projects": {
+   "nx": [
+    "docs",
+    "experiments-process_review",
+    "tools"
+   ],
+   "missing": [
+    "docs"
+   ]
+  },
+  "counts": {
+   "full": 12,
+   "needed": 4,
+   "nx": 12,
+   "missing": 0
+  },
+  "missing": {
+   "full": [],
+   "needed": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_a"
+   ],
+   "nx": [],
+   "missing": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+    "tools/test_next_work.py::Synthetic.test_b",
+    "tools/test_next_work.py::Synthetic.test_c"
+   ]
+  },
+  "extra": {
+   "full": 9,
+   "needed": 2,
+   "nx": 9,
+   "missing": 0
+  },
+  "nx_only": 8,
+  "needed_only": 0,
+  "fallback": 12
+ },
+ "docs/design/examples/local.json": {
+  "base": "1111111111111111111111111111111111111111",
+  "head": "4444444444444444444444444444444444444444",
+  "changed": {
+   "tools/test_next_work.py::Synthetic.test_d": "error"
+  },
+  "needed": [
+   "tools/test_check_vmodel_docs.py",
+   "tools/test_next_work.py"
+  ],
+  "projects": {
+   "nx": [
+    "docs",
+    "experiments-process_review",
+    "tools"
+   ],
+   "missing": [
+    "docs"
+   ]
+  },
+  "counts": {
+   "full": 12,
+   "needed": 7,
+   "nx": 12,
+   "missing": 0
+  },
+  "missing": {
+   "full": [],
+   "needed": [],
+   "nx": [],
+   "missing": [
+    "tools/test_next_work.py::Synthetic.test_d"
+   ]
+  },
+  "extra": {
+   "full": 11,
+   "needed": 6,
+   "nx": 11,
+   "missing": 0
+  },
+  "nx_only": 5,
+  "needed_only": 0,
+  "fallback": 12
+ },
+ "REQUIREMENTS.md": {
+  "base": "1111111111111111111111111111111111111111",
+  "head": "5555555555555555555555555555555555555555",
+  "changed": {
+   "tools/test_check_vmodel_docs.py::Synthetic.test_b": "fail",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_c": "fail"
+  },
+  "needed": [
+   "tools/check_vmodel_docs.py",
+   "tools/test_check_vmodel_docs.py"
+  ],
+  "projects": {
+   "nx": [],
+   "missing": []
+  },
+  "counts": {
+   "full": 12,
+   "needed": 3,
+   "nx": 0,
+   "missing": 0
+  },
+  "missing": {
+   "full": [],
+   "needed": [],
+   "nx": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+   ],
+   "missing": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+   ]
+  },
+  "extra": {
+   "full": 10,
+   "needed": 1,
+   "nx": 0,
+   "missing": 0
+  },
+  "nx_only": 0,
+  "needed_only": 3,
+  "fallback": 12
+ },
+ "docs/design/features/F-001.json": {
+  "base": "1111111111111111111111111111111111111111",
+  "head": "6666666666666666666666666666666666666666",
+  "changed": {
+   "tools/test_next_work.py::Synthetic.test_a": "fail",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_a": "error",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_b": "error",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_c": "error"
+  },
+  "needed": [
+   "tools/check_vmodel_docs.py"
+  ],
+  "projects": {
+   "nx": [
+    "docs",
+    "experiments-process_review",
+    "tools"
+   ],
+   "missing": [
+    "docs"
+   ]
+  },
+  "counts": {
+   "full": 12,
+   "needed": 0,
+   "nx": 12,
+   "missing": 0
+  },
+  "missing": {
+   "full": [],
+   "needed": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_c",
+    "tools/test_next_work.py::Synthetic.test_a"
+   ],
+   "nx": [],
+   "missing": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_c",
+    "tools/test_next_work.py::Synthetic.test_a"
+   ]
+  },
+  "extra": {
+   "full": 8,
+   "needed": 0,
+   "nx": 8,
+   "missing": 0
+  },
+  "nx_only": 12,
+  "needed_only": 0,
+  "fallback": 12,
+  "docs_check": {
+   "command": "tools/check_vmodel_docs.py",
+   "selected": true,
+   "clean_exit": 0,
+   "mutated_exit": 1
+  }
+ },
+ "docs/vmodel/traceability.yaml": {
+  "base": "1111111111111111111111111111111111111111",
+  "head": "7777777777777777777777777777777777777777",
+  "changed": {
+   "tools/test_check_vmodel_docs.py::Synthetic.test_a": "fail",
+   "tools/test_check_vmodel_docs.py::Synthetic.test_c": "fail"
+  },
+  "needed": [
+   "tools/check_vmodel_docs.py"
+  ],
+  "projects": {
+   "nx": [
+    "docs",
+    "experiments-process_review",
+    "tools"
+   ],
+   "missing": [
+    "docs"
+   ]
+  },
+  "counts": {
+   "full": 12,
+   "needed": 0,
+   "nx": 12,
+   "missing": 0
+  },
+  "missing": {
+   "full": [],
+   "needed": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+   ],
+   "nx": [],
+   "missing": [
+    "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+    "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+   ]
+  },
+  "extra": {
+   "full": 10,
+   "needed": 0,
+   "nx": 10,
+   "missing": 0
+  },
+  "nx_only": 12,
+  "needed_only": 0,
+  "fallback": 12,
+  "docs_check": {
+   "command": "tools/check_vmodel_docs.py",
+   "selected": true,
+   "clean_exit": 0,
+   "mutated_exit": 1
+  }
+ }
+}

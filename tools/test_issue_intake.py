@@ -1,0 +1,585 @@
+"""Replay a repository scan without network access or changes to the real host ledger."""
+from copy import deepcopy
+import json
+import unittest
+from unittest.mock import patch
+
+from design_views import ROOT, read
+from instruction_watch import Watch, instant
+import issue_intake as feed
+from test_instruction_watch import BOTH, Case
+
+REPO = "example/project"
+TIME = "2026-12-28T01:11:09Z"
+HEAD, BASE, TREE = "a"*40, "b"*40, "c"*40
+EXAMPLE = ROOT / "docs/design/examples/ordering.json"
+
+
+def issue(n):
+    return dict(number=n, state="open", title=str(n), body="", comments=0, user={"login": "owner"},
+                created_at=TIME, updated_at=TIME, html_url=f"https://github.com/{REPO}/issues/{n}")
+
+
+class Scan(unittest.TestCase):
+    def setUp(self):
+        self.rows = [issue(i) for i in range(1, 103)]
+        self.calls = []
+
+    def get(self, path, paginate):
+        self.calls.append(path)
+        if "/git/ref/" in path:
+            return {"object": {"sha": BASE}}
+        if not paginate:
+            return [issue(102)]
+        if "/pulls?" in path:
+            return [[]]
+        return [self.rows[:100], self.rows[100:]]
+
+    def scan(self):
+        return feed.collect(REPO, self.get)
+
+    def test_gap_does_not_hide_other_changes(self):
+        old = feed.intake(self.scan(), {})["checkpoint"]
+        del self.rows[4]
+        self.rows[5]["title"] = "changed"
+        snapshot = self.scan()
+        got = feed.intake(snapshot, old)
+        self.assertEqual((got["gaps"], got["disappeared"], got["unknown_gaps"]), ([5], [5], [5]))
+        self.assertEqual([x["number"] for x in got["detected"]], [7])
+        self.assertEqual(len(got["watch_args"]), 202)
+        proof = dict(url=f"https://github.com/{REPO}/issues/1#issuecomment-5", by="lead", at=TIME)
+        for key in proof:
+            for value in (None, "", "??" if key != "by" else " "):
+                bad = dict(proof, **{key: value})
+                self.assertEqual(feed.intake(snapshot, old, {"5": bad})["unknown_gaps"], [5])
+        self.assertEqual(feed.intake(snapshot, old, {"5": proof})["unknown_gaps"], [])
+        self.assertEqual(feed.intake(snapshot, got["checkpoint"])["unknown_gaps"], [5])
+
+    def test_previous_tail_disappeared(self):
+        old = feed.intake(self.scan(), {})["checkpoint"]
+        current = self.scan()
+        del current["issues"]["102"]
+        current["last"] = 101
+        result = feed.intake(current, old)
+        self.assertEqual(result["unknown_gaps"], [102])
+        self.assertEqual(result["disappeared"], [102])
+
+    def test_bad_issue_does_not_mask_another_issue_or_pr(self):
+        original = self.scan()
+        old = feed.intake(original, {})["checkpoint"]
+        for field in original["issues"]["1"]:
+            for value in (..., None, [], {}, False, "???"):
+                with self.subTest(field=field, value=value):
+                    snapshot = deepcopy(original)
+                    snapshot["issues"]["2"]["digest"] = "e"*64
+                    row = snapshot["issues"]["1"]
+                    if value is ...:
+                        del row[field]
+                    else:
+                        row[field] = value
+                    result = feed.intake(snapshot, old)
+                    self.assertEqual(result["invalid_issues"], [1])
+                    self.assertEqual([x["number"] for x in result["detected"]], [2])
+                    self.assertEqual(result["status"], feed.UNKNOWN)
+
+    def test_partial_tail_and_missing_page_are_not_gaps(self):
+        for broken in ([self.rows[:100]], [self.rows[:99], self.rows[100:]]):
+            result = feed.collect(REPO, lambda path, paged: broken if paged and "/issues?" in path
+                                  else self.get(path, paged), partial=True)
+            self.assertNotIn("issues", result)
+            self.assertNotIn("gaps", result)
+            self.assertEqual(result["pulls"], [])
+
+    def test_issue_page_failure_keeps_pull_inventory(self):
+        def broken(path, paged):
+            if "/issues?" in path:
+                raise OSError()
+            return self.get(path, paged)
+        result = feed.collect(REPO, broken, partial=True)
+        self.assertNotIn("issues", result)
+        self.assertEqual(result["pulls"], [])
+
+    def test_reopen_reverse_order_and_replay(self):
+        self.rows[0]["state"] = "closed"
+        old = feed.intake(self.scan(), {})["checkpoint"]
+        self.assertEqual(len(self.calls), 8)
+        del old["issues"]["82"]
+        self.rows[0]["state"] = "open"
+        self.rows[1]["body"] = "same second"
+        self.rows.reverse()
+        snap = self.scan()
+        received = feed.intake(snap, old)
+        self.assertEqual([(x["number"], x["event"]) for x in received["detected"]],
+                         [(1, "reopened"), (2, "updated"), (82, "new")])
+        self.assertEqual(feed.intake(snap, received["checkpoint"])["detected"], [])
+        self.assertEqual(len(received["watch_args"]), 204)
+        self.assertNotIn("same second", json.dumps(received))
+
+    def test_unread_or_missing_page_never_advances(self):
+        for broken in ([], [self.rows[:100]], [self.rows[:99], self.rows[100:]],
+                       [self.rows[:100], [self.rows[99], self.rows[101]]]):
+            with self.subTest(sizes=list(map(len, broken))), self.assertRaises(ValueError):
+                feed.collect(REPO, lambda path, paged: broken if "direction=asc" in path and "/issues?" in path
+                             else self.get(path, paged))
+        old = feed.intake(self.scan(), {})["checkpoint"]
+        self.rows[81]["body"] = "new"
+        for error in (OSError(), ValueError()):
+            with patch.object(feed, "capture", side_effect=[self.scan(), error]), self.assertRaises(type(error)):
+                self.scan()
+        self.assertEqual([i["number"] for i in feed.intake(self.scan(), old)["detected"]], [82])
+
+    def test_moved_or_older_input(self):
+        first = self.scan()
+        self.rows[0]["updated_at"] = "2026-12-28T02:00:00Z"
+        second = self.scan()
+        with patch.object(feed, "capture", side_effect=[first, second]), self.assertRaises(ValueError):
+            self.scan()
+        stale = feed.intake(first, feed.intake(second, {})["checkpoint"])
+        self.assertEqual(stale["invalid_issues"], [1])
+        self.assertEqual(stale["status"], feed.UNKNOWN)
+        self.rows[0].update(pull_request={}, html_url=f"https://github.com/{REPO}/pull/1")
+        with self.assertRaisesRegex(ValueError, "PR lists differ"):
+            self.scan()
+
+    def test_issue_82_and_missed_comment_reach_watch_before_confirmation(self):
+        c = Case()
+        c.setUp()
+        self.addCleanup(c.doCleanups)
+        c.settle()
+        ref = c.comment(8135197871, "adopt", TIME)
+        self.rows[0]["comments"] = 1
+        result = feed.intake(self.scan(), {})
+        sources = result["watch_args"][1::2]
+        new = f"https://github.com/{REPO}/issues/82"
+        self.assertIn(new, sources)
+        self.assertEqual(c.log("received"), [])
+        for row in self.rows:
+            c.issues.setdefault(row["html_url"], (row, []))
+        c.now = instant("2026-12-28T13:55:00+09:00")
+        watch = Watch(c.folder/"watch.db", sources, ["owner"], mode="trial", clock=lambda: c.now)
+        pending = c.turn(lambda item: None, watch)
+        self.assertTrue({new, ref} <= pending["waiting"].keys())
+        self.assertFalse(pending["received"])
+        self.assertNotIn("fix-61", pending["plan"]["assigned"].values())
+        c.orders[ref] = BOTH
+        self.assertEqual(c.turn(c.confirm, watch)["received"], [ref])
+        self.assertEqual(c.turn(c.confirm, watch)["received"], [])
+        row, = watch.report()["instructions"]
+        self.assertEqual(row["issue_to_receipt_ms"], 13_431_000)
+        self.assertIsNone(row["tasks"]["fix-61"]["started"])
+        self.assertEqual(c.log("started"), [])
+        self.assertEqual(row["tasks"]["fix-61"]["started_display"], "不明")
+        for delta in (20, 10, 10):
+            watch.started(f"op-{delta}", "fix-61", "worker", c.now + delta)
+        task = watch.report()["instructions"][0]["tasks"]["fix-61"]
+        self.assertEqual((task["started_display"], task["receipt_to_start_ms"]), (str(c.now + 10), 10))
+
+
+class Integration(unittest.TestCase):
+    def setUp(self):
+        self.snapshot = dict(repo=REPO, base=BASE, pulls=[dict(number=1, head=HEAD, branch="topic", updated=TIME,
+                            owner=REPO, target=feed.MAIN, draft=False)])
+        self.rule = dict(number=1, head=HEAD, kind="candidate")
+        self.policy = dict(repo=REPO, rules=[self.rule])
+        self.record = dict(pr=1, state="OPEN", head=HEAD, base=BASE, tree=TREE, draft=False, ready=True,
+                           checks=[dict(state="passed", ci=dict(state="passed"))],
+                           review=dict(state="pass", writers_complete=True, unresolved=[],
+                                       records=[dict(state="valid", head=HEAD, result="pass")]))
+        self.report = dict(taken_at=TIME, base=BASE, pulls=[self.record])
+
+    def result(self, included=False):
+        return feed.order(self.snapshot, self.policy, self.report, lambda head, base: included)
+
+    def observe(self, prior=None, now=10, report=9):
+        self.report["taken_at"] = f"2026-12-28T01:11:{report:02}Z" if report else None
+        rows = self.result()
+        clock = instant(TIME) + (now - 9) * 1000 if now else None
+        data = feed.timing(REPO, rows, self.report, prior or {}, clock)
+        return data, rows["pulls"][0]["ready_since_ms"]
+
+    def test_first_ready_and_repeated_reports(self):
+        first, at = self.observe()
+        self.assertEqual(at, instant(TIME) + 1000)
+        for report in (9, 10):
+            again, since = self.observe(first, 11, report)
+            self.assertEqual((since, again["history"]), (at, first["history"]))
+
+    def test_new_version_keeps_history(self):
+        first, at = self.observe()
+        for field in ("head", "base", "tree"):
+            sha = "d" * 40
+            with self.subTest(field=field):
+                self.setUp()
+                self.record[field] = sha
+                if field == "base":
+                    self.snapshot["base"] = self.report["base"] = sha
+                if field == "head":
+                    self.snapshot["pulls"][0]["head"] = self.rule["head"] = sha
+                    self.record["review"]["records"][0]["head"] = sha
+                next_, since = self.observe(first, 12, 11)
+                self.assertEqual((since, [r["at"] for r in next_["history"]]), (at + 2000, [at, at + 2000]))
+
+    def test_no_clock_replay_future_and_reverse(self):
+        first, _ = self.observe(now=12, report=11)
+        for now, report in ((13, None), (None, 11), (11, 11), (13, 14), (13, 10)):
+            with self.subTest(now=now, report=report):
+                held, since = self.observe(first, now, report)
+                self.assertEqual((since, held["current"], held["history"]), ("不明", {}, first["history"]))
+
+    def test_gap_does_not_restore_old_time(self):
+        first, at = self.observe()
+        for change in (dict(ready=False), dict(review={}), dict(checks=[]),
+                       dict(checks=[dict(state="passed", ci=dict(state="not_triggered"))])):
+            with self.subTest(change=change), patch.dict(self.record, change):
+                gap, since = self.observe(first, 11, 10)
+                self.assertEqual(since, "不明")
+            self.assertEqual(self.observe(gap, 12, 10)[1], "不明")
+            self.assertEqual(self.observe(gap, 12, 11)[1], at + 2000)
+
+    def test_bad_timing_does_not_restart_measurement(self):
+        good, _ = self.observe()
+        entry = good["history"][0]
+        bad = [{"status": feed.UNKNOWN}, None, [], dict(good, repo="other"), dict(good, status=None),
+               {k: v for k, v in good.items() if k != "repo"}]
+        for key in ("history", "current", "observed_ms", "report_ms"):
+            bad.extend(dict(good, **{key: value}) for value in ("broken", True, -1, None))
+        bad.extend([dict(good, history={}), dict(good, current=[]), dict(good, history=[None]),
+                    dict(good, history=[dict(entry, at=True)], current={}),
+                    dict(good, current={"1": dict(entry, at=True)}),
+                    dict(good, current={"2": entry}), dict(good, history=[]),
+                    dict(good, history=[dict(entry, version={})], current={})])
+        for previous in bad:
+            with self.subTest(previous=previous):
+                rows = self.result()
+                result = feed.timing(REPO, rows, self.report, previous, instant(TIME) + 2000)
+                self.assertEqual(result, {"status": feed.UNKNOWN})
+                self.assertEqual(rows["pulls"][0]["ready_since_ms"], "不明")
+
+    def test_mixed_failure_and_recovery(self):
+        previous, at = self.observe()
+        rows = self.result()
+        rows["pulls"].append(dict(rows["pulls"][0], number=2))
+        del rows["pulls"][1]["tree"]
+        failed = feed.timing(REPO, rows, self.report, previous, at + 1)
+        self.assertEqual([r["ready_since_ms"] for r in rows["pulls"]], ["不明", "不明"])
+        self.assertEqual(failed, previous)
+        self.assertEqual(self.observe(failed, 12, 11)[1], at)
+
+    def test_incomplete_list_does_not_consume_report(self):
+        rows = self.result()
+        rows["invalid_rows"] = [1]
+        failed = feed.timing(REPO, rows, self.report, {}, instant(TIME))
+        self.assertEqual(failed["report_ms"], 0)
+        self.assertEqual(self.observe(failed)[1], instant(TIME) + 1000)
+
+    def test_fetch_failure_preserves_history(self):
+        first, at = self.observe()
+        failed = feed.timing(REPO, {"status": feed.UNKNOWN}, {}, first, at + 1)
+        self.assertEqual((failed["current"], failed["history"]), ({}, first["history"]))
+        for key in ("invalid_rows", "missing_pulls"):
+            rows = self.result()
+            rows[key] = [1]
+            self.assertFalse(feed.timing(REPO, rows, self.report, first, at + 1)["current"])
+
+    def test_current_positive_and_negative_controls(self):
+        self.assertEqual(self.result()["ready"], 1)
+        for value in (None, True):
+            self.assertEqual(self.result(value)["ready"], 0)
+        for key, value in [("head", TREE), ("base", TREE), ("draft", True), ("tree", None), ("ready", False),
+                           ("checks", []), ("review", {}), ("checks", [dict(state="failed", ci=dict(state="failed"))])]:
+            with self.subTest(key=key), patch.dict(self.record, {key: value}):
+                self.assertEqual(self.result()["ready"], 0)
+        for result in ("reject", "withdrawn"):
+            self.rule["evidence"] = dict(base=BASE, result=result)
+            self.assertEqual(self.result()["ready"], 0)
+        del self.rule["evidence"]
+        self.policy["holds"] = {"1": "waiting"}
+        self.assertEqual(self.result()["ready"], 0)
+
+    def test_only_the_changed_head_loses_its_record(self):
+        self.snapshot["pulls"].append(dict(self.snapshot["pulls"][0], number=2, head=TREE))
+        self.report["pulls"].append(dict(self.record, pr=2))
+        result = self.result()
+        self.assertEqual((result["outdated"], result["ready"]), ([2], 1))
+        self.assertEqual(result["pulls"][1]["review"], feed.UNKNOWN)
+        self.assertEqual(result["pulls"][1]["review_head"], HEAD)
+
+    def test_stale_report_and_stale_verdict_are_not_current(self):
+        with patch.dict(self.report, taken_at="2026-12-28T01:11:08Z"):
+            self.assertEqual(self.result()["ready"], 0)
+        self.record["review"]["records"][0]["head"] = TREE
+        self.assertEqual(self.result()["ready"], 0)
+
+    def test_missing_and_extra_are_visible(self):
+        self.record["pr"] = 9
+        result = self.result()
+        self.assertEqual((result["missing"], result["extra"], result["ready"]), ([1], [9], 0))
+        self.assertEqual(result["pulls"][0]["review"], feed.UNKNOWN)
+
+    def test_stack_and_older_rule(self):
+        self.snapshot["pulls"][0]["target"] = "old"
+        self.assertEqual(self.result()["pulls"][0]["route"], "outside")
+        self.rule["before"] = {"9": TREE}
+        self.assertEqual(self.result()["pulls"][0]["route"], "outside")
+        self.assertEqual(self.result(True)["pulls"][0]["route"], "retarget")
+        self.rule["head"] = TREE
+        self.assertEqual(self.result()["pulls"][0]["kind"], feed.UNKNOWN)
+
+    def test_parent_is_local_to_one_child(self):
+        child = dict(self.snapshot["pulls"][0], target="parent")
+        parent = dict(child, number=2, branch="parent", head=TREE, target=feed.MAIN)
+        self.snapshot["pulls"] = [child, parent]
+        result = self.result()
+        self.assertEqual(result["pulls"][0]["before"], {"2": TREE})
+        self.assertEqual(result["pulls"][1]["before"], {})
+        self.assertEqual(result["ready"], 0)
+
+    def test_old_snapshot_does_not_make_a_gap_known(self):
+        old = dict(repo=REPO, issues={"5": issue(5)})
+        snapshot = dict(repo=REPO, issues={})
+        result = feed.intake(snapshot, old)
+        self.assertEqual(feed.intake(snapshot, result["checkpoint"])["unknown_gaps"], [5])
+
+    def aggregate(self, dest, sources, proof=True):
+        self.snapshot["pulls"][0]["number"] = self.rule["number"] = self.record["pr"] = dest
+        self.record["depends"] = []
+        for n in sources:
+            sha = f"{n:040x}"
+            self.snapshot["pulls"].append(dict(self.snapshot["pulls"][0], number=n, head=sha, branch=str(n)))
+            self.policy["rules"].append(dict(number=n, kind="source", into=dest, head=sha))
+            self.record["depends"].append(dict(pr=n, state="current", included=sha))
+
+        def check():
+            result = feed.order(self.snapshot, self.policy, self.report, lambda h, b: proof if b == HEAD else False)
+            return next(r for r in result["pulls"] if r["number"] == dest)
+        return check
+
+    def test_source_does_not_wait_for_itself(self):
+        row = self.aggregate(67, [63])()
+        self.assertEqual((row["ready"], row["before"]), (True, {}))
+
+    def test_batch_and_explicit_order(self):
+        check = self.aggregate(76, [24, 47, 53, 54, 56, 71])
+        self.assertTrue(check()["ready"])
+        self.rule["before"] = {"24": f"{24:040x}"}
+        row = check()
+        self.assertFalse(row["ready"])
+        self.assertIn("矛盾", str(row["next"]))
+
+    def test_other_batch_still_precedes_this_one(self):
+        check = self.aggregate(78, [31, 57, 76])
+        self.policy["rules"][-1] = dict(number=76, kind="candidate", head=f"{76:040x}")
+        self.rule["before"] = {"76": f"{76:040x}"}
+        row = check()
+        self.assertEqual((row["ready"], row["before"]), (False, self.rule["before"]))
+
+    def test_source_requires_current_unique_evidence(self):
+        check = self.aggregate(67, [63])
+        rule = self.policy["rules"][-1]
+        for change in (dict(head=BASE), dict(into=76), dict(into=67.0), dict(kind=None)):
+            with self.subTest(change=change), patch.dict(rule, change):
+                self.assertFalse(check()["ready"])
+        self.policy["rules"].pop()
+        self.assertFalse(check()["ready"])
+        self.policy["rules"].extend([rule, rule])
+        self.assertFalse(check()["ready"])
+        for proof in (False, None):
+            self.setUp()
+            self.assertFalse(self.aggregate(67, [63], proof)()["ready"])
+
+    def test_held_source_holds_receiver(self):
+        check = self.aggregate(67, [63])
+        self.policy["holds"] = {"63": "確認待ち"}
+        row = check()
+        self.assertFalse(row["ready"])
+        self.assertIn("保留中の元PR #63", str(row["next"]))
+
+    def test_invalid_source_never_releases_receiver(self):
+        for bad in ("evidence", "before", "self", "mismatch", "report"):
+            with self.subTest(bad=bad):
+                self.setUp()
+                check = self.aggregate(67, [63])
+                rule = self.policy["rules"][-1]
+                if bad == "evidence":
+                    rule["evidence"] = dict(base=BASE, result="ok")
+                elif bad == "before":
+                    rule["before"] = "bad"
+                elif bad == "self":
+                    rule["before"] = {"63": rule["head"]}
+                elif bad == "mismatch":
+                    self.snapshot["pulls"][-1]["mismatch"] = True
+                else:
+                    self.report["pulls"].extend([dict(pr=63)] * 2)
+                row = check()
+                self.assertFalse(row["ready"])
+                self.assertTrue(any(x["who"] == "進行役" and "#63" in x["resume"] for x in row["next"]))
+
+    def test_chain_and_cycle_are_not_sources(self):
+        self.aggregate(90, [63, 67])
+        rules = self.policy["rules"]
+        rules[1]["into"] = 67
+        for dest in (90, 63):
+            rules[2]["into"] = dest
+            rows = feed.order(self.snapshot, self.policy, self.report, lambda h,b: b != BASE)["pulls"]
+            self.assertEqual(rows[0]["kind"], feed.UNKNOWN)
+            self.assertEqual(rows[1]["kind"], "source" if dest == 90 else feed.UNKNOWN)
+            self.assertFalse(rows[2]["ready"])
+
+    def test_source_verdict_is_visible_but_not_inherited(self):
+        check = self.aggregate(67, [63])
+        for decision in ("reject", "withdrawn"):
+            self.policy["rules"][-1]["evidence"] = dict(base=BASE, result=decision)
+            row = check()
+            self.assertTrue(row["ready"])
+            self.assertEqual(row["sources"], [{"number": 63, "review": decision}])
+
+    def test_explicit_contradiction_without_report(self):
+        check = self.aggregate(67, [63])
+        self.rule["before"] = {"63": f"{63:040x}"}
+        for report in ({}, dict(self.report, taken_at="2025-01-01T00:00:00Z")):
+            self.report = report
+            self.assertIn("矛盾", str(check()["next"]))
+
+    def test_child_waits_for_retarget_not_own_source(self):
+        check = self.aggregate(67, [63])
+        self.snapshot["pulls"][0]["target"] = "63"
+        row = check()
+        self.assertEqual((row["ready"], row["before"]), (False, {}))
+        self.assertNotIn("矛盾", str(row["next"]))
+
+    def test_non_boolean_inclusion_does_not_count(self):
+        self.assertFalse(self.aggregate(67, [63], 1)()["ready"])
+
+    def test_dependency_record_fields(self):
+        self.snapshot["pulls"].append(dict(self.snapshot["pulls"][0], number=2, head=TREE))
+        self.record["depends"] = [dict(pr=2, state="current", included=TREE)]
+
+        def ready():
+            return feed.order(self.snapshot, self.policy, self.report, lambda h, b: h == TREE)["ready"]
+
+        self.assertEqual(ready(), 1)
+        for field in ("pr", "state", "included"):
+            for value in (None, "???", [], {}):
+                with patch.dict(self.record["depends"][0], {field: value}):
+                    self.assertEqual(ready(), 0)
+
+    def test_duplicate_or_unidentified_rows(self):
+        self.snapshot["pulls"].append(dict(self.snapshot["pulls"][0], number=2))
+        self.policy["rules"].extend([dict(self.rule, number=2)]*2)
+        self.report["pulls"].extend([dict(self.record, pr=2), None])
+        result = self.result()
+        self.assertEqual(result["ready"], 1)
+        self.assertEqual(result["pulls"][1]["kind"], feed.UNKNOWN)
+        self.assertEqual(result["invalid_rows"], [dict(field="pr", position=2)])
+
+    def test_negative_and_unrecognized_results(self):
+        for result in ("rejected", "typo", None, False, [], {}):
+            self.rule["evidence"] = dict(base=BASE, result=result)
+            self.assertEqual(self.result()["ready"], 0)
+        self.rule["evidence"]["result"] = "rejected"
+        self.assertEqual(self.result()["pulls"][0]["review"], "reject")
+
+    def test_mutate_each_required_field(self):
+        # A second, independent positive control must stay ready throughout.
+        def fields(obj, prefix=()):
+            if isinstance(obj, dict):
+                for name, value in obj.items():
+                    yield prefix + (name,)
+                    yield from fields(value, prefix + (name,))
+            elif isinstance(obj, list):
+                for i, value in enumerate(obj):
+                    yield from fields(value, prefix + (i,))
+
+        def exercise(group, path, replacement):
+            snapshot, policy, report = deepcopy((self.snapshot, self.policy, self.report))
+            lists = [snapshot["pulls"], policy["rules"], report["pulls"]]
+            for li, key in zip(lists, ["number", "number", "pr"]):
+                li.append(dict(deepcopy(li[0]), **{key: 2}))
+            obj = lists[group][0]
+            for key in path[:-1]:
+                obj = obj[key]
+            if replacement is ...:
+                del obj[path[-1]]
+            else:
+                obj[path[-1]] = replacement
+            result = feed.order(snapshot, policy, report, lambda *_: False)
+            self.assertEqual([p["number"] for p in result["pulls"] if p["ready"]], [2])
+
+        for group, item in enumerate([self.snapshot["pulls"][0], self.rule, self.record]):
+            for path in fields(item):
+                for value in (..., None, {}, [], False if path[-1] != "draft" else 0, "???"):
+                    if path[-1] == "unresolved" and value == []:
+                        continue  # This is the valid control.
+                    with self.subTest(group=group, path=path, value=value):
+                        exercise(group, path, value)
+
+    def test_optional_rules_and_dependencies(self):
+        for field, values in (("before", [[], None, {"1": HEAD}, {"9": None}]),
+                              ("evidence", [None, [], {}, {"base": BASE, "result": "?"}])):
+            for value in values:
+                with patch.dict(self.rule, {field: value}):
+                    self.assertEqual(self.result()["ready"], 0)
+        for value in [None, {}, [{"pr": 1}], [{"pr": 7}], [{}]]:
+            with patch.dict(self.record, depends=value):
+                self.assertEqual(self.result()["ready"], 0)
+
+    def test_abbreviated_head(self):
+        self.record["review"]["records"][0]["head"] = HEAD[:7]
+        for matches in ([HEAD], [], [HEAD, HEAD[:7]+TREE[7:]], [TREE]):
+            with patch.object(feed.subprocess, "run", return_value=feed.subprocess.CompletedProcess(
+                    [], 0, stdout="".join(x+"\n" for x in matches).encode())):
+                first = self.result()["pulls"][0]
+                self.assertEqual(first["ready"], matches == [HEAD])
+                if not first["ready"]:
+                    self.assertIn("SHA", str(first["next"]))
+
+    def test_invalid_rule_only_affects_one_pull(self):
+        self.snapshot["pulls"].append(dict(self.snapshot["pulls"][0], number=2))
+        bad = dict(number=2, head=HEAD)
+        self.policy["rules"].append(bad)
+        for invalid in [dict(kind="source", into=2), dict(kind="source", into=99),
+                        dict(kind="proposal"), dict(kind="proposal", resume=" ")]:
+            bad.clear()
+            bad.update(number=2, head=HEAD, **invalid)
+            result = self.result()
+            self.assertEqual(result["ready"], 1)
+            self.assertEqual(result["pulls"][1]["kind"], feed.UNKNOWN)
+            self.assertIsNone(result["pulls"][1]["into"])
+
+    def test_cycle_and_child_of_cycle(self):
+        pr = self.snapshot["pulls"][0]
+        pr["target"] = "other"
+        self.snapshot["pulls"] += [dict(pr, number=2, branch="other", target="topic"),
+                                   dict(pr, number=3, branch="third")]
+        self.assertEqual([x["route"] for x in self.result()["pulls"]], ["cycle","cycle","blocked-by-cycle"])
+
+    def test_proposal_text_is_readable(self):
+        rules = feed.index(read(EXAMPLE)["rules"])
+        for n in (60, 69):
+            self.assertRegex(rules[n]["resume"], "[一-龯]")
+            self.assertNotRegex(rules[n]["resume"], "[?\ufffd]")
+
+    def test_synthetic_ordering(self):
+        data = read(EXAMPLE)
+        snapshot = data["snapshot"]
+        heads = {pr["number"]: pr["head"] for pr in snapshot["pulls"]}
+        sources = {63: 67, 24: 76, 47: 76, 53: 76, 54: 76, 56: 76, 71: 76, 31: 78, 57: 78}
+        pairs = {(heads[a], heads[b]) for a, b in sources.items()}
+        result = feed.order(snapshot, data, {}, lambda a, b: (a, b) in pairs)
+        rows = feed.index(result["pulls"])
+        self.assertEqual(len(rows), 20)
+        self.assertTrue(all(pr["draft"] for pr in rows.values()))
+        self.assertEqual(result["counts"], {"source": 9, "proposal": 2, "candidate": 9})
+        self.assertEqual(result["ready"], 0)
+        self.assertEqual({n: row["into"] for n, row in rows.items() if row["kind"] == "source"}, sources)
+        self.assertEqual({n for n, row in rows.items() if row["kind"] == "proposal"}, {60, 69})
+        for parent, child in ((76, 78), (74, 79), (77, 83)):
+            self.assertEqual(rows[child]["before"], {str(parent): heads[parent]})
+        self.assertEqual(rows[83]["review"], "reject")
+        self.assertEqual(rows[83]["review_head"], heads[83])
+        self.assertCountEqual(rows[83]["ci"], ["design=SUCCESS", "regression=SUCCESS"])
+        self.assertEqual(feed.order(snapshot, data, {}, lambda a, b: None)["counts"][feed.UNKNOWN], 9)
+
+
+if __name__ == "__main__":
+    unittest.main()

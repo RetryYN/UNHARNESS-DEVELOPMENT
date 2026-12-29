@@ -1,0 +1,36 @@
+{
+  "synthetic": true,
+  "cases": [
+    {
+      "name": "failed-later-fixed",
+      "prior": "one",
+      "current": "one-later",
+      "before": false,
+      "after": true
+    },
+    {
+      "name": "superseded-green",
+      "prior": "four",
+      "current": "four-later",
+      "before": true,
+      "after": true
+    },
+    {
+      "name": "latest-only",
+      "prior": "five",
+      "current": "five-later",
+      "before": true,
+      "after": true
+    }
+  ],
+  "single": [
+    {
+      "record": "two",
+      "expected": true
+    },
+    {
+      "record": "three",
+      "expected": false
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "stage": "exit",
+  "python": "3.12.16",
+  "sqlite": "3.55.0",
+  "os": "Linux",
+  "trials": [
+    {
+      "short": false,
+      "min_hold_ms": 3300,
+      "hold_ms": 3300.64,
+      "attempts": 552,
+      "busy": 552,
+      "elapsed_ms": 3000.56,
+      "observed_child_code": 0,
+      "reply": "reconcile",
+      "before": "running",
+      "other_receiver": "running",
+      "ledger": "finished",
+      "code": 0,
+      "replay": "finished",
+      "repeated": "finished",
+      "starts": 1,
+      "charges": 1,
+      "replay_starts": 0
+    },
+    {
+      "short": true,
+      "min_hold_ms": 3300,
+      "hold_ms": 3300.33,
+      "attempts": 547,
+      "busy": 547,
+      "elapsed_ms": 2999.92,
+      "observed_child_code": 0,
+      "reply": "reconcile",
+      "before": "running",
+      "other_receiver": "running",
+      "ledger": "finished",
+      "code": 0,
+      "replay": "finished",
+      "repeated": "finished",
+      "starts": 1,
+      "charges": 1,
+      "replay_starts": 0
+    }
+  ],
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

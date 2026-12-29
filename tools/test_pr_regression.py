@@ -1,0 +1,166 @@
+"""Exercise collection and failures in disposable suites, without a service or a PR."""
+from concurrent.futures import Future
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import pr_regression as checks
+
+
+class Coverage(unittest.TestCase):
+    def test_shared_ledger_suites_finish_alone_once_even_on_failure(self):
+        from unittest.mock import patch
+
+        alone = [f"experiments/independent/test_{name}.py"
+                 for name in ("contention", "pr_process", "soak", "machine_soak")]
+        for path in alone:  # A renamed file would silently run beside the others again.
+            self.assertTrue((checks.ROOT / path).is_file(), path)
+        python = ["modules/test_a.py", *alone, "unharness/test_runtime.py"]
+        node = ["uncode/a.test.mjs", "modules/b.test.ts"]
+        seen = []
+
+        def simulate(path, skips):
+            if path in alone:
+                pool.assert_not_called()
+            seen.append(path)
+            return int(path == alone[0])
+
+        with patch.object(checks, "ThreadPoolExecutor", wraps=checks.ThreadPoolExecutor) as pool, \
+                patch.object(checks.subprocess, "check_output", return_value=b""), \
+                patch.object(checks, "suites", return_value=(python, node)), \
+                patch.object(checks, "node_suite", seen.extend), patch.object(checks, "run", simulate), \
+                redirect_stdout(StringIO()):
+            self.assertEqual(checks.main(), 1)
+        self.assertCountEqual(seen, python + node)
+        self.assertCountEqual(seen[:len(alone)], alone)
+
+    def test_reject_a_renamed_serial_suite_before_any_test(self):
+        from unittest.mock import patch
+
+        rows = ["uncode/a.test.mjs", "modules/b.test.ts", "experiments/c.test.ts",
+                "modules/test_a.py", "unharness/test_runtime.py", *checks.SERIAL]
+        moved = "experiments/independent/test_soak.py"
+        for renamed in (False, True):
+            listed = [path.replace("test_soak", "test_sustained") if renamed and path == moved else path
+                      for path in rows]
+            with self.subTest(renamed=renamed), \
+                    patch.object(checks.subprocess, "check_output", return_value=("\0".join(listed) + "\0").encode()), \
+                    patch.object(checks, "node_suite"), patch.object(checks, "run", return_value=0) as ran, \
+                    redirect_stdout(StringIO()):
+                if renamed:
+                    with self.assertRaisesRegex(ValueError, moved):
+                        checks.main()
+                    ran.assert_not_called()
+                else:
+                    self.assertEqual(checks.main(), 0)
+
+    def test_include_new_suites_without_colliding_or_repeating_design(self):
+        rows = ["uncode/view.test.mjs", "unharness/test_runtime.py", "modules/a.test.mjs",
+                "modules/test_a.py", "experiments/new/test_a.py", "experiments/go/trial.test.ts"]
+        extra = ["unharness/review.test.ts", "uncode/demo.mjs", "experiments/reuse/test_queue.py"]
+        python, node = checks.suites(rows + extra)
+        self.assertCountEqual(python + node, rows)
+        with self.assertRaises(ValueError):
+            checks.suites(rows[1:])
+
+    def test_longest_suite_starts_first_and_nothing_else_changes(self):
+        from unittest.mock import patch
+
+        class Pool:
+            """Records what is submitted, in order, and runs it at once."""
+            def __init__(self, max_workers):
+                self.max_workers = max_workers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def submit(self, work, *args):
+                submitted.append(args[0])
+                done = Future()
+                done.set_result(work(*args))
+                return done
+
+        def simulate(path, skips):
+            ran.append(path)
+            return 0
+
+        alone = sorted(checks.SERIAL)
+        others = ["experiments/a/test_a.py", "experiments/z/test_z.py", "modules/test_a.py", "unharness/test_a.py"]
+        node = ["uncode/a.test.mjs"]
+        for longest in ([], [checks.LONGEST]):  # The file may not have been merged yet.
+            python = sorted(alone + others + longest)
+            submitted, ran = [], []
+            with self.subTest(longest=longest), patch.object(checks, "ThreadPoolExecutor", Pool), \
+                    patch.object(checks.subprocess, "check_output", return_value=b""), \
+                    patch.object(checks, "suites", return_value=(python, node)), \
+                    patch.object(checks, "node_suite"), patch.object(checks, "run", simulate), \
+                    redirect_stdout(StringIO()):
+                self.assertEqual(checks.main(), 0)
+                self.assertEqual(submitted, [node, *longest, *others])
+                self.assertEqual(sorted(ran), python)
+
+    def test_python_failure_empty_and_unexpected_skip(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test_case.py"
+            for body, good in [("pass", True), ("self.fail()", False),
+                               ("__import__('os')._exit(0)", False),
+                               ("self.skipTest('optional MCP')", False), (None, False)]:
+                source = "import unittest\nclass T(unittest.TestCase):\n    def test_x(self): " + body if body else ""
+                path.write_text(source, encoding="utf8")
+                with self.subTest(body=body), redirect_stdout(StringIO()):
+                    self.assertEqual(checks.run(str(path)) == 0, good)
+
+    def test_report_partial_and_full_python_skips(self):
+        from unittest.mock import patch
+
+        def simulate(path, skips):
+            skips[path] = (2 if path == "partial" else 1, 1)
+            return 0
+
+        output = StringIO()
+        with patch.object(checks.subprocess, "check_output", return_value=b""), \
+                patch.object(checks, "suites", return_value=(["partial", "full"], [])), \
+                patch.object(checks, "SERIAL", set()), \
+                patch.object(checks, "node_suite"), patch.object(checks, "run", simulate), \
+                redirect_stdout(output):
+            self.assertEqual(checks.main(), 0)
+        self.assertIn("Python skipped: 2, all skipped: ['full']", output.getvalue())
+
+    def test_node_requires_a_real_pass_for_each_file(self):
+        a = '["a.test.ts","case","pass"]'
+        b = '["b.test.ts","case","pass"]'
+        paths = ["a.test.ts", "b.test.ts"]
+        checks.check_events(paths, [a, b])
+        for bad in [a, b.replace("case", "b.test.ts"), b.replace("pass", "skip"),
+                    b.replace("pass", "fail")]:
+            with self.subTest(event=bad), self.assertRaises(ValueError):
+                checks.check_events(paths, [a, bad])
+
+    def test_node_must_finish_in_the_child(self):
+        import os
+        cases = {
+            "exit": "test('b',async()=>{await delay(800);process.exit(0)})",
+            "reallyExit": "test('b',async()=>{await delay(800);process.reallyExit(0)})",
+            "timer": "setTimeout(()=>process.exit(0),50);test('b',()=>delay(800))",
+            "before registration": "await test('b',()=>{});await delay(80);process.exit(0)",
+        }
+        start = ("import {test,describe} from 'node:test';"
+                 "import {setTimeout as delay} from 'node:timers/promises';")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "early.test.mjs"
+            files = [os.path.relpath(path, checks.ROOT)]
+            for label, stmt in cases.items():
+                first = "await test('a',()=>{});" if label == "before registration" else "test('a',()=>{});"
+                path.write_text(start + first + stmt + ";test('c',()=>{throw 1})", encoding="utf8")
+                with self.subTest(label=label), self.assertRaisesRegex(ValueError, "Incomplete Node"):
+                    checks.node_suite(files)
+            path.write_text(start + "describe('empty',()=>{})", encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "Incomplete Node"):
+                checks.node_suite(files)
+            path.write_text(start + "describe('group',()=>test('ok',()=>{}))", encoding="utf8")
+            checks.node_suite(files)

@@ -1,0 +1,129 @@
+{
+  "format": "cartridge/1",
+  "id": "media",
+  "revision": 2,
+  "title": "映像結合サンプル",
+  "action": "映像と音声を結合する候補を選ぶ",
+  "note": "同じ作品版のフレーム1〜3と音声マスターがそろうまで保留します。欠番は重複で埋まりません。",
+  "limit": "素材の存在を扱う縮小試験です。画質、同期の精度、権利、実際の描画負荷は未評価です。",
+  "rules": [
+    {
+      "kind": "frame",
+      "label": "フレーム",
+      "keys": ["1", "2", "3"],
+      "minimum": 3
+    },
+    {
+      "kind": "audio",
+      "label": "音声",
+      "keys": ["master"],
+      "minimum": 1
+    }
+  ],
+  "cases": [
+    {"label": "連番と音声", "facts": [["frame", "1"], ["frame", "2"], ["frame", "3"], ["audio", "master"]], "expect": "ready"},
+    {"label": "枚数一致だが欠番", "facts": [["frame", "1"], ["frame", "3"], ["frame", "3"], ["audio", "master"]], "expect": "hold"},
+    {"label": "音声欠落", "facts": [["frame", "1"], ["frame", "2"], ["frame", "3"]], "expect": "hold"}
+  ],
+  "common": ["manifest", "permission"],
+  "entries": {
+    "主処理機": ["local"],
+    "予備処理機": ["worker"]
+  },
+  "labels": {
+    "manifest": "素材一覧の正本",
+    "permission": "書き出し権限",
+    "local": "主処理機",
+    "worker": "予備処理機"
+  },
+  "model": {
+    "sink": "assembly",
+    "service": 4,
+    "buffer": 4,
+    "seconds": 8,
+    "sources": {
+      "a": [3, 3, 3, 3, 3, 0, 0, 0],
+      "b": [3, 3, 3, 3, 3, 0, 0, 0]
+    },
+    "links": [
+      {
+        "id": "line_a",
+        "a": "a",
+        "b": "assembly",
+        "capacity": 3,
+        "domain": "storage"
+      },
+      {
+        "id": "line_b",
+        "a": "b",
+        "b": "assembly",
+        "capacity": 3,
+        "domain": "storage"
+      }
+    ]
+  },
+  "paced": {"a": [2, 2, 2, 2, 2, 2, 2, 1], "b": [2, 2, 2, 2, 2, 2, 2, 1]},
+  "events": {
+    "平常": {},
+    "片側のみ1秒停止": {
+      "fail": ["line_a"],
+      "end": 1
+    },
+    "両方とも3秒停止": {
+      "domains": ["storage"],
+      "end": 3
+    }
+  },
+  "review": {
+    "mandatory": [
+      "manifest",
+      "permission"
+    ],
+    "scope": [
+      "late",
+      "retry",
+      "observer"
+    ],
+    "goal": {
+      "event": "平常",
+      "totalMB": 30,
+      "seconds": 8,
+      "schedule": "paced"
+    },
+    "questions": [
+      {
+        "tag": "deadline",
+        "action": "同一素材を即時送信と分散送信で結合し、開始から完了までの時間を比較する",
+        "expect": "全素材がそろい、即時送信時と比べた送信待ちと完了時刻の差を特定できる。納期の許容差は別途判断",
+        "observe": "素材の生成時刻、送信待ち、結合完了時刻、欠番と同期ずれ"
+      },
+      {
+        "tag": "resume",
+        "action": "両系統を3秒止め、再開時に欠落分だけを再送。重複も混ぜる",
+        "expect": "欠番と重複のない現版だけを結合し、未達の素材が残れば結合を保留する",
+        "observe": "送信元の素材一覧と到達済み番号、再開時刻、出力フレーム数"
+      }
+    ],
+    "changes": [
+      "平常時に30 MBを8秒以内に送る条件を維持し、送信案を分散方式に切り替えました。両系統が停止する場合も同じ負荷で再計算しています。",
+      "転送の終了と納品の完了を区別し、生成から結合完了までを別に計測します。"
+    ]
+  },
+  "plan": {
+    "profile": "Standard",
+    "risks": ["component"],
+    "reason": "複数の出力を結合するため、欠番の検出と実ファイルの読み直しまで試します。",
+    "design": {
+      "purpose": "同一作品版のフレームと音声を結合し、旧成果物を上書きしません。",
+      "rollback": "新しい結合候補を外し、最後に確認した素材一覧と成果物へ戻します。",
+      "alternatives": "枚数だけでは重複を見落とすため番号を照合します。送信は平常時の30 MBを8秒に分散し、生成から結合までの時間は別に比較します。",
+      "acceptance": "欠番や音声なしでは結合せず、復旧後は映像3フレームと音声1系統を読み直します。仮の転送条件は平常時30 MB、8秒、廃棄と残量は0 MBです。",
+      "counterexample": "同じ番号を2回入力し、別の作品版の音声と欠番を混ぜます。",
+      "boundary": "制作側が素材一覧を所有します。処理機を替えても同じ作品版と書出し権限を使います。",
+      "transitions": "欠損は保留、異なる版は除外し、完了が不明なら再生成の前に出力を確認します。",
+      "integration": "同じ版での二重書出しを避け、結合後に別の読取処理でフレーム数と音声を照合します。",
+      "authority": "制作側が許可した出力先だけを使い、失効時は新たな書出しを止めます。",
+      "recovery": "対象の結合だけを止め、停止後は未達の素材番号を照合し、欠番と音源を再取得し、現版の出力がなければ再開します。"
+    }
+  }
+}

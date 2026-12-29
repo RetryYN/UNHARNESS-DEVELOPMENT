@@ -1,0 +1,130 @@
+{
+  "synthetic": true,
+  "note": "観測方法を確かめるための架空の入力。実際の会話、契約や表示の記録は含まない。",
+  "idle": {
+    "checkpoint": 1,
+    "system": 2,
+    "ack": 3,
+    "display": [
+      {
+        "matches": 0,
+        "after": true,
+        "visible": false
+      },
+      {
+        "matches": 1,
+        "after": false,
+        "visible": false
+      },
+      {
+        "matches": 1,
+        "after": true,
+        "visible": true
+      },
+      {
+        "matches": 2,
+        "after": true,
+        "visible": false
+      }
+    ]
+  },
+  "exchange": {
+    "directions": [
+      [
+        "codex",
+        "claude"
+      ],
+      [
+        "codex",
+        "ag"
+      ],
+      [
+        "claude",
+        "codex"
+      ],
+      [
+        "claude",
+        "ag"
+      ],
+      [
+        "ag",
+        "codex"
+      ],
+      [
+        "ag",
+        "claude"
+      ]
+    ],
+    "events": [
+      "sent",
+      "read",
+      "received"
+    ]
+  },
+  "watch": {
+    "marker": "check-inbox\n",
+    "status": "UH-CHECK",
+    "repeat": false
+  },
+  "usage": [
+    {
+      "model": "claude-fixture",
+      "reported": {
+        "input_tokens": 5,
+        "output_tokens": 2,
+        "cache_creation_input_tokens": 1,
+        "cache_read_input_tokens": 3
+      },
+      "observed": {
+        "input_tokens": 5,
+        "output_tokens": 2,
+        "cache_creation_input_tokens": 1,
+        "cache_read_input_tokens": 3
+      },
+      "matched": true
+    },
+    {
+      "model": "gemini-fixture",
+      "reported": {
+        "inputTokens": 4,
+        "outputTokens": 1,
+        "totalTokens": 8
+      },
+      "observed": {
+        "input_tokens": 4,
+        "output_tokens": 1,
+        "cache_read_tokens": 3
+      },
+      "matched": true
+    },
+    {
+      "model": "gemini-fixture",
+      "reported": {
+        "inputTokens": 4,
+        "outputTokens": 1,
+        "totalTokens": 5
+      },
+      "observed": {
+        "input_tokens": 4,
+        "output_tokens": 1,
+        "cache_read_tokens": 3
+      },
+      "matched": false
+    },
+    {
+      "model": "claude-fixture",
+      "reported": {
+        "input_tokens": 5,
+        "output_tokens": 2,
+        "cache_creation_input_tokens": 1
+      },
+      "observed": {
+        "input_tokens": 5,
+        "output_tokens": 2,
+        "cache_creation_input_tokens": 1,
+        "cache_read_input_tokens": 0
+      },
+      "matched": false
+    }
+  ]
+}

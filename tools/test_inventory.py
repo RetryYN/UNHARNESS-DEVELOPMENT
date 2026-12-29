@@ -1,0 +1,153 @@
+"""Synthetic inventory checks; no production input or network."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from inventory import scan
+
+
+class Inventory(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def put(self, rel, value):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value.encode("utf-8") if isinstance(value, str) else value)
+        return path
+
+    def cli(self, code):
+        cmd = [sys.executable, "-B", str(Path(__file__).with_name("inventory.py")), "--root", str(self.root)]
+        result = subprocess.run(cmd, capture_output=True, check=False)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertNotIn(str(self.root), result.stdout.decode())
+        self.assertNotIn(b"PRIVATE_TEXT", result.stdout)
+        return json.loads(result.stdout)
+
+    def test_identity_and_delivery_routes(self):
+        self.put("next/demo-agent.project.json", "PRIVATE_TEXT\n  DEMO_AGENT_HOME\ndemoAgentRoot\ngetDemoAgentHome")
+        self.put("moved/templates.ts", "demo-agent example-source/DEMO_AGENT-HARNESS-Pack")
+        self.put(".github/workflows/test.yml", "run: demo-agent")
+        self.put("tests/setup.test.ts", "demo-agent DEFAULT_PACK_REPO PACK_REPOSITORY_URL DEMO_AGENT_UPDATE_CHECK_REMOTE")
+        result = self.cli(0)
+        self.assertEqual(result, scan(self.root))
+        self.assertEqual(result["files"], 4)
+        rows = result["findings"]
+        identity = [r for r in rows if r["owner"] == "#5"]
+        self.assertEqual([(r["line"], r["column"]) for r in identity], [(0, 6), (2, 3), (3, 1), (4, 4)])
+        self.assertEqual(result["summary"]["categories"]["distribution"], 3)
+        self.assertEqual(result["summary"]["categories"]["pack"], 1)
+        self.assertEqual({r["role"] for r in rows if r["owner"] == "#6"}, {"generator", "test", "workflow"})
+        for path in {r["path"] for r in rows}:
+            self.assertEqual(len({r["owner"] for r in rows if r["path"] == path}), 1)
+
+    def test_zero_or_generic_hits_block(self):
+        self.assertEqual(self.cli(1)["reasons"], ["no-active-candidates"])
+        self.put("UT-100.md", "UT UT-001 単体試験 DEMOAGENTicket input-agent fooDEMO_AGENT_x #ffeecc &#123;")
+        self.assertEqual(scan(self.root)["findings"], [])
+
+    def test_credit_and_ambiguous_references(self):
+        self.put("LICENSE", "EXAMPLE-PUBLISHER")
+        self.put("NOTICE.txt", "demo-agent")
+        self.put("about.ts", "// Copyright Example-Source\ndemo-agent\n// Copyright | DEFAULT_PACK_REPO")
+        self.put("AGENTS.md", "See #111, demo agent new")
+        result = scan(self.root)
+        self.assertEqual(result["reasons"], ["unresolved"])
+        self.assertEqual(result["summary"]["actions"], {"convert": 1, "review": 3, "preserve": 5})
+        reviews = {r["category"] for r in result["findings"] if r["action"] == "review"}
+        self.assertEqual(reviews, {"issue-reference", "unclassified", "distribution"})
+
+    def test_unsupported_inputs(self):
+        self.put("app.zip", b"PK\x03\x04")
+        self.put("binary", b"\0demo-agent")
+        self.put("encoding", b"\xff")
+        self.put("lfs", "version https://git-lfs.github.com/spec/v1\n")
+        self.put("big", "x" * 100)
+        self.put(".env.local", "PRIVATE_TEXT demo-agent")
+        with patch("inventory.MAX_TEXT", 90):
+            result = scan(self.root)
+        self.assertEqual(len(result["unsupported"]), 6)
+        self.assertEqual(result["reasons"], ["no-active-candidates", "unsupported"])
+        self.assertEqual(result["summary"]["actions"], {"exclude": 1})
+
+    def test_history_is_not_executable_input(self):
+        for path in ("audit/report.log", "memory/session.md", "evidence/runs/file.bin", "review/old.md"):
+            self.put(".demo-agent/" + path, b"PRIVATE_TEXT demo-agent\xff")
+        self.put(".demo-agent/audit/.gitkeep", "")
+        self.put(".demo-agent/audit/NOTICE", "old rights")
+        self.put("dev/tests/fixtures/.demo-agent/memory/test.json", "demo-agent")
+        result = self.cli(0)
+        self.assertEqual(result["summary"]["categories"]["legacy-record"], 4)
+        self.assertEqual(result["summary"]["actions"]["exclude"], 4)
+        self.assertEqual(result["unsupported"], [])
+        rows = result["findings"]
+        self.assertTrue(any(r["role"] == "test" and r["action"] == "convert" for r in rows))
+        self.assertTrue(any(r["role"] == "attribution" and r["action"] == "preserve" for r in rows))
+        self.assertTrue(any(r["path"].endswith(".gitkeep") and r["action"] == "convert" for r in rows))
+
+    def test_utf8_source_and_misleading_names(self):
+        self.put("src/git/hook.ts", b"a\0b\ndemo-agent")
+        self.put("dev/tests/support/notice-kind-fixture.ts", "demo-agent")
+        self.put("dev/tests/fixtures/case.json", "demo-agent")
+        self.put("NOTICE.md", "demo-agent")
+        result = scan(self.root)
+        self.assertEqual(result["state"], "classified")
+        self.assertEqual([r["role"] for r in result["findings"] if r["action"] == "convert"],
+                         ["test", "test", "source"])
+        self.put("dev/tests/fake.ts", b"\xff\xfe")
+        self.assertEqual(scan(self.root)["reasons"], ["unsupported"])
+
+    def test_unmarked_workflows_require_review(self):
+        self.put(".github/workflows/build.yml", "name: sample")
+        self.put(".codex/config.toml", "")
+        self.put("app.ts", "demo-agent")
+        result = scan(self.root)
+        self.assertEqual(result["reasons"], ["unresolved"])
+        self.assertEqual(result["summary"]["categories"]["operational-file"], 2)
+
+    def test_collision_projection_includes_directories(self):
+        self.put("DEMO_AGENT-HARNESS/demo-agent.md", "demo-agent")
+        self.put("UnHarness", "x")
+        result = scan(self.root)
+        self.assertEqual(result["reasons"], ["collision"])
+        self.assertEqual(result["collisions"][0]["phase"], "projected")
+        self.assertEqual(scan(self.root, "another")["state"], "classified")
+        with self.assertRaises(ValueError):
+            scan(self.root, "../old")
+
+    def test_temporary_name_review_preserves_credits(self):
+        self.put("demo-agent.project.json", "demo-agent")
+        self.put("NOTICE", "Copyright DEMOAPP-HARNESS")
+        self.put("config.ts", "demoappHarness.artifactProfile\nDEMOAPP_HARNESS_HOME\ndemoapp-harness setup")
+        result = scan(self.root)
+        self.assertEqual(result["target"], "unharness")
+        self.assertEqual(result["reasons"], ["unresolved"])
+        stale = [r for r in result["findings"] if r["category"] == "temporary-identity"]
+        self.assertEqual([(r["path"], r["line"], r["action"]) for r in stale],
+                         [("NOTICE", 1, "preserve")] + [("config.ts", i, "review") for i in (1, 2, 3)])
+        with self.assertRaises(ValueError):
+            scan(self.root, "demoapp-harness")
+
+    def test_git_metadata(self):
+        self.put(".git/config", "PRIVATE_TEXT")
+        self.assertEqual(self.cli(2)["state"], "error")
+
+    def test_links_refused(self):
+        path = self.put("real", "PRIVATE_TEXT")
+        try:
+            (self.root / "alias").symlink_to(path)
+        except OSError:
+            self.skipTest("symlink creation unavailable")
+        self.assertEqual(self.cli(2)["state"], "error")
+        with self.assertRaises(ValueError):
+            scan(self.root / "alias")
+
+
+if __name__ == "__main__":
+    unittest.main()

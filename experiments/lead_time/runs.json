@@ -1,0 +1,8 @@
+[
+ {"id": 1, "workflow": "design", "event": "pull_request", "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "conclusion": "success", "started": "2030-01-01T09:50:00+09:00", "ended": "2030-01-01T09:55:00+09:00"},
+ {"id": 2, "workflow": "design", "event": "pull_request", "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "conclusion": "success", "started": "2030-01-01T10:05:00+09:00", "ended": "2030-01-01T10:10:00+09:00"},
+ {"id": 3, "workflow": "design", "event": "push", "tree": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "conclusion": "success", "started": "2030-01-01T10:30:00+09:00", "ended": "2030-01-01T10:34:00+09:00"},
+ {"id": 4, "workflow": "design", "event": "pull_request", "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "conclusion": "cancelled", "started": "2030-01-01T11:05:00+09:00", "ended": "2030-01-01T11:06:00+09:00"},
+ {"id": 5, "workflow": "design", "event": "pull_request", "tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "conclusion": "success", "started": "2030-01-01T11:07:00+09:00", "ended": "2030-01-01T11:13:00+09:00"},
+ {"id": 6, "workflow": "design", "event": "pull_request", "tree": null, "conclusion": "success", "started": "2030-01-01T12:10:00+09:00", "ended": "2030-01-01T12:15:00+09:00"}
+]

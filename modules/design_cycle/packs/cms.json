@@ -1,0 +1,108 @@
+{
+  "format": "cartridge/1",
+  "id": "cms",
+  "revision": 2,
+  "title": "CMS",
+  "action": "記事を公開候補にする",
+  "note": "同じ記事版に対して、承認者3人のうち異なる2人が承認する仮説です。再送は1人分です。",
+  "limit": "仮の編集規則です。撤回はローカルの再読込のみ。実際の権限と外部サイトへの公開は対象外です。",
+  "rules": [
+    {
+      "kind": "approval",
+      "label": "承認者",
+      "keys": ["A", "B", "C"],
+      "minimum": 2
+    }
+  ],
+  "cases": [
+    {"label": "別の2人", "facts": [["approval", "A"], ["approval", "C"]], "expect": "ready"},
+    {"label": "同じ承認者が再送", "facts": [["approval", "A"], ["approval", "A"]], "expect": "hold"},
+    {"label": "名簿にない承認者", "facts": [["approval", "B"], ["approval", "D"]], "expect": "hold"}
+  ],
+  "common": ["origin", "version", "permission"],
+  "entries": {
+    "編集画面": ["web"],
+    "予約公開": ["timer"]
+  },
+  "labels": {
+    "origin": "記事の正本",
+    "version": "版の一致",
+    "permission": "公開権限",
+    "web": "編集画面",
+    "timer": "予約処理"
+  },
+  "model": {
+    "sink": "origin",
+    "service": 2,
+    "buffer": 4,
+    "seconds": 8,
+    "sources": {
+      "editor": [4, 0, 0, 0]
+    },
+    "links": [
+      {
+        "id": "upload",
+        "a": "editor",
+        "b": "origin",
+        "capacity": 2
+      }
+    ]
+  },
+  "events": {
+    "平常": {},
+    "冒頭の1秒間停止": {
+      "fail": ["upload"],
+      "end": 1
+    },
+    "冒頭の5秒間停止": {
+      "fail": ["upload"],
+      "end": 5
+    }
+  },
+  "review": {
+    "mandatory": [
+      "origin",
+      "permission",
+      "version"
+    ],
+    "scope": [
+      "late",
+      "invalid",
+      "retry"
+    ],
+    "goal": {
+      "event": "平常",
+      "totalMB": 8,
+      "seconds": 8,
+      "schedule": "direct"
+    },
+    "questions": [
+      {
+        "tag": "withdraw",
+        "action": "2名で承認後に1名が撤回。予約処理を再開する",
+        "expect": "取り消し後に承認1名なら送信0件。再承認後も1版につき送信は最大1件",
+        "observe": "公開直前の有効人数と予定行、送信先の受理記録"
+      }
+    ],
+    "changes": [
+      "2名承認は実験上の仮定です。予約と公開の間に撤回があれば直前の有効な承認を再取得し、1名なら送信を保留します。"
+    ]
+  },
+  "plan": {
+    "profile": "Standard",
+    "risks": ["component", "permissions"],
+    "reason": "承認済み記事の差替えや同一人物の再送による誤公開を防ぐため、権限と版を検証します。",
+    "design": {
+      "purpose": "記事単位で版を識別し、現在版の公開候補を作ります。実公開は含めません。",
+      "rollback": "公開予定の登録を止め、編集履歴と直前の公開版を保持します。",
+      "alternatives": "先着1人で進む処理は不適合です。2人承認が不要な媒体では別設定にします。",
+      "acceptance": "新規登録は現版の承認者が2人未満なら0件、2人以上でも予定は1件です。後から撤回された場合は予定行を残して送信を保留します。",
+      "counterexample": "同じ人の二重送信、他の記事、変更前の版への承認、承認者の範囲外を混ぜます。",
+      "boundary": "記事正本の所有者が承認資格を確認し、画面も予約処理も同じ公開条件を通ります。",
+      "transitions": "未承認は保留、版変更で旧承認を除外、撤回を反映して公開直前に再判定し、公開応答が不明なら現物照合まで保留します。",
+      "integration": "同じ記事版への同時登録は一意にし、再送では同じ予定を参照します。",
+      "authority": "公開者と承認者を分け、権限失効時は有効な名簿と承認記録を再取得します。",
+      "recovery": "対象記事の予約だけを止め、現版、有効な承認、処理済み記録を再取得し、承認不足なら保留します。"
+    }
+  }
+}

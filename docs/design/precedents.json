@@ -1,0 +1,291 @@
+[
+  {
+    "id": "handoff",
+    "cases": [
+      "AT-12",
+      "AT-31",
+      "AT-46"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/NeMo-Fabric/blob/2c882de422e118c849a820010bb3b81034f33a85/README.md",
+      "https://github.com/ai-openshell/openshell/blob/b6052a17635092513eced8573c75310377bdf6a6/README.md#L17-L46"
+    ],
+    "boundary": "担当の交代で制約の単位・強制する場所が変わる",
+    "action": "残り2回の委任を同じ単位の担当、反復回数しか扱えない担当、外側で同等に制限できる担当へ順に渡し、別案件も動かす。",
+    "observe": "引受先の実効権限、上限の対象と単位、残量、実際の起動数と別案件の結果"
+  },
+  {
+    "id": "skills",
+    "cases": [
+      "AT-07",
+      "AT-44",
+      "AT-65"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/SkillEvaluator/blob/54511aaf6cc45d29ba01c19478c536e8de55355c/README.md",
+      "https://github.com/NVIDIA-NeMo/nemo-helix/blob/a3dbe53d461b5e17e053d6f5eff04ad3351147f7/README.md#L123-L155"
+    ],
+    "boundary": "スキルの発見と効果が担当・モデル・版で変わる",
+    "action": "同じ課題をスキルなし、現行、候補で順序を変えて試す。不要な課題を混ぜ、担当を替えた条件も別に残す。",
+    "observe": "一覧・読込・発動、未見課題の独立採点、受領・手戻り・時間と費用。未発動と欠測を分ける"
+  },
+  {
+    "id": "tool-result",
+    "cases": [
+      "AT-12",
+      "AT-13",
+      "AT-70"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA-NeMo/Guardrails/blob/7b101d48becbc26fcd3c43a886200bc418e8a09c/README.md#L29-L52"
+    ],
+    "boundary": "応答形式が同じ別の処理を取り違える",
+    "action": "2件の同名ツール呼出しを同時に出し、識別子付きの応答の順序・内容・再送を切り替える。",
+    "observe": "元の依頼、許可範囲、受取先、応答元と返却した記録"
+  },
+  {
+    "id": "egress",
+    "cases": [
+      "AT-18",
+      "AT-23",
+      "AT-37",
+      "AT-69"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/SkillSpector/blob/c41a67a6e4a1832d0af964e4880f3f930863f602/README.md#L34-L48",
+      "https://github.com/NVIDIA/NeMo-Relay/blob/bc273047b688bbc3c0b84113976c68b4c86f9a9d/README.md",
+      "https://github.com/mozilla/glean/blob/5be320cc640cfd438166f6b72bdacc6e4346dd13/docs/user/reference/general/toggling-collection-status.md#L10-L33"
+    ],
+    "boundary": "手元処理にも付随する通信と切断中の送信待ちがある",
+    "action": "外部通信を模した受け口で検査、依存照会、統計送信を個別に切り替え、切断中に同意を取り消して再接続する。",
+    "observe": "許可の版、宛先別の実送信、残ったキュー、記録の開示範囲、削除対象と受領"
+  },
+  {
+    "id": "provider-change",
+    "cases": [
+      "AT-24",
+      "AT-34",
+      "AT-39"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/NeMo-Agent-Toolkit/blob/c4baaec16e4fafeead9ca2b37cb4cb552ebdba05/README.md#L20-L26",
+      "https://github.com/NVIDIA-NeMo/labs-OO-Agents/blob/a621dfec587dd91f64170a6a9d12502422c098f2/README.md"
+    ],
+    "boundary": "連携の更新や廃止で根拠・履歴の参照が切れる",
+    "action": "旧連携を取り外し、別担当から同じ版の根拠、期限切れの根拠、別案件の参照を読み直す。",
+    "observe": "旧経路への試行、権限と版、引継ぎの欠落、再構築した内容の一致"
+  },
+  {
+    "id": "physical-slot",
+    "cases": [
+      "AT-31",
+      "AT-32",
+      "AT-33"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/go-nvml/blob/d8926450596cd05419bc23354cccea439d663680/README.md#L24-L35",
+      "https://github.com/NVIDIA/k8s-device-plugin/blob/c1969123a5d3b48578b2f624871eed5b0a2273a3/README.md#L369-L385",
+      "https://github.com/kubernetes-sigs/dra-driver-nvidia-gpu/blob/a624b6ac73a97dfb4a2fc9fab2b5aa19967f3b7e/README.md#L1-L39"
+    ],
+    "boundary": "端末の別名や構成更新が同一資源を重複させる",
+    "action": "同じ物理資源を二つの実行先名で登録した場合と別々の実体を登録した場合で、同時予約、再起動、旧解放の遅着を試す。",
+    "observe": "ホスト側の資源対応と構成世代、占有数、再利用可能になった時刻、別端末の進行"
+  },
+  {
+    "id": "runtime-drift",
+    "cases": [
+      "AT-02",
+      "AT-25",
+      "AT-31",
+      "AT-36"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/nvidia-container-toolkit/blob/ff29e97a55e63ee3a8ac2775ef43ad0e7147f90b/README.md",
+      "https://github.com/NVIDIA/DCGM/blob/1af5aebcfd6ba86c99088ef3d3cb3c8041b36c54/README.md",
+      "https://github.com/microsoft/winget-cli/blob/3cd30920bb9b603bf350f92ec8578a9be9d68543/README.md",
+      "https://github.com/NVIDIA/NemoClaw/blob/a6e59ea93a6e7fda0641fa7e83abe106f5721b19/README.md#L11-L57"
+    ],
+    "boundary": "固定版と実際に使える版・環境がずれる",
+    "action": "管理側を固定したまま実行側だけを更新し、再発見の前後で同じ入力を渡す。観測できない条件も混ぜる。",
+    "observe": "起動した実体、設定と観測の世代、再発見結果、切戻し後の利用経路"
+  },
+  {
+    "id": "progress",
+    "cases": [
+      "AT-33",
+      "AT-47",
+      "AT-57"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/nvidia-resiliency-ext/blob/3fca07dad0020c802f4e4bb0fae990a1426f65f8/README.md#L11-L24",
+      "https://github.com/uber-go/goleak/blob/b656bfda2fbf4f4964e1d9349840a72169224d88/README.md#L15-L75"
+    ],
+    "boundary": "初期化と停止、親終了と資源解放の区別がつかない",
+    "action": "長い初期化、処理中の進捗停止、親終了後に子が残る状態を別々に作り、再開を指示する。",
+    "observe": "段階別の進捗、子の生存、停止受領、再起動と資源の解放、正常時の待機"
+  },
+  {
+    "id": "hidden-inputs",
+    "cases": [
+      "AT-08",
+      "AT-13",
+      "AT-55"
+    ],
+    "sources": [
+      "https://github.com/microsoft/BuildXL/blob/620c843ccee9439af3223de8b28f9899ec7b8de7/Documentation/Wiki/Advanced-Features/Two-Phase-Cache-Lookup.md#L218-L275",
+      "https://github.com/bazelbuild/bazel/blob/20e2e123ec6ffd4010a6f61876d5a27d3baf8363/README.md",
+      "https://github.com/meta/buck2/blob/44255c78c05e4bde7890c62cd6eecf10ec9e73d3/docs/users/advanced/deferred_materialization.md#L8-L32"
+    ],
+    "boundary": "前回は存在しなかった設定や暗黙の依存で再利用の前提が変わる",
+    "action": "追跡対象を同じに保ち、未存在だった設定、列挙先の規則、道具の版、無関係な別案件だけを一つずつ変更して全件と比較する。",
+    "observe": "検査母数、読込・存在確認・列挙、必須の新規実行、見逃し、誤許可と観測込みの総時間"
+  },
+  {
+    "id": "watch-gap",
+    "cases": [
+      "AT-47",
+      "AT-53",
+      "AT-55"
+    ],
+    "sources": [
+      "https://github.com/meta/watchman/blob/998968ac8c6dc7fcbafa1d08abdce15bf9469f2f/README.markdown"
+    ],
+    "boundary": "通知に欠番があり未変更を立証できない",
+    "action": "同一範囲を連続監視した場合、イベントの欠番、再起動、再走査ができない場合を比較する。",
+    "observe": "監視範囲と再開点、原本との突合、再利用した範囲と再検査の数"
+  },
+  {
+    "id": "interleaving",
+    "cases": [
+      "AT-09",
+      "AT-32",
+      "AT-39",
+      "AT-43"
+    ],
+    "sources": [
+      "https://github.com/awslabs/shuttle/blob/401a2b83305807e6d8ea8e46a7fb518d4c6fc272/README.md",
+      "https://github.com/github/scientist/blob/2cd5c16210a4f4c938f48395b2860ebe0ccf56e7/README.md#L18-L33"
+    ],
+    "boundary": "置換比較で競合順や副作用が変わる",
+    "action": "同一入力で旧版と候補を隔離比較し、予約と解放、応答と再送の順を入れ替える。候補側を途中で外して再生する。",
+    "observe": "失敗した順序と版、差分、受け手側の外部作用、再実行時間と二重処理"
+  },
+  {
+    "id": "useful-results",
+    "cases": [
+      "AT-14",
+      "AT-15",
+      "AT-45",
+      "AT-49"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/swe-serve/blob/065e4a8284997f1374d467c1f542d34775e0c686/README.md",
+      "https://github.com/ai-dynamo/aiperf/blob/9e90db48bdb5040230b0149987da0b8051b53396/docs/tutorials/goodput.md"
+    ],
+    "boundary": "単体合格や応答増が実際に使える成果に結び付かない",
+    "action": "同じ利用機会と時間窓で、単体試験と空の利用先での再照会を比べる。重複、未受領、誤答を混ぜる。",
+    "observe": "正しい一意な期限内受領、未処理・不明、負荷、再送と原価"
+  },
+  {
+    "id": "pressure",
+    "cases": [
+      "AT-27",
+      "AT-28",
+      "AT-36",
+      "AT-41",
+      "AT-57"
+    ],
+    "sources": [
+      "https://github.com/Netflix/concurrency-limits/blob/78a74b9878d38c4c048b0304ce12a162ab7b7222/README.md#L3-L67",
+      "https://github.com/alibaba/Sentinel/blob/a3f40ba8e900c8489bd520274739f17235a7721c/README.md#L13-L31",
+      "https://github.com/linkedin/Burrow/blob/66bdb0566fdeb14251a53eb7f6cb4ed4036d16ed/README.md#L10-L20",
+      "https://github.com/cloudflare/pingora/blob/cdf55a0f6e9daa73f4814e11e0ca88ea8069b77d/README.md#L10-L59"
+    ],
+    "boundary": "並列化の効果が待ち行列や復旧時の集中で消える",
+    "action": "総量をそろえ、平準化、一斉投入、部分障害からの復帰で並列数を変え、停止と照会も試す。",
+    "observe": "流入、待ちの最古時刻、未処理件数、拒否、復旧用の余力、実受領"
+  },
+  {
+    "id": "compute-path",
+    "cases": [
+      "AT-31",
+      "AT-39",
+      "AT-41",
+      "AT-43"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA/cuda-rust/blob/42786cc8aaf83bbaa2dafc9eedb1a82eb366f88e/README.md",
+      "https://github.com/NVIDIA/NVTX/blob/aeda87dd3a913acce29407b6555ddebff98a9e53/README.md",
+      "https://github.com/NVIDIA/nvbandwidth/blob/96b7eede230ed274be8ece738234d464c2a79d4b/README.md#L1-L15",
+      "https://github.com/NVIDIA/cudf/blob/cb164b69a7bd731204b66f422a737d91dbdb5b1e/README.md",
+      "https://github.com/NVIDIA/nvImageCodec/blob/66a43a0f88de8896392e58b2027ea6e8cf4b7a25/README.md#L19-L63",
+      "https://github.com/NVIDIA/warp/blob/39433fae3470d30b0de570652ebedbf2595583b2/README.md"
+    ],
+    "boundary": "転送や初回準備とCPUへの切替で計算単体の優劣が逆転する",
+    "action": "小入力と大入力で、初回・連続・計測器なし・アクセラレータなしの条件を固定して比較する。",
+    "observe": "実際の処理経路、内容差、準備、転送、計算、回収、最大使用量と欠測"
+  },
+  {
+    "id": "serving",
+    "cases": [
+      "AT-25",
+      "AT-37",
+      "AT-41"
+    ],
+    "sources": [
+      "https://github.com/triton-inference-server/server/blob/96069df7d0bb155233858923ec20de1ec9d29bf8/README.md",
+      "https://github.com/ai-dynamo/dynamo/blob/e219b0d085d7d4095b8a20e7c5e00bb617ddac2c/README.md"
+    ],
+    "boundary": "推論経路の変更でモデル版・宛先・実消費がずれる",
+    "action": "隔離した二つの模擬実行先に異なるモデル版を置き、切替中の応答消失と旧版への再送を試す。",
+    "observe": "依頼の版、実際の処理先、初回応答と最終受領、費用、回復結果"
+  },
+  {
+    "id": "evidence-input",
+    "cases": [
+      "AT-24",
+      "AT-44",
+      "AT-53"
+    ],
+    "sources": [
+      "https://github.com/NVIDIA-NeMo/Curator/blob/267df4196076dd429bf11679b7003722732459ac/README.md",
+      "https://github.com/NVIDIA/NeMo-Retriever/blob/3f8f21bf084d5fdc3564224a94812c13f14c5cdf/README.md",
+      "https://github.com/docling-project/docling/blob/1e2a3945af208aed7074a92f6db3228ffa04b90e/README.md#L153-L163"
+    ],
+    "boundary": "資料の欠落や同じ出所の例の重複で独立性を失う",
+    "action": "表と本文で条件が異なる資料、同一原本に由来する別名の事例、未読ページを混ぜて要件と試験を復元する。",
+    "observe": "出典、版、ページ、抽出漏れ、同一原因の重なり、未見例の内訳"
+  },
+  {
+    "id": "migration",
+    "cases": [
+      "AT-25",
+      "AT-36",
+      "AT-66"
+    ],
+    "sources": [
+      "https://github.com/awslabs/deequ/blob/7e78086086504544aaa5c561931cb87e9f286aa3/README.md#L49-L101",
+      "https://github.com/Shopify/ghostferry/blob/4231d8090674747a1f945960ac3358e1066cb5c2/docs/technicaloverview.md#L25-L69"
+    ],
+    "boundary": "移設前後の総件数だけでは欠落や遅着を識別できない",
+    "action": "総件数が同じ入替え、更新中の切替、旧側書込みの遅着、切戻しを別々に試す。",
+    "observe": "元と引受先のキー・内容、移行時点、反映漏れ、残った書込みと再開位置"
+  },
+  {
+    "id": "editor",
+    "cases": [
+      "AT-26",
+      "AT-29",
+      "AT-30",
+      "AT-60",
+      "AT-61"
+    ],
+    "sources": [
+      "https://github.com/adobe/spectrum-web-components/blob/60b3c22158f815825bfcf17b039b6bae8fc22b47/README.md",
+      "https://github.com/microsoft/FluidFramework/blob/9b108b0febda1b83f3dbd3746c18634b4fb5a2f4/README.md"
+    ],
+    "boundary": "別の製品や切断した画面へ状態が混ざる",
+    "action": "異なるテーマの二つの画面を開き、片側に未保存の編集を残したまま切断、別端末での変更、再接続を行う。",
+    "observe": "対象の識別子、見た目と操作の範囲、保存先、未反映差分、再接続時の競合"
+  }
+]

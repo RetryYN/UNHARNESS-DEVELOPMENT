@@ -1,0 +1,13 @@
+{
+  "project": "結果欄の表記変更",
+  "profile": "Micro",
+  "reason": "表示だけを変更し、結果の判定、保存形式、操作権を維持する。",
+  "features": ["F-010"],
+  "risks": [],
+  "design": {
+    "purpose": "AT-13の結果欄の表記だけを変更する。変更前の表示を比較用に残す。",
+    "acceptance": "F-010 / AT-13 の expect と observe を再利用する。",
+    "counterexample": "必須検査が未起動でも終了だけを見て合格と表示する。",
+    "rollback": "表示の差分を戻し、同じ結果に対して変更前の表示を確認する。"
+  }
+}

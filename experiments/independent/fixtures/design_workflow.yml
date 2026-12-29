@@ -1,0 +1,28 @@
+# 試験専用の合成CI定義。実行用ではなく、このリポジトリのCIでもない。
+# pr_check.py と ci_coverage.py は、対象の .github/workflows/design.yml がこの内容と
+# 1バイトでも違えば、CIの成功を証拠に数えない。照合値は ci_coverage.DESIGN_BLOB。
+name: Synthetic design fixture
+on:
+  pull_request:
+    paths:
+      - 'docs/**'
+      - 'tools/**'
+      - 'unharness/**'
+      - 'experiments/pyramid/**'
+      - '*.md'
+      - '.github/workflows/design.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  design:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check requirements, cases and operations without regeneration
+        run: python3 -B tools/check_vmodel_docs.py
+      - name: Test migration tooling and design projections
+        run: python3 -B -m unittest discover -s tools -p 'test_*.py'
+      - name: Check isolated UNHARNESS components
+        run: node --test unharness/*.test.ts

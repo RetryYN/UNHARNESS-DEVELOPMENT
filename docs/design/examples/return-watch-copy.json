@@ -1,0 +1,18 @@
+{
+  "workers": {
+    "査読B": {
+      "taken": "2026-12-28T07:15:00Z",
+      "runs": [
+        {"run": 61, "state": "completed", "ended": "2026-12-28T06:56:47Z", "reply": null, "approval": null},
+        {"run": 62, "state": "running", "ended": null, "reply": null, "approval": "2026-12-28T07:11:52Z"}
+      ]
+    },
+    "実装C": {
+      "taken": "2026-12-28T07:15:00Z",
+      "runs": [
+        {"run": 20, "state": "completed", "ended": "2026-12-28T07:05:00Z", "reply": null, "approval": null}
+      ]
+    },
+    "合流1": null
+  }
+}

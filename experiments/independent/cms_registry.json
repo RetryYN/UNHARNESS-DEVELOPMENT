@@ -1,0 +1,65 @@
+{
+  "synthetic": true,
+  "groups": [
+    {
+      "name": "pipeline",
+      "tests": [
+        {
+          "path": "pipeline/example.test.ts",
+          "names": [
+            "pipeline",
+            "parse"
+          ],
+          "suite": false
+        },
+        {
+          "path": "pipeline/empty.test.ts",
+          "names": [
+            "pipeline",
+            "empty"
+          ],
+          "suite": false
+        }
+      ]
+    },
+    {
+      "name": "plugin",
+      "tests": [
+        {
+          "path": "plugin/setup.test.ts",
+          "names": [
+            "plugin",
+            "setup"
+          ],
+          "suite": false
+        }
+      ]
+    },
+    {
+      "name": "installed",
+      "tests": [
+        {
+          "path": "packages/example-addon/test/type_names.test.ts",
+          "names": [
+            "installed",
+            "types"
+          ],
+          "suite": false
+        }
+      ]
+    },
+    {
+      "name": "runner",
+      "tests": [
+        {
+          "path": "scripts/run_cms_tests.test.mjs",
+          "names": [
+            "runner",
+            "selection"
+          ],
+          "suite": false
+        }
+      ]
+    }
+  ]
+}

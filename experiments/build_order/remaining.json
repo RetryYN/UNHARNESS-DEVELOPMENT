@@ -1,0 +1,20 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の作業・PR・担当・モデルの記録ではない。minutes は [下限, 最頻, 上限] の仮定。base は source の git blob SHA-1（改行は LF）",
+ "source": "remaining_plan.md",
+ "base": "8d7bd7a1c6af3f184675483256f5b9fa81982436",
+ "tasks": [
+  {"id": "gov-read", "line": 7, "marker": "| G1 |", "area": "gov", "after": [], "minutes": [50, 100, 200]},
+  {"id": "gov-reserve", "line": 8, "marker": "| G2 |", "area": "gov", "after": ["gov-read"], "minutes": [80, 160, 320]},
+  {"id": "gov-gate", "line": 9, "marker": "| G3 |", "area": "gov", "after": ["gov-read"], "minutes": [100, 200, 400]},
+  {"id": "gov-stall", "line": 10, "marker": "| G4 |", "area": "gov", "after": ["gov-reserve"], "minutes": [50, 100, 250]},
+  {"id": "sys-restore", "line": 11, "marker": "| S1 |", "area": "sys", "after": [], "minutes": [50, 100, 250]},
+  {"id": "sys-intake", "line": 12, "marker": "| S2 |", "area": "sys", "after": ["sys-restore"], "minutes": [200, 320, 600]},
+  {"id": "sys-recover", "line": 13, "marker": "| S3 |", "area": "sys", "after": ["sys-intake"], "minutes": [100, 200, 500]},
+  {"id": "ci-second", "line": 14, "marker": "| C1 |", "area": "ci", "after": ["sys-intake"], "minutes": [100, 200, 350]},
+  {"id": "ci-judge", "line": 15, "marker": "| C2 |", "area": "ci", "after": ["sys-intake"], "minutes": [200, 320, 700]},
+  {"id": "sys-selfuse", "line": 16, "marker": "| S4 |", "area": "sys", "after": ["sys-intake", "sys-recover", "ci-judge"], "minutes": [100, 250, 500]}
+ ],
+ "milestones": {"ガバナンスP0": ["gov-read", "gov-reserve", "gov-gate"], "基盤": ["sys-restore", "sys-intake", "sys-recover", "ci-second", "ci-judge"], "自己適用": ["sys-selfuse"]},
+ "paths": [{"old": "old-handoff", "label": "手作業の受渡し記録", "new": "sys-intake"}, {"old": "old-check", "label": "手作業の検査実績の照合", "new": "gov-read"}]
+}

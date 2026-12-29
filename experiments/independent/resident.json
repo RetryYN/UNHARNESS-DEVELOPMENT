@@ -1,0 +1,98 @@
+{
+  "python": "3.12.16",
+  "mcp_sdk": "1.29.0",
+  "protocol": "2025-11-25",
+  "input_files": 231,
+  "rounds": 6,
+  "export_ms": 345.662,
+  "pin_ms": 14.169,
+  "binary_bytes": 608616,
+  "digest": {
+    "1": {
+      "python": {
+        "p50": 12.71,
+        "p90": 16.006
+      },
+      "rust2": {
+        "p50": 3.668,
+        "p90": 3.861
+      },
+      "resident": {
+        "p50": 2.288,
+        "p90": 2.463
+      }
+    },
+    "3": {
+      "python": {
+        "p50": 133.326,
+        "p90": 135.223
+      },
+      "rust2": {
+        "p50": 4.709,
+        "p90": 5.368
+      },
+      "resident": {
+        "p50": 6.794,
+        "p90": 7.258
+      }
+    }
+  },
+  "mcp": {
+    "python": {
+      "p50": 169.091,
+      "p90": 215.971,
+      "init_ms": 504.048,
+      "samples": [
+        152.674,
+        149.573,
+        158.425,
+        179.757,
+        215.971,
+        186.963
+      ],
+      "host_cpu_ms": 1715.72,
+      "max_process_kib": 57248
+    },
+    "rust2": {
+      "p50": 139.33,
+      "p90": 156.832,
+      "init_ms": 557.649,
+      "samples": [
+        140.18,
+        138.48,
+        135.27,
+        155.151,
+        137.095,
+        156.832
+      ],
+      "host_cpu_ms": 1539.28,
+      "max_process_kib": 56792
+    },
+    "resident": {
+      "p50": 144.415,
+      "p90": 157.029,
+      "init_ms": 535.176,
+      "samples": [
+        141.5,
+        141.194,
+        137.639,
+        147.329,
+        153.016,
+        157.029
+      ],
+      "host_cpu_ms": 1519.38,
+      "max_process_kib": 56844
+    },
+    "resident_wins": {
+      "python": 6,
+      "rust2": 1
+    }
+  },
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

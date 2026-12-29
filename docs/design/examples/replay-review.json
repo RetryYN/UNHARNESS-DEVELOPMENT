@@ -1,0 +1,80 @@
+{
+  "project": "共通受付の再送と移行直後の再起動",
+  "profile": "Advanced",
+  "reason": "既存の実行を二重起動せず、閲覧不可になった依頼を開示しない。更新後の照合を、実行先の記録と比べる。",
+  "features": ["F-008", "F-009"],
+  "risks": ["component", "permissions"],
+  "design": {
+    "purpose": "固定版の受付を基準に、移行後の再送と履歴の開示を確認する。実サービスや実予算へは接続しない。",
+    "rollback": "問題のある受付だけ新規起動を止め、管理側の照合を継続。失効記録を無視する旧版へ戻さず、登録・実行・非開示を保全した互換版で再開する。",
+    "alternatives": "待機数で判定する案をFND-071から除外。取得世代が変わっても起動と消費を独立に証明できる案なら再比較する。",
+    "acceptance": "AT-09・10・11。元のID、外部の追加起動数、台帳の予約と消費、開示した応答の種類を照合する。",
+    "counterexample": "取得済みを待機に戻す更新と応答消失を重ねる。別試行で起動直前と実行中に履歴を非開示にする。",
+    "boundary": "CLI・MCPは操作IDだけを送る。管理側が登録・権限・予約を保有し、実行先が開始と終了を記録する。",
+    "transitions": "受付後に起動枠を確保し、開始・終了を追記。開始不明は確保を維持し、これを未起動扱いにしない。",
+    "integration": "旧受理先を止めてから台帳を更新。同じ操作と予約に対する再送で追加起動せず、旧担当の遅着は照合に使う。",
+    "authority": "管理側だけが同一登録の閲覧を変更。実行権と別に照会・再送・返却時の開示範囲を確認する。",
+    "recovery": "実行先から受理と終了の記録を取り直す。照合不能なら当該予約を維持し、別枠の復旧と無関係な検査を進める。"
+  },
+  "parts": [
+    {
+      "feature": "F-008",
+      "tests": ["AT-09", "AT-10"],
+      "source": "OSS",
+      "method": "behavior",
+      "name": "LiteQueueの旧スキーマからの更新。再取得の反例のみ利用",
+      "ref": "https://github.com/litements/litequeue/blob/9e286af166f1c483057e28ab5fb45e1c38943f21/src/litequeue/migrations.py#L33-L78",
+      "basis": "standalone",
+      "deltas": [
+        {
+          "at": "AT-10",
+          "finding": "FND-071",
+          "kind": "incident",
+          "severity": "High",
+          "impact": "移行後に元の処理中を再取得できる。未決分を含む更新経路の結合判断に影響",
+          "next": "旧担当の受理・終了記録を欠落・遅着させ、追加起動数と枠の解放時点を照合",
+          "question": "reissue"
+        }
+      ]
+    },
+    {
+      "feature": "F-009",
+      "tests": ["AT-11"],
+      "source": "native",
+      "method": "refactor",
+      "name": "共通受付の履歴開示と実行委任を分離",
+      "ref": "fixture:replay-review-1",
+      "basis": "standalone",
+      "deltas": [
+        {
+          "at": "AT-11",
+          "finding": "FND-072",
+          "kind": "requirement",
+          "severity": "High",
+          "impact": "元の実行権を取り消した後も履歴を見られる範囲が不明確。実認証との接続前に確認",
+          "next": "同じ登録に対する失効・再許可を実認証に接続して検証"
+        },
+        {
+          "at": "AT-11",
+          "finding": "FND-072",
+          "kind": "design",
+          "severity": "High",
+          "impact": "照会・再送・継続割当で登録と閲覧権の照合箇所が異なる",
+          "next": "共通の照合を経由し、非開示と未登録の応答と追加起動数を比較"
+        }
+      ]
+    }
+  ],
+  "questions": {
+    "reissue": {
+      "at": "AT-10",
+      "claim": "移行後も未決分は実行先との照合前に追加起動しない",
+      "counter": "旧担当の取得済み行が待機に戻ると再起動する",
+      "target": ["UNHARNESS", "AT-10 旧形式の取得済み行を含む更新試験 v1", "隔離した管理機と実行機"],
+      "kind": "observation",
+      "sources": ["control", "terminal"],
+      "measure": {"unit": "件", "scope": "同じ実行IDの照合前の追加起動"},
+      "affects": "integrate"
+    }
+  }
+}

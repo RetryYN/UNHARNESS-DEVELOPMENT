@@ -1,0 +1,142 @@
+{
+  "format": "cartridge/1",
+  "id": "unharness",
+  "revision": 2,
+  "title": "UNHARNESS",
+  "action": "停止した処理の再割当候補を選ぶ",
+  "note": "親子の終了確認と次の予約枠を同じ実行・世代で照合します。停止依頼だけでは進めません。",
+  "limit": "AT-32・33の一部です。旧世代の隔離、実ジョブの起動、精算は対象外です。",
+  "rules": [
+    {
+      "kind": "exit",
+      "label": "終了確認",
+      "keys": ["parent", "child"],
+      "minimum": 2
+    },
+    {
+      "kind": "slot",
+      "label": "次の枠の予約",
+      "keys": ["reserved"],
+      "minimum": 1
+    }
+  ],
+  "cases": [
+    {"label": "親子と枠", "facts": [["exit", "parent"], ["exit", "child"], ["slot", "reserved"]], "expect": "ready"},
+    {"label": "子が生存中", "facts": [["exit", "parent"], ["slot", "reserved"]], "expect": "hold"},
+    {"label": "枠なし", "facts": [["exit", "parent"], ["exit", "child"]], "expect": "hold"}
+  ],
+  "common": ["manager", "ledger", "permission"],
+  "entries": {
+    "主経路": ["primary"],
+    "予備経路": ["standby"]
+  },
+  "labels": {
+    "manager": "管理機",
+    "ledger": "実行台帳",
+    "permission": "再割当権限",
+    "primary": "主回線",
+    "standby": "予備回線"
+  },
+  "model": {
+    "sink": "manager",
+    "service": 16,
+    "buffer": 20,
+    "seconds": 60,
+    "sources": {
+      "relay": [4],
+      "worker": [2],
+      "pc": [3]
+    },
+    "links": [
+      {
+        "id": "primary",
+        "a": "manager",
+        "b": "relay",
+        "capacity": 8,
+        "domain": "inlet"
+      },
+      {
+        "id": "up",
+        "a": "relay",
+        "b": "worker",
+        "capacity": 8
+      },
+      {
+        "id": "down",
+        "a": "worker",
+        "b": "pc",
+        "capacity": 8
+      },
+      {
+        "id": "standby",
+        "a": "pc",
+        "b": "manager",
+        "capacity": 8,
+        "domain": "inlet"
+      }
+    ]
+  },
+  "events": {
+    "平常": {},
+    "主回線断": {
+      "fail": ["primary"]
+    },
+    "共通設備の停止": {
+      "domains": ["inlet"],
+      "start": 10,
+      "end": 25,
+      "switch": 2
+    }
+  },
+  "review": {
+    "mandatory": [
+      "manager",
+      "ledger",
+      "permission"
+    ],
+    "scope": [
+      "late",
+      "retry",
+      "invalid",
+      "observer"
+    ],
+    "goal": {
+      "event": "平常",
+      "totalMB": 540,
+      "seconds": 60,
+      "schedule": "direct"
+    },
+    "requireExamples": ["F-026/AT-33"],
+    "retry": "共通設備の停止",
+    "questions": [
+      {
+        "tag": "settlement",
+        "action": "再割当後に旧世代の完了通知を遅延・重複送信する",
+        "expect": "旧世代による上書き0件。試行ごとの予約解放と精算は各1回",
+        "observe": "担当世代、予約台帳、利用明細の更新時刻と件数"
+      }
+    ],
+    "changes": [
+      "F-026・AT-33に親だけ終了不明の入力を追加。旧3例で見逃した欠陥を代表例でも検出します。",
+      "終了の順序と証拠の欠測を分離し、予約枠があっても片方が未確認なら再割当を保留します。"
+    ]
+  },
+  "plan": {
+    "profile": "Advanced",
+    "risks": ["component", "permissions"],
+    "features": ["F-025", "F-026"],
+    "reason": "予約と終了判定を組み合わせるため、競合と復旧を隔離して確かめます。",
+    "design": {
+      "purpose": "F-025とF-026の再割当の可否に限定し、確定済みの実行記録を保ちます。",
+      "rollback": "判定器を外し、元の世代と予約の照合に戻します。古い担当を再開しません。",
+      "alternatives": "親だけの確認では子が残るため、両方の終了を求めます。子を作らない実行環境では再検討します。",
+      "acceptance": "AT-32・33の一部。終了と予約がそろうまで候補0件、成立後は同じ実行の同じ世代で1件です。",
+      "counterexample": "親・子の一方だけ終了確認が欠ける両順序、枠未確保、旧世代の終了報告遅着を別々に再生します。",
+      "boundary": "管理機が台帳を所有し、主経路と予備経路のどちらでも権限と終了証拠を照合します。",
+      "transitions": "未確認は保留、異なる版の証拠は除外、成立後も再割当の実行は別判断です。",
+      "integration": "世代をまたいで枠や証跡を流用せず、同一世代の再試行を重複計上しません。",
+      "authority": "再割当を委任された管理機で操作権を再照合し、失効時は候補を外します。",
+      "recovery": "当該実行のみ保留し、台帳と親子終了、予約を再取得して同一世代の処理済み記録を照合します。"
+    }
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "contract": "contract-a",
+  "scope": {"contract": "contract-a", "projects": ["demo-app", "demo-site"]},
+  "now": "2026-12-28T00:00:00Z",
+  "stale_after_seconds": 900,
+  "sessions": [
+    {
+      "project": "demo-app", "environment": "env-a", "session": "session-1", "run": "run-101", "title": "必須依存の欠落を検出",
+      "worker": "codex", "model": "model-x", "state": "running", "verdict": null, "connection": "connected",
+      "observed_at": "2026-12-27T23:59:40Z", "question": {"open": false},
+      "stop": {"reason": null, "resume": null},
+      "revision": {"base": "1111111111111111111111111111111111111111", "head": "2222222222222222222222222222222222222222",
+        "files": [{"path": "src/dependencies.py", "added": 84, "removed": 3},
+                  {"path": "tests/test_dependencies.py", "added": 61, "removed": 0}]},
+      "usage": {"remaining": 0, "unit": "%", "period": "週次", "source": "official", "observed_at": "2026-12-27T23:58:00Z"},
+      "origin": "https://example.invalid/session-1"
+    },
+    {
+      "project": "demo-app", "environment": "env-a", "session": "session-2", "run": "run-102", "title": "並行更新の中断試験",
+      "worker": "codex", "model": "model-x", "state": "waiting_reply", "verdict": "pending", "connection": "connected",
+      "observed_at": "2026-12-27T23:59:50Z",
+      "question": {"open": true, "id": "question-7", "version": "3", "text": "試験ファイルの追加を許可しますか。"},
+      "stop": {"reason": "ファイル変更の許可待ち", "resume": "元の画面で許可または拒否する"},
+      "revision": {"base": "1111111111111111111111111111111111111111", "head": "1111111111111111111111111111111111111111", "files": []},
+      "usage": {"remaining": 42, "unit": "%", "period": "週次", "source": "estimate", "observed_at": "2026-12-27T23:40:00Z"},
+      "origin": "https://example.invalid/session-2"
+    },
+    {
+      "project": "demo-site", "environment": "env-b", "session": "session-3", "run": "run-201", "title": "表示崩れの検査",
+      "worker": "claude", "model": null, "state": "completed", "verdict": "fail", "connection": "connected",
+      "observed_at": "2026-12-27T23:55:00Z", "question": {"open": false},
+      "stop": {"reason": "検査で欠陥を検出", "resume": "修正版で検査を依頼する"},
+      "revision": {"base": "3333333333333333333333333333333333333333", "head": "4444444444444444444444444444444444444444",
+        "files": [{"path": "assets/logo.png", "added": null, "removed": null}]},
+      "usage": null, "origin": "https://example.invalid/session-3"
+    },
+    {
+      "project": "demo-site", "environment": "env-b", "session": "session-4", "run": "run-202", "title": "記事一覧の改修",
+      "worker": null, "model": null, "state": null, "verdict": null, "connection": "disconnected",
+      "observed_at": "2026-12-27T22:10:00Z", "question": null, "stop": null, "revision": null, "usage": null, "origin": null
+    }
+  ]
+}

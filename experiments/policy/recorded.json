@@ -1,0 +1,33 @@
+{
+  "fixture": "independent.synthetic.v1",
+  "cases": [
+    {
+      "name": "draft",
+      "draft": true,
+      "run": true,
+      "independent": true,
+      "expected": false
+    },
+    {
+      "name": "ready",
+      "draft": false,
+      "run": true,
+      "independent": true,
+      "expected": true
+    },
+    {
+      "name": "no run",
+      "draft": false,
+      "run": false,
+      "independent": true,
+      "expected": false
+    },
+    {
+      "name": "author review",
+      "draft": false,
+      "run": true,
+      "independent": false,
+      "expected": false
+    }
+  ]
+}

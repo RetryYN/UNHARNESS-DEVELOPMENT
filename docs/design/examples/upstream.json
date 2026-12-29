@@ -1,0 +1,40 @@
+{
+  "project": "検査の再利用と委譲先の交代を事例から確認する",
+  "profile": "Standard",
+  "reason": "本体の検査・権限を変更せず、確認できる入力と追加の観測を先に絞る。外部への接続や実行は含めない。",
+  "risks": [],
+  "features": [
+    "F-031",
+    "F-037"
+  ],
+  "precedents": true,
+  "add": [
+    "simulate",
+    "incident",
+    "derive"
+  ],
+  "parts": [
+    {
+      "feature": "F-031",
+      "source": "OSS",
+      "name": "BuildXLの入力探索",
+      "ref": "https://github.com/microsoft/BuildXL/blob/620c843ccee9439af3223de8b28f9899ec7b8de7/Documentation/Wiki/Advanced-Features/Two-Phase-Cache-Lookup.md#L218-L275",
+      "basis": "standalone",
+      "method": "behavior",
+      "tests": [
+        "AT-55"
+      ]
+    },
+    {
+      "feature": "F-037",
+      "source": "OSS",
+      "name": "NeMo Fabricの実効制約",
+      "ref": "https://github.com/NVIDIA/NeMo-Fabric/blob/2c882de422e118c849a820010bb3b81034f33a85/README.md",
+      "basis": "standalone",
+      "method": "behavior",
+      "tests": [
+        "AT-46"
+      ]
+    }
+  ]
+}

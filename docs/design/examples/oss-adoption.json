@@ -1,0 +1,128 @@
+{
+  "format": "adoption/1",
+  "target": {
+    "product": "UNHARNESS", "channel": "隔離CLI", "feature": "F-023", "test": "AT-30",
+    "scope": "3本目の作業木の作成失敗時に、先の2本を自動撤去の候補にできるか",
+    "beforeRef": "比較用の仮定 v1。自動撤去はすべて保留し、手動で確認します。",
+    "rollback": "自動撤去を外して保留に戻し、原記録と作業木の一覧を再照合します。"
+  },
+  "contract": {
+    "format": "cartridge/1", "id": "worktree-rollback", "revision": 1,
+    "title": "部分作成の巻戻し", "action": "作業木を撤去候補にする",
+    "note": "各条件は同じ作業木・同じ版について確認します。枝の削除は別判断です。",
+    "limit": "原版や製品の実行成績は含みません。処理量は独立した合成負荷です。",
+    "rules": [
+      {"kind": "safe", "label": "撤去条件", "keys": ["created","owned","tracked","untracked","head","idle","unlocked"], "minimum": 7}
+    ],
+    "common": ["authority"], "entries": {"local": ["registry"]},
+    "labels": {"authority": "作業木の撤去権限", "registry": "ローカル台帳の照合"},
+    "cases": [
+      {"label":"新規・同一実行・変更なし","facts":[["safe","created"],["safe","owned"],["safe","tracked"],["safe","untracked"],["safe","head"],["safe","idle"],["safe","unlocked"]],"expect":"ready"},
+      {"label":"今回の作成記録なし","facts":[["safe","owned"],["safe","tracked"],["safe","untracked"],["safe","head"],["safe","idle"],["safe","unlocked"]],"expect":"hold"},
+      {"label":"対象の同一性が不明","facts":[["safe","created"],["safe","tracked"],["safe","untracked"],["safe","head"],["safe","idle"],["safe","unlocked"]],"expect":"hold"},
+      {"label":"追跡中の変更あり","facts":[["safe","created"],["safe","owned"],["safe","untracked"],["safe","head"],["safe","idle"],["safe","unlocked"]],"expect":"hold"},
+      {"label":"未追跡・除外ファイルの保護未確認","facts":[["safe","created"],["safe","owned"],["safe","tracked"],["safe","head"],["safe","idle"],["safe","unlocked"]],"expect":"hold"},
+      {"label":"使用終了・保管条件が未確認","facts":[["safe","created"],["safe","owned"],["safe","tracked"],["safe","untracked"],["safe","head"],["safe","unlocked"]],"expect":"hold"},
+      {"label":"ロック解除未確認","facts":[["safe","created"],["safe","owned"],["safe","tracked"],["safe","untracked"],["safe","head"],["safe","idle"]],"expect":"hold"}
+    ],
+    "model": {
+      "seconds": 6, "sources": {"worker": [2, 2, 2, 2, 0, 0]},
+      "links": [{"id": "report", "a": "worker", "b": "store", "capacity": 2}],
+      "sink": "store", "service": 2, "buffer": 2
+    },
+    "events": {"平常": {}, "冒頭2秒停止": {"fail": ["report"], "end": 2}},
+    "review": {
+      "mandatory": ["authority"], "requireExamples": ["F-023/AT-30"],
+      "goal": {"event": "平常", "totalMB": 8, "seconds": 6, "schedule": "direct"},
+      "scope": ["observer", "invalid", "late"], "questions": [], "changes": []
+    },
+    "plan": {
+      "profile": "Advanced", "features": ["F-023"], "risks": ["component", "permissions"],
+      "reason": "撤去権限と固有の変更の保護を比較し、報告停止の影響を分けます。",
+      "design": {
+        "purpose": "一括作成失敗で他人の変更を失わず、影響のない新規分を戻します。",
+        "rollback": "自動撤去を切り離し手動確認に戻します。",
+        "alternatives": "全件保留、作成一覧、変更一覧、開始版までの確認を比べます。",
+        "acceptance": "保護対象の撤去候補化は0件。平常時は8 MBを6秒内に届けます。",
+        "counterexample": "作成後にコミット済みで変更一覧が空の作業木を残します。",
+        "boundary": "同じ実行・作業木と版に限定し、枝の処理は別にします。",
+        "transitions": "3本目失敗から作成分を逆順にたどり、確認できない対象だけを保留します。",
+        "integration": "判定結果を記録し、報告を別経路で送ります。",
+        "authority": "各作業木の権限が確認できなければ保留します。",
+        "recovery": "復旧記録の欠落時は対象の再確認まで操作を保留します。"
+      }
+    }
+  },
+  "before": {"manual": true},
+  "candidates": {
+    "design-only": {
+      "part": {
+        "source": "OSS", "method": "reference", "basis": "standalone",
+        "name": "Orcaの巻戻し順の参照",
+        "ref": "https://github.com/stablyai/orca/blob/5a2408883302b8630fb6552c7cfda6ee25221fda/src/main/runtime/workspaces/task-folder/task-folder-git.ts#L18-L52"
+      },
+      "reason": "逆順に戻す設計を調査します。",
+      "revisit": "採用範囲が決まった時点で別の案を登録します。"
+    },
+    "partial": {
+      "part": {
+        "source": "OSS", "method": "partial", "basis": "standalone",
+        "name": "作成履歴と所有だけを使う仮説",
+        "ref": "https://github.com/stablyai/orca/blob/5a2408883302b8630fb6552c7cfda6ee25221fda/src/main/runtime/workspaces/task-folder/task-folder-git.ts#L18-L52"
+      },
+      "reason": "変更有無を調べるコストを省けるか比較します。",
+      "revisit": "保持すべき反例が出たら保護条件を追加します。",
+      "include": "作業木の撤去可否と復旧報告の処理量の仮説",
+      "exclude": "原版コード、画面、リモート操作、枝の削除判断、合流後の整理",
+      "delta": {"rules":{"safe":{"keys":["created","owned"],"minimum":2}}}
+    },
+    "extracted": {
+      "part": {
+        "source": "OSS", "method": "refactor", "basis": "standalone",
+        "name": "変更一覧と稼働・ロックまで確認する仮説",
+        "ref": "https://github.com/stablyai/orca/blob/5a2408883302b8630fb6552c7cfda6ee25221fda/src/main/runtime/workspaces/task-folder/task-folder-git.ts#L18-L52"
+      },
+      "reason": "追加コミットの有無まで確認する必要性を調べます。",
+      "revisit": "変更一覧が空でも固有の履歴が残るなら開始版と照合します。",
+      "include": "作業木の撤去可否と復旧報告の処理量の仮説",
+      "exclude": "原版コード、画面、リモート操作、枝の削除判断、合流後の整理",
+      "delta": {"rules":{"safe":{"keys":["created","owned","tracked","untracked","idle","unlocked"],"minimum":6}}}
+    },
+    "guarded": {
+      "part": {
+        "source": "native", "method": "independent", "basis": "standalone",
+        "name": "要件から独自に組む保護案",
+        "ref": "fixture:oss-adoption-1"
+      },
+      "reason": "新規作成分のうち全条件を確認できた作業木だけを逆順に戻します。",
+      "revisit": "実装で競合・権限差・証跡欠落が出たら再設計します。",
+      "include": "作業木の撤去可否と復旧報告の処理量の仮説",
+      "exclude": "原版コード、画面、リモート操作、枝の削除判断、合流後の整理",
+      "delta": {"rules":{"safe":{"keys":["created","owned","tracked","untracked","head","idle","unlocked"],"minimum":7}}}
+    },
+    "buffered": {
+      "part": {
+        "source": "native", "method": "independent", "basis": "standalone",
+        "name": "全条件の照合と復旧報告のバッファ拡張",
+        "ref": "fixture:oss-adoption-2"
+      },
+      "reason": "冒頭2秒の断線中に生じる報告4 MBを保留し、復旧後に送り切れるかを調べます。",
+      "revisit": "停止が長引くか、転送速度や空き容量の実測が異なるときに再計算します。",
+      "include": "保護案の条件と報告経路の各バッファ上限",
+      "exclude": "原版コード、遠隔操作、枝の削除判断、同時実行、実機のストレージ性能",
+      "delta": {"buffer": 4}
+    },
+    "slow": {
+      "part": {
+        "source": "native", "method": "independent", "basis": "standalone",
+        "name": "復旧は同一で報告処理が半減する仮説",
+        "ref": "fixture:oss-adoption-3"
+      },
+      "reason": "報告の処理能力だけを下げて滞留への影響を分離します。",
+      "revisit": "容量か送信計画を変え、同じ負荷で再試験します。",
+      "include": "作業木の撤去可否と復旧報告の処理量の仮説",
+      "exclude": "原版コード、画面、リモート操作、枝の削除判断、合流後の整理",
+      "delta": {"service":1}
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "q01": "handoff", "q02": "skills", "q03": "tool-result",
+  "q04": "egress", "q05": "provider-change", "q06": "physical-slot",
+  "q07": "runtime-drift", "q08": "progress", "q09": "hidden-inputs",
+  "q10": "watch-gap", "q11": "interleaving", "q12": "useful-results",
+  "q13": "pressure", "q14": "compute-path", "q15": "serving",
+  "q16": "evidence-input", "q17": "migration", "q18": "editor",
+  "q19": "handoff", "q20": "progress",
+  "q21": null, "q22": null, "q23": null, "q24": null,
+  "q25": "hidden-inputs", "q26": "progress", "q27": "handoff",
+  "q28": "physical-slot", "q29": "evidence-input", "q30": "migration",
+  "q31": "useful-results", "q32": "pressure", "q33": "editor",
+  "q34": "watch-gap", "q35": "interleaving", "q36": "egress"
+}

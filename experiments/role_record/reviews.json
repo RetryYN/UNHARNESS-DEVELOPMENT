@@ -1,0 +1,38 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の作業・PR・担当・モデルの記録ではない。系列名は集計の区分で、性能の記録ではない",
+ "as_of": "2030-01-01T14:00:00+09:00",
+ "identity": "系列だけ分かる",
+ "kinds": {"1": "記録・説明", "2": "試験", "3": "誤許可", "4": "誤停止", "5": "消失・重複・状態の食い違い", "6": "表示・案内", "7": "環境差", "8": "内容の記載なし"},
+ "misses": [
+  {"pr": 2, "version": "2222222", "missed_by": ["Codex"], "found_by": "作成側", "basis": "合格の取消し", "kinds": [4]},
+  {"pr": 5, "version": "5151515", "missed_by": ["AG"], "found_by": "Claude", "basis": "同じ版の差戻し", "kinds": [5]},
+  {"pr": 3, "version": "3131313", "missed_by": ["AG"], "found_by": "Claude", "basis": "査読前の点検で「見落とし」と記載", "kinds": [3]}
+ ],
+ "rejected": [
+  {"pr": 3, "version": "3232323", "by": "AG", "severity": "M", "note": "不採用と明記"}
+ ],
+ "downgraded": [
+  {"pr": 5, "version": "5151515", "by": "Claude", "note": "HighからMediumへ引下げ"}
+ ],
+ "environment": [
+  {"pr": 1, "note": "一時フォルダを作れず1件失敗"}
+ ],
+ "doubts": [
+  {"pr": 1, "note": "`1111111` の前に系列の書かれていない合格があったとする読み。台帳にないため数えない", "patch": {"add": ["before", "1111111", {"result": "P"}], "miss": ["不明", "1111111"]}},
+  {"pr": 2, "note": "`2222222` の取消しを、別のPRの見逃しとする読み", "patch": {"unmiss": "2222222"}},
+  {"pr": 3, "note": "`3434343` には判定の記録がない。種類の読みだけが分かれる", "patch": null},
+  {"pr": 4, "note": "`4141414` を主な作成系列だけで数える読み", "patch": {"authors": ["4141414", ["Codex"]]}},
+  {"pr": 5, "note": "`5151515` の合格を正式な判定に数えない読み", "patch": {"drop": ["5151515", "P"], "unmiss": "5151515"}}
+ ],
+ "prs": [
+  {"n": 1, "lines": 120, "stage": "実装", "area": "道具", "language": "Python", "authors": ["Codex"], "verdicts": [{"version": "1111111111111111111111111111111111111111", "result": "F", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "AG", "severity": {"C": 0, "H": 0, "M": 0, "L": 2}, "kinds": [["L", 1], ["L", 6]]}]}, {"version": "1212121212121212121212121212121212121212", "result": "P", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "AG", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}]},
+  {"n": 2, "lines": 350, "stage": "実装", "area": "本体", "language": "TypeScript", "authors": ["Claude"], "verdicts": [{"version": "2121212121212121212121212121212121212121", "result": "F", "added_at": null, "authors": ["Claude"], "reviews": [{"by": "Codex", "severity": {"C": null, "H": 1, "M": 1, "L": null}, "kinds": [["H", 3], ["M", 2]]}]}, {"version": "2222222222222222222222222222222222222222", "result": "P", "added_at": null, "authors": ["Claude"], "reviews": [{"by": "Codex", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}, {"version": "2222222222222222222222222222222222222222", "result": "V", "added_at": null, "authors": ["Claude"], "reviews": [{"by": "Codex", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}, {"version": "2323232323232323232323232323232323232323", "result": "P", "added_at": null, "authors": ["Claude"], "reviews": [{"by": "Codex", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}]},
+  {"n": 3, "lines": 200, "stage": "実装", "area": "本体", "language": "Python", "authors": ["Codex"], "verdicts": [{"version": "3131313131313131313131313131313131313131", "result": "F", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "AG", "severity": {"C": null, "H": null, "M": 1, "L": null}, "kinds": [["M", 2]]}]}, {"version": "3232323232323232323232323232323232323232", "result": "F", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "AG", "severity": {"C": null, "H": 1, "M": 1, "L": null}, "kinds": [["H", 3], ["M", 2]]}, {"by": "Claude", "severity": {"C": null, "H": null, "M": 1, "L": null}, "kinds": [["M", 2]]}], "same": [["M", 2]]}, {"version": "3333333333333333333333333333333333333333", "result": "P", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "AG", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}]},
+  {"n": 4, "lines": 1500, "stage": "実装", "area": "本体", "language": "TypeScript", "authors": ["Claude", "Codex"], "verdicts": [{"version": "4141414141414141414141414141414141414141", "result": "F", "added_at": null, "authors": ["Claude", "Codex"], "reviews": [{"by": "AG", "severity": {"C": null, "H": null, "M": null, "L": 1}, "kinds": [["L", 1]]}]}]},
+  {"n": 5, "lines": 80, "stage": "調査・設計", "area": "文書", "language": "Markdown", "authors": ["Codex"], "verdicts": [{"version": "5151515151515151515151515151515151515151", "result": "P", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "AG", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}, {"version": "5151515151515151515151515151515151515151", "result": "F", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "Claude", "severity": {"C": null, "H": 1, "M": null, "L": null}, "kinds": [["H", 5]]}]}, {"version": "5252525252525252525252525252525252525252", "result": "P", "added_at": null, "authors": ["Codex"], "reviews": [{"by": "Claude", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}]},
+  {"n": 6, "lines": 40, "stage": "調査・設計", "area": "文書", "language": "Markdown", "authors": [], "verdicts": [{"version": "6161616161616161616161616161616161616161", "result": "P", "added_at": null, "authors": [], "reviews": [{"by": "Codex", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}]},
+  {"n": 7, "lines": 60, "stage": "実装", "area": "道具", "language": "Python", "authors": ["Claude"], "verdicts": [{"version": "7171717171717171717171717171717171717171", "result": "P", "added_at": null, "authors": ["Claude"], "reviews": [{"by": "AG", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}]},
+  {"n": 8, "lines": 220, "stage": "実装", "area": "道具", "language": "Python", "authors": ["Claude"], "verdicts": [{"version": "8181818181818181818181818181818181818181", "result": "F", "added_at": null, "authors": [], "reviews": [{"by": null, "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": [[null, 8]]}]}, {"version": "8282828282828282828282828282828282828282", "result": "P", "added_at": "2030-01-01T13:10:00+09:00", "authors": ["Claude"], "reviews": [{"by": "Codex", "severity": {"C": null, "H": null, "M": null, "L": null}, "kinds": []}]}]}
+ ]
+}

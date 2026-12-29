@@ -1,0 +1,329 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在のPR・版・担当・提供元・利用量の記録ではない",
+ "begin": "2030-01-01T04:14:00Z",
+ "as_of": "2030-01-01T04:15:00Z",
+ "total_open": 11,
+ "total_closed": 22,
+ "rows": [
+  {
+   "n": 101,
+   "head": "ccf059f349ae7059d1bee0ef12831da73eca7a52",
+   "created": "2030-01-01T00:10:00Z",
+   "updated": "2030-01-01T01:00:00Z",
+   "draft": false,
+   "closed": "2030-01-01T01:00:00Z",
+   "merged": "2030-01-01T01:00:00Z"
+  },
+  {
+   "n": 102,
+   "head": "1ff54c57a04a3c09d03d90ec32a4b8c48715a980",
+   "created": "2030-01-01T00:14:00Z",
+   "updated": "2030-01-01T01:10:00Z",
+   "draft": false,
+   "closed": "2030-01-01T01:10:00Z",
+   "merged": "2030-01-01T01:10:00Z"
+  },
+  {
+   "n": 103,
+   "head": "c3c8a0d925824937ea1ce16f3cd1ebf584d7b26e",
+   "created": "2030-01-01T00:18:00Z",
+   "updated": "2030-01-01T01:20:00Z",
+   "draft": false,
+   "closed": "2030-01-01T01:20:00Z",
+   "merged": "2030-01-01T01:20:00Z"
+  },
+  {
+   "n": 104,
+   "head": "806a38cefe218108f15c41c82a984e4a9e4cdbf2",
+   "created": "2030-01-01T00:22:00Z",
+   "updated": "2030-01-01T01:30:00Z",
+   "draft": false,
+   "closed": "2030-01-01T01:30:00Z",
+   "merged": "2030-01-01T01:30:00Z"
+  },
+  {
+   "n": 105,
+   "head": "b23150dcb75d17dd947a7478884aae7ddb0bc1cc",
+   "created": "2030-01-01T00:26:00Z",
+   "updated": "2030-01-01T01:40:00Z",
+   "draft": false,
+   "closed": "2030-01-01T01:40:00Z",
+   "merged": "2030-01-01T01:40:00Z"
+  },
+  {
+   "n": 106,
+   "head": "cbd7c50de7c7dde2091f4b6f0d86e262a195c863",
+   "created": "2030-01-01T00:30:00Z",
+   "updated": "2030-01-01T01:50:00Z",
+   "draft": false,
+   "closed": "2030-01-01T01:50:00Z",
+   "merged": "2030-01-01T01:50:00Z"
+  },
+  {
+   "n": 107,
+   "head": "cc902e4b0b45dbd70e20bd504f2f8c44b1e88da7",
+   "created": "2030-01-01T00:34:00Z",
+   "updated": "2030-01-01T02:00:00Z",
+   "draft": false,
+   "closed": "2030-01-01T02:00:00Z",
+   "merged": "2030-01-01T02:00:00Z"
+  },
+  {
+   "n": 108,
+   "head": "ebeeb0aa2024b1047faa86bedd0ded5e6a8da9af",
+   "created": "2030-01-01T00:38:00Z",
+   "updated": "2030-01-01T02:10:00Z",
+   "draft": false,
+   "closed": "2030-01-01T02:10:00Z",
+   "merged": "2030-01-01T02:10:00Z"
+  },
+  {
+   "n": 109,
+   "head": "e6d0ee19707473d3d3557f75de776faae4eabf0a",
+   "created": "2030-01-01T00:42:00Z",
+   "updated": "2030-01-01T02:20:00Z",
+   "draft": false,
+   "closed": "2030-01-01T02:20:00Z",
+   "merged": "2030-01-01T02:20:00Z"
+  },
+  {
+   "n": 110,
+   "head": "f0e2d1a57ef24fb05ef5abe8efd1363c2aab44fc",
+   "created": "2030-01-01T00:46:00Z",
+   "updated": "2030-01-01T02:30:00Z",
+   "draft": false,
+   "closed": "2030-01-01T02:30:00Z",
+   "merged": "2030-01-01T02:30:00Z"
+  },
+  {
+   "n": 111,
+   "head": "8ec2f753459cca4761d5eb5679d11b57151b57a0",
+   "created": "2030-01-01T00:50:00Z",
+   "updated": "2030-01-01T02:40:00Z",
+   "draft": false,
+   "closed": "2030-01-01T02:40:00Z",
+   "merged": "2030-01-01T02:40:00Z"
+  },
+  {
+   "n": 112,
+   "head": "99d619482a755d8165e01b04f06712f081267511",
+   "created": "2030-01-01T00:54:00Z",
+   "updated": "2030-01-01T02:50:00Z",
+   "draft": false,
+   "closed": "2030-01-01T02:50:00Z",
+   "merged": "2030-01-01T02:50:00Z"
+  },
+  {
+   "n": 113,
+   "head": "76323644ab9b0608e362ef6566db96601a0329cb",
+   "created": "2030-01-01T00:58:00Z",
+   "updated": "2030-01-01T03:04:00Z",
+   "draft": false,
+   "closed": "2030-01-01T03:04:00Z",
+   "merged": "2030-01-01T03:04:00Z"
+  },
+  {
+   "n": 114,
+   "head": "e664e31280b50438d280e048ee9feda73375b780",
+   "created": "2030-01-01T01:02:00Z",
+   "updated": "2030-01-01T03:10:00Z",
+   "draft": false,
+   "closed": "2030-01-01T03:10:00Z",
+   "merged": "2030-01-01T03:10:00Z"
+  },
+  {
+   "n": 115,
+   "head": "e548e902bee4705c798c5f17ca700018998fa9ba",
+   "created": "2030-01-01T01:06:00Z",
+   "updated": "2030-01-01T03:22:00Z",
+   "draft": false,
+   "closed": "2030-01-01T03:22:00Z",
+   "merged": "2030-01-01T03:22:00Z"
+  },
+  {
+   "n": 116,
+   "head": "09401db047b5b2a931d8c0d706958e973e572d45",
+   "created": "2030-01-01T01:14:00Z",
+   "updated": "2030-01-01T03:30:00Z",
+   "draft": false,
+   "closed": "2030-01-01T03:30:00Z",
+   "merged": "2030-01-01T03:30:00Z"
+  },
+  {
+   "n": 117,
+   "head": "5bd56fb0521dcce7c3d01de6125ab71056c7867e",
+   "created": "2030-01-01T01:10:00Z",
+   "updated": "2030-01-01T03:40:00Z",
+   "draft": false,
+   "closed": "2030-01-01T03:40:00Z",
+   "merged": "2030-01-01T03:40:00Z"
+  },
+  {
+   "n": 118,
+   "head": "ce4e2096142d62f58f7f94fd3f1383c8c0e9e1d0",
+   "created": "2030-01-01T01:18:00Z",
+   "updated": "2030-01-01T03:50:00Z",
+   "draft": false,
+   "closed": "2030-01-01T03:50:00Z",
+   "merged": "2030-01-01T03:50:00Z"
+  },
+  {
+   "n": 119,
+   "head": "8c2224931410364e61851bd0b87f7149773a5adb",
+   "created": "2030-01-01T01:22:00Z",
+   "updated": "2030-01-01T04:00:00Z",
+   "draft": false,
+   "closed": "2030-01-01T04:00:00Z",
+   "merged": "2030-01-01T04:00:00Z"
+  },
+  {
+   "n": 120,
+   "head": "76d42cfd7701a54bd408f98f2b62d70956d9a544",
+   "created": "2030-01-01T01:26:00Z",
+   "updated": "2030-01-01T04:10:00Z",
+   "draft": false,
+   "closed": "2030-01-01T04:10:00Z",
+   "merged": "2030-01-01T04:10:00Z"
+  },
+  {
+   "n": 121,
+   "head": "148387620a16af1fbf9218fd157f282b59073c16",
+   "created": "2030-01-01T03:20:00Z",
+   "updated": "2030-01-01T03:20:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 122,
+   "head": "ef3dbc362b75c112d2e4b12ed8d589c64451a736",
+   "created": "2030-01-01T03:25:00Z",
+   "updated": "2030-01-01T03:25:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 123,
+   "head": "6341032bb0d01d12e1d2a16154a1d457ef19dec1",
+   "created": "2030-01-01T03:30:00Z",
+   "updated": "2030-01-01T03:30:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 124,
+   "head": "c47094406ac51eee43cfa443813de3ec1e1f3430",
+   "created": "2030-01-01T03:35:00Z",
+   "updated": "2030-01-01T03:35:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 125,
+   "head": "cf1668c5ee40f22a1e4289f3e122d9dc871452e5",
+   "created": "2030-01-01T03:40:00Z",
+   "updated": "2030-01-01T03:40:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 126,
+   "head": "54ce101b3a139d51032f76222a449316c94bc0d2",
+   "created": "2030-01-01T03:45:00Z",
+   "updated": "2030-01-01T03:45:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 127,
+   "head": "203388ac85d30d6afc881448f49a651b939eceaf",
+   "created": "2030-01-01T03:50:00Z",
+   "updated": "2030-01-01T03:50:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 128,
+   "head": "10e55a35cab8ec54b1e33c29f0ed07c6b5cf72ad",
+   "created": "2030-01-01T03:55:00Z",
+   "updated": "2030-01-01T03:55:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 129,
+   "head": "98969820aa88599471f1a615efc652a59307de79",
+   "created": "2030-01-01T04:00:00Z",
+   "updated": "2030-01-01T04:00:00Z",
+   "draft": false,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 130,
+   "head": "8458c2e034dae5b54686db342f0e3134ee3e9c5d",
+   "created": "2030-01-01T04:10:00Z",
+   "updated": "2030-01-01T04:10:00Z",
+   "draft": true,
+   "closed": null,
+   "merged": null
+  },
+  {
+   "n": 131,
+   "head": "37a7b8968ec5d5e67857ef3b3d6a728e317cf207",
+   "created": "2030-01-01T00:05:00Z",
+   "updated": "2030-01-01T00:30:00Z",
+   "draft": false,
+   "closed": "2030-01-01T00:30:00Z",
+   "merged": null
+  }
+ ],
+ "excluded": {
+  "open": [
+   901
+  ],
+  "closed": [
+   902
+  ]
+ },
+ "forecast": {
+  "created": "2030-01-01T04:15:00Z",
+  "eligible": [
+   121,
+   122,
+   123,
+   124,
+   125,
+   126,
+   127,
+   128,
+   129
+  ],
+  "metric": "created order, median gap of ten merges"
+ },
+ "rollout": 103,
+ "incidents": [
+  108,
+  115
+ ],
+ "windows": [
+  "2030-01-01T00:25:00Z",
+  "2030-01-01T02:20:00Z",
+  "2030-01-01T04:15:00Z"
+ ],
+ "cohort_from": "2030-01-01T00:40:00Z",
+ "episode": {
+  "n": 120,
+  "previous": 119,
+  "waited_from": "2030-01-01T01:40:00Z",
+  "waited_until": "2030-01-01T04:05:00Z"
+ }
+}

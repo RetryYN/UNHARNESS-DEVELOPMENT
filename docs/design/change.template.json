@@ -1,0 +1,46 @@
+{
+  "id": "",
+  "source": "",
+  "need": "",
+  "area": "",
+  "title": "",
+  "actor": "",
+  "requirement": "",
+  "challenge": "",
+  "design": "",
+  "check": "",
+  "cases": [
+    {
+      "id": "",
+      "stage": "",
+      "title": "",
+      "action": "",
+      "expect": "",
+      "observe": "",
+      "diagnose": "",
+      "examples": [],
+      "system": [],
+      "operations": [],
+      "quality": []
+    }
+  ],
+  "signal": "",
+  "respond": "",
+  "depends_on": [],
+  "links": {
+    "findings": [],
+    "interfaces": [],
+    "screens": [],
+    "crud": {
+      "C": [],
+      "R": [],
+      "U": [],
+      "D": []
+    },
+    "verification": {
+      "method": "",
+      "level": "",
+      "technique": ""
+    }
+  }
+}

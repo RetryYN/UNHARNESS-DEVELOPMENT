@@ -1,0 +1,343 @@
+{
+  "note": "比較に使う入力と観測項目。ジョブ数や枠数は試験条件で、端末や利用者の実績を表さない。",
+  "gui": {
+    "jobs": 36,
+    "rounds": 3,
+    "directions": 6,
+    "per_direction": 54,
+    "total": 324,
+    "order": [
+      5,
+      6,
+      9,
+      6,
+      9,
+      5,
+      9,
+      5,
+      6
+    ],
+    "period_ms": 50,
+    "fields": [
+      "queue_ms",
+      "service_ms",
+      "total_ms",
+      "jobs_per_second"
+    ]
+  },
+  "cpu": {
+    "slots": 6,
+    "jobs_per_lane": 36,
+    "cpu_order": [
+      4,
+      6,
+      8,
+      6,
+      8,
+      4,
+      8,
+      4,
+      6
+    ],
+    "process_columns": [
+      "peak_count",
+      "mean_cores",
+      "private_mib_before",
+      "private_mib_peak",
+      "private_mib_after"
+    ]
+  },
+  "continuous": {
+    "jobs_per_worker": 36,
+    "order": [
+      5,
+      6,
+      9,
+      6,
+      9,
+      5,
+      9,
+      5,
+      6
+    ],
+    "fields": [
+      "queue_ms",
+      "submitted_to_reply_ms",
+      "project_total_wait_ms",
+      "starts",
+      "charges",
+      "cpu_ms_per_job"
+    ]
+  },
+  "matrix": [
+    {
+      "observer": "paired",
+      "jobs": 36,
+      "relay_jobs": 36,
+      "runs": [
+        [
+          "receiver",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "receiver-candidate",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "together",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "together-candidate",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "relay",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "relay-candidate",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "relay-candidate",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "relay",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "together-candidate",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "together",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "receiver-candidate",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "receiver",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "receiver",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "receiver-candidate",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "together",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "together-candidate",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "relay",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "relay-candidate",
+          [
+            9,
+            5,
+            6
+          ]
+        ]
+      ]
+    },
+    {
+      "observer": "short",
+      "jobs": 36,
+      "relay_jobs": 36,
+      "runs": [
+        [
+          "receiver",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "together",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "relay",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "short",
+          [
+            5,
+            6,
+            9
+          ]
+        ],
+        [
+          "short",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "relay",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "together",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "receiver",
+          [
+            6,
+            9,
+            5
+          ]
+        ],
+        [
+          "receiver",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "together",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "relay",
+          [
+            9,
+            5,
+            6
+          ]
+        ],
+        [
+          "short",
+          [
+            9,
+            5,
+            6
+          ]
+        ]
+      ]
+    },
+    {
+      "observer": "standard",
+      "jobs": 36,
+      "relay_jobs": 36,
+      "runs": [
+        [
+          "receiver",
+          [
+            5,
+            6,
+            9
+          ]
+        ]
+      ]
+    }
+  ]
+}

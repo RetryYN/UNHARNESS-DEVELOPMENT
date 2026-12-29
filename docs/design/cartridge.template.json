@@ -1,0 +1,50 @@
+{
+  "format": "cartridge/1",
+  "id": "daily-report",
+  "revision": 1,
+  "title": "日次集計の検証例",
+  "action": "集計候補を選ぶ",
+  "note": "同じ営業日の同じ版の売上・返品ファイルを使います。",
+  "limit": "仮の2種類の受領記録と転送量を扱います。外部送信は行いません。",
+  "rules": [
+    {"kind": "file", "label": "入力", "keys": ["sales", "returns"], "minimum": 2}
+  ],
+  "common": ["permission", "calendar"],
+  "entries": {"通常": ["primary"], "予備": ["standby"]},
+  "labels": {"permission": "実行権限", "calendar": "対象日", "primary": "通常系", "standby": "予備系"},
+  "cases": [
+    {"label": "両方の入力", "facts": [["file", "sales"], ["file", "returns"]], "expect": "ready"},
+    {"label": "売上未着", "facts": [["file", "returns"]], "expect": "hold"},
+    {"label": "返品未着", "facts": [["file", "sales"]], "expect": "hold"}
+  ],
+  "model": {
+    "seconds": 6, "sources": {"sender": [2, 2, 0, 0, 0, 0]},
+    "links": [{"id": "upload", "a": "sender", "b": "collector", "capacity": 2}],
+    "sink": "collector", "service": 2, "buffer": 2
+  },
+  "events": {"平常": {}, "冒頭2秒の断線": {"fail": ["upload"], "end": 2}},
+  "review": {
+    "mandatory": ["permission", "calendar"],
+    "goal": {"event": "平常", "totalMB": 4, "seconds": 6, "schedule": "direct"},
+    "scope": ["late", "retry", "invalid"],
+    "questions": [
+      {"tag": "cutoff", "action": "集計開始後に返品の訂正版が届く", "expect": "", "observe": "締め時刻、最終入力版、集計の確定回数"}
+    ],
+    "changes": []
+  },
+  "plan": {
+    "profile": "Standard",
+    "risks": [],
+    "add": ["simulate", "incident"],
+    "reason": "集計の確定に影響する遅着と、断線による欠落を比較します。",
+    "design": {
+      "purpose": "同じ日と版の入力2種で集計の可否を判定します。",
+      "rollback": "対象日の候補を外し、直前の確定版と照合します。",
+      "alternatives": "着信数だけの確認は重複に弱いため種類を識別します。",
+      "acceptance": "2種類が必要です。平常時に4 MBが6秒内に到達し、廃棄・残量とも0 MBとします。",
+      "counterexample": "同一種類の再送と古い返品データを混ぜます。",
+      "boundary": "通常・予備の両経路で権限と対象日を確認します。",
+      "transitions": "欠落は保留し、版変更時に旧版の受領記録を除外します。"
+    }
+  }
+}

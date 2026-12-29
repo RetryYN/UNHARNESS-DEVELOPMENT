@@ -1,0 +1,24 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の作業・PR・担当・モデルの記録ではない",
+ "as_of": "2030-01-01T14:00:00+09:00",
+ "windows": [
+  {"name": "前", "begin": "2030-01-01T10:00:00+09:00", "end": "2030-01-01T11:00:00+09:00"},
+  {"name": "後1", "begin": "2030-01-01T11:00:00+09:00", "end": "2030-01-01T12:00:00+09:00"},
+  {"name": "後2", "begin": "2030-01-01T12:00:00+09:00", "end": "2030-01-01T13:00:00+09:00"}
+ ],
+ "waits": [
+  {"kind": "利用者の返事待ち", "begin": "2030-01-01T10:15:00+09:00", "end": "2030-01-01T10:25:00+09:00", "source": "synthetic"},
+  {"kind": "連絡の不達", "begin": "2030-01-01T11:10:00+09:00", "end": "2030-01-01T11:15:00+09:00", "source": "synthetic"}
+ ],
+ "prs": [
+  {"n": 1, "created": "2030-01-01T09:20:00+09:00", "landed": "2030-01-01T10:30:00+09:00", "operation": "#1", "closed": null, "rejected": null, "verdicts": [{"version": "1111111111111111111111111111111111111111", "result": "F", "pre": false, "github": "2030-01-01T09:40:00+09:00", "log": null, "before_creation": false}, {"version": "1212121212121212121212121212121212121212", "result": "P", "pre": false, "github": "2030-01-01T10:10:00+09:00", "log": null, "before_creation": false}]},
+  {"n": 2, "created": "2030-01-01T09:50:00+09:00", "landed": "2030-01-01T11:20:00+09:00", "operation": "#2", "closed": null, "rejected": null, "verdicts": [{"version": "2121212121212121212121212121212121212121", "result": "F", "pre": false, "github": "2030-01-01T10:05:00+09:00", "log": null, "before_creation": false}, {"version": "2222222222222222222222222222222222222222", "result": "P", "pre": false, "github": "2030-01-01T10:15:00+09:00", "log": null, "before_creation": false}, {"version": "2222222222222222222222222222222222222222", "result": "V", "pre": false, "github": "2030-01-01T10:25:00+09:00", "log": null, "before_creation": false}, {"version": "2323232323232323232323232323232323232323", "result": "P", "pre": false, "github": "2030-01-01T10:50:00+09:00", "log": "2030-01-01T10:45:00+09:00", "before_creation": false}]},
+  {"n": 3, "created": "2030-01-01T10:20:00+09:00", "landed": "2030-01-01T12:00:00+09:00", "operation": "#3", "closed": null, "rejected": null, "verdicts": [{"version": "3131313131313131313131313131313131313131", "result": "F", "pre": true, "github": "2030-01-01T10:25:00+09:00", "log": null, "before_creation": false}, {"version": "3232323232323232323232323232323232323232", "result": "F", "pre": false, "github": "2030-01-01T10:40:00+09:00", "log": null, "before_creation": false}, {"version": "3333333333333333333333333333333333333333", "result": "P", "pre": false, "github": "2030-01-01T11:10:00+09:00", "log": null, "before_creation": false}]},
+  {"n": 4, "created": "2030-01-01T10:40:00+09:00", "landed": null, "operation": null, "closed": "2030-01-01T11:40:00+09:00", "rejected": null, "verdicts": [{"version": "4141414141414141414141414141414141414141", "result": "F", "pre": false, "github": "2030-01-01T11:05:00+09:00", "log": null, "before_creation": false}]},
+  {"n": 5, "created": "2030-01-01T11:10:00+09:00", "landed": "2030-01-01T12:50:00+09:00", "operation": "#5", "closed": null, "rejected": null, "verdicts": [{"version": "5151515151515151515151515151515151515151", "result": "P", "pre": false, "github": "2030-01-01T11:45:00+09:00", "log": null, "before_creation": false}, {"version": "5151515151515151515151515151515151515151", "result": "F", "pre": false, "github": "2030-01-01T12:10:00+09:00", "log": null, "before_creation": false}, {"version": "5252525252525252525252525252525252525252", "result": "P", "pre": false, "github": "2030-01-01T12:40:00+09:00", "log": null, "before_creation": false}]},
+  {"n": 6, "created": "2030-01-01T11:50:00+09:00", "landed": null, "operation": null, "closed": null, "rejected": null, "verdicts": [{"version": "6161616161616161616161616161616161616161", "result": "P", "pre": true, "github": "2030-01-01T12:00:00+09:00", "log": null, "before_creation": false}]},
+  {"n": 7, "created": "2030-01-01T12:20:00+09:00", "landed": "2030-01-01T12:35:00+09:00", "operation": "#7", "closed": null, "rejected": null, "verdicts": [{"version": "7171717171717171717171717171717171717171", "result": "P", "pre": false, "github": "2030-01-01T12:15:00+09:00", "log": null, "before_creation": true}]},
+  {"n": 8, "created": "2030-01-01T12:30:00+09:00", "landed": null, "operation": null, "closed": null, "rejected": null, "verdicts": [{"version": "8181818181818181818181818181818181818181", "result": "F", "pre": false, "github": null, "log": "2030-01-01T12:45:00+09:00", "before_creation": false}]}
+ ]
+}

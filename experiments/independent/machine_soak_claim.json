@@ -1,0 +1,53 @@
+{
+  "stage": "claim",
+  "python": "3.12.16",
+  "sqlite": "3.55.0",
+  "os": "Linux",
+  "trials": [
+    {
+      "short": false,
+      "min_hold_ms": 3300,
+      "hold_ms": 3300.41,
+      "attempts": 551,
+      "busy": 551,
+      "elapsed_ms": 2999.67,
+      "observed_child_code": null,
+      "reply": "reconcile",
+      "before": "claimed",
+      "other_receiver": "claimed",
+      "ledger": "unused",
+      "code": null,
+      "replay": "unused",
+      "repeated": "unused",
+      "starts": 0,
+      "charges": 0,
+      "replay_starts": 0
+    },
+    {
+      "short": true,
+      "min_hold_ms": 3300,
+      "hold_ms": 3300.46,
+      "attempts": 552,
+      "busy": 552,
+      "elapsed_ms": 2999.58,
+      "observed_child_code": null,
+      "reply": "reconcile",
+      "before": "claimed",
+      "other_receiver": "claimed",
+      "ledger": "unused",
+      "code": null,
+      "replay": "unused",
+      "repeated": "unused",
+      "starts": 0,
+      "charges": 0,
+      "replay_starts": 0
+    }
+  ],
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

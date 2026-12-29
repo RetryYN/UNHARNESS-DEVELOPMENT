@@ -1,0 +1,93 @@
+{
+  "synthetic": true,
+  "repo": "example/alpha",
+  "rows": [
+    {
+      "group": "pr-7",
+      "id": "run-1",
+      "attempt": 1,
+      "sha": "dd96c3b2d651ecb3c6067bbe554fa4040bbdb273",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:00Z",
+      "started": "2020-01-01T00:00:01Z",
+      "finished": "2020-01-01T00:00:09Z",
+      "jobs": [
+        {
+          "id": "task-1-0",
+          "started": "2020-01-01T00:00:01Z",
+          "finished": "2020-01-01T00:00:08Z",
+          "result": "cancelled"
+        },
+        {
+          "id": "close-1",
+          "started": "2020-01-01T00:00:09Z",
+          "finished": "2020-01-01T00:00:09Z",
+          "result": "cancelled",
+          "terminal": true
+        }
+      ],
+      "result": "cancelled"
+    },
+    {
+      "group": "pr-7",
+      "id": "run-2",
+      "attempt": 1,
+      "sha": "e7c7a93e4d422eab37da07c2f4ae12107f2aaea6",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:05Z",
+      "started": "2020-01-01T00:00:06Z",
+      "finished": "2020-01-01T00:00:10Z",
+      "jobs": [
+        {
+          "id": "task-2-0",
+          "started": "2020-01-01T00:00:06Z",
+          "finished": "2020-01-01T00:00:10Z",
+          "result": "success"
+        }
+      ],
+      "result": "success"
+    },
+    {
+      "group": "pr-8",
+      "id": "run-3",
+      "attempt": 1,
+      "sha": "55d2da918f84c31e984b4d8a50f9a1556eb60495",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:02Z",
+      "started": "2020-01-01T00:00:03Z",
+      "finished": "2020-01-01T00:00:12Z",
+      "jobs": [
+        {
+          "id": "task-3-0",
+          "started": "2020-01-01T00:00:03Z",
+          "finished": "2020-01-01T00:00:12Z",
+          "result": "failure"
+        }
+      ],
+      "result": "failure"
+    },
+    {
+      "group": "pr-8",
+      "id": "run-4",
+      "attempt": 1,
+      "sha": "403ef2d90b77bd9e35441426776534e40235180c",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:12Z",
+      "started": "2020-01-01T00:00:13Z",
+      "finished": "2020-01-01T00:00:17Z",
+      "jobs": [
+        {
+          "id": "task-4-0",
+          "started": "2020-01-01T00:00:13Z",
+          "finished": "2020-01-01T00:00:17Z",
+          "result": "success"
+        }
+      ],
+      "result": "success"
+    }
+  ]
+}

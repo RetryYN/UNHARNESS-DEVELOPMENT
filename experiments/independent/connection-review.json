@@ -1,0 +1,80 @@
+{
+  "project": "実行管理の切断復帰と照合の比較",
+  "profile": "Advanced",
+  "reason": "切断後の重複起動と未決分の誤返却を防ぎ、同じ保証を保てる照合処理を比較する。",
+  "features": [
+    "F-012",
+    "F-026",
+    "F-030"
+  ],
+  "risks": [
+    "component",
+    "permissions"
+  ],
+  "parts": [
+    {
+      "feature": "F-012",
+      "tests": [
+        "AT-15",
+        "AT-70"
+      ],
+      "source": "native",
+      "method": "refactor",
+      "name": "初期化済みの標準入出力と要求別の版指定が混在したときの挙動",
+      "ref": "unharness/runtime.py",
+      "basis": "standalone",
+      "deltas": [
+        {
+          "at": "AT-70",
+          "kind": "design",
+          "severity": "High",
+          "finding": "FND-073",
+          "impact": "初期化済みの接続に要求別の版が混じり、意図せず旧方式で起動する",
+          "next": "対応外の要求を拒否し、受理先が終了した未決分は端末の記録と突合"
+        }
+      ]
+    },
+    {
+      "feature": "F-026",
+      "tests": [
+        "AT-33"
+      ],
+      "source": "native",
+      "method": "behavior",
+      "name": "監督と再割当の隔離試験。試験用端末は取り込まない",
+      "ref": "experiments/independent/transfer.py",
+      "basis": "standalone",
+      "deltas": [
+        {
+          "at": "AT-33",
+          "kind": "incident",
+          "severity": "High",
+          "finding": "FND-074",
+          "impact": "実行機の受付・証拠を一緒に戻すと、起動済みでも未使用として返却し得る",
+          "next": "許可直後の再失効、旧版経路、管理側も巻き戻る場合を分けて照合"
+        }
+      ]
+    },
+    {
+      "feature": "F-030",
+      "tests": [
+        "AT-39"
+      ],
+      "source": "native",
+      "method": "refactor",
+      "name": "読取専用の照合。列挙・実行属性・内容を一括で照合",
+      "ref": "experiments/snapshot/examples/runtime_digest.rs",
+      "basis": "standalone",
+      "deltas": [
+        {
+          "at": "AT-39",
+          "kind": "candidate",
+          "severity": "Medium",
+          "finding": "FND-075",
+          "impact": "読込みだけをRustに渡すと一覧作成と呼出しの負荷が残る",
+          "next": "処理全体、CPU、並行時の処理量と切戻しを同じ対象で比べる"
+        }
+      ]
+    }
+  ]
+}

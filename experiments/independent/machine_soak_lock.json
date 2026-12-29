@@ -1,0 +1,60 @@
+{
+  "short": false,
+  "python": "3.12.16",
+  "sqlite": "3.55.0",
+  "os": "Linux",
+  "trials": [
+    {
+      "case": "completed",
+      "hold_ms": 1250,
+      "elapsed_ms": 1384.57,
+      "busy": 1,
+      "child_at_last_busy": 0,
+      "last_busy_ms": 1120.26,
+      "result": "finished",
+      "ledger": "finished",
+      "code": 0,
+      "replay": "finished",
+      "starts": 1,
+      "charges": 1,
+      "replay_starts": 0
+    },
+    {
+      "case": "withdrawn",
+      "hold_ms": 1250,
+      "elapsed_ms": 1369.74,
+      "busy": 1,
+      "child_at_last_busy": 0,
+      "last_busy_ms": 1121.02,
+      "result": "historical",
+      "ledger": "historical",
+      "code": 0,
+      "replay": "historical",
+      "starts": 1,
+      "charges": 1,
+      "replay_starts": 0
+    },
+    {
+      "case": "still-running",
+      "hold_ms": 1250,
+      "elapsed_ms": 1120.0,
+      "busy": 1,
+      "child_at_last_busy": null,
+      "last_busy_ms": 1118.26,
+      "result": "reconcile",
+      "ledger": "running",
+      "code": null,
+      "replay": "running",
+      "starts": 1,
+      "charges": 1,
+      "replay_starts": 0
+    }
+  ],
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

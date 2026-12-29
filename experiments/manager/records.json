@@ -1,0 +1,17 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の作業・PR・担当・モデルの記録ではない。at は区間の開始からの分",
+ "key": {"goal": "g1", "version": "v1", "generation": 2},
+ "failures": {
+  "1 未割当": [{"id": "a0", "at": 0, "kind": "begin", "workers": ["実装A"]}, {"id": "a9", "at": 20, "kind": "patrol"}, {"id": "a1", "at": 0, "kind": "ready", "request": "J"}],
+  "2 片方だけ回答": [{"id": "b0", "at": 0, "kind": "begin", "workers": ["実装B"]}, {"id": "b9", "at": 20, "kind": "patrol"}, {"id": "b1", "at": 0, "kind": "request", "request": "A", "to": "実装B"}, {"id": "b2", "at": 0, "kind": "request", "request": "B", "to": "実装B"}, {"id": "b3", "at": 8, "kind": "reply", "request": "A", "to": "実装B", "closes": ["A"]}],
+  "3 収束担当なし": [{"id": "c0", "at": 0, "kind": "begin", "workers": ["実装C"]}, {"id": "c9", "at": 20, "kind": "patrol"}, {"id": "c1", "at": 0, "kind": "request", "request": "P", "to": "実装C"}, {"id": "c2", "at": 2, "kind": "reply", "request": "P", "to": "実装C", "closes": ["P"]}, {"id": "c3", "at": 6, "kind": "verdict", "request": "P", "result": "差戻し"}, {"id": "c4", "at": 12, "kind": "verdict", "request": "P", "result": "差戻し"}]
+ },
+ "controls": {
+  "対照 依存待ち": {"of": "1 未割当", "add": [{"id": "x1", "at": 1, "kind": "waiting", "request": "J", "reason": "依存"}]},
+  "対照 人の停止": {"of": "1 未割当", "add": [{"id": "x2", "at": 1, "kind": "hold", "request": "J", "by": "人"}]},
+  "対照 一括回答": {"of": "2 片方だけ回答", "add": [{"id": "x3", "at": 4, "kind": "reply", "request": "B", "to": "実装B", "closes": ["A", "B"]}]},
+  "対照 CI待ち": {"of": "3 収束担当なし", "add": [{"id": "x4", "at": 3, "kind": "hold", "request": "P", "reason": "CI待ち", "resume": "CI完了"}]},
+  "対照 対処中": {"of": "3 収束担当なし", "add": [{"id": "x5", "at": 7, "kind": "handling", "request": "P"}]}
+ }
+}

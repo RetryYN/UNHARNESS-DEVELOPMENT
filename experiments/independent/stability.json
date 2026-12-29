@@ -1,0 +1,671 @@
+{
+  "calibration": {
+    "scores": [
+      {
+        "wait": 1,
+        "bad": 0,
+        "extra": 12,
+        "end": [
+          8,
+          9,
+          10
+        ]
+      },
+      {
+        "wait": 2,
+        "bad": 0,
+        "extra": 6,
+        "end": [
+          8,
+          9,
+          10
+        ]
+      },
+      {
+        "wait": 3,
+        "bad": 0,
+        "extra": 0,
+        "end": [
+          9,
+          9,
+          10
+        ]
+      },
+      {
+        "wait": 4,
+        "bad": 0,
+        "extra": 0,
+        "end": [
+          10,
+          10,
+          10
+        ]
+      },
+      {
+        "wait": 5,
+        "bad": 0,
+        "extra": 0,
+        "end": [
+          11,
+          11,
+          11
+        ]
+      }
+    ],
+    "wait": 3
+  },
+  "methods": {
+    "fixed": {
+      "view": "grid",
+      "net": 24,
+      "db": 12,
+      "period": 20,
+      "phase": 0
+    },
+    "joint": {
+      "view": "focus",
+      "net": 18,
+      "db": 18,
+      "period": 20,
+      "phase": 18
+    },
+    "split": {
+      "view": "grid",
+      "net": 18,
+      "db": 18,
+      "period": 20,
+      "phase": 0
+    },
+    "rollingOriginalSplit": {
+      "view": "grid",
+      "net": 24,
+      "db": 12,
+      "period": 20,
+      "phase": 0,
+      "wait": 3
+    },
+    "ten": {
+      "view": "grid",
+      "net": 18,
+      "db": 18,
+      "period": 10,
+      "phase": 0
+    },
+    "five": {
+      "view": "grid",
+      "net": 18,
+      "db": 18,
+      "period": 5,
+      "phase": 0
+    },
+    "immediate": {
+      "view": "grid",
+      "net": 18,
+      "db": 18,
+      "period": 20,
+      "phase": 0,
+      "wait": 1
+    },
+    "rolling": {
+      "view": "grid",
+      "net": 18,
+      "db": 18,
+      "period": 20,
+      "phase": 0,
+      "wait": 3
+    }
+  },
+  "old": [
+    {
+      "writes": [
+        [
+          15,
+          3
+        ],
+        [
+          16,
+          3
+        ],
+        [
+          17,
+          3
+        ]
+      ],
+      "sameSecond": 0,
+      "maxDbWait": 0,
+      "maxNetWait": 0,
+      "batch18": 9,
+      "end": 8,
+      "delays": {
+        "7": 36,
+        "8": 18
+      }
+    },
+    {
+      "writes": [
+        [
+          16,
+          3
+        ],
+        [
+          17,
+          3
+        ],
+        [
+          18,
+          3
+        ]
+      ],
+      "sameSecond": 18,
+      "maxDbWait": 0,
+      "maxNetWait": 0,
+      "batch18": 6,
+      "end": 25,
+      "delays": {
+        "7": 36,
+        "25": 18
+      }
+    }
+  ],
+  "ablation": {
+    "fixed": [
+      10,
+      9
+    ],
+    "view": [
+      10,
+      9
+    ],
+    "split": [
+      10,
+      9
+    ],
+    "phase": [
+      26,
+      26
+    ],
+    "grid18": [
+      26,
+      26
+    ],
+    "focus0": [
+      10,
+      9
+    ],
+    "focus18": [
+      8,
+      25
+    ],
+    "joint": [
+      8,
+      25
+    ],
+    "ten": [
+      10,
+      9
+    ],
+    "five": [
+      10,
+      9
+    ],
+    "immediate": [
+      8,
+      8
+    ],
+    "rolling": [
+      9,
+      9
+    ],
+    "grace": [
+      9,
+      8
+    ],
+    "rollingOriginalSplit": [
+      9,
+      9
+    ]
+  },
+  "holdout": {
+    "phase": {
+      "windows": 20,
+      "tasks": 900,
+      "stats": {
+        "fixed": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            26
+          ],
+          "front": 9,
+          "pooled": {
+            "p95": 25,
+            "p99": 26,
+            "worst": 26
+          },
+          "busySeconds": 102,
+          "peak20": 9,
+          "peakStock": 9
+        },
+        "joint": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            8,
+            25
+          ],
+          "front": 7,
+          "pooled": {
+            "p95": 24,
+            "p99": 25,
+            "worst": 25
+          },
+          "busySeconds": 102,
+          "peak20": 9,
+          "peakStock": 9
+        },
+        "split": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            26
+          ],
+          "front": 8,
+          "pooled": {
+            "p95": 25,
+            "p99": 26,
+            "worst": 26
+          },
+          "busySeconds": 102,
+          "peak20": 9,
+          "peakStock": 9
+        },
+        "rollingOriginalSplit": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            9
+          ],
+          "front": 9,
+          "pooled": {
+            "p95": 9,
+            "p99": 9,
+            "worst": 9
+          },
+          "busySeconds": 100,
+          "peak20": 9,
+          "peakStock": 9
+        },
+        "ten": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            16
+          ],
+          "front": 8,
+          "pooled": {
+            "p95": 16,
+            "p99": 16,
+            "worst": 16
+          },
+          "busySeconds": 120,
+          "peak20": 9,
+          "peakStock": 9
+        },
+        "five": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            11
+          ],
+          "front": 8,
+          "pooled": {
+            "p95": 11,
+            "p99": 11,
+            "worst": 11
+          },
+          "busySeconds": 140,
+          "peak20": 9,
+          "peakStock": 9
+        },
+        "immediate": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            8,
+            8
+          ],
+          "front": 8,
+          "pooled": {
+            "p95": 8,
+            "p99": 8,
+            "worst": 8
+          },
+          "busySeconds": 300,
+          "peak20": 9,
+          "peakStock": 3
+        },
+        "rolling": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            9
+          ],
+          "front": 8,
+          "pooled": {
+            "p95": 9,
+            "p99": 9,
+            "worst": 9
+          },
+          "busySeconds": 100,
+          "peak20": 9,
+          "peakStock": 9
+        }
+      },
+      "paired": {
+        "fixed": {
+          "faster": 19,
+          "equal": 1,
+          "slower": 0,
+          "worst": 0,
+          "p95": -1
+        },
+        "joint": {
+          "faster": 18,
+          "equal": 1,
+          "slower": 1,
+          "worst": 1,
+          "p95": 0
+        },
+        "five": {
+          "faster": 16,
+          "equal": 4,
+          "slower": 0,
+          "worst": 0,
+          "p95": 0
+        }
+      }
+    },
+    "jitter": {
+      "windows": 128,
+      "tasks": 15552,
+      "stats": {
+        "fixed": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            17,
+            52
+          ],
+          "front": 46,
+          "pooled": {
+            "p95": 38,
+            "p99": 48,
+            "worst": 54
+          },
+          "busySeconds": 1715,
+          "peak20": 40,
+          "peakStock": 64
+        },
+        "joint": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            15,
+            33
+          ],
+          "front": 16,
+          "pooled": {
+            "p95": 29,
+            "p99": 32,
+            "worst": 35
+          },
+          "busySeconds": 1332,
+          "peak20": 40,
+          "peakStock": 75
+        },
+        "split": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            17,
+            35
+          ],
+          "front": 16,
+          "pooled": {
+            "p95": 30,
+            "p99": 33,
+            "worst": 37
+          },
+          "busySeconds": 1330,
+          "peak20": 40,
+          "peakStock": 72
+        },
+        "rollingOriginalSplit": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            48
+          ],
+          "front": 48,
+          "pooled": {
+            "p95": 37,
+            "p99": 42,
+            "worst": 49
+          },
+          "busySeconds": 2654,
+          "peak20": 40,
+          "peakStock": 29
+        },
+        "ten": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            15,
+            31
+          ],
+          "front": 16,
+          "pooled": {
+            "p95": 23,
+            "p99": 28,
+            "worst": 33
+          },
+          "busySeconds": 1761,
+          "peak20": 40,
+          "peakStock": 52
+        },
+        "five": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            11,
+            26
+          ],
+          "front": 16,
+          "pooled": {
+            "p95": 20,
+            "p99": 25,
+            "worst": 31
+          },
+          "busySeconds": 2222,
+          "peak20": 40,
+          "peakStock": 44
+        },
+        "immediate": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            8,
+            19
+          ],
+          "front": 17,
+          "pooled": {
+            "p95": 14,
+            "p99": 17,
+            "worst": 22
+          },
+          "busySeconds": 5710,
+          "peak20": 40,
+          "peakStock": 37
+        },
+        "rolling": {
+          "bad": 0,
+          "refused": 0,
+          "pending": 0,
+          "end": [
+            9,
+            20
+          ],
+          "front": 16,
+          "pooled": {
+            "p95": 15,
+            "p99": 18,
+            "worst": 23
+          },
+          "busySeconds": 2427,
+          "peak20": 40,
+          "peakStock": 38
+        }
+      },
+      "paired": {
+        "fixed": {
+          "faster": 128,
+          "equal": 0,
+          "slower": 0,
+          "worst": -8,
+          "p95": -15
+        },
+        "joint": {
+          "faster": 128,
+          "equal": 0,
+          "slower": 0,
+          "worst": -4,
+          "p95": -13
+        },
+        "five": {
+          "faster": 128,
+          "equal": 0,
+          "slower": 0,
+          "worst": -1,
+          "p95": -2
+        }
+      }
+    },
+    "overload": {
+      "windows": 1,
+      "tasks": 360,
+      "stats": {
+        "fixed": {
+          "bad": 172,
+          "refused": 0,
+          "pending": 172,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 22,
+          "peak20": 40,
+          "peakStock": 80
+        },
+        "joint": {
+          "bad": 44,
+          "refused": 0,
+          "pending": 44,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 23,
+          "peak20": 40,
+          "peakStock": 160
+        },
+        "split": {
+          "bad": 68,
+          "refused": 0,
+          "pending": 68,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 22,
+          "peak20": 40,
+          "peakStock": 148
+        },
+        "rollingOriginalSplit": {
+          "bad": 180,
+          "refused": 0,
+          "pending": 180,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 27,
+          "peak20": 40,
+          "peakStock": 32
+        },
+        "ten": {
+          "bad": 48,
+          "refused": 0,
+          "pending": 48,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 31,
+          "peak20": 40,
+          "peakStock": 128
+        },
+        "five": {
+          "bad": 40,
+          "refused": 0,
+          "pending": 40,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 32,
+          "peak20": 40,
+          "peakStock": 120
+        },
+        "immediate": {
+          "bad": 40,
+          "refused": 0,
+          "pending": 40,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 40,
+          "peak20": 40,
+          "peakStock": 120
+        },
+        "rolling": {
+          "bad": 40,
+          "refused": 0,
+          "pending": 40,
+          "end": null,
+          "front": null,
+          "pooled": null,
+          "busySeconds": 24,
+          "peak20": 40,
+          "peakStock": 120
+        }
+      },
+      "paired": {}
+    }
+  }
+}

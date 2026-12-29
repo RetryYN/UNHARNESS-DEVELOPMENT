@@ -1,0 +1,107 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在のPR・版・CI実行の記録ではない",
+ "records": {
+  "one": {
+   "number": 1,
+   "head": "1111111111111111111111111111111111111111",
+   "checks": [
+    {
+     "head": "1111111111111111111111111111111111111111",
+     "conclusion": "failure"
+    }
+   ]
+  },
+  "two": {
+   "number": 2,
+   "head": "2222222222222222222222222222222222222222",
+   "checks": [
+    {
+     "head": "2222222222222222222222222222222222222222",
+     "conclusion": "success"
+    }
+   ]
+  },
+  "three": {
+   "number": 3,
+   "head": "3333333333333333333333333333333333333333",
+   "checks": []
+  },
+  "four": {
+   "number": 4,
+   "head": "4444444444444444444444444444444444444444",
+   "checks": [
+    {
+     "head": "4444444444444444444444444444444444444444",
+     "conclusion": "success"
+    }
+   ]
+  },
+  "five": {
+   "number": 5,
+   "head": "5555555555555555555555555555555555555555",
+   "checks": [
+    {
+     "head": "5555555555555555555555555555555555555555",
+     "conclusion": "success"
+    }
+   ]
+  },
+  "one-later": {
+   "number": 1,
+   "head": "6666666666666666666666666666666666666666",
+   "checks": [
+    {
+     "head": "6666666666666666666666666666666666666666",
+     "conclusion": "success"
+    }
+   ]
+  },
+  "four-later": {
+   "number": 4,
+   "head": "7777777777777777777777777777777777777777",
+   "checks": [
+    {
+     "head": "7777777777777777777777777777777777777777",
+     "conclusion": "success"
+    }
+   ]
+  },
+  "five-later": {
+   "number": 5,
+   "head": "8888888888888888888888888888888888888888",
+   "checks": [
+    {
+     "head": "8888888888888888888888888888888888888888",
+     "conclusion": "success"
+    }
+   ]
+  }
+ },
+ "snapshots": {
+  "old": {
+   "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "pulls": [
+    "one",
+    "two",
+    "three",
+    "four",
+    "five"
+   ]
+  },
+  "changed": {
+   "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+   "pulls": [
+    "one-later",
+    "four-later",
+    "five"
+   ]
+  },
+  "current": {
+   "base": "cccccccccccccccccccccccccccccccccccccccc",
+   "pulls": [
+    "five-later"
+   ]
+  }
+ }
+}

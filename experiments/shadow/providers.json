@@ -1,0 +1,104 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在のPR・版・担当・提供元・利用量の記録ではない",
+ "paired": [
+  {
+   "source": 1,
+   "sol_finding_fixed": true,
+   "final_recheck_pass": true
+  },
+  {
+   "source": 2,
+   "sol_finding_fixed": true,
+   "final_recheck_pass": true
+  },
+  {
+   "source": 3,
+   "sol_finding_fixed": false,
+   "final_recheck_pass": true
+  }
+ ],
+ "handoff": [
+  {
+   "codex": {
+    "aligned": true
+   },
+   "claude": {
+    "aligned": true
+   },
+   "ag": {
+    "aligned": true
+   }
+  },
+  {
+   "codex": {
+    "aligned": true
+   },
+   "claude": {
+    "aligned": false
+   },
+   "ag": {
+    "aligned": true
+   }
+  }
+ ],
+ "child_verification": {
+  "parent": {
+   "codex": {
+    "read": true,
+    "work": true
+   },
+   "claude": {
+    "read": true,
+    "work": false
+   }
+  }
+ },
+ "ag_trial": {
+  "labels": {
+   "first": {
+    "calls": 4,
+    "tokens": 1000,
+    "seconds": 10
+   },
+   "second": {
+    "calls": 6,
+    "tokens": 3000,
+    "seconds": 30
+   }
+  },
+  "input": 3200,
+  "output": 800,
+  "partial_reviewed": 7,
+  "unapproved": 3
+ },
+ "ag_resume": {
+  "Hydrogen": 5,
+  "Neon": 4,
+  "Carbon": 3,
+  "conversations": 8,
+  "continuations": 4,
+  "accepted": 9,
+  "partial": 3
+ },
+ "visual": {
+  "helium": [
+   1,
+   2,
+   3,
+   4
+  ],
+  "neon": [
+   1,
+   2,
+   0,
+   4
+  ],
+  "received": 3,
+  "planned": 6
+ },
+ "subscription": {
+  "account_used_pct": 62.5,
+  "project_estimate_pct": 20.25
+ }
+}

@@ -1,0 +1,29 @@
+{
+  "project": "委譲先を替えたときの制約と回帰検査",
+  "profile": "Advanced",
+  "reason": "合成例。契約の記載と実効上限を分け、接続判断が未確定の間も独立した回帰検査を進める。",
+  "features": ["F-037"],
+  "risks": ["permissions"],
+  "precedents": true,
+  "questions": {
+    "cap": {
+      "at": "AT-46",
+      "claim": "交代後も親子の合計が残り2回に収まる",
+      "counter": "子ごとに2回を許すと合計で超過する",
+      "target": ["fixture", "r2", "linux"],
+      "kind": "observation",
+      "sources": ["runner", "receiver"],
+      "measure": {"unit": "tool_call", "scope": "parent_and_children"},
+      "affects": "integrate"
+    },
+    "term": {
+      "at": "AT-46",
+      "claim": "同じ版の資料で用語が統一されている",
+      "counter": "付録では旧名称を使っている",
+      "target": ["fixture", "r2", "linux"],
+      "kind": "primary",
+      "sources": ["manual"],
+      "affects": null
+    }
+  }
+}

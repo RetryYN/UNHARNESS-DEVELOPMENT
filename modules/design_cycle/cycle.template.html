@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>設計から試験までをたどる ｜ UNHARNESS</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#102f40;--sub:#496578;--line:#d5e1e6;--light:#f0f6f8;--green:#006953;--mint:#e5f6ee;--brown:#934014;--sand:#fff3e2}
+body{margin:0;background:#f2f6f7;color:var(--ink);font:14px/1.65 system-ui,"Yu Gothic UI",sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header{background:#102636}
+.top,main{max-width:1090px;margin:auto;padding:20px 26px}
+.top,.row,.bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.top,.bar{justify-content:space-between}
+.top{padding-block:14px;color:#b7f2d8;font-size:13px}
+.top b{font:700 15px monospace;letter-spacing:.06em;color:white}
+h1,h2,h3,p,pre,ol,dl,dd{margin:0}
+h1{font-size:clamp(21px,3vw,30px);letter-spacing:.015em}
+h2{font-size:17px;line-height:1.45}
+h3{font-size:14px}
+p,small,dt{color:var(--sub);font-size:13px}
+h2+p,h3+p,.fact p+p{margin-top:4px}
+button,select{background:white;color:var(--ink);font:inherit;padding:7px 12px;min-height:41px;border:1px solid #b1c9d4;border-radius:8px;max-width:100%;min-width:0}
+button,summary,select{cursor:pointer}
+button:hover,select:hover{border-color:var(--green)}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:3px solid #c95b16;outline-offset:3px}
+#picker{margin:16px 0 12px}
+#picker button{min-width:124px;font-weight:bold}
+button[aria-pressed=true]{color:white;background:var(--green);border-color:var(--green)}
+section{min-width:0;background:white;border:1px solid var(--line);border-radius:14px;padding:18px 20px}
+#lab{display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+#summary{background:#143448;border:none;color:white;padding:19px 22px}
+#summary h2{font-size:20px}
+#summary p,#summary small{color:#cbdee6}
+#summary .metrics{border-top:1px solid #3b5867;padding-top:13px;margin:13px 0 8px}
+.grid,.metrics{display:grid;gap:14px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.metrics{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.metrics b{display:block;font-size:19px}
+.metrics .card{background:var(--light);border-radius:8px;padding:9px 12px}
+.card dl{display:block}
+.card dt{font-weight:600;margin-top:4px}
+.num{color:var(--green);font:700 14px monospace;margin-right:9px;vertical-align:1px}
+.ok{color:var(--green)}
+.warn,#errors{color:var(--brown)}
+.pill{display:inline-block;font-size:12px;font-weight:650;border-radius:5px;line-height:1.6;padding:3px 8px;background:var(--mint);color:var(--green)}
+.pill.warn{background:var(--sand);color:var(--brown)}
+.note,.accent,.alert{padding:11px 13px;border-radius:8px;background:var(--light);margin-top:11px}
+.accent{background:var(--mint);color:var(--green)}
+.alert{background:var(--sand);color:var(--brown)}
+.fact{border-top:1px solid var(--line);padding-top:10px;margin-top:10px}
+details,.space,table{margin-top:10px}
+summary{font-weight:650;color:#145a71;padding-block:3px}
+details[open]>summary{margin-bottom:5px}
+summary small{font-weight:500;margin-left:7px}
+ol{padding-left:23px}
+li+li{margin-top:5px}
+dl{display:grid;grid-template-columns:minmax(54px,auto) 1fr;gap:5px 12px}
+dd{font-size:13px}
+pre{white-space:pre-wrap;font:12px/1.6 monospace;background:var(--light);padding:10px;border-radius:7px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:right;white-space:nowrap;padding:7px 5px;border-bottom:1px solid var(--line)}
+thead th{font-size:12px;color:var(--sub)}
+th:first-child{text-align:left;white-space:normal}
+select{flex:1 1 230px}
+#sample{margin-top:11px}
+.source{font-size:12px;margin-top:5px;color:var(--sub)}
+footer{margin-block:14px}
+@media(max-width:740px){
+main,.top{padding:12px}
+.grid,.metrics{gap:9px}
+.grid{grid-template-columns:minmax(0,1fr)}
+.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+section,#summary{padding:14px}
+#picker button{font-size:13px;padding:6px 3px;min-width:0;flex:1}
+#picker{gap:6px}
+#lab{gap:10px;grid-template-columns:minmax(0,1fr)}
+#summary h2{font-size:18px}
+.metrics b{font-size:17px}
+#sample dl{display:block}
+#sample dt{margin-top:5px}
+th,td{font-size:12px;padding:6px 3px}
+thead th{font-size:11px}
+}
+</style>
+<header><div class="top"><b>UNHARNESS / LAB</b>オフライン検証</div></header>
+<main>
+<h1>設計から試験までをたどる</h1>
+<p>案件を選ぶと、設計の見直し、試験の根拠、次に実物で確かめる点が分かります。</p>
+<div class="row" id="picker" role="group" aria-label="検証案件"></div>
+<div id="errors"></div>
+<div id="lab"></div>
+<footer><p>記録した試行を表示しています。画面から実際の処理や通信は行いません。独立した受入判定と実運用の評価は別途必要です。</p></footer>
+</main>
+<script>
+const data = /*CYCLE_DATA*/
+const $=id=>document.getElementById(id)
+const labels={candidate:'類似候補',partial:'部分一致',unmatched:'未照合',uncovered:'予測外',open:'未解決',precedent:'企業事例からの未確認案'}
+const outcome={ready:'候補成立',hold:'保留',deny:'拒否'}
+const testKind={matrix:'証拠と経路',duplicate:'重複',late:'旧版',other:'別対象',unlisted:'対象外の証拠','duplicate-short':'重複による不足'}
+const number=value=>value==null?'未確認':Number(value).toLocaleString('ja-JP',{maximumFractionDigits:4})
+function add(parent,tag,text,style){
+  const node=document.createElement(tag)
+  if(text!=null) node.textContent=text
+  if(style) node.className=style
+  parent.append(node)
+  return node
+}
+function section(parent,id,title,num){
+  const box=add(parent,'section')
+  box.id=id
+  if(title){
+    const h=add(box,'h2')
+    if(num) add(h,'span',num,'num')
+    add(h,'span',title)
+  }
+  return box
+}
+function fold(parent,title){
+  const d=add(parent,'details')
+  add(d,'summary',title)
+  return d
+}
+function raw(parent,name,value){
+  add(fold(parent,name),'pre',JSON.stringify(value,null,2))
+}
+function fields(parent,rows){
+  const list=add(parent,'dl')
+  for(const [key,value] of rows){
+    add(list,'dt',key)
+    add(list,'dd',value??'未確認')
+  }
+}
+function metric(parent,label,value,style){
+  const cell=add(parent,'div',null,style)
+  add(cell,'small',label)
+  add(cell,'b',value)
+}
+function badge(parent,label,caution=false){
+  add(parent,'span',label,caution?'pill warn':'pill')
+}
+function table(parent,head,rows){
+  const t=add(parent,'table')
+  const tr=add(add(t,'thead'),'tr')
+  for(const h of head)add(tr,'th',h).scope='col'
+  const body=add(t,'tbody')
+  for(const [name,...values] of rows){
+    const row=add(body,'tr')
+    add(row,'th',name).scope='row'
+    for(const v of values)add(row,'td',v)
+  }
+}
+function overview(pack){
+  const {title,revision,plan,derived,focus,feedback,state}=pack
+  const box=section($('lab'),'summary')
+  box.setAttribute('aria-live','polite')
+  const bar=add(box,'div',null,'bar')
+  add(bar,'h2',title+'　定義版 '+revision)
+  badge(bar,({difference:'相違あり',incomplete:'確認不足',checked:'モデル範囲で一致','plan-only':'工程計画のみ'})[state]??'未確認',state!=='checked')
+  add(box,'p',plan.design.obligations.purpose?.fact||plan.reason)
+  const m=add(box,'div',null,'metrics')
+  metric(m,'工程部品の採用',Object.keys(plan.steps).length+' / 18')
+  metric(m,'導出試験の一致',derived?derived.passed+' / '+derived.total:'計画外')
+  metric(m,'重点試験の候補',focus.length+'件')
+  metric(m,'次の差し戻し',feedback.length+'件')
+  add(box,'p','試験の一致は今回の仮定と入力の範囲です。重点試験の候補は未実施です。')
+}
+function processView(pack){
+  const {plan,changes,trace,executed}=pack
+  const {steps,design}=plan
+  const box=section($('lab'),'steps','四つのピラミッドと上流の見直し')
+  add(box,'p',plan.profile+'　'+plan.groups.length+'工程に編成　'+(trace.length?trace.join('、'):''))
+  if(changes.length){
+    const c=add(box,'div',null,'accent')
+    add(c,'h3','設計に反映した変更')
+    const list=add(c,'ol')
+    for(const row of changes)add(list,'li',row)
+  }
+  const m=add(box,'div',null,'metrics space')
+  for(const title of [...new Set(Object.values(steps).map(v=>v.area))].sort()){
+    const names=plan.groups.flat().filter(k=>steps[k].area===title)
+    const d=fold(m,title+'　'+names.length)
+    d.className='card'
+    for(const k of names){
+      const step=steps[k]
+      const info=fold(d,step.name)
+      fields(info,[['入力',step.input],['成果',step.output],['完了条件',step.done]])
+    }
+  }
+  add(box,'p','各領域を開くと計画と完了条件を確認できます。今回の上流処理　'+(executed.map(k=>steps[k]?.name??k).join('、')||'計画のみ'),'space')
+  const d=fold(box,'設計の記入と工程順　'+design.filled.length+' / '+design.required.length+'項目')
+  add(d,'p',design.limit)
+  for(const fact of Object.values(design.obligations)){
+    const item=add(d,'div',null,'fact')
+    add(item,'h3',fact.label)
+    add(item,'p',fact.fact||'未記入',fact.fact?'':'warn')
+  }
+  const order=add(d,'ol',null,'note')
+  for(const group of plan.groups)add(order,'li',group.map(k=>steps[k].name).join('・'))
+}
+function flowView(parent,sim){
+  const box=section(parent,'flows','シミュレーション','05')
+  if(!sim)return add(box,'p','今回の計画外です。')
+  add(box,'p','仮定した流量と障害での計算です。単位はMBです。')
+  if(sim.goal){
+    const goal=add(box,'div',null,sim.goal.match?'accent':'alert')
+    add(goal,'b',sim.goal.label+'　'+(sim.goal.match?'設計条件に一致':'設計条件と相違'))
+    if(sim.goal.expected)add(goal,'div',sim.goal.seconds+'秒間　'+sim.goal.expected)
+  }
+  table(box,['条件','流入','到達','廃棄','残量'],sim.flows.map(r=>[r.label,...[r.total,r.delivered,r.dropped,r.pending].map(number)]))
+  if(sim.retry){
+    const d=fold(box,'復旧後の再送を比較')
+    const names={control:'再送なし',immediate:'一斉',spread:'分散'}
+    table(d,['方式','再送量','復旧後廃棄','滞留解消'],Object.entries(sim.retry.cases).map(([key,r])=>[
+        names[key]??key,number(r.retried_mb),number(r.post_dropped_mb),
+        r.clear_after_s==null?'未確認':number(r.clear_after_s)+'秒']))
+    raw(d,'再送の内訳',sim.retry)
+  }
+  raw(box,'滞留と待ち時間を含む計算記録',sim.flows)
+  if(sim.replay){
+    const d=fold(box,'再送と版変更の照合　'+(sim.replay.match?'一致':'相違'))
+    const names={hold:'保留',recorded:'記録',replay:'重複記録なし',stale:'旧版を拒否'}
+    add(d,'p',sim.replay.states.map(k=>names[k]??k).join(' → '))
+  }
+}
+function incidentView(parent,record,signals){
+  const box=section(parent,'incidents','障害照会','06')
+  if(!record)return add(box,'p','今回の計画外です。')
+  add(box,'p','公開事例のタグと照合しました。原因や発生確率は未確定です。')
+  for(const lead of record.precedents??[]){
+    const d=fold(box,'企業事例からの未確認案　'+lead.boundary)
+    add(d,'p',Object.entries(lead.cases).map(([at,f])=>f+' / '+at).join('、'))
+    add(d,'p',lead.action)
+    add(d,'p','観測先　'+lead.observe)
+    for(const url of lead.sources)add(d,'p',url,'source')
+  }
+  if(record.prior){
+    add(box,'p','同じ版の既存記録を参照　'+record.prior.source)
+    signals=record.prior.signals
+  }
+  const names={late:'旧版の遅着',retry:'再送集中',observer:'計測障害',invalid:'入力の不備',overflow:'容量超過',pending:'終了時の残量',other:'その他'}
+  for(const [title,rows] of [['予測した現象を実例に照会',record.forward],['実例から予測の漏れを確認',record.reverse]]){
+    add(box,'h3',title+'　'+rows.length+'件','space')
+    for(const r of rows){
+      const d=fold(box,Object.hasOwn(names,r.tag)?names[r.tag]:r.tag)
+      const s=d.querySelector('summary')
+      add(s,'small',labels[r.status]??r.status,r.status==='candidate'?'ok':'warn')
+      if(signals&&Object.hasOwn(signals,r.tag))add(d,'p',signals[r.tag])
+      for(const source of r.sources){
+        const fact=add(d,'div',null,'fact')
+        add(fact,'b',source.label)
+        add(fact,'p',source.summary)
+        if(source.missing.length)add(fact,'p','未観測　'+source.missing.map(t=>names[t]??t).join('・'),'warn')
+        add(fact,'p',source.url,'source')
+      }
+      add(d,'p',r.check,'note')
+    }
+  }
+}
+function testView(pack){
+  const d=pack.derived
+  const box=section($('lab'),'tests','テスト導出と反例の再現','07 / 08')
+  if(!d)return add(box,'p','今回の計画外です。')
+  const {red,cases}=d
+  const mode=d.mode==='exhaustive'?'証拠と経路の全組合せ':'証拠と経路の境界抽出'
+  add(box,'p',mode+' '+d.matrix+'件、追加の試験 '+d.supplemental+'件。元の設計で期待と異なる試験は'+d.mismatches.length+'件です。')
+  const note=add(box,'div',null,red.detected?'accent':'alert')
+  add(note,'h3','意図的な欠陥　'+red.label)
+  add(note,'div','代表例では'+(red.examplesDetected?'検出':'未検出')+'　／　導出試験では'+(red.detected?'検出':'未検出'))
+  add(box,'p','試験を選ぶと、入力と期待、元の判定を確認できます。欠陥版の判定は最初の検出例だけを示します。','space')
+  const bar=add(box,'div',null,'row space')
+  const select=add(bar,'select')
+  select.id='case'
+  select.setAttribute('aria-label','導出した試験を選択')
+  for(const [i,c] of cases.entries()){
+    const flag=c.id===red.witness?'　欠陥検出':c.match?'':'　相違'
+    add(select,'option',(i+1)+'　'+(testKind[c.kind]??c.kind)+flag+'　'+c.id).value=c.id
+  }
+  if(red.witness){
+    const jump=add(bar,'button','欠陥の検出例に戻る')
+    jump.id='witness'
+    jump.onclick=()=>{select.value=red.witness;show()}
+  }
+  const sample=add(box,'div',null,'note')
+  sample.id='sample'
+  sample.setAttribute('aria-live','polite')
+  function verdict(record){
+    return (outcome[record.status]??record.status)+(record.entry?'　利用可能な経路　'+record.entry:'　経路なし')
+  }
+  function show(){
+    sample.replaceChildren()
+    const row=cases.find(c=>c.id===select.value)
+    if(!row)return
+    add(sample,'h3',row.id+'　'+(row.match?'期待と一致':'期待と相違'),row.match?'ok':'warn')
+    const ev=row.input.evidence.map(e=>e.kind+' / '+e.key+'（'+e.target+' 第'+e.revision+'版）')
+    const values=[
+      ['対象',row.input.target+' 第'+row.input.revision+'版'],
+      ['入力した証拠',ev.join('、')||'なし'],
+      ['使えない条件',row.input.unavailable.join('、')||'なし'],
+      ['期待',verdict(row.expected)],
+      ['元の判定',verdict(row.actual)]]
+    if(row.mutant)values.push(['欠陥版の判定',verdict(row.mutant)])
+    fields(sample,values)
+    raw(sample,'試験入力と結果の原記録',row)
+  }
+  select.onchange=show
+  select.value=red.witness??d.mismatches[0]??cases[0]?.id??''
+  show()
+  const records=fold(box,'代表例と設計条件の照合')
+  for(const r of pack.examples)add(records,'p',r.label+'　期待 '+(outcome[r.expected]??r.expected)+' ／ 判定 '+(outcome[r.actual]??r.actual),r.match?'ok':'warn')
+  for(const g of pack.guards)add(records,'p',g.key+'　'+(g.match?'一致':'相違'),g.match?'ok':'warn')
+}
+function nextView(parent,pack){
+  const box=section(parent,'feedback','重点試験と差し戻し')
+  const step=id=>pack.plan.steps[id]?.name??id
+  add(box,'p','以下は次に確かめる内容です。未解決の問いと、すでに反映した変更を分けて記録します。')
+  for(const row of pack.feedback){
+    const f=add(box,'div',null,'fact')
+    add(f,'h3','戻り先　'+step(row.step),'warn')
+    add(f,'p',row.reason)
+    add(f,'div',row.action)
+  }
+  add(box,'h3','未実施の重点試験　'+pack.focus.length+'件','space')
+  for(const r of pack.focus){
+    const d=fold(box,r.id+'　'+(labels[r.status]??r.status))
+    fields(d,[['現象',r.tag],['操作',r.action],['期待',r.expect||'未確定。要件を確認します。'],['観測先',r.observe],['戻り先',step(r.back)]])
+  }
+}
+function probeView(parent,probe,limit){
+  const box=section(parent,'probe','隔離環境での照合')
+  const names={matched:'一致',mismatch:'不一致',unverified:'未確認'}
+  const row=add(box,'div',null,'row space')
+  badge(row,names[probe.status]??'未確認',probe.status!=='matched')
+  add(box,'p',probe.limits,'space')
+  if(probe.observed&&Object.keys(probe.observed).length)raw(box,'隔離先の観測記録',probe.observed)
+  if(limit){
+    add(box,'h3','モデルの適用範囲','space')
+    add(box,'p',limit)
+  }
+}
+function render(pack){
+  for(const b of $('picker').children)b.setAttribute('aria-pressed',String(b.value===pack.id))
+  $('lab').replaceChildren()
+  overview(pack)
+  processView(pack)
+  const grid=add($('lab'),'div',null,'grid')
+  flowView(grid,pack.simulation)
+  incidentView(grid,pack.incident,pack.simulation?.signals)
+  testView(pack)
+  const last=add($('lab'),'div',null,'grid')
+  nextView(last,pack)
+  probeView(last,pack.probe,pack.limit)
+}
+for(const [id,reason] of Object.entries(data.errors))add($('errors'),'p',id+'　'+reason,'alert')
+for(const pack of data.items){
+  const button=add($('picker'),'button',pack.title)
+  button.value=pack.id
+  button.onclick=()=>render(pack)
+}
+if(data.items.length)render(data.items[0])
+else add($('errors'),'p','表示できる案件がありません。','alert')
+</script>
+</html>

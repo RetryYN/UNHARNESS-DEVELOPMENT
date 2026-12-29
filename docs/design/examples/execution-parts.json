@@ -1,0 +1,195 @@
+{
+  "project": "共通受付・起動・受領と、任意のINSIGHT集計を分けて比較",
+  "profile": "Advanced",
+  "reason": "同じ依頼の二重起動を防ぎ、処理と受領を照合する。分析を外した構成でも復旧できるか試す。固定リンクは比較の起点で、採用や配備を決めない。",
+  "features": [
+    "F-007",
+    "F-008",
+    "F-009",
+    "F-010",
+    "F-012",
+    "F-025",
+    "F-026",
+    "F-036",
+    "F-038",
+    "F-045"
+  ],
+  "risks": [
+    "component",
+    "permissions"
+  ],
+  "precedents": true,
+  "parts": [
+    {
+      "feature": "F-007",
+      "tests": ["AT-07", "AT-08"],
+      "source": "DEMOAPP",
+      "method": "behavior",
+      "name": "対象版と規則の再照合。旧合流処理は引き継がない",
+      "ref": "fixture:execution-parts-1",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-007",
+      "tests": ["AT-07", "AT-08"],
+      "source": "native",
+      "method": "partial",
+      "name": "検査対象の版照合を呼出しから分離",
+      "ref": "fixture:execution-parts-2",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-012",
+      "tests": ["AT-15", "AT-70"],
+      "source": "native",
+      "method": "partial",
+      "name": "MCPの操作変換だけを分離",
+      "ref": "fixture:execution-parts-3",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-012",
+      "tests": ["AT-15"],
+      "source": "OSS",
+      "method": "reference",
+      "name": "MCP Python SDKの別クライアントを隔離試験に限定",
+      "ref": "https://github.com/modelcontextprotocol/python-sdk/blob/98b7159cb89274964055d2c016e3360a551280d0/src/mcp/client/session.py#L386-L409",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-008",
+      "tests": ["AT-09", "AT-10"],
+      "source": "native",
+      "method": "refactor",
+      "name": "共通受付と一意な起動記録",
+      "ref": "fixture:execution-parts-4",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-008",
+      "tests": ["AT-09", "AT-10"],
+      "source": "OSS",
+      "method": "behavior",
+      "name": "LiteQueueの再送・削除後の挙動を対照にする",
+      "ref": "https://github.com/litements/litequeue/blob/9e286af166f1c483057e28ab5fb45e1c38943f21/src/litequeue/__init__.py#L468-L515",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-009",
+      "tests": ["AT-11", "AT-12"],
+      "source": "native",
+      "method": "partial",
+      "name": "委任・期限と起動直前の失効を再照合",
+      "ref": "fixture:execution-parts-5",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-009",
+      "tests": ["AT-11", "AT-12"],
+      "source": "OSS",
+      "method": "behavior",
+      "name": "Node-Casbinのドメイン別権限を対照にする",
+      "ref": "https://github.com/apache/casbin-node-casbin/blob/baa49db4877825123f4ff7415fd8093360e98c54/src/enforcer.ts#L574-L588",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-025",
+      "tests": ["AT-32"],
+      "source": "native",
+      "method": "refactor",
+      "name": "候補別の必要枠と競合時の予約。起動権限は含まない",
+      "ref": "fixture:execution-parts-6",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-026",
+      "tests": ["AT-33"],
+      "source": "native",
+      "method": "behavior",
+      "name": "監督と再割当の隔離試験。試験用端末は取り込まない",
+      "ref": "fixture:execution-parts-7",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-010",
+      "tests": ["AT-13"],
+      "source": "UT",
+      "method": "behavior",
+      "name": "検査記録項目の比較に限定",
+      "ref": "fixture:execution-parts-8",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-010",
+      "tests": ["AT-13"],
+      "source": "native",
+      "method": "partial",
+      "name": "記録を受けた検査の判定",
+      "ref": "fixture:execution-parts-9",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-045",
+      "tests": ["AT-64"],
+      "source": "native",
+      "method": "refactor",
+      "name": "試行・証拠・予定宛先と受領を照合",
+      "ref": "fixture:execution-parts-10",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-038",
+      "tests": ["AT-47"],
+      "source": "native",
+      "method": "behavior",
+      "name": "匿名受領行の欠測・重複・衝突を区別",
+      "ref": "fixture:execution-parts-11",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-038",
+      "tests": ["AT-57"],
+      "source": "UT",
+      "method": "behavior",
+      "name": "レビューと合流の待ちの起点を分ける",
+      "ref": "fixture:execution-parts-12",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-038",
+      "tests": ["AT-47", "AT-57"],
+      "source": "OSS",
+      "method": "reference",
+      "name": "Octokitの通知受信。既存受信先がある場合の比較に限定",
+      "ref": "https://github.com/octokit/webhooks.js/blob/cc2c8f388e0841386027a7454102c3928270b99b/src/event-handler/receive.ts#L30-L91",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-036",
+      "tests": ["AT-45"],
+      "source": "native",
+      "method": "partial",
+      "name": "同じ画面・処理枠で応答と全件完了を比較",
+      "ref": "fixture:execution-parts-13",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-036",
+      "tests": ["AT-45"],
+      "source": "native",
+      "method": "partial",
+      "name": "固定3秒と動的案で共用する連続20秒の処理枠",
+      "ref": "fixture:execution-parts-14",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-036",
+      "tests": ["AT-45"],
+      "source": "native",
+      "method": "refactor",
+      "name": "受付分割と待ちの切替を外せる再生案",
+      "ref": "fixture:execution-parts-15",
+      "basis": "standalone"
+    }
+  ]
+}

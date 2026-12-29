@@ -1,0 +1,4 @@
+/* This page does not load the calendar theme. */
+body { margin: 1rem; font: 1rem/1.5 system-ui, sans-serif; color: #202b27; background: #fff; }
+#media { height: 210px; }
+video { display: block; height: 100%; max-width: 100%; }

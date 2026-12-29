@@ -1,0 +1,212 @@
+// Read-only list and detail for UNCODE (SC-001 / SC-003). The page has no script, form or request.
+// A trusted host supplies the snapshot and the caller's current scope. null means "not observed".
+const RUN = {queued: ["待機中", "idle"], assigned: ["割当済み", "active"], running: ["実行中", "active"],
+  waiting_reply: ["回答待ち", "wait"], stopping: ["停止要求済み・停止確認中", "wait"], reconciling: ["照合中", "wait"],
+  completed: ["完了", "idle"], failed: ["実行失敗", "bad"], stopped: ["停止済み", "idle"]};
+const VERDICT = {pass: ["合格", "good"], fail: ["不合格", "bad"], pending: ["判定保留", "wait"]};
+const CONNECTION = {connected: ["接続中", "idle"], disconnected: ["切断", "wait"]};
+const SOURCE = {official: "公式値", estimate: "推計"};
+const MISSING = ["未取得", "missing"];
+export const t3State = status => ["queued", "running", "completed", "failed"].includes(status) ? status : null;
+const FIELDS = ["project", "environment", "session", "run", "title", "worker", "model", "state", "verdict", "connection",
+  "observed_at", "question", "stop", "revision", "usage", "origin"];
+
+function requireValue(condition, message) {
+  if (!condition) throw new Error(message);
+}
+function text(value, name) {
+  requireValue(typeof value === "string" && value && value === value.trim(), `${name}: expected text`);
+  return value;
+}
+function fields(value, names, name) {
+  requireValue(value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === names.length && names.every(k => Object.hasOwn(value, k)),
+  `${name}: expected ${names.join(", ")}`);
+  return value;
+}
+const optional = (value, read) => value === null ? null : read(value);
+function count(value, name) {
+  requireValue(typeof value === "number" && Number.isFinite(value) && value >= 0, `${name}: invalid number`);
+  return value;
+}
+function instant(value, name) {
+  requireValue(typeof value === "string" && value.endsWith("Z") && Number.isFinite(Date.parse(value)),
+    `${name}: UTC timestamp required`);
+  return value;
+}
+// An unknown code stays visible as unknown. It never becomes a normal state or a pass.
+const named = (table, code) => code === null ? MISSING
+  : Object.hasOwn(table, code) ? table[code] : [`未対応の値（${code}）`, "missing"];
+
+function readRow(raw, now, staleAfter, keyFor) {
+  const r = fields(raw, FIELDS, "session");
+  // The host's own IDs identify the work. A run ID is shown only when the host has matched it.
+  for (const k of ["project", "environment", "session"]) text(r[k], k);
+  const id = `${r.environment}/${r.session}`;
+  text(r.title, `${id} title`);
+  optional(r.run, v => text(v, `${id} run`));
+  for (const k of ["worker", "model", "state", "verdict", "connection"]) optional(r[k], v => text(v, `${id} ${k}`));
+  const observed = optional(r.observed_at, v => instant(v, `${id} observed_at`));
+  const age = observed === null ? null : (Date.parse(now) - Date.parse(observed)) / 1000;
+  requireValue(age === null || age >= 0, `${id}: observed after the snapshot`);
+  optional(r.question, q => {
+    requireValue(typeof q.open === "boolean", `${id} question: expected open`);
+    fields(q, q.open ? ["open", "id", "version", "text"] : ["open"], `${id} question`);
+    if (q.open) for (const k of ["id", "version", "text"]) text(q[k], `${id} question ${k}`);
+  });
+  optional(r.stop, s => {
+    const names = ["reason", "resume"];
+    if (Object.hasOwn(s,"confirmed")) {
+      requireValue(typeof s.confirmed === "boolean", `${id}: invalid stop confirmation`);
+      names.push("confirmed");
+    }
+    fields(s, names, `${id} stop`);
+    for (const k of ["reason", "resume"]) optional(s[k], v => text(v, `${id} ${k}`));
+  });
+  optional(r.revision, v => {
+    fields(v, ["base", "head", "files"], `${id} revision`);
+    text(v.base, `${id} base`);
+    text(v.head, `${id} head`);
+    optional(v.files, files => {
+      requireValue(Array.isArray(files), `${id} files: expected a list`);
+      for (const f of files) {
+        fields(f, ["path", "added", "removed"], `${id} file`);
+        text(f.path, `${id} path`);
+        for (const k of ["added", "removed"]) optional(f[k], n => count(n, `${id} ${k}`));
+      }
+    });
+  });
+  optional(r.usage, u => {
+    fields(u, ["remaining", "unit", "period", "source", "observed_at"], `${id} usage`);
+    optional(u.remaining, n => count(n, `${id} remaining`));
+    for (const k of ["unit", "period"]) text(u[k], `${id} ${k}`);
+    requireValue(Object.hasOwn(SOURCE, u.source), `${id} usage: unknown source`);
+    instant(u.observed_at, `${id} usage observed_at`);
+  });
+  // The return link opens the screen that owns the session. Other schemes could run something.
+  optional(r.origin, v => requireValue(/^(t3-thread|https):\/\/[^\s]+$/.test(v), `${id}: unsupported origin`));
+  // Old or missing observation says nothing about whether the run itself has stalled.
+  const notes = [];
+  if (observed === null) notes.push("一度も観測できていません");
+  else if (age > staleAfter) notes.push("観測が古く、現在の状態は未確認です。実行の停止を示すものではありません");
+  if (r.connection === "disconnected") notes.push("切断中です。実行の停止を示すものではありません");
+  if (r.state === "waiting_reply" && r.question?.open !== true)
+    notes.push(r.question === null ? "回答待ちですが、質問を取得できていません" : "回答待ちなのに質問がありません。照合が必要です");
+  if (r.question?.open && r.state !== "waiting_reply") notes.push("質問が残っていますが、状態は回答待ちではありません");
+  const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
+  if (unverified) notes.push("停止を確認できていません");
+  return {...r, state:unverified ? null : r.state, key: keyFor(JSON.stringify([r.environment, r.session])), notes};
+}
+
+const urgency = r => r.state === "waiting_reply" || r.question?.open ? 0 : r.state === "failed" ? 1 : r.notes.length ? 2 : 3;
+const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+export function readBoard(snapshot, keyFor) {
+  const s = fields(snapshot, ["contract", "scope", "now", "stale_after_seconds", "sessions"], "snapshot");
+  const now = instant(s.now, "now"), staleAfter = count(s.stale_after_seconds, "stale_after_seconds");
+  fields(s.scope, ["contract", "projects"], "scope");
+  requireValue(Array.isArray(s.scope.projects), "scope: expected projects");
+  // A foreign contract may use the same project names, so the contract is checked first.
+  requireValue(text(s.contract, "contract") === s.scope.contract, "snapshot is outside the scope");
+  if (s.sessions === null) return {now, rows: null};
+  requireValue(Array.isArray(s.sessions), "sessions: expected a list, or null if unavailable");
+  // Rows outside the scope are dropped before any count or message can mention them.
+  const rows = s.sessions.filter(r => s.scope.projects.includes(r?.project)).map(r => readRow(r, now, staleAfter, keyFor));
+  requireValue(new Set(rows.map(r => r.key)).size === rows.length, "duplicate session");
+  rows.sort((a, b) => urgency(a) - urgency(b) || order(a.project, b.project) ||
+    order(a.environment, b.environment) || order(a.session, b.session));
+  return {now, rows};
+}
+
+const escape = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const badge = ([label, tone]) => `<span class="badge ${tone}">${escape(label)}</span>`;
+const missing = '<span class="missing">未取得</span>';
+const shown = v => v === null ? missing : escape(v);
+
+const STYLE = `
+:root{color-scheme:light dark;--fg:var(--foreground,light-dark(#1d2126,#e8eaed));
+--dim:var(--muted-foreground,light-dark(#59616b,#a3abb5));--line:var(--border,light-dark(#d5d9de,#3a4048));
+--act:light-dark(#0b57b0,#8bbcff);--wait:light-dark(#7a4b00,#f2c063);--bad:light-dark(#a8201a,#ff9d94);
+--good:light-dark(#1b6b3a,#7fd6a0)}
+body{margin:0 auto;max-width:72rem;padding:16px;color:var(--fg);
+font:15px/1.6 var(--font-sans,system-ui,"Yu Gothic UI",sans-serif);overflow-wrap:anywhere}
+h1{font-size:1.25rem;margin:0}h2{font-size:1.1rem;margin:0 0 4px}h3{font-size:.95rem;margin:20px 0 4px}
+p{margin:4px 0}.dim{color:var(--dim)}.missing{color:var(--dim);font-style:normal;border-bottom:1px dashed}
+ul{list-style:none;margin:0;padding:0}a{color:var(--act)}a:focus-visible{outline:2px solid var(--act);outline-offset:2px}
+.row{display:block;padding:12px 8px;border-top:1px solid var(--line);color:inherit;text-decoration:none}
+.row:hover,.row:target{background:color-mix(in srgb,var(--act) 9%,transparent)}
+.row strong{display:block}.meta{display:flex;flex-wrap:wrap;gap:2px 12px;font-size:.87rem}
+.badge{font-weight:600}.active{color:var(--act)}.wait{color:var(--wait)}.bad{color:var(--bad)}.good{color:var(--good)}
+.detail{display:none}.detail:target{display:block}.empty{padding:24px 8px}
+dl{display:grid;grid-template-columns:minmax(6rem,max-content) 1fr;gap:4px 16px;margin:0}dt{color:var(--dim)}dd{margin:0}
+code{font-family:var(--font-mono,Consolas,monospace);font-size:.9em}
+.files li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 16px;padding:4px 0;border-top:1px solid var(--line)}
+main{margin-top:16px}
+@media(max-width:47.99rem){main:has(.detail:target) .list{display:none}}
+@media(min-width:48rem){main:has(.detail:target){display:grid;grid-template-columns:minmax(18rem,2fr) 3fr;gap:32px}}`;
+
+export function render(board, {timeZone, locale = "ja-JP", embedded = false, replyEnabled = false} = {}) {
+  const interactive = embedded && replyEnabled;
+  const clock = new Intl.DateTimeFormat(locale, {timeZone, month: "numeric", day: "numeric", hour: "2-digit",
+    minute: "2-digit", second: "2-digit", hourCycle: "h23", timeZoneName: "short"});
+  const time = v => v === null ? missing
+    : `<time datetime="${escape(v)}">${escape(clock.format(new Date(v)))}</time>`;
+  const pair = (label, value) => `<dt>${label}</dt><dd>${value}</dd>`;
+  const notes = r => r.notes.map(n => `<p class="wait">${escape(n)}</p>`).join("");
+  const remaining = u => u === null || u.remaining === null ? missing : `${u.remaining.toLocaleString(locale)} ${escape(u.unit)}`;
+
+  const row = r => `<li><a class="row" id="row-${r.key}" href="#run-${r.key}"><strong>${escape(r.title)}</strong>
+<span class="meta"><span>実行 ${badge(named(RUN, r.state))}</span><span>判定 ${badge(named(VERDICT, r.verdict))}</span>
+<span>残枠 ${remaining(r.usage)}</span></span>
+<span class="meta dim"><span>${escape(r.project)}</span><span>${escape(r.environment)}</span><span>担当 ${shown(r.worker)}</span><span>最終観測 ${time(r.observed_at)}</span></span>
+${r.notes.length ? `<span class="meta wait">${r.notes.map(escape).join("。")}</span>` : ""}</a></li>`;
+
+  const question = q => q === null ? `<p>${missing}</p>` : !q.open ? "<p>未回答の質問はありません</p>"
+    : `<p>${escape(q.text)}</p><dl>${pair("質問ID", `<code>${escape(q.id)}</code>`)}${pair("質問の版", `<code>${escape(q.version)}</code>`)}</dl>
+${interactive ? "" : '<p class="dim">この画面からは返信できません。元の画面で返信してください。</p>'}`;
+  const lines = (sign, n) => n === null ? `${sign}未取得` : `${sign}${n}`;
+  const files = list => list === null ? `<p>変更ファイル ${missing}</p>` : !list.length ? "<p>変更ファイルなし</p>"
+    : `<ul class="files">${list.map(f => `<li><code>${escape(f.path)}</code><span>${lines("+", f.added)} ${lines("−", f.removed)}</span></li>`).join("")}</ul>`;
+  const revision = v => v === null ? `<p>${missing}</p>`
+    : `<dl>${pair("基準版", `<code>${escape(v.base)}</code>`)}${pair("対象版", `<code>${escape(v.head)}</code>`)}</dl>${files(v.files)}`;
+  const usage = u => u === null ? `<p>${missing}</p>`
+    : `<dl>${pair("残り", remaining(u))}${pair("期間", escape(u.period))}${pair("値の種類", SOURCE[u.source])}${pair("確認時刻", time(u.observed_at))}</dl>`;
+
+  const detail = r => `<article class="detail" id="run-${r.key}" tabindex="-1" aria-labelledby="title-${r.key}">
+<p><a href="#row-${r.key}">一覧へ戻る</a></p><h2 id="title-${r.key}">${escape(r.title)}</h2>${notes(r)}
+<dl>${pair("実行状態", badge(named(RUN, r.state)))}${pair("検査判定", badge(named(VERDICT, r.verdict)))}
+${pair("接続", badge(named(CONNECTION, r.connection)))}${pair("最終観測", time(r.observed_at))}
+${pair("案件", escape(r.project))}${pair("担当", shown(r.worker))}${pair("実モデル", shown(r.model))}
+${pair("環境", `<code>${escape(r.environment)}</code>`)}${pair("セッション", `<code>${escape(r.session)}</code>`)}
+${pair("実行ID", r.run === null ? '<span class="missing">未確認</span>' : `<code>${escape(r.run)}</code>`)}</dl>
+<h3>質問</h3>${question(r.question)}
+<h3>停止理由と再開条件</h3>${r.stop === null ? `<p>${missing}</p>` : `<dl>${pair("理由", shown(r.stop.reason))}${pair("再開条件", shown(r.stop.resume))}</dl>`}
+<h3>差分</h3>${revision(r.revision)}<h3>残枠</h3>${usage(r.usage)}
+${embedded ? "" : `<h3>元の画面</h3><p>${r.origin === null ? missing : `<a href="${escape(r.origin)}" rel="noreferrer">元の画面で開く</a>`}</p>`}</article>`;
+
+  const {rows} = board;
+  const waiting = rows?.filter(r => r.state === "waiting_reply" || r.question?.open).length;
+  const unsure = rows?.filter(r => r.state === null || r.notes.length).length;
+  const summary = board.switched ? "実行が切り替わりました。対象を確認して開き直してください。"
+    : rows === null ? "一覧を取得できませんでした。作業がないことを示すものではありません。"
+    : `${rows.length}件　回答待ち ${waiting}件　要確認 ${unsure}件`;
+  const list = board.switched ? "" : !rows?.length ? `<p class="empty">${rows ? "表示できる作業はありません。" : "一覧は未取得です。"}</p>`
+    : `<ul>${rows.map(row).join("\n")}</ul>`;
+  // Mark the open row too, so the list and the detail can be matched on a wide screen.
+  const opened = (rows ?? []).map(r => `
+main:has(#run-${r.key}:target) #row-${r.key}{box-shadow:inset 3px 0 var(--act)}`).join("");
+  const content = `<header><h1>作業一覧</h1><p>${summary}</p><p class="dim">${interactive ? "質問への返信" : "読取り専用"}　取得 ${time(board.now)}</p></header>
+${embedded ? '<div class="layout">' : '<main>'}<section class="list" aria-label="作業一覧">${list}</section>
+<div>${(rows ?? []).map(detail).join("\n")}</div>${embedded ? '</div>' : '</main>'}`;
+  if (embedded) {
+    const style = (STYLE + opened).replace(":root", ":host").replace("body{", ".board{")
+      .replaceAll(":target", "[data-open]").replaceAll(/\bmain\b/g, ".layout");
+    return `<style>${style}</style><div class="board">${content}</div>`;
+  }
+  return `<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>UNCODE 作業一覧</title><style>${STYLE}${opened}</style></head><body>
+${content}</body></html>
+`;
+}

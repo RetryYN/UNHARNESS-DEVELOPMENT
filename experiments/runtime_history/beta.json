@@ -1,0 +1,112 @@
+{
+  "synthetic": true,
+  "repo": "example/beta",
+  "rows": [
+    {
+      "group": "pr-7",
+      "id": "run-5",
+      "attempt": 1,
+      "sha": "5e850e691efe29c25e5911cb46bdbd57acac6743",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:00Z",
+      "started": "2020-01-01T00:00:01Z",
+      "finished": "2020-01-01T00:00:10Z",
+      "jobs": [
+        {
+          "id": "task-5-0",
+          "started": "2020-01-01T00:00:01Z",
+          "finished": "2020-01-01T00:00:08Z",
+          "result": "cancelled"
+        },
+        {
+          "id": "task-5-1",
+          "started": "2020-01-01T00:00:06Z",
+          "finished": "2020-01-01T00:00:10Z",
+          "result": "cancelled"
+        }
+      ],
+      "result": "cancelled"
+    },
+    {
+      "group": "pr-7",
+      "id": "run-6",
+      "attempt": 1,
+      "sha": "9d5b4a427d5a1d9c6b6b65dc4d010ce7d7ed9191",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:05Z",
+      "started": "2020-01-01T00:00:06Z",
+      "finished": "2020-01-01T00:00:09Z",
+      "jobs": [
+        {
+          "id": "task-6-0",
+          "started": "2020-01-01T00:00:06Z",
+          "finished": "2020-01-01T00:00:09Z",
+          "result": "failure"
+        }
+      ],
+      "result": "failure"
+    },
+    {
+      "group": "pr-8",
+      "id": "run-7",
+      "attempt": 1,
+      "sha": "5d26dee2945db0cc5f9eded6ec01e953f6a01dfd",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:12Z",
+      "started": "2020-01-01T00:00:13Z",
+      "finished": "2020-01-01T00:00:16Z",
+      "jobs": [
+        {
+          "id": "task-7-0",
+          "started": "2020-01-01T00:00:13Z",
+          "finished": "2020-01-01T00:00:16Z",
+          "result": "success"
+        }
+      ],
+      "result": "success"
+    },
+    {
+      "group": "pr-7",
+      "id": "retry-1",
+      "attempt": 2,
+      "sha": "9d5b4a427d5a1d9c6b6b65dc4d010ce7d7ed9191",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:20Z",
+      "started": "2020-01-01T00:00:21Z",
+      "finished": "2020-01-01T00:00:24Z",
+      "jobs": [
+        {
+          "id": "repeat-1",
+          "started": "2020-01-01T00:00:21Z",
+          "finished": "2020-01-01T00:00:24Z",
+          "result": "success"
+        }
+      ],
+      "result": "success"
+    },
+    {
+      "group": "pr-7",
+      "id": "retry-2",
+      "attempt": 3,
+      "sha": "9d5b4a427d5a1d9c6b6b65dc4d010ce7d7ed9191",
+      "workflow": "example",
+      "event": "pull_request",
+      "queued": "2020-01-01T00:00:30Z",
+      "started": "2020-01-01T00:00:31Z",
+      "finished": "2020-01-01T00:00:34Z",
+      "jobs": [
+        {
+          "id": "repeat-2",
+          "started": "2020-01-01T00:00:31Z",
+          "finished": "2020-01-01T00:00:34Z",
+          "result": "success"
+        }
+      ],
+      "result": "success"
+    }
+  ]
+}

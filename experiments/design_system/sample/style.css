@@ -1,0 +1,33 @@
+/* Fictional theme. The low-contrast colors are deliberate trial inputs. */
+:root {
+  --bg: hsl(0 0% 100%); --fg: hsl(160 25% 15%); --muted: hsl(160 10% 35%); --line: hsl(160 12% 80%);
+  --outside: hsl(160 5% 65%); --ring: hsl(265 60% 50%);
+  --warn: hsl(36 80% 40%); --warn-bg: hsl(42 90% 93%); --good: hsl(150 50% 36%); --good-bg: hsl(145 45% 93%);
+}
+:root[data-theme="dark"] {
+  --bg: hsl(160 20% 10%); --fg: hsl(150 15% 92%); --muted: hsl(155 8% 72%); --line: hsl(160 10% 30%);
+  --outside: hsl(160 5% 38%); --ring: hsl(45 90% 65%);
+  --warn: hsl(42 90% 70%); --warn-bg: hsl(36 40% 16%); --good: hsl(145 50% 70%); --good-bg: hsl(150 35% 15%);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 1rem/1.5 system-ui, sans-serif; }
+main { margin: auto; max-width: 64rem; padding: 1rem; }
+.card { margin: 1rem 0; border: 1px solid var(--line); border-radius: .5rem; }
+.card > header { padding: .75rem; }
+.content { padding: 0 .75rem .75rem; }
+.bar { display: flex; align-items: center; gap: .5rem; }
+.bar h2 { margin: 0; font-size: 1.1rem; }
+.calendar { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.day { min-width: 0; min-height: 4rem; padding: .25rem; border: 1px solid var(--line); font-size: .75rem; }
+.outside { color: var(--outside); }
+.visit p { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.badge { display: inline-block; max-width: 100%; padding: 0 .25rem; border-radius: .25rem; overflow-wrap: anywhere; }
+.neutral { background: var(--line); color: var(--fg); }
+.warn { background: var(--warn-bg); color: var(--warn); }
+.good { background: var(--good-bg); color: var(--good); }
+button, select { min-height: 2rem; border: 1px solid var(--muted); background: var(--bg); color: var(--fg); font: inherit; }
+button:focus-visible, select:focus-visible, [role="tabpanel"]:focus-visible {
+  outline: 2px solid transparent; box-shadow: 0 0 0 3px var(--ring);
+}
+[role="tab"][aria-selected="true"] { font-weight: bold; text-decoration: underline; }
+.states { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }

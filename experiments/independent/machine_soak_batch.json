@@ -1,0 +1,38 @@
+{
+  "python": "3.12.16",
+  "sqlite": "3.55.0",
+  "os": "Linux",
+  "trials": [
+    {
+      "short": false,
+      "starts": 9,
+      "held_ms": 3004.686,
+      "reconcile": 9,
+      "new_receiver_running": 9,
+      "owner_finished": 9,
+      "replay_ms": 169.099,
+      "repeated_finished": 9,
+      "charges": 9,
+      "extra_launches": 0
+    },
+    {
+      "short": true,
+      "starts": 9,
+      "held_ms": 3005.71,
+      "reconcile": 9,
+      "new_receiver_running": 9,
+      "owner_finished": 9,
+      "replay_ms": 164.758,
+      "repeated_finished": 9,
+      "charges": 9,
+      "extra_launches": 0
+    }
+  ],
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

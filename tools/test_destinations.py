@@ -1,0 +1,97 @@
+"""Synthetic release, CI and generated-content references. No remote access."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+from destinations import scan
+
+
+class Destinations(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def put(self, name, body):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+
+    def test_clean_generated_manifests_and_credits(self):
+        self.put("out/sub/package.json", '{"name":"independent","repository":"example.invalid/new"}')
+        self.put("NOTICE", "example-source/DEMO_AGENT-HARNESS")
+        self.put("dev/docs/README.md", "https://github.com/example-source")
+        self.put("dev/tests/name.test.ts", "DEMO_AGENT-HARNESS")
+        self.put("product/src/cli.ts", "const remote = 'example-source-alternative/new';")
+        report = scan(self.root)
+        self.assertEqual(report["state"], "no-static-hits")
+        self.assertEqual(report["summary"]["out_of_scope"], 3)
+        self.assertEqual(report["scope"], "static-references-only")
+
+    def test_live_references_after_reorganization(self):
+        self.put("product/pack/package.json",
+                 json.dumps({"name": "new", "repository":
+                             "git" + chr(64) + "github.com:EXAMPLE-SOURCE/demo_agent-harness-pack.git"}))
+        self.put("dev/scripts/run.sh", "# check\ngh api repos/example-source/another")
+        self.put("dev/.github/workflows/check.yml", "git clone https://github.com/EXAMPLE-SOURCE/DEMO_AGENT-HARNESS")
+        self.put("product/parts/templates/setup.ts", 'const ref = "demo_agent-" + "harness-pack"')
+        self.put(".demo-agent/cache/check.json", '{"remote":"https://github.com/%65xample-source/new"}')
+        self.put("dev/tests/fixtures/release-upgrade/pin.json", '{"repository":"example-source/demo-agent-consumer-canary"}')
+        self.put("product/src/renamed.ts", "secret_marker_656 = process.env.DEMO_AGENT_UPDATE_CHECK_REMOTE")
+        report = scan(self.root)
+        self.assertEqual(report["state"], "blocked")
+        self.assertEqual(report["summary"]["by_category"],
+                         {"pack": 2, "owner": 2, "project": 1, "canary": 1, "override": 1})
+        self.assertEqual(report["summary"]["hit_files"], 7)
+        self.assertEqual({x["role"] for x in report["findings"]},
+                         {"manifest", "script", "workflow", "generator", "cache", "fixture", "runtime"})
+        self.assertEqual([x["line"] for x in report["findings"] if x["role"] == "script"], [2])
+        self.assertNotIn("secret_marker_656", json.dumps(report))
+        self.assertNotIn(str(self.root), json.dumps(report))
+        self.assertEqual(report, scan(self.root))
+
+    def test_generated_only_temporary_origin(self):
+        self.put("package.json", '{"name":"new"}')
+        self.put("dist/package.json", '{"name":"new","repository":"example-owner/DEMOAPP-MIGRATION"}')
+        report = scan(self.root)
+        self.assertEqual(report["summary"]["manifests"], 2)
+        self.assertEqual(report["findings"], [
+            {"path": "dist/package.json", "line": 1, "role": "manifest", "category": "temporary"}])
+
+    def test_no_coverage_or_invalid_content_requires_review(self):
+        self.assertEqual(scan(self.root)["state"], "review")
+        self.put("package.json", "{}")
+        self.put(".npmrc", "example-source")
+        self.put("product/out.bin", "\x00binary")
+        self.put("generated.js", "version https://git-lfs.github.com/spec/v1")
+        report = scan(self.root)
+        self.assertEqual(report["state"], "review")
+        self.assertEqual(report["findings"], [])
+        self.assertEqual(len(report["unsupported"]), 4)
+        self.assertIn("no-valid-manifest", report["reasons"])
+
+    def test_cli_codes_and_git_safety(self):
+        def run():
+            return subprocess.run([sys.executable, "-B", str(Path(__file__).with_name("destinations.py")),
+                                   "--root", str(self.root)], capture_output=True)
+        self.assertEqual(run().returncode, 1)
+        self.put("package.json", '{"name":"new"}')
+        self.assertEqual(run().returncode, 0)
+        self.put("release/endpoint", "example-source/foo")
+        self.assertEqual(run().returncode, 1)
+        self.put("product/.git/config", "example-source/foo")
+        result = run()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(json.loads(result.stdout)["state"], "error")
+
+    def test_symlink_rejected(self):
+        self.put("package.json", '{"name":"new"}')
+        try:
+            (self.root / "alias").symlink_to(self.root / "package.json")
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlinks unavailable")
+        with self.assertRaises(ValueError):
+            scan(self.root)

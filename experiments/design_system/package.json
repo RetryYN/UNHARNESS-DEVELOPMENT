@@ -1,0 +1,17 @@
+{
+  "private": true,
+  "type": "module",
+  "description": "架空画面の試験専用。通常の開発とCIでは不要",
+  "dependencies": {
+    "axe-core": "4.10.3",
+    "esbuild": "0.28.2",
+    "pixelmatch": "7.1.0",
+    "playwright-core": "1.56.1",
+    "pngjs": "7.0.0",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-scanner": "1.2.0",
+    "style-dictionary": "4.4.0",
+    "stylelint": "16.26.1"
+  }
+}

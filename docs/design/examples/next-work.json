@@ -1,0 +1,23 @@
+{
+  "workers": ["claude", "codex", "antigravity"],
+  "observed": {
+    "ACCEPTANCE.md": {"version": "scenario-v1", "reviewed": true}
+  },
+  "tasks": [
+    {"id": "W-1", "title": "Packの生成・導入・復旧", "state": "done", "priority": 1,
+     "registered": "2026-12-26T09:00:00+09:00", "owners": ["codex"], "feature": "F-002"},
+    {"id": "W-2", "title": "判定発行元と関与履歴の接続", "state": "reserved", "priority": 1,
+     "registered": "2026-12-26T09:00:00+09:00", "owners": ["codex"], "feature": "F-003"},
+    {"id": "W-3", "title": "基準版で小変更を一巡", "state": "open", "priority": 1,
+     "registered": "2026-12-26T09:00:00+09:00", "owners": ["claude", "codex", "antigravity"],
+     "feature": "F-001", "needs": ["W-1"]},
+    {"id": "W-4", "title": "必須依存の欠落を検出", "state": "open", "priority": 2,
+     "registered": "2026-12-27T09:00:00+09:00", "owners": ["claude", "codex"],
+     "sources": {"ACCEPTANCE.md": "scenario-v1"}},
+    {"id": "W-5", "title": "並行2件の中断", "state": "open", "priority": 2,
+     "registered": "2026-12-27T09:00:00+09:00", "owners": ["claude", "antigravity"],
+     "sources": {"ACCEPTANCE.md": "scenario-v1"}},
+    {"id": "W-6", "title": "次の作業と除外理由の表示", "state": "open", "priority": 3,
+     "registered": "2026-12-27T10:00:00+09:00", "owners": ["claude"]}
+  ]
+}

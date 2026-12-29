@@ -1,0 +1,580 @@
+{
+ "synthetic": true,
+ "note": "合成データ。実在の試験結果・版・作業の記録ではない。計測値は含まない",
+ "cases": {
+  "tools/process_plan.py": {
+   "needed": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 9,
+     "missed": [],
+     "extra": 6
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 9,
+     "missed": [],
+     "extra": 6
+    }
+   ],
+   "nx": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    }
+   ],
+   "union": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    }
+   ],
+   "fallback": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    }
+   ]
+  },
+  "docs/design/examples/next-work.json": {
+   "needed": [
+    {
+     "suites": [
+      "tools/test_next_work.py"
+     ],
+     "reason": null,
+     "count": 4,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_a"
+     ],
+     "extra": 2
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py"
+     ],
+     "reason": null,
+     "count": 4,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_a"
+     ],
+     "extra": 2
+    }
+   ],
+   "nx": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    }
+   ],
+   "union": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    }
+   ],
+   "fallback": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 9
+    }
+   ]
+  },
+  "docs/design/examples/local.json": {
+   "needed": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py"
+     ],
+     "reason": null,
+     "count": 7,
+     "missed": [],
+     "extra": 6
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py"
+     ],
+     "reason": null,
+     "count": 7,
+     "missed": [],
+     "extra": 6
+    }
+   ],
+   "nx": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 11
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 11
+    }
+   ],
+   "union": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 11
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 11
+    }
+   ],
+   "fallback": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 11
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 11
+    }
+   ]
+  },
+  "REQUIREMENTS.md": {
+   "needed": [
+    {
+     "suites": [
+      "tools/test_check_vmodel_docs.py"
+     ],
+     "reason": null,
+     "count": 3,
+     "missed": [],
+     "extra": 1
+    },
+    {
+     "suites": [
+      "tools/test_check_vmodel_docs.py"
+     ],
+     "reason": null,
+     "count": 3,
+     "missed": [],
+     "extra": 1
+    }
+   ],
+   "nx": [
+    {
+     "suites": [],
+     "reason": null,
+     "count": 0,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+     ],
+     "extra": 0
+    },
+    {
+     "suites": [],
+     "reason": null,
+     "count": 0,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+     ],
+     "extra": 0
+    }
+   ],
+   "union": [
+    {
+     "suites": [
+      "tools/test_check_vmodel_docs.py"
+     ],
+     "reason": null,
+     "count": 3,
+     "missed": [],
+     "extra": 1
+    },
+    {
+     "suites": [
+      "tools/test_check_vmodel_docs.py"
+     ],
+     "reason": null,
+     "count": 3,
+     "missed": [],
+     "extra": 1
+    }
+   ],
+   "fallback": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": "empty selector",
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": "empty selector",
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    }
+   ]
+  },
+  "docs/design/features/F-001.json": {
+   "needed": [
+    {
+     "suites": [],
+     "reason": null,
+     "count": 0,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_c",
+      "tools/test_next_work.py::Synthetic.test_a"
+     ],
+     "extra": 0
+    },
+    {
+     "suites": [],
+     "reason": null,
+     "count": 0,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_b",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_c",
+      "tools/test_next_work.py::Synthetic.test_a"
+     ],
+     "extra": 0
+    }
+   ],
+   "nx": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 8
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 8
+    }
+   ],
+   "union": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 8
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 8
+    }
+   ],
+   "fallback": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": "empty selector",
+     "count": 12,
+     "missed": [],
+     "extra": 8
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": "empty selector",
+     "count": 12,
+     "missed": [],
+     "extra": 8
+    }
+   ]
+  },
+  "docs/vmodel/traceability.yaml": {
+   "needed": [
+    {
+     "suites": [],
+     "reason": null,
+     "count": 0,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+     ],
+     "extra": 0
+    },
+    {
+     "suites": [],
+     "reason": null,
+     "count": 0,
+     "missed": [
+      "tools/test_check_vmodel_docs.py::Synthetic.test_a",
+      "tools/test_check_vmodel_docs.py::Synthetic.test_c"
+     ],
+     "extra": 0
+    }
+   ],
+   "nx": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    }
+   ],
+   "union": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": null,
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    }
+   ],
+   "fallback": [
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": "empty selector",
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    },
+    {
+     "suites": [
+      "tools/test_next_work.py",
+      "tools/test_check_vmodel_docs.py",
+      "experiments/process_review/test_review.py"
+     ],
+     "reason": "empty selector",
+     "count": 12,
+     "missed": [],
+     "extra": 10
+    }
+   ]
+  }
+ }
+}

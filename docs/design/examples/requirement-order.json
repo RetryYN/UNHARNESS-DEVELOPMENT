@@ -1,0 +1,37 @@
+{
+  "project": "判断待ちの解除と優先順変更の隔離確認",
+  "reason": "優先変更の合成例を例に、旧判断の遅着、依存先の更新、独立作業の継続を比較する。実PRへの書込み、起動、権限変更を行わない。",
+  "profile": "Standard",
+  "risks": ["uncertain"],
+  "features": ["F-042", "F-038", "F-045", "F-003", "F-007", "F-010"],
+  "add": ["simulate", "incident", "audit", "recovery"],
+  "questions": {
+    "adoption": {
+      "at": "AT-51",
+      "claim": "採用の決定は指定した2件の採否待ちだけを解消する",
+      "counter": "対象外の検査省略が有効になる、または旧判断待ちが復活する",
+      "target": ["UNHARNESS", "sample-policy", "記録の照合"],
+      "kind": "primary",
+      "sources": ["fixture:requirement-order-1", "fixture:requirement-order-2"],
+      "affects": "spec"
+    },
+    "parallel": {
+      "at": "AT-56",
+      "claim": "2件の修正は並行し、対象外の仕事も継続できる",
+      "counter": "合流順を修正の先行条件に変えたため、片方の着手が遅れる",
+      "target": ["UNHARNESS", "472d434331760fce7841fee94f800101d4d6b518", "隔離した作業一覧"],
+      "kind": "observation",
+      "sources": ["tools/next_work.py", "tools/test_requirement_order.py"],
+      "affects": "integrate"
+    },
+    "revision": {
+      "at": "AT-64",
+      "claim": "合流予定ツリーを変更した経路だけ、新しい証拠を必要とする",
+      "counter": "旧版の結果を再利用するか、無関係な作業まで失効させる",
+      "target": ["UNHARNESS", "472d434331760fce7841fee94f800101d4d6b518", "合成した版と受領の記録"],
+      "kind": "observation",
+      "sources": ["tools/next_work.py", "tools/test_requirement_order.py"],
+      "affects": "judge"
+    }
+  }
+}

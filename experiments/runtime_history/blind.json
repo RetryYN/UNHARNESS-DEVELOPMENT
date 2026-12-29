@@ -1,0 +1,38 @@
+{
+  "alpha0": [
+    "stop"
+  ],
+  "alpha1": [
+    "continue"
+  ],
+  "alpha2": [
+    "reconcile"
+  ],
+  "alpha3": [
+    "stop"
+  ],
+  "alpha4": [
+    "continue"
+  ],
+  "alpha5": [
+    "reconcile"
+  ],
+  "beta0": [
+    "stop"
+  ],
+  "beta1": [
+    "continue"
+  ],
+  "beta2": [
+    "reconcile"
+  ],
+  "beta3": [
+    "stop"
+  ],
+  "beta4": [
+    "continue"
+  ],
+  "beta5": [
+    "reconcile"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "status": "架空画面の期待条件。実ブラウザの測定結果ではありません",
+  "conditions": [[1280, "light"], [390, "light"], [1280, "dark"], [390, "dark"]],
+  "scan": {
+    "counts": {"Badge": 2, "Button": 2, "Card": 2, "CardContent": 2, "CardHeader": 2},
+    "unresolvedBadgeVariants": 1
+  },
+  "previewChecks": 37,
+  "media": [
+    ["play", 1280, "wide", 320], ["reduce", 1280, "wide", 320], ["offline", 1280, "wide", 320],
+    ["play", 390, "tall", 180], ["reduce", 390, "tall", 180], ["offline", 390, "tall", 180]
+  ],
+  "events": {"received": 156, "distinct": 156, "failed": 4},
+  "knownDefects": {
+    "focus": "月を切り替えるとボタンの焦点が失われる",
+    "contrast": "月外の日付、ライトの注意と予約済み表示の色が薄い",
+    "emptyDaily": "日別記録が空だと画面を表示できない"
+  }
+}

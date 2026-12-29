@@ -1,0 +1,50 @@
+--- a/experiments/execute/receive.ts
++++ b/experiments/execute/receive.ts
+@@ -31,15 +31,15 @@
+   const db = new DatabaseSync(file);
+   try {
+     db.exec(`PRAGMA busy_timeout=5000; BEGIN IMMEDIATE;
+-      CREATE TABLE IF NOT EXISTS authority (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, body TEXT NOT NULL);
++      CREATE TABLE IF NOT EXISTS authority (id TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);
+       CREATE TABLE IF NOT EXISTS receipts (operation TEXT PRIMARY KEY, binding TEXT, id TEXT UNIQUE);`);
+-    const current = db.prepare("SELECT version,body FROM authority WHERE id=1").get();
++    const current = db.prepare("SELECT version,body FROM authority WHERE id=?").get(evidence.grant.operation);
+     if (current) {
+       if (typeof current.version !== "number" || version < current.version) return "rejected";
+       if (version === current.version)
+         return isDeepStrictEqual(JSON.parse(String(current.body)),JSON.parse(body)) ? "unchanged" : "rejected";
+     }
+-    db.prepare("INSERT OR REPLACE INTO authority VALUES(1,?,?)").run(version,body);
++    db.prepare("INSERT OR REPLACE INTO authority VALUES(?,?,?)").run(evidence.grant.operation,version,body);
+     db.exec("COMMIT");
+     return "published";
+   } finally { db.close(); }
+@@ -51,7 +51,7 @@
+   try {
+     db.open();
+     db.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
+-    const row = db.prepare("SELECT body FROM authority WHERE id=1 AND version > 0").get();
++    const row = db.prepare("SELECT body FROM authority WHERE id=? AND version > 0").get(order.operation);
+     if (!row) return {state:"held", reason:"unavailable"};
+     const {input, grant, history, review, audit}: Evidence = JSON.parse(String(row.body));
+     if (!["merge","admit"].includes(order.action) || !order.operation.trim() || !peer.trim() ||
+@@ -87,3 +87,6 @@
+     if (Date.now() >= grant.expires) return {state:"held", reason:"expired"};
++    // Never fall back to standalone receipt semantics on a different DB.
++    if (!db.prepare("SELECT 1 FROM eligible WHERE operation=?").get(order.operation))
++      return {state:"held", reason:"changed"};
+     const id = randomUUID();
+     db.prepare("INSERT INTO receipts VALUES(?,?,?)").run(order.operation, binding(order), id);
+--- a/experiments/flow/bridge.ts
++++ b/experiments/flow/bridge.ts
+@@ -27,5 +27,8 @@
+   contribute(file,input,"author",worker);
+-  const previous = read(file,input)?.head?.id;
+-  const decision = issue(file,input,run.runId,"b","pass",{previous}).id;
++  const head = read(file,input)?.head;
++  const decision = head?.run.runId === run.runId && head.run.revision === revision && head.result === "pass" && head.actor === "b"
++    ? head.id
++    : issue(file,input,run.runId,"b","pass",{previous:head?.id}).id;
++  if (!decision) throw Error("unconfirmed decision");
+   const request = {operation,actor:worker,generation,revision,decision,action:"merge"};
+   const grant = {...request,expires,revoked:false};

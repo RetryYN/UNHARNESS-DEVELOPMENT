@@ -1,0 +1,538 @@
+"""Read-only Issue discovery and PR reconciliation. No receipts, checks, approvals or launches."""
+import argparse
+from collections import Counter
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+
+from design_views import read, require
+from instruction_watch import INVALID, SOURCE, instant
+
+UNKNOWN = "未確認"
+MAIN = "main"
+SHA = re.compile("[0-9a-f]{40}")
+
+
+def pages(raw):
+    require(isinstance(raw, list) and raw and all(isinstance(page, list) for page in raw), "pages")
+    require(all(len(page) == 100 for page in raw[:-1]), "partial page")
+    return [row for page in raw for row in page]
+
+
+def index(rows, field="number"):
+    result = {}
+    for row in rows:
+        n = row[field]
+        require(type(n) is int and n > 0 and n not in result, "missing or repeated number")
+        result[n] = row
+    return result
+
+
+def issue_page(repo, get):
+    prefix = f"repos/{repo}/issues?state=all&sort=created&direction="
+    rows = index(pages(get(prefix + "asc&per_page=100", True)))
+    latest = get(prefix + "desc&per_page=1", False)
+    require(rows and len(latest) == 1 and latest[0]["number"] == max(rows), "incomplete tail")
+    require(max(rows) - len(rows) <= 100_000, "excessive gaps")  # Bound allocation on a corrupt tail.
+    issues, opened, invalid = {}, {}, []
+    for n, row in rows.items():
+        try:
+            is_pr = "pull_request" in row
+            url = f"https://github.com/{repo}/{'pull' if is_pr else 'issues'}/{n}"
+            require(row["html_url"].casefold() == url.casefold() and row["state"] in ("open", "closed"), "binding")
+            if is_pr:
+                if row["state"] == "open":
+                    opened[n] = row["updated_at"]
+                continue
+            content = [row["title"], row["body"], row["comments"], row["user"]["login"]]
+            require(label(content[0]) and (content[1] is None or isinstance(content[1], str))
+                    and type(content[2]) is int and content[2] >= 0 and label(content[3]), "Issue")
+            instant(row["updated_at"])
+            issues[str(n)] = dict(url=row["html_url"], state=row["state"], updated=row["updated_at"],
+                                  digest=sha256(json.dumps(content).encode()).hexdigest())
+        except INVALID:
+            invalid.append(n)
+    return dict(issues=issues, last=max(rows), gaps=sorted(set(range(1, max(rows)+1)) - rows.keys()),
+                invalid_issues=sorted(invalid), opened=opened)
+
+
+def capture(repo, get, partial=False):
+    """Let independently verified pulls survive an incomplete Issue scan and vice versa."""
+    result = dict(repo=repo)
+    try:
+        result.update(issue_page(repo, get))
+    except INVALID:
+        if not partial:
+            raise
+    try:
+        prefix = f"repos/{repo}/"
+        base = get(prefix + "git/ref/heads/" + MAIN, False)["object"]["sha"]
+        require(SHA.fullmatch(base), "base")
+        raw = pages(get(prefix + "pulls?state=open&sort=created&direction=asc&per_page=100", True))
+        errors = []
+        pulls = partition(raw, "number", errors)
+        rows = []
+        for n, pr in sorted(pulls.items()):
+            try:
+                require(pr["state"] == "open" and pr["html_url"].casefold() ==
+                        f"https://github.com/{repo}/pull/{n}".casefold(), "PR binding")
+                rows.append(dict(number=n, head=pr["head"]["sha"], branch=pr["head"]["ref"],
+                                 owner=pr["head"]["repo"]["full_name"], target=pr["base"]["ref"],
+                                 draft=pr["draft"], updated=pr["updated_at"]))
+            except INVALID:
+                rows.append(dict(number=n))
+        result.update(base=base, pulls=rows, invalid_pulls=errors)
+    except INVALID:
+        if not partial:
+            raise
+    return result
+
+
+def collect(repo, get, partial=False):
+    require(SOURCE.fullmatch(f"https://github.com/{repo}/issues/1"), "repository")
+    first, second = capture(repo, get, partial), capture(repo, get, partial)
+    if not partial:
+        require(first == second, "repository changed during scan")
+    if any(first.get(k) != second.get(k) for k in ("issues", "last", "gaps", "invalid_issues")):
+        for key in ("issues", "last", "gaps", "invalid_issues"):
+            first.pop(key, None)
+    if any(first.get(k) != second.get(k) for k in ("base", "pulls", "invalid_pulls")):
+        first.pop("pulls", None)
+    opened = first.pop("opened", None)
+    if opened != second.get("opened"):
+        first.pop("issues", None)
+        opened = None
+    if opened is not None and "pulls" in first:
+        actual = {p["number"]: p.get("updated") for p in first["pulls"]}
+        if opened.keys() != actual.keys() and not partial:
+            raise ValueError("PR lists differ")
+        first["missing_pulls"] = sorted(opened.keys() - actual.keys())
+        for pr in first["pulls"]:
+            if opened.get(pr["number"]) != pr.get("updated"):
+                pr["mismatch"] = True
+    return first
+
+
+def label(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def known_gap(proof):
+    try:
+        return bool(label(proof["by"]) and re.fullmatch(r"https://[^/\s]+/[^\s]+", proof["url"])
+                    and instant(proof["at"]) > 0)
+    except INVALID:
+        return False
+
+
+def intake(snapshot, previous, known=None):
+    repo, issues = snapshot["repo"], snapshot["issues"]
+    require(previous.get("repo", repo) == repo, "another repository")
+    old = previous.get("issues", {})
+    invalid = set(snapshot.get("invalid_issues", []))
+    disappeared = sorted({int(n) for n in old.keys() - issues.keys() if n.isdecimal()} - invalid)
+    gaps = set(snapshot.get("gaps", [])) | set(disappeared)
+    last = max(previous.get("last", 0), snapshot.get("last", 0))
+    if "last" in snapshot:
+        require(last - snapshot["last"] <= 100_000, "excessive gaps")
+        gaps.update(range(snapshot["last"]+1, last+1))
+    if "last" not in snapshot:  # Older saved snapshots omit the closed PR sequence.
+        gaps.update(n for n in previous.get("gaps", []) if str(n) not in issues)
+    unknown = sorted(n for n in gaps if not known_gap((known or {}).get(str(n))))
+    detected, sources, good = [], [], {}
+    for n, row in issues.items():
+        if not re.fullmatch("[1-9][0-9]*", n):
+            invalid.add(n)
+            continue
+        try:
+            require(row["state"] in ("open", "closed")
+                    and re.fullmatch("[0-9a-f]{64}", row["digest"])
+                    and row["url"].casefold() == f"https://github.com/{repo}/issues/{n}".casefold(), "Issue")
+            when, prior = instant(row["updated"]), old.get(n)
+            if prior:
+                require(when >= instant(prior["updated"]), "older Issue")
+        except INVALID:
+            invalid.add(int(n))
+            continue
+        good[n] = row
+        sources.append(row["url"])
+        if prior != row:
+            event = "new" if not prior else "updated"
+            if prior and prior["state"] == "closed" and row["state"] == "open":
+                event = "reopened"
+            detected.append(dict(row, number=int(n), event=event))
+    return dict(status=UNKNOWN if invalid or unknown else "ok", gaps=sorted(gaps), disappeared=disappeared,
+                invalid_issues=sorted(invalid, key=str), unknown_gaps=unknown,
+                detected=sorted(detected, key=lambda row: row["number"]),
+                watch_args=[part for url in sources for part in ("--source", url)],
+                checkpoint=dict(repo=repo, issues=good, last=last, gaps=sorted(gaps)))
+
+
+def ancestor(head, base):
+    """False requires a complete local history. Never fetch missing objects."""
+    def git(*args):
+        return subprocess.run(["git", "--no-lazy-fetch", "--no-replace-objects", *args],
+                              capture_output=True, timeout=20)
+    if not SHA.fullmatch(head) or not SHA.fullmatch(base):
+        return None
+    result = git("merge-base", "--is-ancestor", head, base)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1 and git("rev-parse", "--is-shallow-repository").stdout.strip() == b"false":
+        return False
+    return None
+
+
+def route(pr, pulls, repo):
+    start, seen = pr["number"], set()
+    while pr["target"] != MAIN:
+        if pr["number"] in seen:
+            return "cycle" if pr["number"] == start else "blocked-by-cycle"
+        seen.add(pr["number"])
+        parents = [r for r in pulls.values() if r.get("branch") == pr["target"]
+                   and str(r.get("owner")).casefold() == repo.casefold()]
+        if len(parents) != 1:
+            return "outside"
+        pr = parents[0]
+    return "child" if seen else "direct"
+
+
+def review_head_matches(value, head):
+    if value == head:
+        return True
+    require(isinstance(value, str) and re.fullmatch("[a-f0-9]{4,39}", value), "査読SHAの形式を確認")
+    try:
+        result = subprocess.run(["git", "--no-lazy-fetch", "--no-replace-objects", "rev-parse",
+                                 "--disambiguate=" + value], capture_output=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("査読SHAをGitで解決できない") from error
+    matches = result.stdout.decode("ascii").splitlines()
+    require(result.returncode == 0 and not result.stderr and len(matches) == 1,
+            "査読SHAの解決不能または複数一致。完全SHAを照合")
+    return matches[0] == head
+
+
+def partition(items, field, errors):
+    require(isinstance(items, list), field)
+    out = {}
+    for pos, item in enumerate(items):
+        n = item.get(field) if isinstance(item, dict) else None
+        if type(n) is not int or n < 1:
+            errors.append(dict(field=field, position=pos))
+        elif n in out:
+            out[n] = {field: n, "duplicate": True}
+        else:
+            out[n] = item
+    return out
+
+
+def held_row(n, reason):
+    return dict(number=n, kind=UNKNOWN, into=None, ready=False, checked=False, review=UNKNOWN, ci=UNKNOWN,
+                next=[dict(who="進行役", resume=reason)])
+
+
+def order(snapshot, policy, report, contains=ancestor):
+    """Join the delivery inventory to an independent PR report. Only the latter can supply a positive gate."""
+    base, repo = snapshot["base"], snapshot["repo"]
+    require(SHA.fullmatch(base) and repo.casefold() == policy["repo"].casefold(), "repository or base")
+    errors = list(snapshot.get("invalid_pulls", []))
+    pulls = partition(snapshot["pulls"], "number", errors)
+    rules = partition(policy["rules"], "number", errors)
+    checked = partition(report.get("pulls", []), "pr", errors)
+    active = {n for n, row in checked.items() if row.get("state") == "OPEN"}
+    # A source can only feed a current candidate, never another source.
+    candidates = {n for n, rule in rules.items() if n in pulls and rule.get("kind") == "candidate"
+                  and rule.get("head") == pulls[n].get("head") and "into" not in rule}
+    possible = {n for n, rule in rules.items() if n in pulls and rule.get("kind") == "source"}
+
+    def inspect(n, sources, unconfirmed=()):
+        try:
+            return describe(n, pulls[n], pulls, rules.get(n, {}), checked, active, base, repo, policy,
+                            report, contains, candidates, sources, unconfirmed)
+        except INVALID as exc:
+            reason = str(exc) if isinstance(exc, ValueError) and "SHA" in str(exc) else "このPRの入力と照合記録を確認"
+            return held_row(n, reason)
+
+    examined = {n: inspect(n, {}) for n in sorted(possible)}
+    sources = {}
+    for n, row in examined.items():
+        if row["kind"] == "source":
+            sources.setdefault(row["into"], {})[n] = row
+    unconfirmed = pulls.keys() - candidates - {n for n, row in examined.items() if row["kind"] == "source"}
+    rows = [examined[n] if n in examined else inspect(n, sources.get(n, {}), unconfirmed) for n in sorted(pulls)]
+    return dict(base=base, invalid_rows=errors, missing_pulls=snapshot.get("missing_pulls", []),
+                counts=dict(Counter(row["kind"] for row in rows)), ready=sum(row["ready"] for row in rows),
+                missing=sorted(pulls.keys() - active), extra=sorted(active - pulls.keys()),
+                outdated=[row["number"] for row in rows if row["number"] in active and not row["checked"]],
+                pulls=rows)
+
+
+def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, contains, candidates, sources, unconfirmed):
+    head = pr["head"]
+    require(SHA.fullmatch(head) and type(pr["draft"]) is bool and not pr.get("mismatch")
+            and all(label(pr[k]) and not re.search(r"[\s?*:~^]", pr[k]) for k in ("branch", "target"))
+            and re.fullmatch(r"[\w.-]+/[\w.-]+", pr["owner"]), "PR version")
+    instant(pr["updated"])
+    path = route(pr, pulls, repo)
+    record = checked.get(n, {})
+    require(not any(x.get("duplicate") for x in (rule, record)), "duplicate")
+    current = (report.get("taken_at") and instant(report["taken_at"]) >= instant(pr["updated"])
+               and report.get("base") == base == record.get("base") and record.get("head") == head
+               and n in active and record.get("draft") is pr["draft"])
+    current = bool(current)
+    if rule.get("head") != head:
+        rule = {}
+    kind = rule.get("kind", UNKNOWN)
+    included = contains(head, base)
+    waits = []
+
+    def wait(who, resume):
+        waits.append(dict(who=who, resume=resume))
+
+    if "into" in rule:
+        require(kind == "source", "into")
+    if kind == "source":
+        dest = pulls.get(rule["into"])
+        if (type(rule["into"]) is not int or rule["into"] not in candidates
+                or contains(head, dest["head"]) is not True):
+            kind = UNKNOWN
+        else:
+            wait("統合担当", f"#{dest['number']} 経由の取込みを本線で確認")
+    elif kind == "proposal":
+        require(label(rule["resume"]), "resume")
+        wait("進行役", rule["resume"])
+    elif kind != "candidate":
+        kind = UNKNOWN
+    if kind == UNKNOWN:
+        wait("進行役", "現行版の区分を照合")
+    require(isinstance(rule.get("before", {}), dict), "before")
+    before = dict(rule.get("before", {}))
+    require(all(re.fullmatch("[1-9][0-9]*", key) and int(key) != n for key in before), "dependency")
+    for number in sources:
+        if str(number) in before:
+            wait("進行役", f"取込み元 #{number} と先行指定の矛盾を解消")
+        if str(number) in policy.get("holds", {}):
+            wait("進行役", f"保留中の元PR #{number} を再照合")
+    if path == "child":
+        parent, = [r for r in pulls.values() if r.get("branch") == pr["target"]
+                   and str(r.get("owner")).casefold() == repo.casefold()]
+        if parent["number"] not in sources:
+            before.setdefault(str(parent["number"]), parent["head"])
+    if current:
+        require(isinstance(record.get("depends", []), list), "depends")
+        for dependency in record.get("depends", []):
+            parent = dependency["pr"]
+            require(type(parent) is int and parent != n and parent in pulls, "dependency")
+            require(dependency["state"] == "current" and dependency["included"] == pulls[parent]["head"],
+                    "dependency version")
+            if parent in sources:
+                continue
+            if parent in unconfirmed and contains(dependency["included"], base) is not True:
+                wait("進行役", f"先行 #{parent} の区分・版・取込み先と検査記録を照合")
+            before.setdefault(str(parent), pulls[parent]["head"])
+    for key, sha in before.items():
+        if not SHA.fullmatch(sha) or contains(sha, base) is not True or (
+                int(key) in pulls and pulls[int(key)]["head"] != sha):
+            wait("統合担当", f"先行 #{key} の現行版を本線に取り込み再照合")
+    if path == "outside" and before and all(contains(sha, base) is True for sha in before.values()):
+        path = "retarget"
+    if path == "blocked-by-cycle":
+        wait("統合担当", "上流の循環解消後に再照合")
+    elif path != "direct":
+        wait("作成側", "合流先を確認し本線へ付け替える")
+    if included is not False:
+        wait("統合担当", "取込済みの記録を確認" if included else "Git履歴を取得")
+    review = record.get("review", {}) if current else {}
+    decision = review.get("state", UNKNOWN)
+    checks = record.get("checks", []) if current else []
+    require(isinstance(checks, list), "checks")
+    ci = dict(Counter(item["ci"]["state"] for item in checks if label(item["ci"]["state"]))) or UNKNOWN
+    evidence = rule.get("evidence", {})
+    review_head = record.get("head") if record.get("review") else None
+    if "evidence" in rule:
+        require(SHA.fullmatch(evidence["base"]) and ("ci" in evidence or "result" in evidence), "evidence")
+        if "result" in evidence:
+            require(evidence["result"] in ("reject", "rejected", "withdrawn"), "evidence verdict")
+        if "ci" in evidence:
+            require(isinstance(evidence["ci"], list) and all(map(label, evidence["ci"])), "ci")
+            instant(evidence["updated"])
+    if evidence.get("base") == base:
+        # A separate negative verdict can block, never grant. CI observations are display only.
+        if "result" in evidence:
+            decision, review_head = ("withdrawn" if evidence["result"] == "withdrawn" else "reject"), head
+        if ci == UNKNOWN and evidence.get("updated") == pr["updated"]:
+            ci = evidence.get("ci", UNKNOWN)
+    require(isinstance(review.get("records", []), list), "review records")
+    independent = False
+    for verdict in review.get("records", []):
+        if verdict["state"] == "valid":
+            require(verdict["result"] == "pass", "conflicting verdict")
+            require(review_head_matches(verdict["head"], head), "査読SHAと対象SHAを照合")
+            independent = True
+    if (decision != "pass" or not independent or review.get("writers_complete") is not True
+            or review.get("unresolved") != []):
+        if decision == "pass":
+            decision = UNKNOWN
+        wait("作成側" if decision in ("reject", "rejected") else "独立査読者", "現行版の指摘を解消し独立査読に合格")
+    if (not current or record.get("ready") is not True or not SHA.fullmatch(record.get("tree") or "")
+            or not checks or any(item.get("state") != "passed" or item["ci"]["state"] not in
+                ("passed", "not_in_workflow", "not_triggered", "wrong_environment") for item in checks)):
+        wait("検査担当", "現行の基準・対象・予定ツリーで独立検査の判定を確認")
+    if current and record.get("next"):
+        require(isinstance(record["next"], list) and all(label(x["who"]) and label(x["resume"])
+                                                        for x in record["next"]), "next")
+        if record.get("ready") is False:
+            waits.extend(record["next"])
+    if pr["draft"]:
+        wait("作成側", "Draftを解除し再照合")
+    require(isinstance(policy.get("holds", {}), dict), "holds")
+    if str(n) in policy.get("holds", {}):
+        wait("進行役", "操作別の保留記録を再照合")
+    return dict(**pr, kind=kind, into=rule.get("into") if kind == "source" else None, before=before, route=path,
+                     sources=[dict(number=k, review=v["review"]) for k, v in sources.items()],
+                     hold=policy.get("holds", {}).get(str(n)),
+                     in_main=included, checked=current, review=decision, review_head=review_head,
+                     tree=record.get("tree") if current else None,
+                     ci=ci, ready=not waits, next=waits or [dict(who="統合担当", resume="実行直前に権限と版を再照会")])
+
+
+def check_timing(repo, record):
+    """Validate both the archive and the current pointers before reusing either."""
+    def stamp(value):
+        return type(value) is int and value >= 0
+
+    require(isinstance(record, dict) and record.get("repo") == repo and "status" not in record, "timing")
+    last, high = record["observed_ms"], record["report_ms"]
+    require(stamp(last) and stamp(high) and high <= last, "clock")
+    history, current = record["history"], record["current"]
+    require(isinstance(history, list) and isinstance(current, dict), "timing lists")
+
+    def check(entry):
+        version = entry["version"]
+        require(stamp(entry["at"]) and 0 < entry["at"] <= last, "ready time")
+        require(type(version["pr"]) is int and version["pr"] > 0 and
+                all(SHA.fullmatch(version[k]) for k in ("base", "head", "tree")), "ready version")
+        return str(version["pr"])
+
+    latest = {}
+    prior = 0
+    for entry in history:
+        latest[check(entry)] = entry
+        require(prior <= entry["at"], "history order")
+        prior = entry["at"]
+    for key, entry in current.items():
+        require(key == check(entry) and latest.get(key) == entry, "current observation")
+
+
+def timing(repo, integration, report, previous, now):
+    """Only publish a complete measurement. A failed read leaves the last good checkpoint intact."""
+    rows = integration.get("pulls", [])
+    for row in rows:
+        row["ready_since_ms"] = "不明"
+    try:
+        if previous != {}:
+            check_timing(repo, previous)
+    except INVALID:
+        return dict(status=UNKNOWN)
+    try:
+        result = measure_ready(repo, integration, report, previous, now)
+        check_timing(repo, result)
+        times = [result["current"].get(str(row["number"]), {}).get("at", "不明") for row in rows]
+    except INVALID:
+        integration["timing_status"] = UNKNOWN
+        return previous or dict(status=UNKNOWN)
+    for row, at in zip(rows, times):
+        row["ready_since_ms"] = at
+    return result
+
+
+def measure_ready(repo, integration, report, previous, now):
+    """First observed readiness in each uninterrupted series of live checks, in epoch ms."""
+    history = list(previous.get("history", []))
+    last = previous.get("observed_ms", 0)
+    high = previous.get("report_ms", 0)
+    result = dict(repo=repo, history=history, current={}, observed_ms=last, report_ms=high)
+    # Snapshot replay is not a new observation. Do not timestamp a failed or reversed read.
+    if now is None or now < last:
+        return result
+    result["observed_ms"] = now
+    try:
+        taken = instant(report["taken_at"])
+    except INVALID:
+        return result
+    if not 0 < taken <= now or taken < high:
+        return result
+    if integration.get("invalid_rows") or integration.get("missing_pulls"):
+        return result
+    result["report_ms"] = taken
+    for row in integration.get("pulls", []):
+        if not row["ready"] or not isinstance(row["ci"], dict) or not row["ci"].get("passed"):
+            continue
+        key = str(row["number"])
+        version = dict(pr=row["number"], base=integration["base"], head=row["head"], tree=row["tree"])
+        old = previous.get("current", {}).get(key)
+        if old and old["version"] == version:
+            entry = old
+        else:
+            # Replaying the same report cannot start a new interval after a break.
+            if taken <= high:
+                continue
+            entry = dict(version=version, at=now)
+            history.append(entry)
+        result["current"][key] = entry
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("policy", type=Path, help="versioned classification and holds")
+    parser.add_argument("--snapshot", type=Path, help="replay a previous snapshot without GitHub")
+    parser.add_argument("--previous", type=Path, help="previous successful output")
+    parser.add_argument("--report", type=Path, help="pr_check.py --json")
+    args = parser.parse_args()
+    calls = requests = 0
+
+    def get(path, paginate):
+        nonlocal calls, requests
+        calls += 1
+        options = ["--paginate", "--slurp"] if paginate else []
+        data = json.loads(subprocess.run(["gh", "api", *options, path], capture_output=True,
+                                         timeout=120, check=True).stdout)
+        requests += len(data) if paginate else 1
+        return data
+
+    try:
+        policy = read(args.policy)
+        snapshot = read(args.snapshot)["snapshot"] if args.snapshot else collect(policy["repo"], get, partial=True)
+        result = dict(snapshot=snapshot)
+    except INVALID as error:
+        print(json.dumps(dict(status=UNKNOWN, reason=type(error).__name__, gh_calls=calls), ensure_ascii=False))
+        raise SystemExit(1)
+    prior, report = {}, {}
+    try:
+        prior = read(args.previous) if args.previous else {}
+        previous = prior["checkpoint"] if args.previous else {}
+        result.update(intake(snapshot, previous, policy.get("known_gaps")))
+    except INVALID as error:
+        result.update(status=UNKNOWN, reason=type(error).__name__)
+    try:
+        report = read(args.report) if args.report else {}
+        result["integration"] = order(snapshot, policy, report)
+    except INVALID as error:
+        result["integration"] = dict(status=UNKNOWN, reason=type(error).__name__)
+    try:
+        now = None if args.snapshot or result["status"] != "ok" else time.time_ns() // 1_000_000
+        result["timing"] = timing(snapshot["repo"], result["integration"], report, prior.get("timing") if args.previous else {}, now)
+    except INVALID:
+        result["timing"] = dict(status=UNKNOWN)
+    print(json.dumps(dict(result, gh_calls=calls, api_pages=requests), ensure_ascii=False, indent=2))
+    if (result["status"] == UNKNOWN or "pulls" not in result["integration"]
+            or result["integration"]["missing_pulls"] or result["integration"]["invalid_rows"]):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

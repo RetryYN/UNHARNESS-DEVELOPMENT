@@ -1,0 +1,418 @@
+{
+  "repo": "example/project",
+  "snapshot": {
+    "repo": "example/project",
+    "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+    "issues": {},
+    "pulls": [
+      {
+        "number": 24,
+        "head": "04ef73dd47330df7c90aca64e18c12d37e5054f1",
+        "branch": "sample-24",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:12:00Z"
+      },
+      {
+        "number": 31,
+        "head": "46c700e631c3be1e8c8711384676dc662de0e955",
+        "branch": "sample-31",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:15:00Z"
+      },
+      {
+        "number": 47,
+        "head": "375d88150f81730d5537f4bfbe0783f3fd40a6fd",
+        "branch": "sample-47",
+        "owner": "example/project",
+        "target": "sample-24",
+        "draft": true,
+        "updated": "2025-01-01T00:23:00Z"
+      },
+      {
+        "number": 53,
+        "head": "7d4c98d080a7f95bf3497554ee9beff8c52d08d3",
+        "branch": "sample-53",
+        "owner": "example/project",
+        "target": "sample-24",
+        "draft": true,
+        "updated": "2025-01-01T00:26:00Z"
+      },
+      {
+        "number": 54,
+        "head": "6608de4dad53111f1ffac82b29e00b3a554ed4d3",
+        "branch": "sample-54",
+        "owner": "example/project",
+        "target": "sample-24",
+        "draft": true,
+        "updated": "2025-01-01T00:27:00Z"
+      },
+      {
+        "number": 56,
+        "head": "24e1379542e52ff14fbb65b48f63e226075b9de1",
+        "branch": "sample-56",
+        "owner": "example/project",
+        "target": "sample-24",
+        "draft": true,
+        "updated": "2025-01-01T00:28:00Z"
+      },
+      {
+        "number": 57,
+        "head": "7a2e49ab7b766525750d130d1ef00ebc38607f32",
+        "branch": "sample-57",
+        "owner": "example/project",
+        "target": "sample-24",
+        "draft": true,
+        "updated": "2025-01-01T00:28:00Z"
+      },
+      {
+        "number": 60,
+        "head": "f10dc3ce91f438f198b6cf96e4a36d8012ccb3e4",
+        "branch": "sample-60",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:30:00Z"
+      },
+      {
+        "number": 63,
+        "head": "8bbff779e6e66772eace2e3ff12f556daa6097e3",
+        "branch": "sample-63",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:31:00Z"
+      },
+      {
+        "number": 67,
+        "head": "d98ea237c24d1fd0f066ef74dc394e4d209d6e7e",
+        "branch": "sample-67",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:33:00Z"
+      },
+      {
+        "number": 69,
+        "head": "6ab70211c223158b3ea86380931b84a31d13a4ef",
+        "branch": "sample-69",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:34:00Z"
+      },
+      {
+        "number": 71,
+        "head": "1b524d60f5780415d5e947705d19afe6625a64a7",
+        "branch": "sample-71",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:35:00Z"
+      },
+      {
+        "number": 74,
+        "head": "d5ffe338baba5a029921fedf31256d549a45dd4a",
+        "branch": "sample-74",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:37:00Z"
+      },
+      {
+        "number": 76,
+        "head": "3272112eb0220fa69eef88e262f9198b123d627f",
+        "branch": "sample-76",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:38:00Z"
+      },
+      {
+        "number": 77,
+        "head": "62d31f8f71a4e979e529b896c5bb6c326f10b9d9",
+        "branch": "sample-77",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:38:00Z"
+      },
+      {
+        "number": 78,
+        "head": "75689e2ada366ba6d1cc58040aa6024fcc5fd678",
+        "branch": "sample-78",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:39:00Z"
+      },
+      {
+        "number": 79,
+        "head": "21928723642414d711d8fbe0e10b6adb29c0a2de",
+        "branch": "sample-79",
+        "owner": "example/project",
+        "target": "sample-74",
+        "draft": true,
+        "updated": "2025-01-01T00:39:00Z"
+      },
+      {
+        "number": 80,
+        "head": "56116f111cd6c1a3db5fb71eb300dfb173e87b66",
+        "branch": "sample-80",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:40:00Z"
+      },
+      {
+        "number": 81,
+        "head": "7d4ba0cb3b08b50a84447a5d2afc0642a4b54f65",
+        "branch": "sample-81",
+        "owner": "example/project",
+        "target": "main",
+        "draft": true,
+        "updated": "2025-01-01T00:40:00Z"
+      },
+      {
+        "number": 83,
+        "head": "dbdf7725c316a6ff35603dd9b1c9bda01a7aff5b",
+        "branch": "sample-83",
+        "owner": "example/project",
+        "target": "sample-77",
+        "draft": true,
+        "updated": "2025-01-01T00:41:00Z"
+      }
+    ]
+  },
+  "rules": [
+    {
+      "number": 24,
+      "head": "04ef73dd47330df7c90aca64e18c12d37e5054f1",
+      "kind": "source",
+      "into": 76
+    },
+    {
+      "number": 31,
+      "head": "46c700e631c3be1e8c8711384676dc662de0e955",
+      "kind": "source",
+      "into": 78
+    },
+    {
+      "number": 47,
+      "head": "375d88150f81730d5537f4bfbe0783f3fd40a6fd",
+      "kind": "source",
+      "into": 76
+    },
+    {
+      "number": 53,
+      "head": "7d4c98d080a7f95bf3497554ee9beff8c52d08d3",
+      "kind": "source",
+      "into": 76
+    },
+    {
+      "number": 54,
+      "head": "6608de4dad53111f1ffac82b29e00b3a554ed4d3",
+      "kind": "source",
+      "into": 76
+    },
+    {
+      "number": 56,
+      "head": "24e1379542e52ff14fbb65b48f63e226075b9de1",
+      "kind": "source",
+      "into": 76
+    },
+    {
+      "number": 57,
+      "head": "7a2e49ab7b766525750d130d1ef00ebc38607f32",
+      "kind": "source",
+      "into": 78
+    },
+    {
+      "number": 60,
+      "head": "f10dc3ce91f438f198b6cf96e4a36d8012ccb3e4",
+      "kind": "proposal",
+      "resume": "再審査の承認を得た後、対象版を照合する。",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:30:00Z"
+      }
+    },
+    {
+      "number": 63,
+      "head": "8bbff779e6e66772eace2e3ff12f556daa6097e3",
+      "kind": "source",
+      "into": 67,
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:31:00Z"
+      }
+    },
+    {
+      "number": 67,
+      "head": "d98ea237c24d1fd0f066ef74dc394e4d209d6e7e",
+      "kind": "candidate",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:33:00Z"
+      }
+    },
+    {
+      "number": 69,
+      "head": "6ab70211c223158b3ea86380931b84a31d13a4ef",
+      "kind": "proposal",
+      "resume": "再審査の承認を得た後、対象版を照合する。",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:34:00Z"
+      }
+    },
+    {
+      "number": 71,
+      "head": "1b524d60f5780415d5e947705d19afe6625a64a7",
+      "kind": "source",
+      "into": 76,
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:35:00Z"
+      }
+    },
+    {
+      "number": 74,
+      "head": "d5ffe338baba5a029921fedf31256d549a45dd4a",
+      "kind": "candidate",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:37:00Z"
+      }
+    },
+    {
+      "number": 76,
+      "head": "3272112eb0220fa69eef88e262f9198b123d627f",
+      "kind": "candidate",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:38:00Z"
+      }
+    },
+    {
+      "number": 77,
+      "head": "62d31f8f71a4e979e529b896c5bb6c326f10b9d9",
+      "kind": "candidate",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:38:00Z"
+      }
+    },
+    {
+      "number": 78,
+      "head": "75689e2ada366ba6d1cc58040aa6024fcc5fd678",
+      "kind": "candidate",
+      "before": {
+        "76": "3272112eb0220fa69eef88e262f9198b123d627f"
+      },
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:39:00Z"
+      }
+    },
+    {
+      "number": 79,
+      "head": "21928723642414d711d8fbe0e10b6adb29c0a2de",
+      "kind": "candidate",
+      "before": {
+        "74": "d5ffe338baba5a029921fedf31256d549a45dd4a"
+      },
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:39:00Z"
+      }
+    },
+    {
+      "number": 80,
+      "head": "56116f111cd6c1a3db5fb71eb300dfb173e87b66",
+      "kind": "candidate",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:40:00Z"
+      }
+    },
+    {
+      "number": 81,
+      "head": "7d4ba0cb3b08b50a84447a5d2afc0642a4b54f65",
+      "kind": "candidate",
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:40:00Z"
+      }
+    },
+    {
+      "number": 83,
+      "head": "dbdf7725c316a6ff35603dd9b1c9bda01a7aff5b",
+      "kind": "candidate",
+      "before": {
+        "77": "62d31f8f71a4e979e529b896c5bb6c326f10b9d9"
+      },
+      "evidence": {
+        "base": "9cb06091321cee4abec76d48ba20f0882dc44c0d",
+        "ci": [
+          "regression=SUCCESS",
+          "design=SUCCESS"
+        ],
+        "updated": "2025-01-01T00:41:00Z",
+        "result": "reject",
+        "source": "synthetic review"
+      }
+    }
+  ]
+}

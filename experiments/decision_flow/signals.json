@@ -1,0 +1,122 @@
+{
+  "A01": [
+    "yes",
+    false,
+    false
+  ],
+  "A02": [
+    "yes",
+    false,
+    false
+  ],
+  "A03": [
+    "yes",
+    false,
+    false
+  ],
+  "A04": [
+    "yes",
+    false,
+    false
+  ],
+  "A05": [
+    "yes",
+    false,
+    true
+  ],
+  "A06": [
+    "yes",
+    false,
+    true
+  ],
+  "A07": [
+    "yes",
+    false,
+    true
+  ],
+  "A08": [
+    "yes",
+    false,
+    true
+  ],
+  "A09": [
+    "yes",
+    true,
+    true
+  ],
+  "A10": [
+    "yes",
+    true,
+    true
+  ],
+  "A11": [
+    "no",
+    false,
+    true
+  ],
+  "A12": [
+    "no",
+    false,
+    true
+  ],
+  "B01": [
+    "yes",
+    false,
+    false
+  ],
+  "B02": [
+    "yes",
+    false,
+    false
+  ],
+  "B03": [
+    "yes",
+    false,
+    false
+  ],
+  "B04": [
+    "yes",
+    false,
+    false
+  ],
+  "B05": [
+    "yes",
+    false,
+    true
+  ],
+  "B06": [
+    "yes",
+    false,
+    true
+  ],
+  "B07": [
+    "yes",
+    false,
+    true
+  ],
+  "B08": [
+    "yes",
+    false,
+    true
+  ],
+  "B09": [
+    "yes",
+    true,
+    true
+  ],
+  "B10": [
+    "yes",
+    true,
+    true
+  ],
+  "B11": [
+    "no",
+    false,
+    true
+  ],
+  "B12": [
+    "no",
+    false,
+    true
+  ]
+}

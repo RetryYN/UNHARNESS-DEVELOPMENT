@@ -1,0 +1,42 @@
+{
+  "upstream": null,
+  "synthetic": {
+    "receipt_rejections": [
+      "attempt",
+      "check",
+      "receipt"
+    ],
+    "denied": {
+      "stage": "benchmark-suite",
+      "revision": "benchmark-suite",
+      "generation": "benchmark-route",
+      "effort": "benchmark-route",
+      "skills": "benchmark-route",
+      "independence": "benchmark-independence",
+      "unmeasured": "benchmark-unmeasured",
+      "permission": "permission"
+    },
+    "evaluated_tokens": 51,
+    "first": "reserved",
+    "retry": "existing",
+    "full": "waiting",
+    "missing_parent_preview": "preview",
+    "guarded": [
+      "scope-mismatch",
+      "scope-mismatch",
+      "scope-mismatch"
+    ],
+    "before": [
+      2500,
+      1
+    ],
+    "pending": [
+      2200,
+      0
+    ],
+    "settled": [
+      2280,
+      0
+    ]
+  }
+}

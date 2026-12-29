@@ -1,0 +1,23 @@
+{
+  "project": "検査結果と根拠の判定部品を比較する",
+  "profile": "Standard",
+  "reason": "未実行・検査器異常・欠陥を同じ反例で区別し、接続・手直し・復旧を含めて採否を決める。参考実装の試行版は比較用。",
+  "features": ["F-010"],
+  "risks": ["component"],
+  "parts": [
+    {
+      "feature": "F-010",
+      "source": "UT",
+      "name": "参考実装の記録項目を取り入れてUNHARNESSで判定する案",
+      "ref": "fixture:parts-1",
+      "basis": "standalone"
+    },
+    {
+      "feature": "F-010",
+      "source": "native",
+      "name": "既存のUNHARNESSの記録と判定だけを使う案",
+      "ref": "fixture:parts-2",
+      "basis": "standalone"
+    }
+  ]
+}

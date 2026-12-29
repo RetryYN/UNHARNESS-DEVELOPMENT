@@ -1,0 +1,96 @@
+{
+  "scope": "immutable-export-only/warm-cache/fresh-process-included",
+  "node": "v24.12.0",
+  "controls": [
+    "empty-rejected",
+    "unicode-multichunk-empty-dir-binary",
+    "same-size-change",
+    "checkout-rejected",
+    "link-target-only",
+    "invalid-path-rejected"
+  ],
+  "rounds": 12,
+  "input_files": 930,
+  "input_bytes": 7741687,
+  "elapsed_ms": {
+    "node_fresh": {
+      "samples": [
+        496.746,
+        525.573,
+        571.885,
+        549.868,
+        582.052,
+        504.384,
+        524.249,
+        544.152,
+        540.226,
+        574.464,
+        534.682,
+        540.293
+      ],
+      "median": 540.26,
+      "p90": 574.464
+    },
+    "node_reuse": {
+      "samples": [
+        48.415,
+        49.216,
+        51.491,
+        48.881,
+        50.36,
+        50.222,
+        51.316,
+        45.289,
+        48.617,
+        49.384,
+        51.818,
+        52.454
+      ],
+      "median": 49.803,
+      "p90": 51.818
+    },
+    "rust_1": {
+      "samples": [
+        13.05,
+        11.606,
+        11.519,
+        12.459,
+        12.9,
+        11.562,
+        11.695,
+        11.417,
+        12.901,
+        11.431,
+        11.818,
+        12.076
+      ],
+      "median": 11.756,
+      "p90": 12.901
+    },
+    "rust_4": {
+      "samples": [
+        6.922,
+        6.183,
+        6.601,
+        6.824,
+        7.146,
+        6.932,
+        7.618,
+        6.613,
+        6.585,
+        6.168,
+        7.579,
+        7.244
+      ],
+      "median": 6.873,
+      "p90": 7.579
+    }
+  },
+  "sample_context": {
+    "kind": "isolated-replay",
+    "os": "Linux",
+    "python": "3.12.16",
+    "source_files": 930,
+    "archive_sha256": "e5e6dba18ed514ecd5dd9a65c46c7a12ca0d50ba09ec2eae854b0f38c646e03a"
+  }
+}

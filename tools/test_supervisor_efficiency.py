@@ -12,11 +12,18 @@ def observed():
         run.update(usage_complete=True, usage=[
             dict(ref=change + "-runner", unit="runner-ms", amount=6),
             dict(ref=change + "-work", unit="model-input-tokens", amount=30)])
+        events = {e["kind"]: e for e in run["events"]}
+        failure = events["failed"]
+        failure["investigation_started_ms"] = failure["at"] + 1
+        review = events["reviewed"]
+        review["requested_ms"] = review["at"] - 2
+        done = events["completed"]
+        done["merged_ms"] = done["at"] - 1
     return plan, log
 
 
 class Efficiency(unittest.TestCase):
-    def test_actuals_include_incomplete_and_assisted_work(self):
+    def test_actuals_and_overlapping_waits_are_separate(self):
         plan, log = observed()
         a, b, c = (log["changes"][key] for key in "ABC")
         a["events"] *= 2
@@ -31,6 +38,112 @@ class Efficiency(unittest.TestCase):
         self.assertEqual(report["usage"], {
             "runner-ms": dict(total=18, per_accepted=9),
             "model-input-tokens": dict(total=90, per_accepted=45)})
+        a_waits = report["waits"]["A"]
+        self.assertEqual(a_waits["ci"], [dict(investigation_ms=1, repair_ms=4)])
+        self.assertEqual(a_waits["review_ms"], [2])
+        self.assertEqual(a_waits["merge_ms"], 2)
+        self.assertEqual(a_waits["receipt_ms"], 6)
+        self.assertIsNone(report["waits"]["C"]["receipt_ms"])
+        self.assertEqual(report["waits"]["C"]["pending_receipt_ms"], 22)
+
+    def test_merge_wait_begins_when_both_check_and_review_exist(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        checked, reviewed, done = events[-4:-1]
+        events[-4:-2] = [reviewed | dict(at=checked["at"], requested_ms=checked["at"]),
+                         checked | dict(at=reviewed["at"])]
+        done["merged_ms"] = reviewed["at"]
+        waits = efficiency.measure(plan, log)["waits"]["A"]
+        self.assertEqual((waits["review_ms"], waits["merge_ms"]), ([0], 0))
+        done["merged_ms"] -= 1
+        self.assertIsNone(efficiency.measure(plan, log)["waits"]["A"]["merge_ms"])
+
+    def test_same_version_remains_ready_across_checks_and_early_renewals(self):
+        for at in (16, 18):  # Either side of the recorded merge at 17.
+            with self.subTest(at=at):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                checked, reviewed = events[-4:-2]
+                reviewed["expires"] = at + 1
+                events[-2:-2] = [checked | dict(at=at, ref="check-again"),
+                                 reviewed | dict(at=at, ref="renew", requested_ms=15, expires=30)]
+                waits = efficiency.measure(plan, log)["waits"]["A"]
+                self.assertEqual(waits["merge_ms"], 2)
+                self.assertEqual(waits["review_ms"], [2, at - 15])
+
+    def test_revocation_and_expiry_break_readiness_until_renewal(self):
+        for revoked, at in ((False, 16), (False, 17), (True, 17)):
+            with self.subTest(revoked=revoked, at=at):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                review, done = events[-3:-1]
+                if revoked:
+                    events.insert(-2, dict(kind="revoked", at=16, ref="withdraw"))
+                else:
+                    review["expires"] = 16
+                events.insert(-2, review | dict(at=at, ref="renew", requested_ms=16, expires=30))
+                waits = efficiency.measure(plan, log)["waits"]["A"]
+                self.assertEqual(waits["merge_ms"], 17 - at)
+                self.assertEqual(waits["review_ms"], [2, at - 16])
+                done["merged_ms"] = at - 1
+                self.assertIsNone(efficiency.measure(plan, log)["waits"]["A"]["merge_ms"])
+
+    def test_replacing_either_version_identifier_restarts_the_wait(self):
+        for index in (-4, -3):
+            for field in ("head", "tree"):
+                with self.subTest(index=index, field=field):
+                    plan, log = observed()
+                    events = log["changes"]["A"]["events"]
+                    original = events[index]
+                    events[-2:-2] = [original | {field: "e" * 40, "at": 16, "ref": "other"},
+                                     original | dict(at=17, ref="restored")]
+                    self.assertEqual(efficiency.measure(plan, log)["waits"]["A"]["merge_ms"], 0)
+
+    def test_retry_on_the_same_version_needs_its_own_ready_time(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        repair, checked, reviewed = events[3:6]
+        events[2:2] = [checked | dict(at=3, ref="first-check"),
+                       reviewed | dict(at=3, ref="first-review", requested_ms=2)]
+        for event in events[-4:]:
+            event["phase_ref"] = repair["ref"]
+        waits = efficiency.measure(plan, log)["waits"]["A"]
+        self.assertEqual(waits["merge_ms"], 2)
+        self.assertEqual(waits["review_ms"], [1, 2])
+
+    def test_previous_attempt_notifications_do_not_change_waits(self):
+        for signal in ("failed", "rejected", "checked", "reviewed", "revoked"):
+            with self.subTest(kind=signal):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                old = dict(head="e" * 40, tree="f" * 40)
+                events[2].update(old)
+                before = efficiency.measure(plan, log)
+                events.insert(-2, events[-3] | old | dict(kind=signal, ref="late", phase_ref=events[1]["ref"], at=17))
+                self.assertEqual(efficiency.measure(plan, log), before)
+
+    def test_late_objection_to_delivered_artifact_prevents_acceptance(self):
+        for signal in ("failed", "rejected", "revoked"):
+            with self.subTest(kind=signal):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                events.insert(-2, events[-3] | dict(kind=signal, ref="late", phase_ref=events[1]["ref"], at=17))
+                report = efficiency.measure(plan, log)
+                self.assertEqual(report["accepted"], 2)
+                self.assertIsNone(report["waits"]["A"])
+                self.assertIsNone(report["usage"])
+
+    def test_missing_measurements_and_invalid_times_remain_unknown(self):
+        plan, log = example()
+        log["changes"]["A"]["events"][-3]["requested_ms"] = True
+        report = efficiency.measure(plan, log)
+        self.assertIsNone(report["usage"])
+        waits = report["waits"]["A"]
+        self.assertIsNone(waits["ci"][0]["investigation_ms"])
+        self.assertIsNone(waits["merge_ms"])
+        self.assertEqual(waits["review_ms"], [None])
+        del log["changes"]["B"]
+        self.assertIsNone(efficiency.measure(plan, log)["waits"]["B"])
 
     def test_no_receipts_missing_charges_and_conflicting_postings(self):
         plan, log = observed()
@@ -46,6 +159,7 @@ class Efficiency(unittest.TestCase):
         run["usage"].append(run["usage"][0] | dict(amount=1))
         report = efficiency.measure(plan, log)
         self.assertIsNone(report["usage"])
+        self.assertEqual(report["waits"]["A"]["review_ms"], [2])
 
     def test_reusing_a_settlement_on_another_request_is_ambiguous(self):
         plan, log = observed()
@@ -62,6 +176,99 @@ class Efficiency(unittest.TestCase):
         report = efficiency.measure(plan, log)
         self.assertIsNone(report["usage"])
         self.assertEqual(report["accepted"], 3)
+        self.assertEqual(report["waits"]["A"]["merge_ms"], 2)
+
+    def test_review_request_from_before_repair_and_late_investigation(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        events[2]["investigation_started_ms"] = events[3]["at"] + 1
+        events[-3]["requested_ms"] = events[3]["at"] - 1
+        waits = efficiency.measure(plan, log)["waits"]["A"]
+        self.assertEqual(waits["ci"], [dict(investigation_ms=None, repair_ms=4)])
+        self.assertEqual(waits["review_ms"], [None])
+
+    def test_deferred_failure_uses_its_original_time_for_ci_waits(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        start, repair, check = events[1], events[3], events[4]
+        version = {key: check[key] for key in ("head", "tree")}
+        events[4:] = [
+            dict(kind="failed", at=8, ref="deferred-job", phase_ref=start["ref"],
+                 investigation_started_ms=9, **version),
+            dict(kind="failed", at=10, ref="current-job", phase_ref=repair["ref"],
+                 investigation_started_ms=11, **version),
+            check | dict(phase_ref=repair["ref"]),
+            dict(kind="repair_started", at=14, ref="second-repair"),
+        ]
+        waits = efficiency.measure(plan, log)["waits"]["A"]
+        self.assertEqual(waits["ci"], [dict(investigation_ms=1, repair_ms=4),
+                                       dict(investigation_ms=1, repair_ms=6)])
+        score = efficiency.metrics.measure(plan, log)["changes"]["A"]
+        self.assertEqual((score["state"], score["repair_ms"]), ("check", [4, 4]))
+
+    def test_deferred_jobs_exclude_other_versions_and_replays(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        start, repair, check = events[1], events[3], events[4]
+        version = {key: check[key] for key in ("head", "tree")}
+        phase_ref = start["ref"]
+        first = dict(kind="failed", at=8, ref="first-deferred", phase_ref=phase_ref,
+                     investigation_started_ms=15, **version)
+        second = dict(kind="failed", at=9, ref="second-deferred", phase_ref=phase_ref,
+                      investigation_started_ms=14, **version)
+        events[4:] = [
+            first, second, check | dict(phase_ref=repair["ref"]),
+            dict(kind="failed", at=13, ref="unrelated-late", phase_ref=phase_ref,
+                 investigation_started_ms=13, head="d" * 40, tree="e" * 40),
+            dict(kind="repair_started", at=16, ref="second-repair"),
+            deepcopy(second),
+        ]
+        waits = efficiency.measure(plan, log)["waits"]["A"]
+        self.assertEqual(waits["ci"], [dict(investigation_ms=1, repair_ms=4),
+                                       dict(investigation_ms=6, repair_ms=8)])
+        timelines = {}
+        score = efficiency.metrics.measure(plan, log, timelines=timelines)["changes"]["A"]
+        self.assertEqual((score["state"], score["repair_ms"]), ("check", [4, 8]))
+        self.assertEqual([event["ref"] for event in timelines["A"] if event["kind"] == "failed"],
+                         [events[2]["ref"], first["ref"], second["ref"]])
+
+    def test_first_valid_investigation_across_jobs_before_one_repair(self):
+        for first, second, delay in ((6, 5, 2), (None, 4, 1), (6, 3, 3), (8, 7, 4), (True, 8, None)):
+            with self.subTest(first=first, second=second):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                events[2]["investigation_started_ms"] = first
+                events.insert(3, dict(kind="failed", at=4, ref="job2", investigation_started_ms=second))
+                waits = efficiency.measure(plan, log)["waits"]["A"]
+                self.assertEqual(waits["ci"], [dict(investigation_ms=delay, repair_ms=4)])
+
+    def test_open_incident_uses_only_its_own_jobs_through_observation_end(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        events[4:] = [dict(kind="failed", at=9, ref="retry1", investigation_started_ms=101),
+                      dict(kind="failed", at=10, ref="retry2", investigation_started_ms=100)]
+        waits = efficiency.measure(plan, log)["waits"]["A"]
+        self.assertEqual(waits["ci"], [dict(investigation_ms=1, repair_ms=4),
+                                       dict(investigation_ms=91, repair_ms=None)])
+
+    def test_rejected_review_and_recheck_are_separate_from_ci_failures(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        events[2] = dict(kind="rejected", ref="verdict", at=3, requested_ms=2)
+        waits = efficiency.measure(plan, log)["waits"]["A"]
+        self.assertEqual(waits["review_ms"], [1, 2])
+        self.assertEqual(waits["ci"], [])
+
+    def test_pending_investigation_is_never_a_repair(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        del events[3:]
+        report = efficiency.measure(plan, log)
+        self.assertEqual(report["waits"]["A"]["ci"], [dict(investigation_ms=1, repair_ms=None)])
+        self.assertEqual(report["usage"]["runner-ms"], dict(total=18, per_accepted=9))
+        events[-1]["investigation_started_ms"] = log["through_ms"] + 1
+        result = efficiency.measure(plan, log)["waits"]["A"]["ci"][0]
+        self.assertIsNone(result["investigation_ms"])
 
     def test_receipts_survive_missing_activity_with_or_without_intervention(self):
         for assisted in (False, True):

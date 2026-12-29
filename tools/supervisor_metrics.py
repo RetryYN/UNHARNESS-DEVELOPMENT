@@ -52,7 +52,7 @@ def capacity(windows, begin, end):
                 possible_ms=possible, parallel_ms=parallel, parallel_rate=parallel / possible if possible else None)
 
 
-def trace(plan, item, run, end, seen, claims):
+def trace(plan, item, run, end, seen, claims, timeline=None):
     """Keep validated output identities even if a later event invalidates the receipt."""
     require(all(run[k] == plan[k] for k in ("config", "mode"))
             and all(run[k] == item[k] for k in ("request", "target")), "changed-trial")
@@ -138,8 +138,10 @@ def trace(plan, item, run, end, seen, claims):
                 elif (source != phase or legacy or overlaps(version, first_evidence)) and (
                         not active or not overlaps(version, [active])):
                     # A later check may identify this objection as relevant again.
-                    delayed.setdefault(version, event)
+                    delayed.setdefault(version, []).append(event)
                     continue
+        if timeline is not None:
+            timeline.append(event)
         if kind == "intervention":
             interventions += 1
         elif kind in ("decision", "reserved"):
@@ -199,9 +201,15 @@ def trace(plan, item, run, end, seen, claims):
             raise ValueError("unknown-event")
         if kind in ("checked", "reviewed") and delayed:
             active = candidate()
-            for prior, objection in list(delayed.items()):
+            for prior, objections in list(delayed.items()):
                 if active and overlaps(active, [prior]):
-                    fail(objection, active)
+                    first, *later = objections
+                    if timeline is not None:
+                        # Preserve the verdict chosen by scoring and include the
+                        # other failed jobs on this version for CI timing.
+                        timeline.append(first)
+                        timeline.extend(event for event in later if event["kind"] == "failed")
+                    fail(first, active)
                     del delayed[prior]
     state = ("unobserved" if run["complete"] is not True else "not-started" if start is None
              else "repair" if failed is not None else "check" if not checked
@@ -240,7 +248,7 @@ def reconcile_activity(results, completions, claims, windows):
                     results[key]["state"] = "duplicate-result"
 
 
-def measure(plan, observations):
+def measure(plan, observations, *, timelines=None):
     begin, end = stamp(plan["fixed_ms"]), stamp(observations["through_ms"])
     changes = plan["changes"]
     require(begin < end and plan["mode"] in ("trial", "live") and text(plan["config"])
@@ -256,7 +264,11 @@ def measure(plan, observations):
     for item in changes:
         key = item["id"]
         try:
-            results[key], completed = trace(plan, item, runs[key], end, seen, claims)
+            timeline = []
+            results[key], completed = trace(plan, item, runs[key], end, seen, claims,
+                                            timeline if timelines is not None else None)
+            if timelines is not None:
+                timelines[key] = timeline
             if completed is not None:
                 completions[key] = completed
         except (KeyError, TypeError):

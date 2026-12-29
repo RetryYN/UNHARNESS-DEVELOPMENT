@@ -3,9 +3,13 @@
 The trusted recorder may add these observations, in the original clock and
 bound to the indicated event, attempt and version. See the companion test.
   windows[].serial_reason: reason code for a missed parallel opportunity
+  failed.investigation_started_ms: first investigation start for this failed job
+  reviewed.requested_ms or rejected.requested_ms: request for that verdict
+  completed.merged_ms: verified integration time, distinct from delivery
   changes[ID].usage_complete and .usage: verified, non-overlapping actuals
       for all attempts and overhead. Attribute each charge once, with a
       globally stable settlement ref, source-qualified unit and integer amount.
+Missing timings remain null. Never sum overlapping waits to infer elapsed time.
 The observed section covers recorded intervals only. A serial reason identifies
 one active worker despite additional eligible work, not proof of fault. Accepted
 counts verified receipts, including assisted ones, regardless of autonomy.
@@ -35,6 +39,65 @@ def opportunities(windows, capacity):
     if not windows:
         report.update(possible_ms=None, parallel_ms=None, unassigned_ms=None)
     return dict(report, serial_ms=dict(reasons) if windows else None)
+
+
+def between(value, start, end):
+    return type(value) is int and start <= value <= end
+
+
+def response(incidents, end, repair=None):
+    # A deferred failure can enter the timeline after a newer one.
+    start = min(event["at"] for event in incidents)
+    until = repair if repair is not None else end
+    # Investigation order can differ from failure order. Each start must
+    # belong to its own job, even though the response clock is shared.
+    delays = (event["investigation_started_ms"] - start for event in incidents
+              if between(event.get("investigation_started_ms"), event["at"], until))
+    return dict(investigation_ms=min(delays, default=None),
+                repair_ms=repair - start if repair is not None else None)
+
+
+def waits(events, result, end):
+    """Only inspect traces already checked by the shared scorer, including replays."""
+    earliest = result["started_ms"]
+    failures, reviews, incidents = [], [], []
+    checked = reviewed = ready = merged = None
+    expires = 0
+    for event in events:
+        kind, at = event["kind"], event["at"]
+        if kind in ("failed", "rejected", "repair_started"):
+            checked = reviewed = ready = None
+        # Check the previous expiry before replacing it with a renewal.
+        if kind == "revoked" or at >= expires:
+            reviewed = ready = None
+        if kind == "failed":
+            incidents.append(event)
+        elif kind in ("repair_started", "revoked"):
+            earliest = at
+            if kind == "repair_started" and incidents:
+                failures.append(response(incidents, end, at))
+                incidents.clear()
+        elif kind == "checked":
+            checked = event["head"], event["tree"]
+        elif kind in ("reviewed", "rejected"):
+            if kind == "reviewed":
+                reviewed = event["head"], event["tree"]
+                expires = event["expires"]
+            requested = event.get("requested_ms")
+            reviews.append(at - requested if between(requested, earliest, at) else None)
+        elif kind == "completed":
+            when = event.get("merged_ms")
+            if ready is not None and between(when, ready, at):
+                merged = when - ready
+        # Preserve the start of uninterrupted eligibility for this exact version.
+        if checked is None or checked != reviewed:
+            ready = None
+        elif ready is None:
+            ready = at
+    if incidents:
+        failures.append(response(incidents, end))
+    return dict(ci=failures, review_ms=reviews, merge_ms=merged,
+                receipt_ms=result["receipt_ms"], pending_receipt_ms=result["pending_receipt_ms"])
 
 
 def consumption(runs, accepted):
@@ -85,19 +148,22 @@ def count_receipts(plan, observations, results):
 
 
 def measure(plan, observations):
-    score = metrics.measure(plan, observations)
+    # Reuse the scorer's event selection, including attempt binding. Only
+    # numeric aggregates may leave the recorder.
+    timelines = {}
+    score = metrics.measure(plan, observations, timelines=timelines)
     results, runs = score["changes"], observations["changes"]
-    complete = True
+    delays = dict.fromkeys(results)
     accepted = count_receipts(plan, observations, results)
-    for row in results.values():
+    for key, row in results.items():
         if row["state"] == "unobserved" or "started_ms" not in row:
-            complete = False
             continue
+        delays[key] = waits(timelines[key], row, observations["through_ms"])
     try:
-        usage = consumption(runs.values(), accepted) if complete else None
+        usage = consumption(runs.values(), accepted) if all(delays.values()) else None
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
-        usage = None  # Ambiguous charges do not invalidate observed opportunity.
-    return dict(mode=score["mode"], accepted=accepted, usage=usage,
+        usage = None  # Ambiguous charges do not invalidate observed waits.
+    return dict(mode=score["mode"], accepted=accepted, usage=usage, waits=delays,
                 observed=opportunities(observations["windows"], score["capacity"]))
 
 

@@ -200,14 +200,14 @@ def rebuild(host, snapshot, links, get=merge_evidence.github, phase=2, *, previo
     projection = supervisor.plan(dict(board, tasks=rows), host["free"], phase)
     projection["faults"].update(faults)
     remaining = [row["id"] for row in rows if row["state"] != "done"]
-    lines = [page.BEGIN, f"基準 {snapshot['base'][:7]} / Open PR {len(opened)} 件 / "
+    lines = [f"基準 {snapshot['base'][:7]} / Open PR {len(opened)} 件 / "
              f"ボードの残作業 {len(remaining)} 件 / ロードマップの未計画機能 {len(projection['unplanned'])} 件", ""]
     lines += [f"- #{n} {NEXT[action]}" for n, action in sorted(pulls.items())]
     # Keep bound but unfinished PRs too. A replan can drop a task and its binding together.
     pending = unmatched | {n for n, action in pulls.items() if action not in ("received", "closed")}
     return dict(roadmap=projection, remaining=remaining, states=states, pulls=pulls,
                 checkpoint=dict(repo=repo, pending=sorted(pending)),
-                block="\n".join(lines + [page.END]))
+                block=page.generated(lines))
 
 
 def refresh(host, repo, links, get, phase=2, *, previous=None):
@@ -228,5 +228,10 @@ def refresh(host, repo, links, get, phase=2, *, previous=None):
     incomplete = (any(v in NEEDS_READ for key in ("states", "pulls") for v in report[key].values())
                   or any(row.get("mismatch") or not isinstance(row.get("head"), str)
                          or not intake.SHA.fullmatch(row["head"]) for row in snapshot["pulls"]))
-    return dict(report, issue_updated=prior["updated"], issue_digest=prior["digest"],
-                preview=None if incomplete else page.place(issue["body"], report["block"]))
+    preview = None
+    if not incomplete:
+        try:
+            preview = page.place(issue["body"], report["block"])
+        except page.PlacementError as error:
+            report["preview_hold"] = str(error)
+    return dict(report, issue_updated=prior["updated"], issue_digest=prior["digest"], preview=preview)

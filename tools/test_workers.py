@@ -58,7 +58,8 @@ class WorkerSuite(unittest.TestSuite):
         here = [case for case in cases(self) if shares_class_setup(case)]
         apart = [case for case in cases(self) if not shares_class_setup(case)]
         workers = os.cpu_count() or 1
-        with ProcessPoolExecutor(max_workers=min(4, workers), mp_context=multiprocessing.get_context("spawn")) as pool:
+        # One more than the CPUs: a case waits on Git and SQLite, which leaves a CPU idle.
+        with ProcessPoolExecutor(max_workers=min(4, workers + 1), mp_context=multiprocessing.get_context("spawn")) as pool:
             for case, outcome in zip(apart, pool.map(run_case, apart), strict=True):
                 duration, failures, errors, skipped, expected, unexpected, succeeded, ran = outcome
                 result.startTest(case)

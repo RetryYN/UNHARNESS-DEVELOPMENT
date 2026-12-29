@@ -62,6 +62,13 @@ def trace(plan, item, run, end, seen, claims):
     phase, previous, retired, observed = None, set(), set(), set()
 
     delayed = {}
+    # Index explicit provenance across the whole trace, even if a result arrived
+    # after completion. This only tightens attribution, never grants approval.
+    bound = {}
+    for event in run["events"]:
+        if event["kind"] in ("checked", "reviewed", "failed", "rejected", "revoked"):
+            if "phase_ref" in event and "head" in event and "tree" in event:
+                bound.setdefault(event["phase_ref"], set()).add((event["head"], event["tree"]))
 
     def overlaps(version, versions):
         return any(version[0] == head or version[1] == tree for head, tree in versions)
@@ -147,6 +154,7 @@ def trace(plan, item, run, end, seen, claims):
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")
             repairs.append(when - failed)
+            retired.update(bound.get(phase, ()))
             previous.add(phase)
             phase, phase_start = ref, when
             delayed.clear()

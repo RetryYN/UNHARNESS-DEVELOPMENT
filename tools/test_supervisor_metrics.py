@@ -260,6 +260,34 @@ class Metrics(unittest.TestCase):
                         self.assertEqual((out["autonomous"], out["planned"]), (2, 3))
                         self.assertFalse(out["live_confirmed"])
 
+    def test_late_identification_of_an_earlier_artifact_binds_every_retry(self):
+        for kind in ("checked", "reviewed", "rejected", "failed", "revoked"):
+            for changed in (None, "head", "tree"):
+                for at in ((9, 13, 16, 20) if kind in ("checked", "reviewed", "revoked") else (9,)):
+                    for missing in (0, 1, 2, 3):
+                        with self.subTest(kind=kind, changed=changed, at=at, missing=missing):
+                            plan, records = example("live")
+                            events = records["changes"]["A"]["events"]
+                            finals = events[4:]
+                            old = {k: "e"*40 if k == changed else finals[0][k] for k in ("head", "tree")}
+                            events.insert(4, dict(old, kind=kind, ref="old", at=at, phase_ref=events[1]["ref"],
+                                                  independent=True, expires=30))
+                            phase = events[3]["ref"]
+                            if kind in ("failed", "rejected"):
+                                phase = "third"
+                                events[5:5] = [dict(kind="failed", ref="second", at=10),
+                                               dict(kind="repair_started", ref=phase, at=11)]
+                            events.sort(key=lambda event: event["at"])
+                            for final in finals:
+                                final["phase_ref"] = phase
+                            # A matching revocation after approval requires a fresh review.
+                            if kind == "revoked" and at > 15:
+                                self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+                                continue
+                            self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+                            finals[missing].pop("phase_ref")
+                            self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
     def test_only_known_earlier_attempts_can_be_discarded(self):
         plan, records = example("live")
         events = records["changes"]["A"]["events"]

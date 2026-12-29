@@ -1,0 +1,49 @@
+{
+  "split": false,
+  "main": 15,
+  "backup": 14,
+  "service": 17,
+  "buffer": 26,
+  "relay": [
+    3,
+    4
+  ],
+  "worker": 2,
+  "pc": 2,
+  "fault": "none",
+  "start": 34,
+  "end": 43,
+  "switch": 1,
+  "spare": false,
+  "until": 12,
+  "messages": [
+    [
+      8,
+      "C"
+    ],
+    [
+      8,
+      "D"
+    ],
+    [
+      12,
+      "P"
+    ],
+    [
+      12,
+      "R"
+    ],
+    [
+      12,
+      "R"
+    ],
+    [
+      12,
+      "V"
+    ],
+    [
+      12,
+      "Y"
+    ]
+  ]
+}

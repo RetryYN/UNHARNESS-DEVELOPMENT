@@ -1,0 +1,74 @@
+{
+  "E1": {
+    "keys": "ABC",
+    "files": "xxx",
+    "release": [
+      3,
+      3,
+      3
+    ]
+  },
+  "E2": {
+    "keys": "ABC",
+    "files": "xxx",
+    "release": [
+      2,
+      3,
+      3
+    ]
+  },
+  "E3": {
+    "keys": "ABC",
+    "files": "xxx",
+    "release": [
+      1,
+      2,
+      3
+    ]
+  },
+  "E4": {
+    "keys": "CBA",
+    "files": "xyx",
+    "release": [
+      3,
+      2,
+      3
+    ]
+  },
+  "E5": {
+    "keys": "CBA",
+    "files": "xyx",
+    "release": [
+      2,
+      3,
+      3
+    ]
+  },
+  "E6": {
+    "keys": "CBA",
+    "files": "xyz",
+    "release": [
+      3,
+      3,
+      3
+    ]
+  },
+  "E7": {
+    "keys": "BCA",
+    "files": "xyy",
+    "release": [
+      3,
+      3,
+      3
+    ]
+  },
+  "E8": {
+    "keys": "BCA",
+    "files": "xyy",
+    "release": [
+      3,
+      2,
+      3
+    ]
+  }
+}

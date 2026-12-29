@@ -1,0 +1,446 @@
+[
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "R"
+  ],
+  "spare": true,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "R"
+  ],
+  "spare": true,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "V",
+   "R"
+  ],
+  "spare": true,
+  "until": 5,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "V",
+   "R"
+  ],
+  "spare": true,
+  "until": 5,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "V",
+   "R",
+   "D",
+   "R"
+  ],
+  "spare": true,
+  "until": 7,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "V",
+   "R",
+   "D",
+   "R"
+  ],
+  "spare": true,
+  "until": 7,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "X",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "X",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "Y",
+   "C",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "Y",
+   "C",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FPCR"
+  ],
+  "spare": true,
+  "until": 1,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FPCR"
+  ],
+  "spare": true,
+  "until": 1,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "CR",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "CR",
+   "R"
+  ],
+  "spare": true,
+  "until": 4,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FP",
+   "CV",
+   "DRR"
+  ],
+  "spare": true,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FP",
+   "CV",
+   "DRR"
+  ],
+  "spare": true,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "VR",
+   "DR"
+  ],
+  "spare": true,
+  "until": 5,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "VR",
+   "DR"
+  ],
+  "spare": true,
+  "until": 5,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "DV",
+   "FPC",
+   "R"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "DV",
+   "FPC",
+   "R"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FXP",
+   "RRC",
+   "DRR"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FXP",
+   "RRC",
+   "DRR"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FP",
+   "C",
+   "DRRV"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FP",
+   "C",
+   "DRRV"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FPC",
+   "RVD",
+   "R"
+  ],
+  "spare": true,
+  "until": 2,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FPC",
+   "RVD",
+   "R"
+  ],
+  "spare": true,
+  "until": 2,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FPC",
+   "RVV",
+   "R"
+  ],
+  "spare": true,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FPC",
+   "RVV",
+   "R"
+  ],
+  "spare": true,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FPC",
+   "DVR",
+   "RR"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FPC",
+   "DVR",
+   "RR"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FPC",
+   "D",
+   "R",
+   "V",
+   "R"
+  ],
+  "spare": false,
+  "until": 5,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FPC",
+   "D",
+   "R",
+   "V",
+   "R"
+  ],
+  "spare": false,
+  "until": 5,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "X",
+   "Y",
+   "V",
+   "R",
+   "D",
+   "R",
+   "V",
+   "R"
+  ],
+  "spare": true,
+  "until": 9,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "P",
+   "C",
+   "X",
+   "Y",
+   "V",
+   "R",
+   "D",
+   "R",
+   "V",
+   "R"
+  ],
+  "spare": true,
+  "until": 9,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "F",
+   "PC",
+   "DR"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "F",
+   "PC",
+   "DR"
+  ],
+  "spare": false,
+  "until": 3,
+  "weight": 3
+ },
+ {
+  "groups": [
+   "FPC",
+   "D",
+   "R",
+   "RR"
+  ],
+  "spare": false,
+  "until": 2,
+  "weight": 1
+ },
+ {
+  "groups": [
+   "FPC",
+   "D",
+   "R",
+   "RR"
+  ],
+  "spare": false,
+  "until": 2,
+  "weight": 3
+ }
+]

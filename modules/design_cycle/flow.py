@@ -153,9 +153,11 @@ class _Queue:
         self.peak = max(self.peak, self.pending)
 
 
-def simulate(model, scenario):
+def simulate(model, scenario, *, on_delivery=None):
     """Run a periodic workload. Failures span [start,end), then recover instantly.
 
+    Optional on_delivery(source, born, delivered, amount) observes processed
+    chunks without changing capacity, queue order or the accounting window.
     During the first switch seconds of the event, changed routes pause. With
     switch_scope='all' every non-manager egress pauses instead. Isolated nodes
     wait in place. Timeline point t records cumulative values after tick t.
@@ -171,6 +173,9 @@ def simulate(model, scenario):
 
     def deliver(born, amount):
         nonlocal delivered, max_wait
+        if on_delivery is not None:
+            born, source = born
+            on_delivery(source, born, t, amount)
         delivered += amount
         max_wait = max(max_wait, t - born)
 
@@ -181,7 +186,7 @@ def simulate(model, scenario):
         for n, profile in sources.items():
             amount = profile[t % len(profile)]
             total += amount
-            queues[n].push(t, amount)
+            queues[n].push(t if on_delivery is None else (t, n), amount)
         for node in plan.order:
             if node == sink:
                 queues[node].serve(service, buffer, deliver)

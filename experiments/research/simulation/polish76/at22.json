@@ -1,0 +1,218 @@
+{
+  "10/16": {
+    "truth": "ok",
+    "correct": true,
+    "without_section": "missing",
+    "aggregate": [
+      "ok"
+    ],
+    "seen": {
+      "delivered": 540,
+      "dropped": 0,
+      "pending": 0,
+      "sink_dropped": 0
+    },
+    "stages": [
+      {
+        "phase": "initial",
+        "compatible": [
+          "ok"
+        ],
+        "missing": [],
+        "excluded": {
+          "link": [
+            "delivered",
+            "dropped",
+            "pending"
+          ],
+          "receiver": [
+            "delivered",
+            "dropped",
+            "pending",
+            "sink_dropped"
+          ],
+          "link+receiver": [
+            "delivered",
+            "dropped",
+            "pending"
+          ]
+        }
+      }
+    ],
+    "status": "candidate",
+    "remaining": [
+      "ok"
+    ]
+  },
+  "8/16": {
+    "truth": "link",
+    "correct": true,
+    "without_section": "missing",
+    "aggregate": [
+      "link",
+      "receiver",
+      "link+receiver"
+    ],
+    "seen": {
+      "delivered": 480,
+      "dropped": 40,
+      "pending": 20,
+      "sink_dropped": 0
+    },
+    "stages": [
+      {
+        "phase": "initial",
+        "compatible": [
+          "link",
+          "link+receiver"
+        ],
+        "missing": [],
+        "excluded": {
+          "ok": [
+            "delivered",
+            "dropped",
+            "pending"
+          ],
+          "receiver": [
+            "sink_dropped"
+          ]
+        }
+      },
+      {
+        "phase": "link",
+        "compatible": [
+          "link"
+        ],
+        "missing": [],
+        "excluded": {
+          "link+receiver": [
+            "delivered",
+            "dropped",
+            "pending",
+            "sink_dropped"
+          ]
+        }
+      }
+    ],
+    "intervention": {
+      "restored": "link",
+      "observed": {
+        "delivered": 540,
+        "dropped": 0,
+        "pending": 0,
+        "sink_dropped": 0
+      }
+    },
+    "status": "candidate",
+    "remaining": [
+      "link"
+    ]
+  },
+  "10/8": {
+    "truth": "receiver",
+    "correct": true,
+    "without_section": "missing",
+    "aggregate": [
+      "link",
+      "receiver",
+      "link+receiver"
+    ],
+    "seen": {
+      "delivered": 480,
+      "dropped": 40,
+      "pending": 20,
+      "sink_dropped": 40
+    },
+    "stages": [
+      {
+        "phase": "initial",
+        "compatible": [
+          "receiver"
+        ],
+        "missing": [],
+        "excluded": {
+          "ok": [
+            "delivered",
+            "dropped",
+            "pending",
+            "sink_dropped"
+          ],
+          "link": [
+            "sink_dropped"
+          ],
+          "link+receiver": [
+            "sink_dropped"
+          ]
+        }
+      }
+    ],
+    "status": "candidate",
+    "remaining": [
+      "receiver"
+    ]
+  },
+  "8/8": {
+    "truth": "link+receiver",
+    "correct": true,
+    "without_section": "missing",
+    "aggregate": [
+      "link",
+      "receiver",
+      "link+receiver"
+    ],
+    "seen": {
+      "delivered": 480,
+      "dropped": 40,
+      "pending": 20,
+      "sink_dropped": 0
+    },
+    "stages": [
+      {
+        "phase": "initial",
+        "compatible": [
+          "link",
+          "link+receiver"
+        ],
+        "missing": [],
+        "excluded": {
+          "ok": [
+            "delivered",
+            "dropped",
+            "pending"
+          ],
+          "receiver": [
+            "sink_dropped"
+          ]
+        }
+      },
+      {
+        "phase": "link",
+        "compatible": [
+          "link+receiver"
+        ],
+        "missing": [],
+        "excluded": {
+          "link": [
+            "delivered",
+            "dropped",
+            "pending",
+            "sink_dropped"
+          ]
+        }
+      }
+    ],
+    "intervention": {
+      "restored": "link",
+      "observed": {
+        "delivered": 480,
+        "dropped": 40,
+        "pending": 20,
+        "sink_dropped": 40
+      }
+    },
+    "status": "candidate",
+    "remaining": [
+      "link+receiver"
+    ]
+  }
+}

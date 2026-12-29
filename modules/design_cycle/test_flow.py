@@ -16,6 +16,19 @@ def ring(**overrides):
 
 
 class Flow(unittest.TestCase):
+    def test_delivery_observer_preserves_accounting(self):
+        model = ring()
+        for scenario in ({}, {"fail": ["MR"], "switch": 2, "start": 0, "end": 40}):
+            deliveries = []
+            result = simulate(model, scenario, on_delivery=lambda *row: deliveries.append(row))
+            self.assertEqual(result, simulate(model, scenario))
+            self.assertGreater(len(deliveries), 0)
+            self.assertEqual(sum(row[3] for row in deliveries), result["delivered"])
+            for source, born, arrival, amount in deliveries:
+                self.assertIn(source, model["sources"])
+                self.assertLessEqual(born, arrival)
+                self.assertGreater(amount, 0)
+
     def test_single_cut_capacity_simplex_against_all_paths(self):
         # A cut adjacent to M forces every source onto the other inlet.
         # On a connected equal-rate ring no edge can demand more than their sum.

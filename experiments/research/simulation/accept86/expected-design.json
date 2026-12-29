@@ -1,0 +1,210 @@
+{
+  "actions": {
+    "base": 57,
+    "both": 2,
+    "network": 16,
+    "none": 27,
+    "retry": 18
+  },
+  "always_none": {
+    "hits": 27,
+    "n": 120,
+    "passed": false,
+    "rate": 0.225
+  },
+  "ordered": {
+    "action": {
+      "hits": 120,
+      "n": 120,
+      "passed": true,
+      "rate": 1.0
+    },
+    "by_action": {
+      "base": {
+        "hits": 57,
+        "n": 57,
+        "passed": true,
+        "rate": 1.0
+      },
+      "both": {
+        "hits": 2,
+        "n": 2,
+        "passed": true,
+        "rate": 1.0
+      },
+      "network": {
+        "hits": 16,
+        "n": 16,
+        "passed": true,
+        "rate": 1.0
+      },
+      "none": {
+        "hits": 27,
+        "n": 27,
+        "passed": true,
+        "rate": 1.0
+      },
+      "retry": {
+        "hits": 18,
+        "n": 18,
+        "passed": true,
+        "rate": 1.0
+      }
+    },
+    "by_family": {
+      "capacity": {
+        "hits": 30,
+        "n": 30,
+        "passed": true,
+        "rate": 1.0
+      },
+      "cut": {
+        "hits": 30,
+        "n": 30,
+        "passed": true,
+        "rate": 1.0
+      },
+      "normal": {
+        "hits": 30,
+        "n": 30,
+        "passed": true,
+        "rate": 1.0
+      },
+      "timing": {
+        "hits": 30,
+        "n": 30,
+        "passed": true,
+        "rate": 1.0
+      }
+    },
+    "failed": [],
+    "full": {
+      "hits": 120,
+      "n": 120,
+      "passed": true,
+      "rate": 1.0
+    },
+    "review": 0,
+    "wrong": 0
+  },
+  "ties": {
+    "action": {
+      "hits": 79,
+      "n": 120,
+      "passed": false,
+      "rate": 0.6583333333333333
+    },
+    "by_action": {
+      "base": {
+        "hits": 37,
+        "n": 57,
+        "passed": false,
+        "rate": 0.6491228070175439
+      },
+      "both": {
+        "hits": 2,
+        "n": 2,
+        "passed": true,
+        "rate": 1.0
+      },
+      "network": {
+        "hits": 11,
+        "n": 16,
+        "passed": false,
+        "rate": 0.6875
+      },
+      "none": {
+        "hits": 21,
+        "n": 27,
+        "passed": false,
+        "rate": 0.7777777777777778
+      },
+      "retry": {
+        "hits": 5,
+        "n": 18,
+        "passed": false,
+        "rate": 0.2777777777777778
+      }
+    },
+    "by_family": {
+      "capacity": {
+        "hits": 21,
+        "n": 30,
+        "passed": false,
+        "rate": 0.7
+      },
+      "cut": {
+        "hits": 24,
+        "n": 30,
+        "passed": false,
+        "rate": 0.8
+      },
+      "normal": {
+        "hits": 18,
+        "n": 30,
+        "passed": false,
+        "rate": 0.6
+      },
+      "timing": {
+        "hits": 13,
+        "n": 30,
+        "passed": false,
+        "rate": 0.43333333333333335
+      }
+    },
+    "failed": [
+      "97198893c396730d",
+      "41baba22ff664552",
+      "1a77ab0900f10f38",
+      "d61d7cee2c9aee4e",
+      "d891cb18f56ba513",
+      "da5893a2a1f973e6",
+      "8a0571c91a7349d2",
+      "a5d5148cea788781",
+      "58c77b14c312715e",
+      "b0568b1311c26feb",
+      "3adeabe1a6153e3b",
+      "81787d28c5c262ee",
+      "b6b19d4435f8ea3f",
+      "77b2492f35323101",
+      "0f069b384c929f81",
+      "a4315f1593b8bb23",
+      "09e4ce33254d7be0",
+      "ebb539b404ba3925",
+      "184d11a00aa00436",
+      "c86f76f02343c0b0",
+      "cfc65b5f0a71354f",
+      "b18f869810005ae8",
+      "7117061d48a99b1e",
+      "fc4ba589ea34b4b0",
+      "fe02ff5cbfbf48cc",
+      "66bb4b6d944c800a",
+      "60ab12431b11e8cc",
+      "f58997fd518a086f",
+      "46eb5b269c964084",
+      "c62e69da52a9a726",
+      "e02e03e62fe2dd70",
+      "eb8980b0153140c0",
+      "22bb36850b12a842",
+      "75361482b70cd648",
+      "1cbb0877c6db999d",
+      "c2f4c0d477ed000e",
+      "cb613d098b4daca6",
+      "35b49736b19879fb",
+      "f05d5d16beb0a408",
+      "71ee97accc1bd2bd",
+      "6c6881c2714049bf",
+      "1e0c913bfa78b3b5",
+      "d5e82eb316ee2dea",
+      "6a6b4527db93718d"
+    ],
+    "full": {
+      "hits": 76,
+      "n": 120,
+      "passed": false,
+      "rate": 0.6333333333333333
+    },
+    "review": 44,
+    "wrong": 0
+  }
+}

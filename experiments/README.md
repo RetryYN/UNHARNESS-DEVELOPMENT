@@ -8,6 +8,7 @@ python3 -B -m unittest discover -s experiments/event_rebuild -p 'test_*.py'
 node --test experiments/compatibility/edges.test.mjs
 ```
 
+- [研究の再現手順](research/README.md)に、設計の比較、待ち時間、再試行、障害の切り分け、CPU 予測の合成試験と追加検証の条件をまとめています。
 - [CPU 容量の逆算](cpu_capacity/README.md)は 1 秒あたりの CPU 予算と処理のばらつきから、同時に動かせる系統数の範囲を求めます。
 - [通信損失の切り分け](diagnostic_models/README.md)は、同じ合計損失を生む複数の原因を合成データで比較します。
 - [版の交代](runtime_history/)では、旧版の処理中に新しい依頼が届く場合、完了と更新が同秒になる場合、同じ版の検査を再試行する場合を作っています。処理時間と回数は例題の入力です。

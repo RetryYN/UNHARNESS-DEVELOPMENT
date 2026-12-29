@@ -53,6 +53,8 @@ sha256sum --text preview.jsx sample/* > inputs.txt
 
 Bash、Node.js 24、Python 3.12 以降、FFmpeg（libvpx、libx264、libwebp）、日本語フォント、インストール済みの Chromium 系ブラウザが必要です。直接の依存の版は [package.json](package.json) で指定しています。初回は npm から取得するため通信します。
 
+`react-scanner` 1.2.0 が固定する `picomatch` 2.3.1 と `@typescript-eslint/typescript-estree` 8.8.0 だけを `overrides` で更新し、既知の問題がある依存を避けています。更新時には空の作業先で `npm install --ignore-scripts` と `npm audit` を実行し、上流で修正された指定は外せるか確認します。最後に下記の再生試験で画面と抽出結果を照合します。
+
 ```sh
 BROWSER_PATH=/usr/bin/chromium bash experiments/design_system/replay.sh
 ```

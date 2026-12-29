@@ -120,6 +120,9 @@ def trace(plan, item, run, end, seen, claims):
         if kind in ("failed", "rejected", "checked", "reviewed", "revoked"):
             source = event.get("phase_ref", phase)
             require(source == phase or source in previous, "unknown-phase")
+            # Even an unmatched withdrawal identifies the output of an attempt.
+            if version is not None:
+                observed.add(version)
             result = kind in ("checked", "reviewed")
             legacy = "phase_ref" not in event and reused
             if result:
@@ -137,8 +140,6 @@ def trace(plan, item, run, end, seen, claims):
                     # A later check may identify this objection as relevant again.
                     delayed.setdefault(version, event)
                     continue
-            if version is not None:
-                observed.add(version)
         if kind == "intervention":
             interventions += 1
         elif kind in ("decision", "reserved"):

@@ -260,6 +260,28 @@ class Metrics(unittest.TestCase):
                         self.assertEqual((out["autonomous"], out["planned"]), (2, 3))
                         self.assertFalse(out["live_confirmed"])
 
+    def test_unmatched_legacy_revocation_still_identifies_the_old_output(self):
+        for reverse in (False, True):
+            for changed in (None, "head", "tree"):
+                for missing in (0, 1, 2, 3, None):
+                    with self.subTest(reverse=reverse, changed=changed, missing=missing):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        if reverse:
+                            events[4], events[5] = events[5] | dict(at=12), events[4] | dict(at=15)
+                        finals = events[4:]
+                        old = {k: "e"*40 if k == changed else finals[0][k] for k in ("head", "tree")}
+                        events[2]["at"] = 5
+                        events.insert(2, dict(old, kind="revoked", at=3, ref="withdraw"))
+                        for final in finals:
+                            final["phase_ref"] = "A-repair_started"
+                        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+                        for final in (finals if missing is None else [finals[missing]]):
+                            final.pop("phase_ref")
+                        out = metrics.measure(plan, records)
+                        self.assertEqual((out["autonomous"], out["planned"]), (2, 3))
+                        self.assertFalse(out["live_confirmed"])
+
     def test_late_identification_of_an_earlier_artifact_binds_every_retry(self):
         for kind in ("checked", "reviewed", "rejected", "failed", "revoked"):
             for changed in (None, "head", "tree"):

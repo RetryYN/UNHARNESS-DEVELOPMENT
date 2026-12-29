@@ -52,8 +52,8 @@ def capacity(windows, begin, end):
                 possible_ms=possible, parallel_ms=parallel, parallel_rate=parallel / possible if possible else None)
 
 
-def trace(plan, item, run, end, seen):
-    """Return timing and the private final version separately. Do not publish Git IDs."""
+def trace(plan, item, run, end, seen, claims):
+    """Keep validated output identities even if a later event invalidates the receipt."""
     require(all(run[k] == plan[k] for k in ("config", "mode"))
             and all(run[k] == item[k] for k in ("request", "target")), "changed-trial")
     start = failed = checked = reviewed = completed = received = None
@@ -82,6 +82,8 @@ def trace(plan, item, run, end, seen):
         elif kind == "failed":
             failed = when if failed is None else failed
             checked = reviewed = None
+            if completed is None:
+                claims.pop(item["id"], None)
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")
             repairs.append(when - failed)
@@ -94,6 +96,10 @@ def trace(plan, item, run, end, seen):
                     "invalid-version")
             if kind == "checked":
                 checked = version
+                # A new check replaces a provisional result. Once delivered, a later
+                # broken receipt or a changed head cannot erase the original claim.
+                if completed is None:
+                    claims[item["id"]] = version
             elif kind == "reviewed":
                 require(event["independent"] is True, "self-review")
                 reviewed = version, stamp(event["expires"])
@@ -120,20 +126,21 @@ def trace(plan, item, run, end, seen):
                   pending_repair_ms=end - failed if failed is not None else None,
                   receipt_ms=received - completed[1] if received else None,
                   pending_receipt_ms=end - completed[1] if completed and not received else None)
-    return report, completed
+    return report, completed[1] if completed else None
 
 
-def reconcile_activity(results, completions, windows):
+def reconcile_activity(results, completions, claims, windows):
     """Match actual execution to each change, then disqualify every colliding claim."""
-    owners = {}
-    for key, (version, stop) in completions.items():
+    for key, stop in completions.items():
         row = results[key]
         start = row["started_ms"]
         row["active_ms"] = sum(max(0, min(stop, w["end"]) - max(start, w["begin"]))
                                for w in windows if key in w["running"])
         if not row["active_ms"] and row["state"] == "autonomous":
             row["state"] = "no-observed-work"
-        # Different commits can carry identical content. Neither first nor last wins.
+    # Different commits can carry identical content. Neither first nor last wins.
+    owners = {}
+    for key, version in claims.items():
         for identity in zip(("head", "tree"), version):
             owners.setdefault(identity, set()).add(key)
     for keys in owners.values():
@@ -155,19 +162,19 @@ def measure(plan, observations):
             "missing planned identity")
     runs = observations["changes"]
     require(runs.keys() <= set(keys), "unplanned change")
-    results, seen, completions = {}, {}, {}
+    results, seen, completions, claims = {}, {}, {}, {}
     for item in changes:
         key = item["id"]
         try:
-            results[key], completed = trace(plan, item, runs[key], end, seen)
-            if completed:
+            results[key], completed = trace(plan, item, runs[key], end, seen, claims)
+            if completed is not None:
                 completions[key] = completed
         except (KeyError, TypeError):
             results[key] = dict(state="unobserved")
         except ValueError as exc:
             results[key] = dict(state=str(exc))
     windows = capacity(observations["windows"], begin, end)
-    reconcile_activity(results, completions, observations["windows"])
+    reconcile_activity(results, completions, claims, observations["windows"])
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]

@@ -194,6 +194,41 @@ class Metrics(unittest.TestCase):
                     self.assertEqual(result["autonomous"], 2)
                     self.assertFalse(result["live_confirmed"])
 
+    def test_damaged_or_missing_receipt_cannot_hide_a_duplicate(self):
+        for key, other in (("A", "B"), ("B", "A")):
+            for damage in ("recipient", "after", "incomplete", "before", "checked-only"):
+                with self.subTest(key=key, damage=damage):
+                    plan, records = example("live")
+                    run = records["changes"][key]
+                    events = run["events"]
+                    for name in (key, other):
+                        for event in records["changes"][name]["events"][-4:]:
+                            event["tree"] = "d"*40
+                    if damage == "recipient":
+                        events[-1]["recipient"] = "wrong"
+                    elif damage == "after":
+                        events.append(dict(kind="revoked", at=55, ref="withdraw"))
+                    elif damage == "incomplete":
+                        del run["complete"]
+                    elif damage == "before":
+                        del events[-2:]
+                    else:
+                        del events[-3:]
+                    report = metrics.measure(plan, records)
+                    self.assertEqual((report["autonomous"], report["planned"]), (1, 3))
+                    self.assertEqual(report["changes"][other]["state"], "duplicate-result")
+                    self.assertEqual(report["changes"]["C"]["state"], "autonomous")
+                    self.assertFalse(report["live_confirmed"])
+
+    def test_superseded_checks_are_not_current_claims(self):
+        plan, records = example("live")
+        a, b = (records["changes"][k]["events"] for k in "AB")
+        a.insert(-4, b[-4] | dict(at=11, ref="superseded"))
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+        del a[-4:]
+        a.append(dict(kind="failed", at=12, ref="failed-again"))
+        self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+
     def test_sequential_work_from_a_shared_base_needs_no_parallel_opportunity(self):
         plan, records = example("live")
         for item in plan["changes"]:

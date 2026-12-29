@@ -54,6 +54,91 @@ class Metrics(unittest.TestCase):
         self.assertEqual(report["capacity"], dict(unassigned_ms=12, dispatch_wait_ms={"A": 2, "B": 10, "C": 2},
                          unknown_ms=0, possible_ms=18, parallel_ms=8, parallel_rate=8/18))
         self.assertEqual([r["active_ms"] for r in report["changes"].values()], [16, 16, 16])
+        self.assertEqual(report["changes"]["A"]["phase_active_ms"], [1, 5])
+
+    def test_only_running_in_each_production_phase_counts(self):
+        # A starts at 2, fails at 3, repairs at 7, passes CI at 12 and completes at 18.
+        for runs, expected in (
+            ([(12, 18)], [0, 0]), ([(7, 12)], [0, 5]), ([(2, 7), (12, 18)], [1, 0]),
+            ([(2, 3), (11, 12)], [1, 1]),
+        ):
+            with self.subTest(runs=runs):
+                plan, records = example("live")
+                records["windows"] = [
+                    dict(begin=i, end=i+1, eligible={"A": "w1", "B": "w2", "C": "w3"},
+                         running=["B", "C"] + (["A"] if any(a <= i < b for a, b in runs) else []))
+                    for i in range(100)]
+                report = metrics.measure(plan, records)
+                row = report["changes"]["A"]
+                self.assertGreater(row["active_ms"], 0)
+                self.assertEqual(row["phase_active_ms"], expected)
+                self.assertEqual(report["live_confirmed"], all(expected))
+                self.assertEqual((report["autonomous"], report["planned"]), (2 + all(expected), 3))
+
+    def test_repeating_evidence_cannot_count_late_work_in_either_order(self):
+        for first in ("checked", "reviewed"):
+            for late in (True, False):
+                with self.subTest(first=first, late=late):
+                    plan, records = example("live")
+                    events = records["changes"]["A"]["events"]
+                    del events[2:4]  # No repair.
+                    early = next(e for e in events if e["kind"] == first)
+                    events.insert(2, early | dict(at=10 if late else 11, ref="first"))
+                    records["windows"][1]["running"] = []  # A runs from 10 to 18.
+                    report = metrics.measure(plan, records)
+                    self.assertEqual(report["live_confirmed"], not late)
+                    self.assertEqual(report["changes"]["A"]["phase_active_ms"], [0 if late else 1])
+
+    def test_repair_needs_fresh_checks_and_independent_review(self):
+        for index in (4, 5):
+            plan, records = example("live")
+            events = records["changes"]["A"]["events"]
+            events.insert(3, events.pop(index) | dict(at=6))
+            self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[4], events[5] = events[5] | dict(at=11), events[4]
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_a_second_repair_cannot_cover_an_idle_first_repair(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[4:4] = [dict(kind="rejected", at=8, ref="reject"),
+                       dict(kind="repair_started", at=9, ref="fix-again")]
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+        records["windows"][1:2] = [
+            records["windows"][1] | dict(end=7),
+            records["windows"][1] | dict(begin=7, running=[])]
+        row = metrics.measure(plan, records)["changes"]["A"]
+        self.assertEqual(row["phase_active_ms"], [1, 0, 2])
+        self.assertEqual(row["state"], "no-observed-repair")
+        del events[5]
+        self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+
+    def test_changed_target_and_result_after_completion(self):
+        for index in (1, 3, 4, 5, 6, 7):
+            plan, records = example("live")
+            records["changes"]["A"]["events"][index]["target"] = "base-B"
+            self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[-1:-1] = [events[4] | dict(at=19, ref="changed", tree="f"*40),
+                         events[4] | dict(at=20, ref="restored")]
+        self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
+
+    def test_assisted_receipt_also_needs_unique_observed_work(self):
+        plan, records = example("live")
+        a, b, c = (records["changes"][k]["events"] for k in "ABC")
+        for events in (a, b):
+            events.append(dict(kind="intervention", at=99, ref=events[0]["ref"]+"-help"))
+        for event in b[4:-1]:
+            event["tree"] = c[-1]["tree"]
+        records["windows"][1]["running"] = []
+        result = metrics.measure(plan, records)["changes"]
+        self.assertEqual(result["A"]["state"], "no-observed-work")
+        self.assertEqual(result["B"]["state"], "duplicate-result")
+        self.assertEqual(result["B"]["interventions"], 1)
+        self.assertEqual(result["C"]["state"], "duplicate-result")
 
     def test_guidance_example(self):
         plan, records = example("live")

@@ -58,6 +58,7 @@ def trace(plan, item, run, end, seen, claims):
             and all(run[k] == item[k] for k in ("request", "target")), "changed-trial")
     start = failed = checked = reviewed = completed = received = None
     repairs, interventions = [], 0
+    phases, first_evidence = [], {}
     last = plan["fixed_ms"]
     for event in run["events"]:
         kind, when, ref = event["kind"], stamp(event["at"]), event["ref"]
@@ -67,6 +68,7 @@ def trace(plan, item, run, end, seen, claims):
             continue  # Retransmission of the same observation.
         seen[ref] = item["id"], event
         require(last <= when <= end and when > plan["fixed_ms"], "invalid-clock")
+        require(all(event.get(k, run[k]) == run[k] for k in ("request", "target")), "changed-trial")
         last = when
         if received is not None and kind != "intervention":
             raise ValueError("changed-after-receipt")
@@ -76,24 +78,35 @@ def trace(plan, item, run, end, seen, claims):
             continue  # Planned decision or booking. Neither proves work started.
         elif kind == "started":
             require(start is None, "duplicate-start")
-            start = when
+            start = phase_start = when
         elif start is None:
             raise ValueError("not-started")
-        elif kind == "failed":
-            failed = when if failed is None else failed
+        elif kind in ("failed", "rejected"):
+            require(completed is None, "failed-after-completion")
+            if failed is None:
+                phases.append((phase_start, min(first_evidence.values(), default=when)))
+                failed = when
             checked = reviewed = None
-            if completed is None:
+            if kind == "failed":
                 claims.pop(item["id"], None)
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")
             repairs.append(when - failed)
+            phase_start = when
+            checked = reviewed = None  # A late result cannot validate a repair that has yet to start.
+            first_evidence.clear()
             failed = None
-        elif kind in ("revoked", "rejected"):
+        elif kind == "revoked":
             reviewed = None
         elif kind in ("checked", "reviewed", "completed", "received"):
             version = event["head"], event["tree"]
             require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) for v in version),
                     "invalid-version")
+            require(completed is None or completed[0] == version, "recheck")
+            if kind in ("checked", "reviewed"):
+                # CI and review can finish in either order. Repeating either one
+                # cannot extend the time available to produce this same result.
+                first_evidence.setdefault(version, when)
             if kind == "checked":
                 checked = version
                 # A new check replaces a provisional result. Once delivered, a later
@@ -107,6 +120,7 @@ def trace(plan, item, run, end, seen, claims):
                 require(completed is None, "duplicate-completion")
                 require(checked == version and reviewed and reviewed[0] == version
                         and when < reviewed[1] and failed is None, "premature-completion")
+                phases.append((phase_start, first_evidence[version]))
                 completed = version, when
             else:
                 require(completed and received is None and completed[0] == version
@@ -119,25 +133,28 @@ def trace(plan, item, run, end, seen, claims):
     state = ("unobserved" if run["complete"] is not True else "not-started" if start is None
              else "repair" if failed is not None else "check" if not checked
              else "review" if not reviewed or reviewed[0] != checked or not received and reviewed[1] <= end
-             else "recheck" if completed and checked != completed[0]
              else "deliver" if not completed else "receive" if not received
              else "assisted" if interventions else "autonomous")
     report = dict(state=state, started_ms=start, interventions=interventions, repair_ms=repairs,
                   pending_repair_ms=end - failed if failed is not None else None,
                   receipt_ms=received - completed[1] if received else None,
                   pending_receipt_ms=end - completed[1] if completed and not received else None)
-    return report, completed[1] if completed else None
+    return report, (completed[1], phases) if completed else None
 
 
 def reconcile_activity(results, completions, claims, windows):
     """Match actual execution to each change, then disqualify every colliding claim."""
-    for key, stop in completions.items():
+    for key, (stop, phases) in completions.items():
         row = results[key]
-        start = row["started_ms"]
-        row["active_ms"] = sum(max(0, min(stop, w["end"]) - max(start, w["begin"]))
-                               for w in windows if key in w["running"])
-        if not row["active_ms"] and row["state"] == "autonomous":
-            row["state"] = "no-observed-work"
+        running = [(w["begin"], w["end"]) for w in windows if key in w["running"]]
+
+        def active(start, end):
+            return sum(max(0, min(end, right) - max(start, left)) for left, right in running)
+
+        row["active_ms"] = active(row["started_ms"], stop)
+        observed = row["phase_active_ms"] = [active(*phase) for phase in phases]
+        if row["state"] in ("autonomous", "assisted") and not all(observed):
+            row["state"] = "no-observed-work" if not observed[0] else "no-observed-repair"
     # Different commits can carry identical content. Neither first nor last wins.
     owners = {}
     for key, version in claims.items():
@@ -146,7 +163,7 @@ def reconcile_activity(results, completions, claims, windows):
     for keys in owners.values():
         if len(keys) > 1:
             for key in keys:
-                if results[key]["state"] == "autonomous":
+                if results[key]["state"] in ("autonomous", "assisted"):
                     results[key]["state"] = "duplicate-result"
 
 

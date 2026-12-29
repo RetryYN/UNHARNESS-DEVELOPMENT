@@ -1,12 +1,16 @@
 name: UNHARNESS PR regression
-on: pull_request
+on:
+  pull_request:
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: pr-regression-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # Give every main push its own group, including runs waiting for a runner.
+  group: regression-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:

@@ -55,6 +55,30 @@ class Records(unittest.TestCase):
         rows = self.check(False, 83, V83, ("Claude",))
         self.assertEqual([r["head"] for r in rows], [OLD83[1], V83[1]])
 
+    def test_resolution_is_bound_to_active_writer_and_exact_revision(self):
+        original = decision(version=OLD86, result="reject")
+        note = decision(2, family="Claude Code", result="resolved", independent=False, resolves=["1"])
+        self.add(note, original, note)  # Arrival order and redelivery do not change the result.
+        authors = ["Codex", "Claude"]
+        rows = self.check(False, writers=authors)
+        self.assertEqual([(r["result"], r["verified"]) for r in rows], [("resolved", True), ("reject", True)])
+        for writers in ([], ["Codex"], ["Claude", "unknown"]):
+            self.assertFalse(self.check(False, writers=writers)[0]["verified"])
+        for i in range(3):
+            other = V86[:i] + ("a" * 40,) + V86[i + 1:]
+            self.assertFalse(self.check(False, version=other, writers=authors)[0]["verified"])
+        self.add(decision(3, result="withdrawn", withdraws="2"))
+        self.assertFalse(self.check(False, writers=authors)[0]["verified"])
+
+    def test_resolution_cannot_approve_removals_or_name_invalid_objections(self):
+        for pr, changes in enumerate((dict(resolves=[]), dict(resolves=["2"]), dict(resolves=["1", "missing"]),
+                                      dict(resolves="1"), dict(resolves=["1", "1"]), dict(independent=True),
+                                      dict(kind="check"), dict(removals=["test_a"]), dict(result="pass")), 1):
+            with self.subTest(changes=changes):
+                self.add(decision(1, pr, version=OLD86, result="reject"),
+                         decision(2, pr, result="resolved", independent=False, resolves=["1"]) | changes)
+                self.assertEqual(self.check(False, pr, writers=["Claude"]), [{"pr": pr}])
+
     def test_67_green_ci_then_return_arrives_before_approval(self):
         self.add(decision(3, 67, V67, family="AG", result="reject"),
                  decision(1, 67, V67, family="AG"), decision(2, 67, V67, kind="check"))

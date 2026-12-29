@@ -1,0 +1,104 @@
+"""Exercise the real comparison with synthetic REST responses and a private journal."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import merge_evidence as gate
+import review_records as records
+
+
+BASE, HEAD, TREE, MERGE = (c * 40 for c in "abcd")
+REPO = "example/project"
+
+
+class Gate(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.pr = {"base": {"ref": "main", "sha": BASE}, "head": {"sha": HEAD}, "number": 1,
+                   "state": "open", "draft": False, "merged": False, "mergeable": True, "merge_commit_sha": MERGE}
+        self.checks = []
+        self.api = {"pulls/1": self.pr, f"compare/{BASE}...{HEAD}": {"behind_by": 0},
+                    f"commits/{MERGE}": {"parents": [{"sha": BASE}, {"sha": HEAD}], "commit": {"tree": {"sha": TREE}}},
+                    f"commits/{HEAD}/check-runs?filter=latest&per_page=100": {"total_count": 2, "check_runs": self.checks}}
+        for i, (name, path) in enumerate(gate.WORKFLOWS.items(), 1):
+            result = dict(status="completed", conclusion="success", head_sha=HEAD)
+            self.checks.append(dict(result, name=name, app={"id": 15368}, id=i, check_suite={"id": i},
+                                    details_url=f"https://github.com/{REPO}/actions/runs/{i}/job/{i}"))
+            self.api[f"actions/runs/{i}"] = dict(result, path=path, event="pull_request",
+                                                check_suite_id=i, pull_requests=[self.pr])
+        self.approval = dict(repository=REPO, pr=1, id="case", source="record", kind="external", result="pass",
+                             independent=True, family="Claude", verified=True, at="2025-01-01T00:00:01Z",
+                             base=BASE, head=HEAD, tree=TREE, mission="red-team", revoked=False,
+                             component="component/1", composition="composition/1", expires="2100-01-01T00:00:00Z")
+        self.writers = dict(pr=1, id="writers", source="writers", kind="writers", head=HEAD,
+                            families=["Codex"], complete=True, verified=True, at="2025-01-01T00:00:00Z")
+
+    def check(self, *rows, before_read=None):
+        def read(url):
+            if before_read:
+                before_read(url)
+            return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+        for row in rows:
+            records.append(self.directory, 1, row)
+        return gate.verify(REPO, 1, self.directory, read)
+
+    def test_match_real_job_names_and_review(self):
+        with self.assertRaisesRegex(ValueError, "no review journal"):
+            self.check()
+        with self.assertRaisesRegex(ValueError, "no current"):
+            self.check(self.writers)
+        self.assertEqual(self.check(self.approval), dict(repository=REPO, pr=1, base=BASE,
+                         head=HEAD, tree=TREE, jobs={"design": 1, "regression": 2}))
+
+    def test_no_approval_by_writer_stale_version_or_untrusted_source(self):
+        for override in ({"family": "OpenAI Codex"}, {"verified": False}, {"repository": "other/project"},
+                         {"tree": "e"*40}, {"base": "e"*40}, {"head": "e"*40}, {"mission": "ordinary"},
+                         {"independent": False}, {"composition": "component/1"}, {"revoked": True},
+                         {"expires": "2025-01-02T00:00:00Z"}, {"findings": [{"severity": "High"}]}):
+            with self.subTest(override=override), TemporaryDirectory() as tmp:
+                self.directory = Path(tmp)
+                with self.assertRaises(ValueError):
+                    self.check(self.writers, self.approval | override)
+
+    def test_stale_checks_and_failed_or_duplicate_runs_hold(self):
+        for obj, key, replacement in ((self.api["actions/runs/1"], "path", "other.yml"),
+                                      (self.api["actions/runs/2"], "event", "push"),
+                                      (self.api["actions/runs/1"], "pull_requests", []),
+                                      (self.api[f"compare/{BASE}...{HEAD}"], "behind_by", 1),
+                                      (self.checks[0], "app", {"id": 1}), (self.checks[1], "name", "design"),
+                                      (self.checks[1], "conclusion", "skipped"), (self.pr, "draft", True)):
+            original, obj[key] = obj[key], replacement
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.check(self.writers, self.approval)
+            obj[key] = original
+
+    def test_change_in_flight(self):
+        def move(url):
+            if url.endswith("actions/runs/2"):
+                self.pr["merge_commit_sha"] = "f" * 40
+        with self.assertRaisesRegex(ValueError, "moved"):
+            self.check(self.writers, self.approval, before_read=move)
+
+    def test_objection_and_withdrawal(self):
+        self.check(self.writers, self.approval)
+        with self.assertRaisesRegex(ValueError, "no current"):
+            self.check(self.approval | dict(id="remove", withdraws="case", result="withdrawn",
+                                             at="2025-01-01T00:00:02Z"))
+        with self.assertRaisesRegex(ValueError, "unresolved"):
+            self.check(self.approval | dict(id="objection", family="AG", result="reject"),
+                       self.approval | dict(id="next", at="2025-01-01T00:00:03Z"))
+
+    def test_fix_author_can_only_resolve_their_own_rejection(self):
+        rejected = self.approval | dict(id="returned", family="AG", result="reject", head="e"*40)
+        resolved = self.approval | dict(id="reply", family="AG", result="resolved", resolves=["returned"],
+                                       independent=False, at="2025-01-01T00:00:03Z")
+        with self.assertRaisesRegex(ValueError, "no current"):
+            self.check(self.writers | {"families": ["Codex", "AG"]}, rejected, resolved)
+        self.assertEqual(self.check(self.approval | {"at": "2025-01-01T00:00:04Z"})["tree"], TREE)
+
+
+if __name__ == "__main__":
+    unittest.main()

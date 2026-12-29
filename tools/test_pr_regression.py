@@ -10,7 +10,30 @@ import pr_regression as checks
 
 
 class Coverage(unittest.TestCase):
+    def test_required_workflows_cover_all_prs_and_main_pushes(self):
+        # Keep the trigger contract check independent of third-party YAML packages.
+        workflows = checks.ROOT / ".github/workflows"
+        for filename, job in (("design.yml", "design"), ("pr-regression.yml", "regression")):
+            with self.subTest(workflow=filename):
+                workflow = (workflows / filename).read_text(encoding="utf8")
+                lines = [line.rstrip() for line in workflow.splitlines()
+                         if line.strip() and not line.lstrip().startswith("#")]
+                self.assertIn("on:", lines)
+                trigger = lines.index("on:") + 1
+                end = next(i for i in range(trigger, len(lines)) if not lines[i].startswith(" "))
+                self.assertEqual(lines[trigger:end], ["  pull_request:", "  push:", "    branches: [main]"])
+                self.assertIn(f"  {job}:", lines[lines.index("jobs:") + 1:])
+
+    def test_only_pr_updates_supersede_regression_runs(self):
+        workflow = checks.ROOT / ".github/workflows/pr-regression.yml"
+        lines = workflow.read_text(encoding="utf8").splitlines()
+        self.assertIn("  group: regression-${{ github.event_name }}-"
+                      "${{ github.event.pull_request.number || github.run_id }}", lines)
+        self.assertIn("  cancel-in-progress: ${{ github.event_name == 'pull_request' }}", lines)
+        self.assertIn("python3 -B tools/pr_regression.py", [line.strip() for line in lines])
+
     def test_shared_ledger_suites_finish_alone_once_even_on_failure(self):
+        import os
         from unittest.mock import patch
 
         alone = [f"experiments/independent/test_{name}.py"
@@ -19,22 +42,49 @@ class Coverage(unittest.TestCase):
             self.assertTrue((checks.ROOT / path).is_file(), path)
         python = ["modules/test_a.py", *alone, "unharness/test_runtime.py"]
         node = ["uncode/a.test.mjs", "modules/b.test.ts"]
-        seen = []
+        seen, output = [], StringIO()
 
         def simulate(path, skips):
+            self.assertNotIn("UNHARNESS_CI_SUITE_TAG", os.environ)
             if path in alone:
                 pool.assert_not_called()
             seen.append(path)
-            return int(path == alone[0])
+            return int(path in (alone[0], python[0]))
 
-        with patch.object(checks, "ThreadPoolExecutor", wraps=checks.ThreadPoolExecutor) as pool, \
+        with patch.dict("os.environ", UNHARNESS_CI_SUITE_TAG="suite-"), \
+                patch.object(checks, "ThreadPoolExecutor", wraps=checks.ThreadPoolExecutor) as pool, \
                 patch.object(checks.subprocess, "check_output", return_value=b""), \
                 patch.object(checks, "suites", return_value=(python, node)), \
                 patch.object(checks, "node_suite", seen.extend), patch.object(checks, "run", simulate), \
-                redirect_stdout(StringIO()):
+                redirect_stdout(output):
             self.assertEqual(checks.main(), 1)
         self.assertCountEqual(seen, python + node)
         self.assertCountEqual(seen[:len(alone)], alone)
+        self.assertEqual([s for s in output.getvalue().splitlines() if s.startswith("suite-")],
+                         ["suite-1", "suite-2"])
+
+    def test_public_log_accepts_only_tagged_failure_numbers_on_error(self):
+        from runpy import run_path
+        from subprocess import CompletedProcess
+        from unittest.mock import patch
+
+        ci = run_path(str(checks.ROOT / ".github/ci.py"))
+
+        def step(cmd, *, stdout, env, **kwargs):
+            tag = env["UNHARNESS_CI_SUITE_TAG"]
+            stdout.write(b"Ran 3 tests in 0.001s\nFailed Python suite 9\nprivate fixture\n")
+            for value in ("17", "0", "01", "12345", "2 private", "private/test_a.py"):
+                stdout.write(f"{tag}{value}\n".encode())
+            return CompletedProcess(cmd, code)
+
+        for code in (1, 0):
+            output = StringIO()
+            with patch("subprocess.run", step), redirect_stdout(output):
+                self.assertEqual(ci["run"]("script"), code)
+            expected = ["Ran 3 tests in 0.001s"]
+            if code:
+                expected.append("Failed Python suite 17")
+            self.assertEqual(output.getvalue().splitlines()[:-1], expected)
 
     def test_reject_a_renamed_serial_suite_before_any_test(self):
         from unittest.mock import patch

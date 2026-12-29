@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from glob import escape
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -111,6 +112,7 @@ def run(path, skips=None):
 
 
 def main():
+    tag = os.environ.pop("UNHARNESS_CI_SUITE_TAG", "")  # Do not pass it to test processes.
     paths = subprocess.check_output(
         ["git", "ls-files", "-z", "--", "experiments", "unharness", "modules", "uncode"],
         cwd=ROOT).decode().split("\0")[:-1]
@@ -125,7 +127,12 @@ def main():
         jobs = {path: pool.submit(run, path, skips)
                 for path in sorted(python, key=lambda path: path != LONGEST) if path not in SERIAL}
         failed.extend(path for path, job in jobs.items() if job.result())
-        js.result()
+    # Both workers have stopped writing. Use collection order even if Node also failed.
+    if tag and failed:
+        for index, path in enumerate(python, 1):
+            if path in failed:
+                print(f"{tag}{index}", flush=True)
+    js.result()
     skipped = sum(n for _, n in skips.values())
     all_skipped = sorted(p for p, (total, n) in skips.items() if total == n)
     print(f"Python skipped: {skipped}, all skipped: {all_skipped}")

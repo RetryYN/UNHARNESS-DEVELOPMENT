@@ -137,19 +137,32 @@ def reconcile(lines, pr, current, given):
         if type(r["independent"]) is not bool:
             raise ValueError("missing time zone or provenance")
         target = version(r["base"], r["head"], r["tree"])
-        if r["result"] not in ("pass", "reject", "withdrawn") or ("withdraws" in r) != (r["result"] == "withdrawn"):
+        if r["result"] not in ("pass", "reject", "withdrawn", "resolved") or ("withdraws" in r) != (r["result"] == "withdrawn"):
             raise ValueError("invalid decision")
+        if r["result"] == "resolved":
+            refs = r["resolves"]
+            if (not isinstance(refs, list) or not refs or len(set(refs)) != len(refs)
+                    or r["kind"] == "check" or r["independent"] or r.get("findings") or r.get("removals")):
+                raise ValueError("a resolution only names prior rejections")
+        elif "resolves" in r:
+            raise ValueError("resolves requires a resolution")
         records[key] = r, who, when, target
-        if r["kind"] != "check" and r["result"] != "withdrawn":
+        if r["kind"] != "check" and r["result"] in ("pass", "reject"):
             latest[who] = max(when, latest.get(who, when))
 
     for r, who, when, target in records.values():
         if r["result"] == "withdrawn":
             old, issuer, issued, original = records[r["withdraws"]]
-            if (old["result"] != "pass" or issuer != who or original != target
+            if (old["result"] not in ("pass", "resolved") or issuer != who or original != target
                     or old["kind"] != r["kind"] or issued >= when or not r["verified"]):
-                raise ValueError("withdrawal does not match approval")
+                raise ValueError("withdrawal does not match decision")
             revoked.add(old["id"])
+        elif r["result"] == "resolved":
+            for ref in r["resolves"]:
+                old, issuer, issued, _ = records[ref]
+                if (old["result"] != "reject" or issuer != who or issued >= when
+                        or old["kind"] != r["kind"] or not old["verified"]):
+                    raise ValueError("resolution does not match a verified prior rejection")
 
     for r, when in declared.values():
         if "withdraws" in r:
@@ -163,11 +176,13 @@ def reconcile(lines, pr, current, given):
     for r, who, when, target in records.values():
         if r["kind"] == "check":
             continue
-        # Keep objections for the independent review. A withdrawal only disables the named pass.
-        eligible = (r["result"] == "pass" and r["verified"] and r["independent"]
-                    and usable and who in FAMILIES and who not in usable and current == target
-                    and r["id"] not in revoked and latest[who] == when)
-        verdicts.append(r | {"family": who, "verified": bool(eligible or (r["result"] == "reject" and r["verified"]))})
+        # A writer can confirm their own fixes, never approve the change.
+        eligible = r["verified"] and current == target and r["id"] not in revoked
+        approval = (r["result"] == "pass" and r["independent"] and complete
+                    and who in FAMILIES and who not in usable and latest[who] == when)
+        resolution = r["result"] == "resolved" and who in usable
+        verified = r["verified"] if r["result"] == "reject" else eligible and (approval or resolution)
+        verdicts.append(r | {"family": who, "verified": verified})
     return verdicts, authors, complete
 
 

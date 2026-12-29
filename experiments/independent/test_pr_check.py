@@ -154,6 +154,44 @@ class Synthetic(Scratch, unittest.TestCase):
         self.assertEqual(sorted(inputs["writers"]), ["1", "2"])
         self.check_scope(inputs, [True, True])
 
+    def test_review_handoff_keeps_resolution_separate_from_approval(self):
+        version = self.base, self.one, self.git("rev-parse", self.one + "^{tree}")
+        target = dict(tree=version[2], family="Claude", independent=True, kind="external")
+        rejection = self.verdict(self.base, id="old", result="reject", **target)
+        resolved = self.verdict(id="fixed", result="resolved", resolves=["old"],
+                                **target | dict(independent=False))
+        own = self.verdict(id="own", **target)
+        outside = self.verdict(id="third", **target | dict(family="AG"))
+
+        def assess(*rows, export_version=version):
+            with TemporaryDirectory() as folder:
+                for row in self.timed(rows):
+                    review_records.append(folder, 1, row)
+                evidence = review_records.evidence(folder, 1, *export_version, ["Codex", "Claude Code"])
+            return self.judge(**evidence)
+
+        self.assertEqual(assess(rejection, own, outside)["review"]["state"], "rejected")
+        self.assertEqual(assess(rejection, resolved, own)["review"]["state"], "missing")
+        accepted = assess(rejection, resolved, outside)
+        self.assertTrue(accepted["ready"], accepted["next"])
+        self.assertEqual(accepted["review"]["records"][1]["state"], "resolved")
+        for case, rows in [
+                ("not all objections", [rejection, rejection | {"id": "other"}, resolved]),
+                ("new objection", [rejection, resolved, rejection | {"id": "later"}]),
+                ("reversed issue times", [resolved, rejection]),
+                ("unverified objection", [rejection | {"verified": False}, resolved]),
+                ("other family", [rejection, resolved | {"family": "Codex"}]),
+                ("other channel", [rejection, resolved | {"kind": "github"}]),
+                ("unverified", [rejection, resolved | {"verified": False}]),
+                ("stale tree", [rejection, resolved | {"tree": "a" * 40}]),
+                ("withdrawn", [rejection, resolved, self.verdict(
+                    id="undo", result="withdrawn", withdraws="fixed", **target)])]:
+            with self.subTest(case=case):
+                self.assertFalse(assess(*rows, outside)["ready"])
+        # Even a once-current export cannot settle findings on a different merge tree.
+        self.assertFalse(assess(rejection, resolved | {"tree": "a" * 40}, outside | {"tree": "a" * 40},
+                                export_version=version[:2] + ("a" * 40,))["ready"])
+
     def test_another_pull_requests_records_stay_its_own(self):
         for results, ready in ((["pass", "reject"], [True, False]), (["reject", "pass"], [False, True])):
             with self.subTest(results=results):

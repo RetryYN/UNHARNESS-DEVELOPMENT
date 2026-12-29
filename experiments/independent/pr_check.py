@@ -767,8 +767,15 @@ def _number(row):
 
 def _well_formed(row):
     findings = row.get("findings", ())
+    if row.get("result") == "resolved":
+        if not (_text(row.get("id")) and row.get("kind") in ("github", "external")
+                and row.get("independent") is False and _sha(row.get("tree")) and _when(row)
+                and _texts(row.get("resolves")) and row["resolves"] and not findings and not row.get("removals")):
+            return False
+    elif "resolves" in row:
+        return False
     return (type(row["pr"]) is int and all(_text(row.get(k)) for k in ("family", "head", "base", "source"))
-            and row.get("result") in ("pass", "reject", "withdrawn") and _texts(row.get("removals", ()))
+            and row.get("result") in ("pass", "reject", "withdrawn", "resolved") and _texts(row.get("removals", ()))
             and isinstance(findings, (list, tuple))
             and all(isinstance(f, dict) and _text(f.get("severity")) for f in findings))
 
@@ -781,6 +788,26 @@ def _github_reviews(record):
                     ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
                     and "author" in r and (r["author"] is None or _text(r["author"]))
                     and "commit" in r and (r["commit"] is None or _sha(r["commit"])) for r in record["reviews"]))
+
+
+def _resolved_rejections(pull, note, mine, writers):
+    """An explicit writer confirmation applies only to the named earlier objections."""
+    if (note["family"] not in writers or pull.conflicts
+            or (note["base"], note["head"], note["tree"]) != (pull.base, pull.head, pull.tree)
+            or any(r != note for r in mine if r.get("id") == note["id"])):
+        return set()
+    matches = set()
+    for ref in note["resolves"]:
+        rows = [r for r in mine if r.get("id") == ref]
+        if not rows or any(r != rows[0] for r in rows):
+            return set()
+        old = rows[0]
+        if (old["result"] != "reject" or old.get("verified") is not True
+                or old["family"] != note["family"] or old.get("kind") != note["kind"]
+                or not _when(old) or _when(old) >= _when(note)):
+            return set()
+        matches.update(map(id, rows))
+    return matches
 
 
 def _review(pull, verdicts, writers):
@@ -797,15 +824,20 @@ def _review(pull, verdicts, writers):
     mine = [{k: v for k, v in row.items() if k != "suite"} | {"family": _family(row["family"])}
             for row in mine if _well_formed(row)]
     # An unverified report cannot replace a verified one. Its objections still count below.
-    latest = {family: _last([r for r in mine if r["family"] == family and r.get("verified") is True])
+    latest = {family: _last([r for r in mine if r["family"] == family and r.get("verified") is True
+                              and r["result"] != "resolved"])
               for family in {r["family"] for r in mine}}
     said = lambda row: json.dumps({k: v for k, v in row.items() if k not in ("source", "at")}, sort_keys=True)
     rows = [{k: row.get(k) for k in ("family", "head", "result", "source")} | {"state": "unreadable"} for row in broken]
-    valid, approved, cleared = [], set(), {}
+    valid, approved, cleared, resolved = [], set(), {}, set()
     for row in mine:
         out = {k: row.get(k) for k in ("family", "head", "result", "source")}
         if row.get("verified") is not True:
             state = "unverified_source"
+        elif row["result"] == "resolved":
+            matches = _resolved_rejections(pull, row, mine, families if known else set())
+            resolved.update(matches)
+            state = "resolved" if matches else "unverified_resolution"
         elif not any(row is r for r in latest[row["family"]]):
             state = "superseded"
         elif len({said(r) for r in latest[row["family"]]}) > 1:
@@ -816,6 +848,8 @@ def _review(pull, verdicts, writers):
             state = "version_unknown"
         elif pull.repo.commit(row["head"]) != pull.head:
             state = "old_version"
+        elif "tree" in row and (pull.conflicts or row["base"] != pull.base or row["tree"] != pull.tree):
+            state = "stale"
         else:
             tests, paths = pull.moved(row["base"])
             # The document check depends on every document. It is rerun mechanically, not by a reviewer.
@@ -829,9 +863,9 @@ def _review(pull, verdicts, writers):
             valid.append(row)
             approved |= set(row.get("removals", ()))
         rows.append(out | {"state": state})
-    # A newer version does not close a finding. The objecting side has to pass the current one afterwards.
-    left = [row for row in mine if not (cleared.get(row["family"]) and _when(row)
-                                        and _when(row) < cleared[row["family"]])]
+    # A new version alone never closes a finding.
+    left = [row for row in mine if id(row) not in resolved and not (
+        cleared.get(row["family"]) and _when(row) and _when(row) < cleared[row["family"]])]
     findings = [{"severity": "High", "text": "判定の記録を読めない"} for _ in broken]
     for r in left:
         rejected = r["result"] == "reject"
@@ -1037,7 +1071,7 @@ def inspect(repo, snapshot):
         if unread:
             ask("進行役", f"読めない判定の記録 {unread}件を発行元で確認", "対応するPRと必要な項目のそろった記録")
         if open_findings := len(review["unresolved"]) - unread:
-            ask(writer, f"未解決の指摘 {open_findings}件を修正または反証", "指摘した側が現行版を合格とする")
+            ask(writer, f"未解決の指摘 {open_findings}件を修正または反証", "指摘した側が現行版を再判定。修正に参加した側は指摘の解消だけを確認")
         if any(c["state"] == "failed" for c in gaps):
             ask(writer, "失敗した試験を修正", "現行版で全IDが成功")
         if any(c["state"] == "missing" for c in gaps):

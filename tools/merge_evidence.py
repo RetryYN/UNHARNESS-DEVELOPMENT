@@ -30,29 +30,36 @@ def github(path):
     return json.loads(data, object_pairs_hook=records.unique)
 
 
-def check_actions(get, number, base, head):
+def observe_actions(get, number, base, head):
     """Bind check runs to their workflow and actual PR revision, not just job names."""
     response = get(f"commits/{head}/check-runs?filter=latest&per_page=100")
     checks = response["check_runs"]
     require(len(checks) == response["total_count"], "incomplete check list")
-    ids = {}
+    jobs = {}
     for name, path in WORKFLOWS.items():
         candidates = [c for c in checks if c["name"] == name and c["app"]["id"] == ACTIONS_APP]
         require(len(candidates) == 1, f"{name}: missing or ambiguous")
         check = candidates[0]
-        require(check["status"] == "completed" and check["conclusion"] == "success"
-                and check["head_sha"] == head, f"{name}: not successful on this head")
+        require(check["head_sha"] == head, f"{name}: wrong head")
         match = re.fullmatch(r"https://github\.com/[^/]+/[^/]+/actions/runs/([0-9]+)/job/([0-9]+)",
                              check["details_url"])
         require(match and int(match[2]) == check["id"], f"{name}: unexpected job")
         run = get(f"actions/runs/{match[1]}")
         require(run["path"] == path and run["head_sha"] == head and run["event"] == "pull_request"
                 and run["check_suite_id"] == check["check_suite"]["id"]
-                and run["status"] == "completed" and run["conclusion"] == "success"
                 and any(p["number"] == number and p["base"]["sha"] == base and p["head"]["sha"] == head
                         for p in run["pull_requests"]), f"{name}: wrong workflow or revision")
-        ids[name] = check["id"]
-    return ids
+        completed = check["status"] == run["status"] == "completed"
+        outcome = check["conclusion"] if completed and check["conclusion"] == run["conclusion"] else None
+        jobs[name] = {"id": check["id"], "outcome": outcome}
+    return jobs
+
+
+def check_actions(get, number, base, head):
+    jobs = observe_actions(get, number, base, head)
+    for name, job in jobs.items():
+        require(job["outcome"] == "success", f"{name}: not successful on this head")
+    return {name: job["id"] for name, job in jobs.items()}
 
 
 def check_review(evidence, repo, number, now):
@@ -115,7 +122,7 @@ def verify(repo, number, directory, read=github):
     jobs = check_actions(get, number, base, head)
     require(target() == (base, head, merge), "PR moved during verification")
     require((directory / f"{number}.jsonl").is_file(), "no review journal")
-    data = records.evidence(directory, number, base, head, tree)
+    data = records.evidence(directory, number, base, head, tree, as_of=datetime.now(timezone.utc))
     check_review(data, repo, number, datetime.now(timezone.utc))
     return dict(repository=repo, pr=number, base=base, head=head, tree=tree, jobs=jobs)
 

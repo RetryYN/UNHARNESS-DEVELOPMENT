@@ -53,6 +53,10 @@ class Gate(unittest.TestCase):
         self.assertEqual(self.check(self.approval), dict(repository=REPO, pr=1, base=BASE,
                          head=HEAD, tree=TREE, jobs={"design": 1, "regression": 2}))
 
+    def test_future_authorship_cannot_exclude_a_writer(self):
+        with self.assertRaisesRegex(ValueError, "incomplete writer"):
+            self.check(self.writers | {"at": "2100-01-01T00:00:00Z"}, self.approval)
+
     def test_no_approval_by_writer_stale_version_or_untrusted_source(self):
         for override in ({"family": "OpenAI Codex"}, {"verified": False}, {"repository": "other/project"},
                          {"tree": "e"*40}, {"base": "e"*40}, {"head": "e"*40}, {"mission": "ordinary"},

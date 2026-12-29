@@ -102,7 +102,7 @@ def authorship(declared, head, given):
     return names, complete
 
 
-def reconcile(lines, pr, current, given):
+def reconcile(lines, pr, current, given, *, as_of=None):
     records, latest, revoked, declared = {}, {}, set(), {}
     for line in lines:
         r = json.loads(line)
@@ -117,6 +117,8 @@ def reconcile(lines, pr, current, given):
         if when.tzinfo is None or type(r["verified"]) is not bool:
             raise ValueError("missing time zone or provenance")
         when = when.astimezone(timezone.utc)
+        if as_of is not None and when > as_of:
+            raise ValueError("future journal entry")
         if r["kind"] == "writers":
             version(r["head"], r["head"], r["head"])
             if "withdraws" not in r:
@@ -186,13 +188,13 @@ def reconcile(lines, pr, current, given):
     return verdicts, authors, complete
 
 
-def evidence(root, pr, base, head, tree, writers=ABSENT):
+def evidence(root, pr, base, head, tree, writers=ABSENT, *, as_of=None):
     """tree is None for a conflicted pull request: it matches no record, so only objections stay."""
     current = version(base, head, base if tree is None else tree)[:2] + (tree,)
     given = named(writers)
     with journal(root, pr) as stream:
         try:
-            rows, authors, complete = reconcile(stream, pr, current, given)
+            rows, authors, complete = reconcile(stream, pr, current, given, as_of=as_of)
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
             # pr_check treats this as unreadable for this PR alone.
             rows, authors, complete = [{"pr": pr}], given or set(), False

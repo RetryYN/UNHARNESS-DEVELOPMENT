@@ -61,7 +61,7 @@ def trace(plan, item, run, end, seen, claims):
     phases, first_evidence = [], {}
     phase, previous, retired, observed = None, set(), set(), set()
 
-    delayed = set()
+    delayed = {}
 
     def overlaps(version, versions):
         return any(version[0] == head or version[1] == tree for head, tree in versions)
@@ -71,6 +71,16 @@ def trace(plan, item, run, end, seen, claims):
         # failure, unrelated earlier checks cannot shorten its work window.
         return min((at for (head, tree), at in first_evidence.items()
                     if version is None or version[0] == head or version[1] == tree), default=fallback)
+
+    def fail(event, version):
+        nonlocal failed, checked, reviewed
+        require(completed is None, "failed-after-completion")
+        if failed is None:
+            failed = event["at"]
+            phases.append((phase_start, min(failed, cutoff(version, failed))))
+        checked = reviewed = None
+        if event["kind"] == "failed":
+            claims.pop(item["id"], None)
 
     last = plan["fixed_ms"]
     for event in run["events"]:
@@ -96,15 +106,23 @@ def trace(plan, item, run, end, seen, claims):
         if kind in ("failed", "rejected", "checked", "reviewed", "revoked"):
             source = event.get("phase_ref", phase)
             require(source == phase or source in previous, "unknown-phase")
-            if source != phase or ("phase_ref" not in event and version in retired and version not in observed):
-                if kind in ("checked", "reviewed"):
+            result = kind in ("checked", "reviewed")
+            legacy = "phase_ref" not in event and version in retired
+            if source != phase or (legacy and (not result or version not in observed)):
+                if result:
                     continue  # Old approvals cannot validate a repair.
-                if version is not None and not overlaps(version, observed):
-                    # The current artifact may only become known later. Keep objections
-                    # until repair. A later independent review supersedes a revocation.
+                current = [v for v in (checked, reviewed and reviewed[0]) if v]
+                if version is not None and not overlaps(version, current):
+                    # Keep objections until the artifact is known. A superseded
+                    # check alone does not make its artifact the current one.
                     if kind != "revoked":
-                        delayed.add(version)
+                        delayed.setdefault(version, event)
                     continue
+            if result:
+                for prior, objection in list(delayed.items()):
+                    if overlaps(version, [prior]):
+                        fail(objection, version)
+                        del delayed[prior]
             if version is not None:
                 observed.add(version)
         if kind == "intervention":
@@ -118,13 +136,7 @@ def trace(plan, item, run, end, seen, claims):
         elif start is None:
             raise ValueError("not-started")
         elif kind in ("failed", "rejected"):
-            require(completed is None, "failed-after-completion")
-            if failed is None:
-                phases.append((phase_start, cutoff(version, when)))
-                failed = when
-            checked = reviewed = None
-            if kind == "failed":
-                claims.pop(item["id"], None)
+            fail(event, version)
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")
             repairs.append(when - failed)

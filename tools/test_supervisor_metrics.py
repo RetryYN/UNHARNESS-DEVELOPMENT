@@ -174,6 +174,48 @@ class Metrics(unittest.TestCase):
                         events.insert(-1, late | dict(at=19))
                         self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
 
+    def test_repair_after_early_or_late_objection_to_same_artifact(self):
+        for kind in ("failed", "rejected"):
+            for at in (9, 11):
+                for tagged in (False, True):
+                    for signal in ("checked", "reviewed"):
+                        with self.subTest(kind=kind, at=at, tagged=tagged, signal=signal):
+                            plan, records = example("live")
+                            events = records["changes"]["A"]["events"]
+                            old = dict(head="c"*40, tree="d"*40)
+                            events[2].update(old)
+                            result = dict(old, kind=signal, ref="again", at=10, head="e"*40,
+                                          phase_ref=events[3]["ref"], independent=True, expires=30)
+                            late = dict(old, kind=kind, ref="late", at=at)
+                            if tagged:
+                                late["phase_ref"] = events[1]["ref"]
+                            final = events[4:]
+                            events[4:] = sorted([result, late], key=lambda row: row["at"])
+                            waiting = metrics.measure(plan, records)["changes"]["A"]
+                            self.assertEqual(waiting["state"], "repair")
+                            self.assertEqual(waiting["pending_repair_ms"], 100-at)
+                            events.append(dict(kind="repair_started", ref="again-fix", at=11))
+                            events.extend(final)
+                            report = metrics.measure(plan, records)
+                            self.assertTrue(report["live_confirmed"])
+                            row = report["changes"]["A"]
+                            self.assertEqual(row["repair_ms"], [4, 11-at])
+                            self.assertEqual(row["phase_active_ms"], [1, min(10, at)-7, 1])
+
+    def test_late_objection_to_superseded_recheck_does_not_block_delivery(self):
+        for kind in ("failed", "rejected", "revoked"):
+            for tagged in (False, True):
+                plan, records = example("live")
+                events = records["changes"]["A"]["events"]
+                old = dict(head="e"*40, tree="f"*40)
+                events[2].update(old)
+                events.insert(4, dict(old, kind="checked", ref="again", at=9, phase_ref=events[3]["ref"]))
+                late = dict(old, kind=kind, at=16, ref="late")
+                if tagged:
+                    late["phase_ref"] = events[1]["ref"]
+                events.insert(-2, late)
+                self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+
     def test_only_known_earlier_attempts_can_be_discarded(self):
         plan, records = example("live")
         events = records["changes"]["A"]["events"]

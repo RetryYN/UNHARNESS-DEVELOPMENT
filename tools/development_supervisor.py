@@ -1,8 +1,12 @@
 """Supply GUI jobs from host-approved routes. No worker input or executable configuration."""
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import development as dev
 from supervisor_plan import ci_route, plan
+
+if TYPE_CHECKING:
+    from gui_relay import Peer, Transfer
 
 
 @dataclass(frozen=True)
@@ -13,6 +17,16 @@ class Incident:
     head: str
     workflow: str
     job: int
+
+
+@dataclass(frozen=True)
+class Handoff:
+    """Host approval and attestation of unused work for this exact assignment."""
+    operation: str
+    former: "Peer"
+    successor: "Peer"
+    transfer: "Transfer"
+    expires: int
 
 
 @dataclass(frozen=True)
@@ -35,9 +49,10 @@ class Permit:
     review_plan: object = None
     required_by_route: dict | None = None
     incident: Incident | None = None
+    handoff: Handoff | None = None
 
 
-def _offer(data, key, step, grant, permit, now):
+def _offer(data, key, step, grant, permit, now, *, allow_handoffs):
     from gui_relay import Brief
     live, order = data["live"][key], data["orders"][key]
     snap = live["snapshot"]
@@ -53,6 +68,16 @@ def _offer(data, key, step, grant, permit, now):
     dev.require(task.operation == grant["operation"] and task.target == dev.target(order, live)
                 and task.suite.stage == dev.stage(step) and step not in ("release", "monitor"),
                 "wrong operation, stage or target")
+    handoff = permit.handoff
+    if handoff is not None:
+        from gui_relay import Peer, Transfer
+        dev.require(allow_handoffs and isinstance(handoff, Handoff) and isinstance(handoff.transfer, Transfer)
+                    and isinstance(handoff.former, Peer) and isinstance(handoff.successor, Peer)
+                    and all(dev.whole(peer.epoch) and peer.epoch for peer in (handoff.former, handoff.successor))
+                    and handoff.operation == task.operation and handoff.former.actor != handoff.successor.actor
+                    and dev.whole(handoff.expires) and now < handoff.expires
+                    and dev.whole(handoff.transfer.generation) and handoff.transfer.generation > 0
+                    and handoff.transfer.remaining == remaining, "wrong handoff")
     if step in dev.INDEPENDENT:
         dev.require(permit.contributors, "unknown contributors")
     incident = permit.incident
@@ -65,6 +90,8 @@ def _offer(data, key, step, grant, permit, now):
     candidates = []
     for peer, candidate in permit.routes:
         dev.require(candidate.task == task and dev.whole(peer.epoch), "mixed tasks or invalid connection")
+        if handoff is not None and peer != handoff.successor:
+            continue
         actual = data["_peers"].get(peer.actor)
         if (actual and peer.actor in grant["workers"] and actual["epoch"] == peer.epoch
                 and actual["channel"] == "gui" and actual["expires"] > now
@@ -74,11 +101,14 @@ def _offer(data, key, step, grant, permit, now):
     dev.require(candidates, "no current approved route")
     brief = Brief(key, order["reference"], remaining, permit.run, permit.question,
                   min(permit.deadline, live["expires"]), permit.evidence, permit.previous)
-    return dict(task=task, brief=brief, candidates=candidates, contributors=permit.contributors,
-                review_plan=permit.review_plan, required_by_route=permit.required_by_route)
+    offer = dict(task=task, brief=brief, candidates=candidates, contributors=permit.contributors,
+                 review_plan=permit.review_plan, required_by_route=permit.required_by_route)
+    if handoff is not None:
+        offer["switch"] = handoff.transfer
+    return offer
 
 
-def offers(host, permits):
+def offers(host, permits, *, allow_handoffs=False):
     """Join grants with the separate host catalog. Leave readiness and placement to dispatch."""
     data, now = dev.snapshot(host), host.clock()
     result = {}
@@ -90,7 +120,8 @@ def offers(host, permits):
             result[operation] = "ambiguous operation"
             continue
         try:
-            result[operation] = _offer(data, key, step, grant, permits[operation], now)
+            result[operation] = _offer(data, key, step, grant, permits[operation], now,
+                                       allow_handoffs=allow_handoffs)
         except dev.INVALID:
             result[operation] = "reconcile host permission"
     return result
@@ -100,7 +131,8 @@ def serve(host, source, permits, stop, *, interval):
     """Run on the trusted host. The catalog maps operation IDs to immutable Permits.
 
     Reopen the same ledger with a booking-time check, preserving the host verifier.
-    Sessions, confirmation, receipt, transfer and renewal stay with the original host.
+    Sessions, confirmation and receipt stay with the original host. A transfer
+    needs a host-attested Handoff even if the former route is disconnected.
     """
     from gui_relay import Supervisor
     issued = {}
@@ -108,16 +140,33 @@ def serve(host, source, permits, stop, *, interval):
     def supply():
         issued.clear()
         issued.update(permits)
-        return offers(host, issued)
+        return offers(host, issued, allow_handoffs=True)
 
     def verify(job):
         # A connection or authorization can change between plan selection and booking.
         op = job["operation"]
         permit = issued.get(op)
-        return (permit is not None and permits.get(op) is permit and host.verify(job)
-                and job["generation"] == 1 and job["process_step"] == permit.step
-                and any((peer.actor, peer.epoch, candidate.route.key()) ==
-                        (job["actor"], job["epoch"], job["route"]) for peer, candidate in permit.routes))
+        if (permit is None or job["process_step"] != permit.step or not host.verify(job)
+                or permits.get(op) is not permit):
+            return False
+        handoff = permit.handoff
+        actor_epoch = job["actor"], job["epoch"]
+        if handoff is None:
+            if job["generation"] != 1:
+                return False
+        else:
+            if handoff.operation != op or host.clock() >= handoff.expires:
+                return False
+            previous = handoff.transfer.generation
+            # schedule() already locked and matched the latest unstarted generation.
+            # The former assignment may be absent from the current route catalog.
+            if job["generation"] == previous:
+                return actor_epoch == (handoff.former.actor, handoff.former.epoch) and "run" not in job
+            if (job["generation"] != previous + 1 or host.clock() >= job["expires"]
+                    or actor_epoch != (handoff.successor.actor, handoff.successor.epoch)):
+                return False
+        return any((peer.actor, peer.epoch, candidate.route.key()) == (*actor_epoch, job["route"])
+                   for peer, candidate in permit.routes)
 
     scheduler = Supervisor(host.ledger, *host.ids, verify=verify, clock=host.clock)
     dev.require(scheduler.development_path() == host.development_path(), "changed host control")

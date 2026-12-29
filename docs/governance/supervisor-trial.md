@@ -37,6 +37,27 @@ CI 失敗の調査には `scope` の許可に `Incident(repository, number, base
 - 旧基準と確認できる Open PR は更新待ちと表示します。作業削除後も登録に残る PR と `checkpoint` に残る未登録 PR は、合流した場合も作業との対応が未照合と表示します。`remaining` はボードの未完作業、`roadmap.unplanned` は対象段階とその前提のうち作業が未登録の機能です。不正なボード行の理由は `roadmap.faults` で確認できます。
 - `refresh` は読取と再計算を行います。再取得が必要な場合や `preview` が `None` の場合は投稿を保留します。反映直前にホストが main、PR 一覧と対象版、CI、計画、対応、判定・受領の原本を再照合し、Issue #1 の `issue_updated` と `issue_digest` を確認します。変更があれば再計算し、公開確認した差分を委任範囲で反映します。最後の再読から投稿までに起きた変更の検出と再試行もホストの責任です。
 
+## 未着手の予約を交代する
+
+信頼されたホストで、台帳上の旧担当、接続世代、予約世代と、その予約の実行・枠消費がゼロである根拠を照合します。停止を根拠にする場合も、子作業を含む停止と未着手・消費ゼロを確認します。切断や期限切れだけで根拠がそろわない場合は保留します。
+
+ホストは現行の `Permit` に後任の承認済み GUI 経路を登録し、同じ作業・対象版・問い・期限・残作業に対して、旧担当と後任の接続および有効期限を明示した `Handoff` を付けます。`unused_proof` はホストが確認した非公開の証拠参照です。`remaining` は既存の委任と同じ残作業を指定します。
+
+```python
+from dataclasses import replace
+from development_supervisor import Handoff
+from gui_relay import Transfer
+
+transfer = Transfer(generation, reason, unused_proof, remaining)
+permits[operation] = replace(
+    permits[operation], handoff=Handoff(operation, former, successor, transfer, expires),
+)
+```
+
+`former` と `successor` は `Peer`、`expires` はホスト時計の絶対ミリ秒です。巡回は、旧予約が未着手のまま、後任の接続、委任、配置、予算が有効な場合に、旧予約のゼロ精算と新世代の予約・通知を同じ台帳更新で確定します。許可の取り下げは `Permit` を差し替えます。結果を取り逃した場合は同じ台帳で `host.status(operation)` を確認します。同じ承認を再投入しても、確定した世代の次を予約しません。確定後に撤回が必要なら元のホストで旧来の失効手順を使います。
+
+旧予約に実行 ID があるときは、終了と消費を確認して `record_stop` で保存したチェックポイントと残作業を、既存の後続操作へ引き継ぎます。元の予約をゼロ精算する移管の対象は未着手分です。
+
 ## 記録を採点する
 
 `python3 -B tools/supervisor_metrics.py PLAN.json OBSERVATIONS.json` は[合成例](../../tools/test_supervisor_metrics.py)と同じ形式の確認済み記録を読みます。対象3件、構成、受け手を開始前に固定します。時刻は同一の時計によるミリ秒です。`windows` は重ならない観測区間で、`eligible` は独立作業と適任者の一対一の対応、`running` は実際に着手して動いている作業です。未観測の時間や並列機会がない場合を区別します。

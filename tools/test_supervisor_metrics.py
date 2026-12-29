@@ -216,6 +216,31 @@ class Metrics(unittest.TestCase):
                 events.insert(-2, late)
                 self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
 
+    def test_interleaved_obsolete_verdicts_cannot_invalidate_a_replacement(self):
+        # Both signals for O can arrive around the first signal for X.
+        for kind in ("failed", "rejected", "revoked"):
+            for source in (None, 1, 3):
+                for first in ("checked", "reviewed"):
+                    for order in ("OOXN", "OXON", "OXNO", "OOXXN"):
+                        with self.subTest(kind=kind, source=source, first=first, order=order):
+                            plan, records = example("live")
+                            events = records["changes"]["A"]["events"]
+                            old = dict(head="e"*40, tree="f"*40)
+                            events[2].update(old)
+                            pair = sorted(events[4:6], key=lambda e: e["kind"] != first)
+                            signals = {"X": list(pair), "O": [e | old for e in pair],
+                                       "N": [dict(old, kind=kind)]}
+                            if source:
+                                signals["N"][0]["phase_ref"] = events[source]["ref"]
+                            stream = order + "X" * (2-order.count("X"))
+                            events[4:6] = []
+                            for at, side in enumerate(stream, 8):
+                                event = signals[side].pop(0)
+                                if side != "N":
+                                    event["phase_ref"] = events[3]["ref"]
+                                events.insert(-2, event | dict(at=at, ref=f"signal-{at}"))
+                            self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+
     def test_only_known_earlier_attempts_can_be_discarded(self):
         plan, records = example("live")
         events = records["changes"]["A"]["events"]

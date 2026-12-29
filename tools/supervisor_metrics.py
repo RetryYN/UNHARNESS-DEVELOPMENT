@@ -72,6 +72,12 @@ def trace(plan, item, run, end, seen, claims):
         return min((at for (head, tree), at in first_evidence.items()
                     if version is None or version[0] == head or version[1] == tree), default=fallback)
 
+    def candidate():
+        # While CI and review disagree, an old counterpart arriving late cannot
+        # make an earlier artifact current. Both signals must agree for delivery.
+        waiting = (checked, reviewed and reviewed[0])
+        return next((v for v in reversed(first_evidence) if v in waiting), None)
+
     def fail(event, version):
         nonlocal failed, checked, reviewed
         require(completed is None, "failed-after-completion")
@@ -108,21 +114,19 @@ def trace(plan, item, run, end, seen, claims):
             require(source == phase or source in previous, "unknown-phase")
             result = kind in ("checked", "reviewed")
             legacy = "phase_ref" not in event and version in retired
-            if source != phase or (legacy and (not result or version not in observed)):
-                if result:
-                    continue  # Old approvals cannot validate a repair.
-                current = [v for v in (checked, reviewed and reviewed[0]) if v]
-                if version is not None and not overlaps(version, current):
-                    # Keep objections until the artifact is known. A superseded
-                    # check alone does not make its artifact the current one.
-                    if kind != "revoked":
-                        delayed.setdefault(version, event)
-                    continue
             if result:
-                for prior, objection in list(delayed.items()):
-                    if overlaps(version, [prior]):
-                        fail(objection, version)
-                        del delayed[prior]
+                if source != phase or (legacy and version not in observed):
+                    continue  # Old approvals cannot validate a repair.
+            elif version is not None:
+                active = candidate()
+                if kind == "revoked":
+                    if not reviewed or not overlaps(version, [reviewed[0]]):
+                        continue  # Revoke only a matching review.
+                elif (source != phase or legacy or overlaps(version, first_evidence)) and (
+                        not active or not overlaps(version, [active])):
+                    # A later check may identify this objection as relevant again.
+                    delayed.setdefault(version, event)
+                    continue
             if version is not None:
                 observed.add(version)
         if kind == "intervention":
@@ -181,6 +185,12 @@ def trace(plan, item, run, end, seen, claims):
                 received = when
         else:
             raise ValueError("unknown-event")
+        if kind in ("checked", "reviewed") and delayed:
+            active = candidate()
+            for prior, objection in list(delayed.items()):
+                if active and overlaps(active, [prior]):
+                    fail(objection, active)
+                    del delayed[prior]
     state = ("unobserved" if run["complete"] is not True else "not-started" if start is None
              else "repair" if failed is not None else "check" if not checked
              else "review" if not reviewed or reviewed[0] != checked or not received and reviewed[1] <= end

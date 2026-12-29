@@ -103,9 +103,12 @@ python3 -B experiments/process_review/route.py --demo --search
 - 既存の作業一覧には決定した作業の優先度を `priority`、実際の前提を `needs`、照合する原指示や対象の版を `sources` に指定します。取得済みの現行版と審査結果は `observed` へ渡します。原指示の確認と成果の承認は別のキーで扱います。定義のP値は実装の優先度にコピーしません。単に参照したFを実行依存にしません。
 - たとえば、検査項目を増やす修正と対象コードの修正は同時に進められます。後者を合流するときだけ、追加検査が入った版での結果を求めます。CI単独の成功から、優先度変更の受領や全工程の完了を推定しません。
 
+[開発の4段階](../../ROADMAP.md#開発の4段階)は UNHARNESS 自体をどう育てるかを示します。個々の依頼に選ぶ工程と受入試験の `stage` は別に決めます。`--phase` は[段階別の機能表](../../ROADMAP.md#再編した機能を試す順序)から指定した段階の行を選びます。他の段階の依存先も「直接依存」に残ります。機能を追加した場合はこの表にも一度だけ記載します。
+
 **新規案件に使うとき**　[機能定義](README.md#機能を変更する)を書き、優先表に「F番号、定義P、実装P、いつまでに、どこで実装・確認、決めること、先送りの損失、採否を変える証拠」を1行追加します。同じ機能に複数の作業があれば、行は当面の対象範囲に絞ります。案件固有の分岐は既存の `questions` の `at`・`claim`・`counter`・`target`・`sources`・`affects` に結びます。担当は案件の委任から選び、機能の利用者を作業担当に転用しません。
 
 ~~~sh
+python3 -B tools/requirement_order.py --phase 1 --order build
 python3 -B tools/requirement_order.py --focus AT-51 --focus F-009
 python3 -B tools/requirement_order.py --order build --json
 python3 -B tools/requirement_order.py --plan docs/design/examples/requirement-order.json
@@ -555,6 +558,6 @@ F-036はAT-45で工程、AT-65で規則を比較します。F-019の元指示、
 | 今回の変更でどの仕事を行うか | この工程構成と[選択の検証](../vmodel/L11-trace-uat.md#at-22で工程短縮の効果を確かめる) |
 | どこまでコードの構造を変えるか | [リファクタの深度 L0〜L4](../../HARNESS-POLICY.md#リファクタの深度と前倒し) |
 | どの設計資料を参照するか | [従来のVモデルの文書番号](../vmodel/README.md) |
-| どの時期・機能で試験するか | [受入区分](acceptance-stages.json)の `stage` と[移植・移管の順序](../../ROADMAP.md#再編した機能を試す順序) |
+| どの時期・機能で試験するか | [受入区分](acceptance-stages.json)の `stage` と[開発段階ごとの機能](../../ROADMAP.md#再編した機能を試す順序) |
 
 計画はF-017の設計を試すためのものです。移植の開始条件やCIジョブを増やしません。実際の短縮効果は同じ正常例と欠陥例で通常工程・短縮案・全回帰を比べ、見逃し、誤指摘、待ち、費用、手戻りを含めて判断します。

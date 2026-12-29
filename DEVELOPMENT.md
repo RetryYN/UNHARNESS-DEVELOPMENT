@@ -2,6 +2,19 @@
 
 [開発計画](ROADMAP.md)は機能単位の優先度を示します。ここでは複数の機能に関わる作業を、手元で検証できる単位に分けています。各項目は検討中で、採用や合流の記録を兼ねません。
 
+## 最初の作業と進め方
+
+最初は Issue #14 の[小変更](docs/governance/self-application.md#小変更を受領まで追う例)を使います。表記を直す委任で判定そのものを変更できないこと、査読担当が実装に参加した場合に別の判定役を選べることを確かめます。同じ例を段階2で試験にし、段階3で実際に受け手まで追います。
+
+| [開発段階](ROADMAP.md#開発の4段階) | 関連する Issue | 次の作業に渡すもの |
+| --- | --- | --- |
+| [1 ガバナンス整理](https://github.com/RetryYN/UNHARNESS-DEVELOPMENT/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-1) | #14・16・17、#2・4 | 原指示と対象版、委任・交代・停止の範囲、独立判定の候補、部品と依存の由来 |
+| [2 仕組み化](https://github.com/RetryYN/UNHARNESS-DEVELOPMENT/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-2) | #2〜8・14・15・17・18 | 固定した入力と接続先、比較試験、必須検査の起動・完走記録、再送と差戻しの再現手順 |
+| [3 自走基盤の整備](https://github.com/RetryYN/UNHARNESS-DEVELOPMENT/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-3) | #1・8・9・14・16・17・19 | 予約競合・切断からの復旧、割当から受領までの連続試行、基準版候補の独立判定 |
+| [4 本格開始](https://github.com/RetryYN/UNHARNESS-DEVELOPMENT/issues?q=is%3Aissue+is%3Aopen+label%3Aphase-4) | #10〜13 | 複数の作業先での検証、実際の障害と改善効果、引継ぎの記録。UNCODE は対象に含める場合に確認 |
+
+段階名から GitHub の未完了課題を絞り込めます。`phase-1`〜`phase-4` は関連する段階を示し、複数付けられます。進捗や完了の判定は各課題で確認します。例えば #14 の権限を整理した時点では、連続した自己適用は未確認です。提案中の PR の採否は下の表で別に扱います。
+
 ## 開発課題の索引
 
 番号はこのリポジトリの GitHub Issue に対応します。現時点の状態と完了条件は各 Issue で、以前の試行で分かったことは下の課題名から確認できます。試行時の観測と現在の版での合否を分けて扱います。
@@ -21,7 +34,7 @@
 | 11 | [引継ぎ](docs/governance/decision-notes.md#issue-11) | 空の環境で開発を再開し、以前の作業先への依存を調べる |
 | 12 | [診断の検証](docs/governance/decision-notes.md#issue-12) | 同じ症状を異なる原因で再現し、予測と実測のずれを調べる |
 | 13 | [UNCODEの連携](docs/governance/decision-notes.md#issue-13) | 一覧から詳細と返信先をたどり、失効時に古い回答を送らないか調べる |
-| 14 | [開発手順の自己適用](docs/governance/decision-notes.md#issue-14) | 受付、担当、変更、査読、受領を版に結び、古い合格の失効を確認する |
+| 14 | [開発手順の自己適用](docs/governance/decision-notes.md#issue-14) | 同じ構成で異なる変更3件の受付、担当、変更、査読、受領を版に結び、旧判定の失効と追加介入の有無を確認する |
 | 15 | [既存部品の比較](docs/governance/decision-notes.md#issue-15) | 自作案と候補に同じ欠陥を入れ、見落としと交換手順を比較する |
 | 16 | [委譲と担当交代](docs/governance/decision-notes.md#issue-16) | 前任者の停止中に、後任が必要な作業だけを引き継げるか調べる |
 | 17 | [新着依頼の追跡](docs/governance/decision-notes.md#issue-17) | 通知の欠落、再送、順序逆転から未処理の依頼と待ち理由を復元する |

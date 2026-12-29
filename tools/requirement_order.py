@@ -11,6 +11,8 @@ from process_plan import compile_plan
 START = "<!-- requirement-order:start -->"
 END = "<!-- requirement-order:end -->"
 COLUMNS = ("機能", "定義", "実装", "判断期限", "実装・確認先", "決めること", "遅らせた場合の損失", "判断に使う証拠")
+PHASES = range(1, 5)
+PHASE_HEADING = "## 再編した機能を試す順序"
 
 
 def read_order(document):
@@ -37,6 +39,34 @@ def read_order(document):
     return priorities
 
 
+def phase_members(document, features, phase):
+    """Check the roadmap's assembly order without changing the scheduling graph."""
+    require(phase in PHASES, f"開発段階が不正です {phase}")
+    lines = document.splitlines()
+    require(lines.count(PHASE_HEADING) == 1, "開発段階の見出しを確認してください")
+    assigned = {}
+    previous = 0
+    for line in lines[lines.index(PHASE_HEADING) + 1:]:
+        if line.startswith("## "):
+            break
+        if not line.startswith("|") or line in ("| 段階 | 確かめること | 機能 |", "| --- | --- | --- |"):
+            continue
+        cells = [v.strip() for v in line.strip("|").split("|")]
+        require(len(cells) == 3 and all(cells) and cells[0].isdigit(), f"開発段階の行を確認してください {line}")
+        number = int(cells[0])
+        require(number in PHASES and previous <= number <= previous + 1, f"開発段階の順序が不正です {number}")
+        previous = number
+        for key in cells[2].split("・"):
+            require(key in features, f"開発段階の機能が未定義です {key}")
+            require(key not in assigned, f"開発段階で {key} が重複しています")
+            missing = set(features[key]["depends_on"]) - assigned.keys()
+            require(not missing, f"{key} より先に依存先を配置してください {sorted(missing)}")
+            assigned[key] = number
+    require(previous == PHASES[-1], "開発段階が不足しています")
+    require(assigned.keys() == features.keys(), f"開発段階に未掲載 {sorted(features.keys() - assigned.keys())}")
+    return {key for key, number in assigned.items() if number == phase}
+
+
 def downstream(features):
     """Declared feature dependencies only. Shared interfaces need separate examination."""
     follows = {key: set() for key in features}
@@ -52,14 +82,14 @@ def downstream(features):
         yield key, sorted(seen)
 
 
-def report(document, data, *, order="define", focus=(), project=None):
+def report(document, data, *, order="define", focus=(), project=None, phase=None):
     priority = read_order(document)
     views.validate(data)
     features = {item["id"]: item for item in data["changes"]}
     require(priority.keys() == features.keys(),
             f"表に未掲載 {sorted(features.keys() - priority.keys())} / 未定義 {sorted(priority.keys() - features.keys())}")
     impact = dict(downstream(features))
-    wanted = set()
+    wanted = phase_members(document, features, phase) if phase is not None else set()
     if project is not None:
         plan = compile_plan(project)
         require(plan["features"], "対象の機能がない計画です")
@@ -88,13 +118,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--order", choices=("define", "build"), default="define")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--phase", type=int, choices=PHASES, help="主に検証する開発段階で絞り込みます")
     mode.add_argument("--focus", action="append", metavar="R/UH/F/AT")
     mode.add_argument("--plan", type=Path, help="既存の工程計画の入力ファイル。依存先も含めて表示します")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     try:
         rows = report((views.ROOT / "ROADMAP.md").read_text(encoding="utf-8"), views.load(),
-                      order=args.order, focus=args.focus or (), project=views.read(args.plan) if args.plan else None)
+                      order=args.order, focus=args.focus or (), phase=args.phase,
+                      project=views.read(args.plan) if args.plan else None)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         parser.error(str(exc))
     if args.json:

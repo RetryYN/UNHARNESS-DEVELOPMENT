@@ -35,6 +35,37 @@ class RoadmapTest(unittest.TestCase):
         document = (views.ROOT / "ROADMAP.md").read_text(encoding="utf-8")
         self.check_inventory(document, {f["id"] for f in views.load()["changes"]})
 
+    def test_development_phases_preserve_priorities_dependencies_and_acceptance(self):
+        document = (views.ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+        data = views.load()
+        all_rows = report(document, data, order="build")
+        groups = [report(document, data, order="build", phase=i) for i in range(1, 5)]
+        self.assertCountEqual([r for group in groups for r in group], all_rows)
+        for group in groups:
+            self.assertTrue(group)
+            self.assertEqual(group, [r for r in all_rows if r in group])
+        checks = {r["id"]: r for r in groups[1]}
+        self.assertIn("F-009", checks["F-007"]["depends_on"])
+        self.assertNotIn("F-009", checks)
+        self.assertEqual([(c["id"], c["stage"]) for c in checks["F-010"]["cases"]], [("AT-13", "B")])
+
+    def test_reject_invalid_phase_membership(self):
+        document = (views.ROOT / "ROADMAP.md").read_text(encoding="utf-8")
+        data = views.load()
+        first = next(line for line in document.splitlines() if line.startswith("| 1 |") and "F-042" in line)
+        for bad in ("", first + "\n" + first, first.replace("| 1 |", "| 5 |"),
+                    first.replace("F-042", "F-999"), first.replace("F-042", "F-042・")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                report(document.replace(first, bad), data, phase=3)
+        # Keep the inventory intact, but put F-007 before its prerequisite F-009.
+        swapped = document.replace("F-007", "TEMP").replace("F-009", "F-007").replace("TEMP", "F-009")
+        with self.assertRaises(ValueError):
+            report(swapped, data, phase=1)
+        with self.assertRaises(ValueError):
+            report(document, data, phase=0)
+        with self.assertRaises(ValueError):
+            rows(phase=1)
+
     def test_catalog_can_grow_without_a_gap_in_the_proposal(self):
         features = [{"id": f"F-{i:03}"} for i in range(1, 5)]
         known = {f["id"] for f in features}

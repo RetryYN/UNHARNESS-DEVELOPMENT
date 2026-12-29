@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from check_registry import Batch, compare, declarations, python_events, registrations, selected
 
@@ -48,7 +49,10 @@ class Cases(unittest.TestCase):
         self.skipTest("control")
 ''', encoding="utf8")
             out = path / "events.json"
-            self.assertEqual(python_events(str(path), suite.name, out), 1)
+            # Reproduce a previous discovery that retained its import root.
+            with patch.object(unittest.defaultTestLoader, "_top_level_dir", str(Path(__file__).parent.resolve()),
+                              create=True):
+                self.assertEqual(python_events(str(path), suite.name, out), 1)
             self.assertEqual([row[1:] for row in json.loads(out.read_bytes())],
                              [["Cases.test_failure", "fail"], ["Cases.test_skipped", "skip"],
                               ["Cases.test_success", "pass"]])

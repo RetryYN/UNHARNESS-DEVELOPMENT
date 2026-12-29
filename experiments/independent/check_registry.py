@@ -151,7 +151,9 @@ def python_events(folder, pattern, output):
             if records and records[-1][-1] == "incomplete":
                 records[-1][-1] = "skip"
 
-    suite = unittest.defaultTestLoader.discover(folder, pattern)
+    # Another discovery (including the surrounding regression runner) may have
+    # set the default loader's top-level directory to a different source tree.
+    suite = unittest.TestLoader().discover(folder, pattern)
     result = suite.run(Events())
     with Path(output).open("x", encoding="utf8") as stream:
         json.dump(records, stream)

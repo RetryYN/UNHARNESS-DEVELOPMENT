@@ -1,0 +1,465 @@
+diff --git a/experiments/independent/contention.py b/experiments/independent/contention.py
+--- a/experiments/independent/contention.py
++++ b/experiments/independent/contention.py
+@@ -4,6 +4,7 @@
+ import argparse
+ from concurrent.futures import ProcessPoolExecutor
+ from contextlib import closing
++from functools import partial
+ import json
+ import math
+ import platform
+@@ -44,30 +45,24 @@
+
+ class Timed(sqlite3.Connection):
+     acquired = None
+-    waiting = None
+
+     def execute(self, sql, *args):
+         if sql != "BEGIN IMMEDIATE":
+             return super().execute(sql, *args)
+-        # A caller may repeat a busy BEGIN on this connection. Count from the first attempt.
+-        if self.waiting is None and not self.in_transaction:
+-            self.waiting = tick()
++        start = tick()
+         if sample["mode"].endswith(("short", "medium")):
+             cursor, retried = short_begin(self, 5 if sample["mode"].endswith("short") else 15)
+             sample["retries"] += retried
+         else:
+             cursor = super().execute(sql, *args)
+         self.acquired = tick()
+-        sample["wait"] += self.acquired - self.waiting
+-        self.waiting = None
++        sample["wait"] += self.acquired - start
+         return cursor
+
+     def __exit__(self, *exc):
+         try:
+             return super().__exit__(*exc)
+         finally:
+-            # An abandoned attempt must not lengthen a later wait on this connection.
+-            self.waiting = None
+             if self.acquired is not None:
+                 sample["held"] += tick() - self.acquired
+                 sample["locks"] += 1
+@@ -81,6 +76,18 @@
+     @staticmethod
+     def connect(*args, **kwargs):
+         return sqlite3.connect(*args, **kwargs, factory=Timed)
++
++
++def measured_entry(step, db, key=None, **kwargs):
++    """Count the whole wait for entry. The tested admission intervals replace the runtime's policy."""
++    if key is not None:
++        return step(db, key, **kwargs)
++    if sample["mode"].endswith(("short", "medium")):
++        return step(db, **{**kwargs, "short": False})
++    start, prior = tick(), sample["wait"]
++    value = step(db, **kwargs)
++    sample["wait"] = prior + db.acquired - start
++    return value
+
+
+ def init(root, gate, binary, expected):
+@@ -88,6 +95,8 @@
+     sys.path.insert(0, str(root / "unharness"))
+     import runtime as rt
+     rt.sqlite3 = Adapter
++    if hasattr(rt, "lock_step"):  # Older trusted refs begin directly.
++        rt.lock_step = partial(measured_entry, rt.lock_step)
+     barrier = gate
+     sample = {}
+     resident, worker_clock = None, None
+diff --git a/experiments/independent/machine_soak_lock.py b/experiments/independent/machine_soak_lock.py
+--- a/experiments/independent/machine_soak_lock.py
++++ b/experiments/independent/machine_soak_lock.py
+@@ -128,8 +128,9 @@
+         import soak
+         from process_plan import compile_plan
+         plan = compile_plan(json.loads((root / "docs/design/examples/local.json").read_text(encoding="utf8")))
+-        trial_mode = (patch.object(runtime, "lock_step", partial(runtime.lock_step, short=True))
+-                      if short else nullcontext())
++        # The first recorded refs have no lock_step and always wait inside SQLite.
++        trial_mode = (patch.object(runtime, "lock_step", partial(runtime.lock_step, short=short))
++                      if short or hasattr(runtime, "lock_step") else nullcontext())
+         with trial_mode:
+             trials = [exercise(runtime, soak, folder / case, plan, case, 1.25)
+                       for case in ("completed", "withdrawn", "still-running")]
+diff --git a/experiments/independent/machine_soak_matrix.py b/experiments/independent/machine_soak_matrix.py
+--- a/experiments/independent/machine_soak_matrix.py
++++ b/experiments/independent/machine_soak_matrix.py
+@@ -2,7 +2,7 @@
+ import argparse
+ from collections import Counter, defaultdict
+ from concurrent.futures import ThreadPoolExecutor
+-from contextlib import ExitStack, closing
++from contextlib import ExitStack, closing, nullcontext
+ from datetime import datetime, timezone
+ from functools import partial
+ from hashlib import sha256
+@@ -115,8 +115,10 @@
+     target = verify()
+     if not target:
+         raise RuntimeError("incomplete reference")
+-    queue = [queued(soak, runtime, temp / f"queue-{n}.db", design, verify, n) for n in LIMITS]
+     product = options.observer == "paired"
++    with (patch.object(runtime, "lock_step", partial(runtime.lock_step, short=False))
++          if product else nullcontext()):
++        queue = [queued(soak, runtime, temp / f"queue-{n}.db", design, verify, n) for n in LIMITS]
+     trial_queue = None
+     if product:
+         with patch.object(runtime, "lock_step", partial(runtime.lock_step, short=True)):
+@@ -403,7 +405,7 @@
+     parser.add_argument("--relay-jobs", type=int, default=36)
+     parser.add_argument("--cpus", type=int, default=6)
+     parser.add_argument("--observer", choices=("standard", "short", "paired"), default="standard",
+-                        help="paired compares native lock_step default and candidate across all participants")
++                        help="paired compares the single SQLite wait and the short retry across all participants")
+     parser.add_argument("--rounds", type=int, default=3)
+     parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES[:3])
+     parser.add_argument("--out", type=Path)
+diff --git a/experiments/independent/machine_soak_relay.py b/experiments/independent/machine_soak_relay.py
+--- a/experiments/independent/machine_soak_relay.py
++++ b/experiments/independent/machine_soak_relay.py
+@@ -58,7 +58,7 @@
+
+ @contextmanager
+ def trial_meter(destination, policy):
+-    """Select one policy for this isolated trial, preserving the unmodified default."""
++    """Select one policy for this isolated trial. Standard is the single SQLite wait."""
+     import runtime
+     if policy not in ("standard", "short", "candidate"):
+         raise ValueError("unknown trial policy")
+@@ -66,8 +66,9 @@
+         stack.callback(setattr, runtime, "sqlite3", runtime.sqlite3)
+         # The older experiment and the candidate must never wrap one another.
+         meter(destination, policy == "short")
+-        if policy == "candidate":
+-            stack.enter_context(patch.object(runtime, "lock_step", partial(runtime.lock_step, short=True)))
++        if hasattr(runtime, "lock_step"):
++            stack.enter_context(patch.object(runtime, "lock_step",
++                                             partial(runtime.lock_step, short=policy == "candidate")))
+         yield
+
+
+diff --git a/experiments/independent/gate_contention_cases.py b/experiments/independent/gate_contention_cases.py
+new file mode 100644
+--- /dev/null
++++ b/experiments/independent/gate_contention_cases.py
+@@ -0,0 +1,71 @@
++"""Check transaction boundaries separately from speed. No latency threshold."""
++from contextlib import closing
++import json
++from pathlib import Path
++import sqlite3
++import subprocess
++import sys
++from tempfile import TemporaryDirectory
++import unittest
++from unittest.mock import patch
++
++import contention
++from contention import short_begin
++from observe_runtime import probe_source
++
++
++class Admission(unittest.TestCase):
++    def test_deadline_does_not_steal_or_repeat_a_transaction(self):
++        with TemporaryDirectory() as tmp:
++            path = Path(tmp) / "shared.db"
++            with closing(sqlite3.connect(path, isolation_level=None)) as a, \
++                 closing(sqlite3.connect(path, isolation_level=None, timeout=0.025)) as b:
++                a.execute("BEGIN IMMEDIATE")
++                with self.assertRaises(sqlite3.OperationalError) as blocked:
++                    short_begin(b)
++                self.assertEqual(blocked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
++                self.assertTrue(a.in_transaction)
++                self.assertFalse(b.in_transaction)
++                self.assertEqual(b.execute("PRAGMA busy_timeout").fetchone()[0], 25)
++                a.rollback()
++                short_begin(b)
++                with self.assertRaises(sqlite3.OperationalError) as nested:
++                    short_begin(b)
++                self.assertNotEqual(nested.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
++                self.assertTrue(b.in_transaction)
++                self.assertEqual(b.execute("PRAGMA busy_timeout").fetchone()[0], 25)
++
++    def test_tested_interval_replaces_the_runtime_policy_and_whole_wait_counts_once(self):
++        class Ledger:
++            acquired = None
++
++        for mode, policy in (("current", {}), ("rust-current", {}), ("short", dict(short=False)),
++                             ("rust-medium", dict(short=False))):
++            db, calls, clock = Ledger(), [], iter([100, 0])
++
++            def step(ledger, key=None, **kwargs):
++                calls.append((key, kwargs))
++                if key is None:
++                    # The connection alone sees only the last, successful attempt.
++                    contention.sample["wait"] += 1
++                    ledger.acquired = 130
++                return "entered"
++
++            with (self.subTest(mode=mode), patch.object(contention, "tick", lambda: next(clock)),
++                  patch.object(contention, "sample", dict(mode=mode, wait=7), create=True)):
++                self.assertEqual(contention.measured_entry(step, db), "entered")
++                self.assertEqual(contention.sample["wait"], 8 if policy else 37)
++                contention.measured_entry(step, db, "live", exited=None)
++                self.assertEqual(calls, [(None, policy), ("live", dict(exited=None))])
++
++    def test_multiple_projects_share_one_ledger(self):
++        result = subprocess.run([sys.executable, "-B", Path(__file__).with_name("contention.py"),
++                                 *probe_source(), "--controls-only"], text=True,
++                                capture_output=True, timeout=90)
++        self.assertEqual(result.returncode, 0, result.stderr[-1200:])
++        report = json.loads(result.stdout)
++        for mode in ("current", "short", "medium"):
++            self.assertEqual(report["controls"][mode]["starts"], [1, 1, 0])
++            self.assertEqual(report["controls"][mode]["charges"], [1, 1, 0])
++            self.assertEqual(report["controls"][mode]["revoked"], 3)
++            self.assertTrue(report["controls"][mode]["isolated"])
+diff --git a/unharness/runtime.py b/unharness/runtime.py
+--- a/unharness/runtime.py
++++ b/unharness/runtime.py
+@@ -1,16 +1,23 @@
+ """Local receiver. Only dispatch/status are agent-facing. The host owns the ledger and grants."""
+ from contextlib import closing, contextmanager
+ from dataclasses import asdict, dataclass
++import errno
+ import hashlib
+ import json
+ import os
+ from pathlib import Path
+ import sqlite3
+ from sqlite3 import OperationalError
++import stat
+ import subprocess
+ import sys
+ import time
+ from threading import Thread
++
++if os.name == "nt":
++    import msvcrt
++else:
++    import fcntl
+
+ ROOT = Path(__file__).resolve().parents[1]
+ sys.path.insert(0, str(ROOT / "experiments/process_review"))
+@@ -128,8 +135,15 @@
+ """
+
+
+-def check_pair(db):
+-    """Paired hosts keep one matching revision across control, usage and disclosure."""
++def check_pair(db, until=None):
++    """Paired hosts keep one matching revision across control, usage and disclosure.
++
++    until bounds every wait for the second ledger. The caller restores busy_timeout.
++    """
++    def limit():
++        if until is not None:
++            db.execute(f"PRAGMA busy_timeout={max(0, int((until - time.monotonic()) * 1000))}")
++
+     file = db.execute("PRAGMA database_list").fetchone()[2]
+     paired = db.execute("SELECT 1 FROM main.sqlite_schema WHERE name='watch_pair'").fetchone()
+     side = file + ".watch"
+@@ -138,10 +152,13 @@
+     if (not paired or not file or not os.path.isfile(side)
+             or os.path.islink(side) or os.path.samefile(file, side)):
+         raise sqlite3.DatabaseError("missing supervision ledger")
++    limit()
+     db.execute("ATTACH DATABASE ? AS observer", (side,))
+     for schema in ("main", "observer"):
++        limit()
+         if db.execute(f"PRAGMA {schema}.journal_mode").fetchone()[0] != "delete":
+             raise sqlite3.DatabaseError("expected rollback journal")
++    limit()
+     left, right = [db.execute(f"SELECT id FROM {s}.watch_pair").fetchall() for s in ("main", "observer")]
+     if len(left) != 1 or left != right or not left[0][0]:
+         raise sqlite3.DatabaseError("different supervision revisions")
+@@ -159,22 +176,97 @@
+     return not db.in_transaction and getattr(error, "sqlite_errorcode", None) in _TRANSIENT_BUSY
+
+
+-def lock_step(db, key=None, *, exited=None, deadline=None, short=False):
+-    """Only transaction entry and the standalone live read can be repeated."""
++def _try_gate(fd):
++    """One attempt. The OS drops this lock with its owner, including after a forced exit."""
++    if os.name == "nt":
++        os.lseek(fd, 0, os.SEEK_SET)
++        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
++    else:
++        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
++
++
++def _leave_gate(fd):
++    try:
++        # A child forked by another thread may share this descriptor for a moment.
++        if os.name == "nt":
++            os.lseek(fd, 0, os.SEEK_SET)
++            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
++        else:
++            fcntl.flock(fd, fcntl.LOCK_UN)
++    except OSError:
++        pass  # Closing releases it too.
++    finally:
++        os.close(fd)
++
++
++def _take_gate(db, until):
++    """Wait to be the only caller polling this ledger. Advisory: SQLite alone excludes writers.
++
++    The file beside the ledger holds no state. None means it is unusable or stayed busy.
++    """
++    file = db.execute("PRAGMA database_list").fetchone()[2]
++    if not file:
++        return None
++    gate = file + "-gate"
++    try:
++        # Look before opening. On POSIX, closing a descriptor of any ledger, even through
++        # another name, drops every SQLite lock this process holds on it.
++        found = os.lstat(gate)
++        if not stat.S_ISREG(found.st_mode) or found.st_nlink != 1 or found.st_size:
++            return None
++    except FileNotFoundError:
++        pass
++    except OSError:
++        return None
++    try:
++        fd = os.open(gate, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
++    except OSError:
++        return None
++    taken = False
++    try:
++        while True:
++            try:
++                _try_gate(fd)
++                taken = True
++                return fd
++            except OSError as error:
++                left = until - time.monotonic()
++                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or left <= 0:
++                    return None
++            time.sleep(min(_BUSY_SLICE_MS / 1000, left))
++    finally:
++        if not taken:
++            os.close(fd)
++
++
++def lock_step(db, key=None, *, exited=None, deadline=None, short=None, first=False):
++    """Only transaction entry and the standalone live read can be repeated.
++
++    By default one caller at a time polls for entry; first=True polls beside it.
++    short=False keeps the single SQLite wait. short=True polls without taking turns.
++    """
+     def attempt():
+         if key is None:
+             return db.execute("BEGIN IMMEDIATE")
+         return db.execute("SELECT binding,enabled,expires FROM live WHERE ns=? AND run=? AND step=?",
+                           key).fetchone()
+
+-    if not short:
++    if short is False or (short is None and key is not None):
+         return attempt()
+     start = time.monotonic()
+     budget = db.execute("PRAGMA busy_timeout").fetchone()[0]
+     until = start + budget / 1000
+     if deadline is not None:
+         until = min(until, deadline)
++    gate = None
+     try:
++        if short is None and not first:
++            gate = _take_gate(db, until)
++            if gate is None:
++                # Fall back to the single SQLite wait, inside the same budget.
++                left = max(0, int((until - time.monotonic()) * 1000))
++                db.execute(f"PRAGMA busy_timeout={left}")
++                return attempt()
+         while True:
+             started = time.monotonic()
+             left = max(0, int((until - started) * 1000))
+@@ -195,17 +287,23 @@
+                 if time.monotonic() >= until:
+                     raise
+     finally:
+-        db.execute(f"PRAGMA busy_timeout={budget}")
++        try:
++            if gate is not None:
++                _leave_gate(gate)
++        finally:
++            db.execute(f"PRAGMA busy_timeout={budget}")
+
+
+ @contextmanager
+-def transaction(path, *, short=False):
++def transaction(path, *, first=False):
+     with closing(sqlite3.connect(path, timeout=3, isolation_level=None)) as db:
+         db.row_factory = sqlite3.Row
+         with db:
+-            # Omit the default: measurement tools choose it by wrapping lock_step.
+-            lock_step(db, short=True) if short else lock_step(db)
+-            paired = check_pair(db)
++            budget = db.execute("PRAGMA busy_timeout").fetchone()[0]
++            until = time.monotonic() + budget / 1000
++            lock_step(db, first=True) if first else lock_step(db)
++            paired = check_pair(db, until)
++            db.execute(f"PRAGMA busy_timeout={budget}")
+             initial = db.total_changes
+             yield db
+             if paired and db.total_changes != initial:
+@@ -287,8 +385,8 @@
+
+     def revoke(self, t):
+         # A delayed stop may only affect the original slot and assignment.
+-        # Retry entry at short intervals so that busy receipts do not starve a stop.
+-        with transaction(self.path, short=True) as db:
++        # It never waits behind receipts that could still launch.
++        with transaction(self.path, first=True) as db:
+             return db.execute("UPDATE live SET enabled=0 WHERE ns=? AND run=? AND step=? AND binding=?",
+                               (t.namespace, t.run, t.step, t.encode())).rowcount
+
+@@ -466,7 +564,7 @@
+         key = (t.namespace, t.actor, t.operation)
+         entered = False
+         try:
+-            with transaction(self.path, short=True) as db:
++            with transaction(self.path) as db:
+                 entered = True
+                 live = db.execute("SELECT * FROM live WHERE ns=? AND run=? AND step=?",
+                                   (t.namespace, t.run, t.step)).fetchone()
+@@ -529,11 +627,14 @@
+         key = (*self.identity, operation)
+         child = None
+         pending = None
++        claiming = entered = False
+         try:
+             resumed = self._resume_deferred(operation)
+             if resumed is not None:
+                 return resumed
+-            with transaction(self.path, short=True) as db:
++            claiming = True
++            with transaction(self.path) as db:
++                entered = True
+                 task = available_task(db, key)
+                 if not task:
+                     return {"state": "not_found"}
+@@ -566,7 +667,7 @@
+             # Only the gap after a successful claim commit and before the next
+             # transaction body can establish that Popen was never attempted.
+             pending = stamp
+-            with transaction(self.path, short=True) as db:
++            with transaction(self.path) as db:
+                 pending = None
+                 if stamp is not None:
+                     _consume_start(db, t, stamp)
+@@ -598,6 +699,10 @@
+         except OperationalError as error:
+             if pending is not None and getattr(error, "sqlite_errorcode", None) in _TRANSIENT_BUSY:
+                 self._deferred[(os.getpid(), *key)] = (Receiver._record_unused, (t, pending))
++            if (claiming and not entered
++                    and getattr(error, "sqlite_errorcode", None) in _TRANSIENT_BUSY):
++                # This call never reached the claim's body. Another call may already own the operation.
++                return {"state": "reconcile", "reason": "entry_busy"}
+             return {"state": "reconcile"}
+         except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+             return {"state": "reconcile"}

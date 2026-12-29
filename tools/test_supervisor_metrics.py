@@ -151,11 +151,38 @@ class Metrics(unittest.TestCase):
             if signal in ("failed", "rejected", "revoked"):
                 self.assertFalse(metrics.measure(plan, records)["live_confirmed"], signal)
 
+    def test_late_objection_to_the_delivered_content_survives_a_retry(self):
+        for signal in ("rejected", "failed", "revoked"):
+            for tagged in (True, False):
+                for changed in (None, "head", "tree", "both"):
+                    with self.subTest(signal=signal, tagged=tagged, changed=changed):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        old = {k: "e"*40 if changed in (k, "both") else events[4][k]
+                               for k in ("head", "tree")}
+                        events[2].update(old)
+                        for event in events[4:]:
+                            event["phase_ref"] = events[3]["ref"]
+                        late = dict(old, kind=signal, ref="late", at=16)
+                        if tagged:
+                            late["phase_ref"] = events[1]["ref"]
+                        events.insert(-2, late)
+                        self.assertEqual(metrics.measure(plan, records)["live_confirmed"], changed == "both")
+                        if changed == "both":
+                            continue
+                        events.remove(late)
+                        events.insert(-1, late | dict(at=19))
+                        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
     def test_only_known_earlier_attempts_can_be_discarded(self):
         plan, records = example("live")
         events = records["changes"]["A"]["events"]
         late = dict(kind="rejected", at=9, ref="late", phase_ref=events[1]["ref"])
         events.insert(4, late)
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+        late.update(head=events[5]["head"], tree=events[5]["tree"])
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+        late.update(head="e"*40, tree="f"*40)
         self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
         for ref in ("unknown", events[3]["ref"]):
             late["phase_ref"] = ref

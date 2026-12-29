@@ -61,6 +61,11 @@ def trace(plan, item, run, end, seen, claims):
     phases, first_evidence = [], {}
     phase, previous, retired, observed = None, set(), set(), set()
 
+    delayed = set()
+
+    def overlaps(version, versions):
+        return any(version[0] == head or version[1] == tree for head, tree in versions)
+
     def cutoff(version, fallback):
         # A re-commit of the same tree is not new work. For a versioned
         # failure, unrelated earlier checks cannot shorten its work window.
@@ -90,11 +95,16 @@ def trace(plan, item, run, end, seen, claims):
                     "invalid-version")
         if kind in ("failed", "rejected", "checked", "reviewed", "revoked"):
             source = event.get("phase_ref", phase)
-            if source != phase:
-                require(source in previous, "unknown-phase")
-                continue
-            if "phase_ref" not in event and version in retired and version not in observed:
-                continue  # A delayed result for an earlier attempt, not this repair.
+            require(source == phase or source in previous, "unknown-phase")
+            if source != phase or ("phase_ref" not in event and version in retired and version not in observed):
+                if kind in ("checked", "reviewed"):
+                    continue  # Old approvals cannot validate a repair.
+                if version is not None and not overlaps(version, observed):
+                    # The current artifact may only become known later. Keep objections
+                    # until repair. A later independent review supersedes a revocation.
+                    if kind != "revoked":
+                        delayed.add(version)
+                    continue
             if version is not None:
                 observed.add(version)
         if kind == "intervention":
@@ -120,6 +130,7 @@ def trace(plan, item, run, end, seen, claims):
             repairs.append(when - failed)
             previous.add(phase)
             phase, phase_start = ref, when
+            delayed.clear()
             retired.update(observed)
             observed.clear()
             checked = reviewed = None  # A late result cannot validate a repair that has yet to start.
@@ -129,6 +140,8 @@ def trace(plan, item, run, end, seen, claims):
             reviewed = None
         elif kind in ("checked", "reviewed", "completed", "received"):
             require(completed is None or completed[0] == version, "recheck")
+            if kind in ("completed", "received"):
+                require(not overlaps(version, delayed), "unresolved-objection")
             if kind in ("checked", "reviewed"):
                 # CI and review can finish in either order. Repeating either one
                 # cannot extend the time available to produce this same result.

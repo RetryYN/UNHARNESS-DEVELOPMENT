@@ -1,0 +1,82 @@
+"""F-017 / AT-22. Replay a six-second queue simulation.
+
+All inputs are synthetic. A virtual change is a forecast, never new evidence.
+"""
+import json
+import sys
+from pathlib import Path
+
+from diagnosis import contrast, diagnose
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from modules.design_cycle.flow import simulate
+
+
+RATES = {"healthy": (2, 2), "link": (1, 2), "receiver": (2, 1), "both": (1, 1)}
+DEMAND = [2, 2, 2, 2, 0, 0]
+BUFFER_MB = 2
+COLUMNS = ["total", "delivered", "dropped", "pending"]
+
+
+def _trial(model):
+    run = simulate(model, {})
+    summary = {"link_mb_s": model["links"][0]["capacity"], "receiver_mb_s": model["service"],
+               "sender_peak_mb": run["queues"]["worker"]["peak"],
+               "receiver_peak_mb": run["queues"]["store"]["peak"],
+               "sender_drop_mb": run["queues"]["worker"]["dropped"],
+               "receiver_drop_mb": run["queues"]["store"]["dropped"],
+               "delivered_mb": run["delivered"], "dropped_mb": run["dropped"],
+               "pending_mb": run["pending"], "peak_mb": run["peak"],
+               "max_delivered_wait_s": run["max_delivered_wait_s"]}
+    # Time starts at zero. The observable series omits topology and capacity.
+    series = [[r[key] for key in COLUMNS] for r in run["timeline"]]
+    return summary, series
+
+
+def _compare(link, receiver):
+    model = {"seconds": len(DEMAND), "sources": {"worker": DEMAND}, "buffer": BUFFER_MB,
+             "links": [{"id": "report", "a": "worker", "b": "store", "capacity": link}],
+             "sink": "store", "service": receiver}
+    base, series = _trial(model)
+    plans = {"none": base}
+    # Set both fields each time. A single change must not inherit the previous one.
+    for name, rates in (("link", (2, receiver)), ("receiver", (link, 2)), ("both", (2, 2))):
+        model["links"][0]["capacity"], model["service"] = rates
+        plans[name] = base if rates == (link, receiver) else _trial(model)[0]
+    # Restore the changed configuration and replay from empty queues, not live recovery.
+    model["links"][0]["capacity"], model["service"] = link, receiver
+    plans["rollback"] = _trial(model)[0]
+    return plans, series
+
+
+def report():
+    changes, predictions = {}, {}
+    for name, (link, receiver) in RATES.items():
+        plans, timeline = _compare(link, receiver)
+        base = plans["none"]
+        changes[name] = plans
+        predictions[name] = {"timeline_mb": timeline, "sender_drop_mb": base["sender_drop_mb"],
+                             "receiver_drop_mb": base["receiver_drop_mb"],
+                             "link_trial_drop_mb": plans["link"]["dropped_mb"]}
+
+    # Hand-derived counters, independent of simulate(). A missing counter is not zero.
+    loss = [[2, 1, 0, 1], [4, 2, 0, 2], [6, 3, 1, 2], [8, 4, 2, 2], [8, 5, 2, 1], [8, 6, 2, 0]]
+    control = [[n, n, 0, 0] for n in (2, 4, 6, 8, 8, 8)]
+    cases = {"control": (control, 0, 0), "aggregate": (loss, None, None),
+             "sender_loss": (loss, 2, 0), "receiver_loss": (loss, 0, 2)}
+    results = {case: diagnose(predictions, {"timeline_mb": series, "sender_drop_mb": sender,
+                                          "receiver_drop_mb": receiver, "link_trial_drop_mb": None})
+               for case, (series, sender, receiver) in cases.items()}
+    # Only the observed section counters distinguish these two loss locations.
+    fields = ("sender_drop_mb", "receiver_drop_mb")
+    observed = [{k: results[name]["observed"][k] for k in fields}
+                for name in ("sender_loss", "receiver_loss")]
+    coverage = contrast(observed, [predictions["link"], predictions["receiver"]])
+    return {"section_coverage": coverage, "scope": "synthetic F-017/AT-22",
+            "demand_mb_per_second": DEMAND,
+            "buffer_mb_per_queue": BUFFER_MB, "timeline_columns": COLUMNS,
+            "predictions": predictions, "diagnoses": results, "changes": changes}
+
+
+if __name__ == "__main__":
+    print(json.dumps(report(), indent=2, allow_nan=False))

@@ -8,6 +8,8 @@ python3 -B -m unittest discover -s experiments/event_rebuild -p 'test_*.py'
 node --test experiments/compatibility/edges.test.mjs
 ```
 
+- [CPU 容量の逆算](cpu_capacity/README.md)は 1 秒あたりの CPU 予算と処理のばらつきから、同時に動かせる系統数の範囲を求めます。
+- [通信損失の切り分け](diagnostic_models/README.md)は、同じ合計損失を生む複数の原因を合成データで比較します。
 - [版の交代](runtime_history/)では、旧版の処理中に新しい依頼が届く場合、完了と更新が同秒になる場合、同じ版の検査を再試行する場合を作っています。処理時間と回数は例題の入力です。
 - [通知の照合](decision_flow/)と[状態の再構築](event_rebuild/)は、欠落、重複、順序の逆転、複数の依頼への返信を扱います。合成した正解例を使い、実環境の応答率や性能には換算しません。
 - [Pack](pack/) と [予約](reserve/) は試験専用のソースと一時 Git リポジトリを使います。実際の配布履歴や署名鍵は必要ありません。

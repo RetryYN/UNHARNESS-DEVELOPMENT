@@ -1,0 +1,9 @@
+{
+  "cores": 1,
+  "utilization": 0.7,
+  "background_ms": 400,
+  "systems": 12,
+  "streams": [
+    {"per_sec": 2, "ms": 10, "x_lo": 0.85, "x_hi": 1.3}
+  ]
+}

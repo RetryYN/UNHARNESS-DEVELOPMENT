@@ -114,9 +114,10 @@ class Assembly(unittest.TestCase):
     def test_order_covers_the_design(self):
         docs = [json.loads(p.read_text(encoding="utf-8"))
                 for p in sorted((ROOT / "docs/design/features").glob("F-*.json"))]
-        section = (ROOT / "ROADMAP.md").read_text(encoding="utf-8").split(
-            "### 再編した機能を試す順序", 1)[1].split("### 部品ごとの比較計画", 1)[0]
-        order = [name for line in section.splitlines() if re.match(r"^\| [0-9]+ \|", line)
+        lines = (ROOT / "ROADMAP.md").read_text(encoding="utf-8").splitlines()
+        start = lines.index("## 再編した機能を試す順序") + 1
+        end = lines.index("## 部品ごとの比較計画", start)
+        order = [name for line in lines[start:end] if re.match(r"^\| [0-9]+ \|", line)
                  for name in re.findall(r"F-[0-9]{3}", line.split("|")[3])]
         self.assertCountEqual(order, [doc["id"] for doc in docs])
         for doc in docs:

@@ -241,6 +241,25 @@ class Metrics(unittest.TestCase):
                                 events.insert(-2, event | dict(at=at, ref=f"signal-{at}"))
                             self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
 
+    def test_reused_result_needs_phase_on_each_signal_in_both_orders(self):
+        for reverse in (False, True):
+            for missing in (4, 5, 6, 7):
+                for changed in ("head", "tree", None):
+                    with self.subTest(reverse=reverse, missing=missing, changed=changed):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        events[2].update({k: "e"*40 if k == changed else events[4][k]
+                                          for k in ("head", "tree")})
+                        if reverse:
+                            events[4], events[5] = events[5] | dict(at=12), events[4] | dict(at=15)
+                        for event in events[4:]:
+                            event["phase_ref"] = events[3]["ref"]
+                        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+                        events[missing].pop("phase_ref")
+                        out = metrics.measure(plan, records)
+                        self.assertEqual((out["autonomous"], out["planned"]), (2, 3))
+                        self.assertFalse(out["live_confirmed"])
+
     def test_only_known_earlier_attempts_can_be_discarded(self):
         plan, records = example("live")
         events = records["changes"]["A"]["events"]

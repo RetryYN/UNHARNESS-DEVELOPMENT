@@ -102,21 +102,24 @@ def trace(plan, item, run, end, seen, claims):
         if received is not None and kind != "intervention":
             raise ValueError("changed-after-receipt")
         version = None
-        if kind in ("completed", "received"):
-            require(event.get("phase_ref", phase) == phase, "wrong-phase")
         if kind in ("checked", "reviewed", "completed", "received") or (
                 kind in ("failed", "rejected", "revoked") and ("head" in event or "tree" in event)):
             version = event["head"], event["tree"]
             require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) for v in version),
                     "invalid-version")
+        reused = version is not None and overlaps(version, retired)
+        if kind in ("completed", "received"):
+            require(event.get("phase_ref", None if reused else phase) == phase, "wrong-phase")
         if kind in ("failed", "rejected", "checked", "reviewed", "revoked"):
             source = event.get("phase_ref", phase)
             require(source == phase or source in previous, "unknown-phase")
             result = kind in ("checked", "reviewed")
-            legacy = "phase_ref" not in event and version in retired
+            legacy = "phase_ref" not in event and reused
             if result:
-                if source != phase or (legacy and version not in observed):
-                    continue  # Old approvals cannot validate a repair.
+                # Each approval must identify its own attempt. A tagged CI result
+                # cannot bind an untagged review of the same output, or vice versa.
+                if source != phase or legacy:
+                    continue
             elif version is not None:
                 active = candidate()
                 if kind == "revoked":

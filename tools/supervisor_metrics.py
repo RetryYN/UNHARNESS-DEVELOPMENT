@@ -9,6 +9,7 @@ test for a complete synthetic input. Raw event references stay out of the report
 import argparse
 import json
 from pathlib import Path
+import re
 
 from design_views import read, require
 from process_plan import identifiers, text
@@ -52,6 +53,7 @@ def capacity(windows, begin, end):
 
 
 def trace(plan, item, run, end, seen):
+    """Return timing and the private final version separately. Do not publish Git IDs."""
     require(all(run[k] == plan[k] for k in ("config", "mode"))
             and all(run[k] == item[k] for k in ("request", "target")), "changed-trial")
     start = failed = checked = reviewed = completed = received = None
@@ -87,22 +89,23 @@ def trace(plan, item, run, end, seen):
         elif kind in ("revoked", "rejected"):
             reviewed = None
         elif kind in ("checked", "reviewed", "completed", "received"):
-            head = event["head"]
-            require(text(head), "missing-version")
+            version = event["head"], event["tree"]
+            require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) for v in version),
+                    "invalid-version")
             if kind == "checked":
-                checked = head
+                checked = version
             elif kind == "reviewed":
                 require(event["independent"] is True, "self-review")
-                reviewed = head, stamp(event["expires"])
+                reviewed = version, stamp(event["expires"])
             elif kind == "completed":
                 require(completed is None, "duplicate-completion")
-                require(checked == head and reviewed and reviewed[0] == head
+                require(checked == version and reviewed and reviewed[0] == version
                         and when < reviewed[1] and failed is None, "premature-completion")
-                completed = head, when
+                completed = version, when
             else:
-                require(completed and received is None and completed[0] == head
+                require(completed and received is None and completed[0] == version
                         and event["recipient"] == item["recipient"], "wrong-receipt")
-                require(checked == head and reviewed and reviewed[0] == head
+                require(checked == version and reviewed and reviewed[0] == version
                         and when < reviewed[1] and failed is None, "recheck")
                 received = when
         else:
@@ -113,10 +116,31 @@ def trace(plan, item, run, end, seen):
              else "recheck" if completed and checked != completed[0]
              else "deliver" if not completed else "receive" if not received
              else "assisted" if interventions else "autonomous")
-    return dict(state=state, started_ms=start, interventions=interventions, repair_ms=repairs,
-                pending_repair_ms=end - failed if failed is not None else None,
-                receipt_ms=received - completed[1] if received else None,
-                pending_receipt_ms=end - completed[1] if completed and not received else None)
+    report = dict(state=state, started_ms=start, interventions=interventions, repair_ms=repairs,
+                  pending_repair_ms=end - failed if failed is not None else None,
+                  receipt_ms=received - completed[1] if received else None,
+                  pending_receipt_ms=end - completed[1] if completed and not received else None)
+    return report, completed
+
+
+def reconcile_activity(results, completions, windows):
+    """Match actual execution to each change, then disqualify every colliding claim."""
+    owners = {}
+    for key, (version, stop) in completions.items():
+        row = results[key]
+        start = row["started_ms"]
+        row["active_ms"] = sum(max(0, min(stop, w["end"]) - max(start, w["begin"]))
+                               for w in windows if key in w["running"])
+        if not row["active_ms"] and row["state"] == "autonomous":
+            row["state"] = "no-observed-work"
+        # Different commits can carry identical content. Neither first nor last wins.
+        for identity in zip(("head", "tree"), version):
+            owners.setdefault(identity, set()).add(key)
+    for keys in owners.values():
+        if len(keys) > 1:
+            for key in keys:
+                if results[key]["state"] == "autonomous":
+                    results[key]["state"] = "duplicate-result"
 
 
 def measure(plan, observations):
@@ -131,16 +155,19 @@ def measure(plan, observations):
             "missing planned identity")
     runs = observations["changes"]
     require(runs.keys() <= set(keys), "unplanned change")
-    results, seen = {}, {}
+    results, seen, completions = {}, {}, {}
     for item in changes:
         key = item["id"]
         try:
-            results[key] = trace(plan, item, runs[key], end, seen)
+            results[key], completed = trace(plan, item, runs[key], end, seen)
+            if completed:
+                completions[key] = completed
         except (KeyError, TypeError):
             results[key] = dict(state="unobserved")
         except ValueError as exc:
             results[key] = dict(state=str(exc))
     windows = capacity(observations["windows"], begin, end)
+    reconcile_activity(results, completions, observations["windows"])
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]

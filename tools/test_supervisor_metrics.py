@@ -13,22 +13,27 @@ import supervisor_metrics as metrics
 def example(mode="trial"):
     plan = dict(mode=mode, fixed_ms=0, config="host-1-settings-2-roster-3", changes=[])
     observed = dict(through_ms=100, changes={}, windows=[
-        dict(begin=0, end=20, eligible={"a": "w1", "b": "w2"}, running=[]),
-        dict(begin=20, end=60, eligible={"a": "w1", "b": "w2"}, running=["a", "b"]),
-        dict(begin=60, end=100, eligible={"c": "w1"}, running=["c"]),
+        dict(begin=0, end=2, eligible={"A": "w1", "B": "w2"}, running=[]),
+        dict(begin=2, end=10, eligible={"A": "w1", "B": "w2"}, running=["A"]),
+        dict(begin=10, end=18, eligible={"A": "w1", "B": "w2"}, running=["A", "B"]),
+        dict(begin=18, end=26, eligible={"B": "w2"}, running=["B"]),
+        dict(begin=26, end=60, eligible={}, running=[]),
+        dict(begin=60, end=62, eligible={"C": "w1"}, running=[]),
+        dict(begin=62, end=78, eligible={"C": "w1"}, running=["C"]),
+        dict(begin=78, end=100, eligible={}, running=[]),
     ])
-    for key, offset in zip("ABC", (0, 30, 60)):
+    for key, offset in zip("ABC", (0, 8, 60)):
         item = dict(id=key, request=key + "-v1", target="base-" + key, recipient="owner")
         plan["changes"].append(item)
-        head = "revision-" + key
+        version = dict(head=key.lower()*40, tree=f"{offset + 1:040x}")
 
         def event(kind, at, **extra):
             return dict(kind=kind, at=offset + at, ref=key + "-" + kind, **extra)
 
         events = [event("reserved", 1), event("started", 2), event("failed", 3),
-                  event("repair_started", 7), event("checked", 12, head=head),
-                  event("reviewed", 15, head=head, independent=True, expires=offset + 28),
-                  event("completed", 18, head=head), event("received", 24, head=head, recipient="owner")]
+                  event("repair_started", 7), event("checked", 12, **version),
+                  event("reviewed", 15, **version, independent=True, expires=offset + 28),
+                  event("completed", 18, **version), event("received", 24, **version, recipient="owner")]
         observed["changes"][key] = dict(request=item["request"], target=item["target"], config=plan["config"],
                                          mode=mode, complete=True, events=events)
     return plan, observed
@@ -46,14 +51,15 @@ class Metrics(unittest.TestCase):
         self.assertIsNone(report["handoff_resume_ms"])
         self.assertEqual(report["changes"]["A"]["repair_ms"], [4])
         self.assertEqual(report["changes"]["A"]["receipt_ms"], 6)
-        self.assertEqual(report["capacity"], dict(unassigned_ms=20, dispatch_wait_ms={"a": 20, "b": 20},
-                         unknown_ms=0, possible_ms=60, parallel_ms=40, parallel_rate=2/3))
+        self.assertEqual(report["capacity"], dict(unassigned_ms=12, dispatch_wait_ms={"A": 2, "B": 10, "C": 2},
+                         unknown_ms=0, possible_ms=18, parallel_ms=8, parallel_rate=8/18))
+        self.assertEqual([r["active_ms"] for r in report["changes"].values()], [16, 16, 16])
 
     def test_guidance_example(self):
         plan, records = example("live")
         a, b, c = (records["changes"][key]["events"] for key in "ABC")
         a.insert(-1, dict(kind="decision", at=19, ref="planned"))
-        b.insert(-1, dict(kind="intervention", at=51, ref="reminder"))
+        b.insert(-1, dict(kind="intervention", at=29, ref="reminder"))
         c.pop()
         report = metrics.measure(plan, records)
         self.assertEqual(report["rate"], 1/3)
@@ -69,7 +75,7 @@ class Metrics(unittest.TestCase):
         report = metrics.measure(plan, records)
         self.assertEqual(report["autonomous"], 0)
         self.assertEqual(report["changes"]["A"]["state"], "not-started")
-        self.assertEqual(report["changes"]["B"]["pending_repair_ms"], 67)
+        self.assertEqual(report["changes"]["B"]["pending_repair_ms"], 89)
         self.assertEqual(report["changes"]["C"]["state"], "unobserved")
 
     def test_invalid_evidence_does_not_close_that_change(self):
@@ -99,7 +105,7 @@ class Metrics(unittest.TestCase):
 
     def test_windows_exclude_gaps_and_overlap(self):
         plan, records = example()
-        records["windows"] = records["windows"][-1:]
+        records["windows"] = records["windows"][-3:]
         report = metrics.measure(plan, records)
         self.assertFalse(report["consecutive"])
         self.assertIsNone(report["capacity"]["parallel_rate"])
@@ -133,6 +139,71 @@ class Metrics(unittest.TestCase):
         plan["changes"][1]["request"] = plan["changes"][0]["request"]
         with self.assertRaises(ValueError):
             metrics.measure(plan, records)
+
+    def test_eligible_or_unrelated_work_does_not_prove_execution(self):
+        for running in ([], ["someone-else"]):
+            plan, records = example("live")
+            records["windows"] = [dict(begin=0, end=100, running=running,
+                                       eligible={"A": "w1", "B": "w2", "C": "w3", "someone-else": "w4"})]
+            report = metrics.measure(plan, records)
+            self.assertFalse(report["live_confirmed"])
+            self.assertFalse(report["consecutive"])
+            self.assertEqual((report["autonomous"], report["planned"], report["rate"]), (0, 3, 0))
+            self.assertEqual({r["state"] for r in report["changes"].values()}, {"no-observed-work"})
+
+    def test_only_matching_activity_before_completion_counts(self):
+        plan, records = example("live")
+        windows = records["windows"]
+        windows[0]["running"] = ["A"]  # ends at start
+        windows[1]["running"] = []
+        windows[2]["running"] = ["B"]
+        windows[3]["eligible"]["A"] = "w1"
+        windows[3]["running"].append("A")  # starts at completion, before receipt
+        report = metrics.measure(plan, records)
+        self.assertEqual(report["changes"]["A"]["active_ms"], 0)
+        self.assertEqual(report["autonomous"], 2)
+        self.assertFalse(report["live_confirmed"])
+
+    def test_distinct_requests_cannot_reuse_a_commit_or_tree(self):
+        for field in ("head", "tree"):
+            for keys in ("ABC", "BC"):
+                with self.subTest(field=field, keys=keys):
+                    plan, records = example("live")
+                    for key in keys:
+                        for event in records["changes"][key]["events"]:
+                            if field in event:
+                                event[field] = "f"*40
+                    report = metrics.measure(plan, records)
+                    self.assertFalse(report["live_confirmed"])
+                    self.assertFalse(report["consecutive"])
+                    self.assertEqual(report["rate"], (3-len(keys))/3)
+                    for key in keys:
+                        self.assertEqual(report["changes"][key]["state"], "duplicate-result")
+
+    def test_missing_or_inconsistent_outcome_is_not_proof(self):
+        for index in range(-4, 0):
+            for value in (None, "d"*40, "A"*40, " "):
+                with self.subTest(index=index, value=value):
+                    plan, records = example("live")
+                    event = records["changes"]["A"]["events"][index]
+                    if value is None:
+                        del event["tree"]
+                    else:
+                        event["tree"] = value
+                    result = metrics.measure(plan, records)
+                    self.assertEqual(result["autonomous"], 2)
+                    self.assertFalse(result["live_confirmed"])
+
+    def test_sequential_work_from_a_shared_base_needs_no_parallel_opportunity(self):
+        plan, records = example("live")
+        for item in plan["changes"]:
+            item["target"] = records["changes"][item["id"]]["target"] = "shared-base"
+        records["windows"] = [dict(begin=a, end=b, eligible={k: "w1"}, running=[k])
+                              for a, b, k in [(0, 10, "A"), (10, 60, "B"), (60, 100, "C")]]
+        report = metrics.measure(plan, records)
+        self.assertTrue(report["live_confirmed"])
+        self.assertIsNone(report["capacity"]["parallel_rate"])
+        self.assertEqual([r["active_ms"] for r in report["changes"].values()], [8, 16, 16])
 
 
 if __name__ == "__main__":

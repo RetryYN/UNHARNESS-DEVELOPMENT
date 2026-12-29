@@ -59,6 +59,14 @@ def trace(plan, item, run, end, seen, claims):
     start = failed = checked = reviewed = completed = received = None
     repairs, interventions = [], 0
     phases, first_evidence = [], {}
+    phase, previous, retired, observed = None, set(), set(), set()
+
+    def cutoff(version, fallback):
+        # A re-commit of the same tree is not new work. For a versioned
+        # failure, unrelated earlier checks cannot shorten its work window.
+        return min((at for (head, tree), at in first_evidence.items()
+                    if version is None or version[0] == head or version[1] == tree), default=fallback)
+
     last = plan["fixed_ms"]
     for event in run["events"]:
         kind, when, ref = event["kind"], stamp(event["at"]), event["ref"]
@@ -72,6 +80,23 @@ def trace(plan, item, run, end, seen, claims):
         last = when
         if received is not None and kind != "intervention":
             raise ValueError("changed-after-receipt")
+        version = None
+        if kind in ("completed", "received"):
+            require(event.get("phase_ref", phase) == phase, "wrong-phase")
+        if kind in ("checked", "reviewed", "completed", "received") or (
+                kind in ("failed", "rejected", "revoked") and ("head" in event or "tree" in event)):
+            version = event["head"], event["tree"]
+            require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) for v in version),
+                    "invalid-version")
+        if kind in ("failed", "rejected", "checked", "reviewed", "revoked"):
+            source = event.get("phase_ref", phase)
+            if source != phase:
+                require(source in previous, "unknown-phase")
+                continue
+            if "phase_ref" not in event and version in retired and version not in observed:
+                continue  # A delayed result for an earlier attempt, not this repair.
+            if version is not None:
+                observed.add(version)
         if kind == "intervention":
             interventions += 1
         elif kind in ("decision", "reserved"):
@@ -79,12 +104,13 @@ def trace(plan, item, run, end, seen, claims):
         elif kind == "started":
             require(start is None, "duplicate-start")
             start = phase_start = when
+            phase = ref
         elif start is None:
             raise ValueError("not-started")
         elif kind in ("failed", "rejected"):
             require(completed is None, "failed-after-completion")
             if failed is None:
-                phases.append((phase_start, min(first_evidence.values(), default=when)))
+                phases.append((phase_start, cutoff(version, when)))
                 failed = when
             checked = reviewed = None
             if kind == "failed":
@@ -92,16 +118,16 @@ def trace(plan, item, run, end, seen, claims):
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")
             repairs.append(when - failed)
-            phase_start = when
+            previous.add(phase)
+            phase, phase_start = ref, when
+            retired.update(observed)
+            observed.clear()
             checked = reviewed = None  # A late result cannot validate a repair that has yet to start.
             first_evidence.clear()
             failed = None
         elif kind == "revoked":
             reviewed = None
         elif kind in ("checked", "reviewed", "completed", "received"):
-            version = event["head"], event["tree"]
-            require(all(isinstance(v, str) and re.fullmatch("[0-9a-f]{40}", v) for v in version),
-                    "invalid-version")
             require(completed is None or completed[0] == version, "recheck")
             if kind in ("checked", "reviewed"):
                 # CI and review can finish in either order. Repeating either one
@@ -120,7 +146,7 @@ def trace(plan, item, run, end, seen, claims):
                 require(completed is None, "duplicate-completion")
                 require(checked == version and reviewed and reviewed[0] == version
                         and when < reviewed[1] and failed is None, "premature-completion")
-                phases.append((phase_start, first_evidence[version]))
+                phases.append((phase_start, cutoff(version, when)))
                 completed = version, when
             else:
                 require(completed and received is None and completed[0] == version

@@ -115,6 +115,76 @@ class Metrics(unittest.TestCase):
         del events[5]
         self.assertEqual(metrics.measure(plan, records)["autonomous"], 2)
 
+    def test_recommit_does_not_extend_a_phase_for_the_same_content(self):
+        for repair in (False, True):
+            for first in ("checked", "reviewed"):
+                for changed in ("head", "tree"):
+                    with self.subTest(repair=repair, first=first, changed=changed):
+                        plan, records = example("live")
+                        events = records["changes"]["A"]["events"]
+                        early = next(e for e in events if e["kind"] == first)
+                        if not repair:
+                            del events[2:4]
+                        at = 8 if repair else 5
+                        events.insert(-4, early | {"at": at, "ref": "earlier", changed: "e"*40})
+                        row = records["windows"][1]
+                        records["windows"][1:2] = [
+                            row | dict(end=at, running=["A"] if repair else []),
+                            row | dict(begin=at)]
+                        if repair:
+                            records["windows"][1:2] = [row | dict(end=3),
+                                                        row | dict(begin=3, end=at, running=[])]
+                        out = metrics.measure(plan, records)
+                        self.assertFalse(out["live_confirmed"])
+                        self.assertEqual(out["changes"]["A"]["phase_active_ms"], [1, 0] if repair else [0])
+
+    def test_repair_ignores_prior_phase_signals_not_current_ones(self):
+        for signal in ("failed", "rejected", "checked", "reviewed", "revoked"):
+            plan, records = example("live")
+            events = records["changes"]["A"]["events"]
+            old = dict(head="e"*40, tree="f"*40)
+            events[2].update(old)
+            late = dict(old, kind=signal, at=16, ref="late", independent=True, expires=30)
+            events.insert(-2, late)
+            self.assertTrue(metrics.measure(plan, records)["live_confirmed"], signal)
+            late.update(head=events[-2]["head"], tree=events[-2]["tree"])
+            if signal in ("failed", "rejected", "revoked"):
+                self.assertFalse(metrics.measure(plan, records)["live_confirmed"], signal)
+
+    def test_only_known_earlier_attempts_can_be_discarded(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        late = dict(kind="rejected", at=9, ref="late", phase_ref=events[1]["ref"])
+        events.insert(4, late)
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+        for ref in ("unknown", events[3]["ref"]):
+            late["phase_ref"] = ref
+            self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_retry_on_identical_revision_needs_current_attempt_evidence(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[2].update(head=events[4]["head"], tree=events[4]["tree"])
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+        for event in events[4:]:
+            event["phase_ref"] = events[3]["ref"]
+        self.assertTrue(metrics.measure(plan, records)["live_confirmed"])
+        events[-1]["phase_ref"] = events[1]["ref"]
+        self.assertFalse(metrics.measure(plan, records)["live_confirmed"])
+
+    def test_previous_check_cannot_shorten_the_wrong_repair(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[4:4] = [dict(kind="checked", head="e"*40, tree="f"*40, at=8, ref="old"),
+                       dict(kind="rejected", head="d"*40, tree="c"*40, at=10, ref="rejected"),
+                       dict(kind="repair_started", at=11, ref="fix-again")]
+        row = records["windows"][1]
+        records["windows"][1:2] = [row | dict(end=3), row | dict(begin=3, end=8, running=[]),
+                                    row | dict(begin=8)]
+        report = metrics.measure(plan, records)
+        self.assertEqual(report["changes"]["A"]["phase_active_ms"], [1, 2, 1])
+        self.assertTrue(report["live_confirmed"])
+
     def test_changed_target_and_result_after_completion(self):
         for index in (1, 3, 4, 5, 6, 7):
             plan, records = example("live")

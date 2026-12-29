@@ -2,6 +2,40 @@
 
 [開発計画](ROADMAP.md)は機能単位の優先度を示します。ここでは複数の機能に関わる作業を、手元で検証できる単位に分けています。各項目は検討中で、採用や合流の記録を兼ねません。
 
+## 開発課題の索引
+
+番号はこのリポジトリの GitHub Issue に対応します。現時点の状態と完了条件は各 Issue で、以前の試行で分かったことは下の課題名から確認できます。試行時の観測と現在の版での合否を分けて扱います。
+
+| Issue | 検証の記録 | 次に確かめること |
+| --- | --- | --- |
+| 1 | [全体の独立開発](docs/governance/decision-notes.md#issue-1) | 同じ構成で依頼から結果の受領まで通し、手動介入と欠測を切り分ける |
+| 2 | [入力の固定](docs/governance/decision-notes.md#issue-2) | 同じ版を空の出力先へ展開し、OS ごとの属性と内容を照合する |
+| 3 | [更新証拠の照合](docs/governance/decision-notes.md#issue-3) | 異なる開始版から更新し、記録の保持と切戻しを確認する |
+| 4 | [出所と依存](docs/governance/decision-notes.md#issue-4) | 直接・間接依存と配布物の帰属表示を照合する |
+| 5 | [識別情報の変換](docs/governance/decision-notes.md#issue-5) | 再生成や部分登録からの復旧で二重起動しないか調べる |
+| 6 | [接続先と検査範囲](docs/governance/decision-notes.md#issue-6) | 配布・更新・CI から実際に参照する先と試験範囲を列挙する |
+| 7 | [比較試験](docs/governance/decision-notes.md#issue-7) | 単体と組合せの両方で同じ反例を検出できるか比べる |
+| 8 | [組合せ試験](docs/governance/decision-notes.md#issue-8) | 更新中に停止し、編集、予約、受領済みの結果を照合して再開する |
+| 9 | [基準版の固定](docs/governance/decision-notes.md#issue-9) | 依存を固定し、独立受入と復旧の証拠を構成ごとにそろえる |
+| 10 | [複数リポジトリとMCP](docs/governance/decision-notes.md#issue-10) | 片側だけの完了、共有仕様の変更、MCP 単体での再開を試す |
+| 11 | [引継ぎ](docs/governance/decision-notes.md#issue-11) | 空の環境で開発を再開し、以前の作業先への依存を調べる |
+| 12 | [診断の検証](docs/governance/decision-notes.md#issue-12) | 同じ症状を異なる原因で再現し、予測と実測のずれを調べる |
+| 13 | [UNCODEの連携](docs/governance/decision-notes.md#issue-13) | 一覧から詳細と返信先をたどり、失効時に古い回答を送らないか調べる |
+| 14 | [開発手順の自己適用](docs/governance/decision-notes.md#issue-14) | 受付、担当、変更、査読、受領を版に結び、古い合格の失効を確認する |
+| 15 | [既存部品の比較](docs/governance/decision-notes.md#issue-15) | 自作案と候補に同じ欠陥を入れ、見落としと交換手順を比較する |
+| 16 | [委譲と担当交代](docs/governance/decision-notes.md#issue-16) | 前任者の停止中に、後任が必要な作業だけを引き継げるか調べる |
+| 17 | [新着依頼の追跡](docs/governance/decision-notes.md#issue-17) | 通知の欠落、再送、順序逆転から未処理の依頼と待ち理由を復元する |
+| 18 | [設計CIの起動と完走](docs/governance/decision-notes.md#issue-18) | 実験コードだけを変え、取り込み側の試験も完了したか確認する |
+| 19 | [予約時の競合](docs/governance/decision-notes.md#issue-19) | 長い書込みと短い書込みの偏りを分け、未確定の予約と撤回の遅れを測る |
+
+## 別に検討する提案
+
+| PR | 関連する Issue | 判断が必要な点 |
+| --- | --- | --- |
+| 20 | 6・14・18 | CI が開始しない場合の試験と独立査読の分担。提案を根拠に検査や承認を省略しない |
+| 21 | 7・8・19 | 台帳の順番待ちを隔離して再現する。処理量の条件を満たさなかったため既定への採用は見送り |
+| 22 | 6・18 | 試験のワーカーを増やしたときに、検出範囲を保って所要時間を短縮できるかを比較する |
+
 ## 開発基盤を自分たちの変更に使う
 
 | 課題 | 最初の確認 | 完了を判断する材料 |

@@ -22,7 +22,7 @@ python3 -B tools/check_vmodel_docs.py
 
 | 目的 | 入口 |
 | --- | --- |
-| 開発を続ける | [次の開発課題](DEVELOPMENT.md) · [機能ごとの優先度](ROADMAP.md) · [開発方針](HARNESS-POLICY.md) |
+| 開発を続ける | [課題と提案の索引](DEVELOPMENT.md) · [検証の記録](docs/governance/decision-notes.md) · [機能ごとの優先度](ROADMAP.md) · [開発方針](HARNESS-POLICY.md) |
 | 要件を追う | [企画と業務要求](docs/vmodel/README.md) · [要件](REQUIREMENTS.md) · [受入試験](ACCEPTANCE.md) |
 | 設計を変える | [変更手順](docs/design/README.md) · [機能と試験の対応表](docs/design/index.md) |
 | 実装を読む | [受付と実行](unharness/runtime.py) · [担当と資源](unharness/placement.py) · [独立したレビュー](unharness/review.ts) |

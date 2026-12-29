@@ -7,9 +7,10 @@ from unittest.mock import patch
 
 import current_state
 import progress_sync as sync
-from test_development import batch
+from test_development import batch, case
+from test_issue_intake import issue as issue_row
 import test_merge_evidence as api_fixture
-from test_merge_evidence import BASE, HEAD, MERGE, REPO
+from test_merge_evidence import BASE, HEAD, MERGE, REPO, TREE
 from test_next_work import task
 
 
@@ -39,13 +40,53 @@ class Progress(unittest.TestCase):
         return sync.rebuild(self.host, self.snapshot, self.links, self.read)
 
     def decide(self, kind):
-        self.link["decision"] = dict(repo=REPO, number=1, head=HEAD, base=BASE, run=self.link["run"],
+        self.link["decision"] = dict(repo=REPO, number=self.link["number"], head=HEAD, base=BASE, run=self.link["run"],
                                      kind=kind, verified=True, ref="original", commit=MERGE,
                                      recipient="owner", valid=True)
 
     def merge(self):
         self.snapshot.update(pulls=[], base=MERGE)
         self.pr.update(state="closed", merged=True)
+
+    def record_receipt(self):
+        self.link.update(request=self.host["orders"]["A"]["run"], base=BASE)
+        self.decide("received")
+        self.link["decision"]["request"] = self.link["request"]
+
+    def refresh(self, *, previous=None):
+        """Exercise the real paginated inventory and PR detail reads."""
+        prefix = f"repos/{REPO}/"
+        issue = issue_row(1)
+        issue["body"] = current_state.BEGIN + "\nold\n" + current_state.END + "\nkeep"
+        pulls = [dict(pr, html_url=f"https://github.com/{REPO}/pull/{pr['number']}",
+                      head=dict(pr["head"], ref="topic"))
+                 for path, pr in self.api.items() if path.startswith("pulls/") and pr is not None]
+        issues = [issue] + [dict(pr, pull_request={}) for pr in pulls]
+
+        def get(path, paginate):
+            path = path.removeprefix(prefix)
+            if path.startswith("issues?"):
+                return [issues] if paginate else [max(issues, key=lambda row: row["number"])]
+            if path.startswith("pulls?"):
+                return [[pr for pr in pulls if pr["state"] == "open"]]
+            if path == "git/ref/heads/main":
+                return {"object": {"sha": self.snapshot["base"]}}
+            if path == "issues/1":
+                return issue
+            return self.read(prefix + path)
+
+        if previous is None:
+            return sync.refresh(self.host, REPO, self.links, get)
+        return sync.refresh(self.host, REPO, self.links, get, previous=previous)
+
+    def renumber_pr(self, number=11):
+        self.pr["number"] = self.link["number"] = self.snapshot["pulls"][0]["number"] = number
+        self.api[f"pulls/{number}"] = self.api.pop("pulls/1")
+
+    def add_draft(self, number=12):
+        pr = self.api[f"pulls/{number}"] = deepcopy(self.pr)
+        pr.update(number=number, state="open", merged=False, draft=True)
+        return pr
 
     def test_full_refresh_without_notification_and_no_duplicate_assignment(self):
         self.tasks[0]["state"] = "done"
@@ -200,3 +241,132 @@ class Progress(unittest.TestCase):
         self.decide("received")
         self.host["board"]["observed"]["issue-1"]["version"] = "v2"
         self.assertEqual(self.project()["states"]["A"], "refresh")
+
+    def test_parallel_merge_and_receipt_are_publishable_with_a_confirmed_old_base(self):
+        self.renumber_pr()
+        task_b, order, live = case("B", ".", BASE)
+        self.tasks[1] = task_b
+        self.host["orders"]["B"], self.host["live"]["B"] = order, live
+        pr_b = self.add_draft()
+        live["accepted_head"] = HEAD
+        self.links["B"] = dict(self.link, number=12, run=live["snapshot"]["run"])
+        for i in (1, 2):
+            self.api[f"actions/runs/{i}"]["pull_requests"].append(pr_b)
+        initial = self.refresh()
+        self.assertEqual(initial["states"], {"A": "check_independent_review", "B": "draft"})
+        self.assertIn("#12 作成者", initial["preview"])
+
+        self.merge()
+        comparison = self.api[f"compare/{BASE}...{MERGE}"] = {"behind_by": 0}
+        pending = self.refresh()
+        self.assertEqual(pending["states"], {"A": "receive", "B": "update_base"})
+        self.assertIn("#11 受領担当", pending["preview"])
+        self.assertIn("#12 旧基準のため更新待ち", pending["preview"])
+        self.assertEqual(pending["roadmap"]["assigned"], {"ag": "C"})
+
+        self.record_receipt()
+        received = self.refresh()
+        self.assertIn("#11 受領済み", received["preview"])
+        self.assertEqual(received["remaining"], ["B", "C"])
+        self.assertEqual(received, self.refresh())
+
+        self.link["decision"]["ref"] = ""
+        self.assertIsNone(self.refresh()["preview"])
+        self.link["decision"]["ref"] = "original"
+        self.assertIsNotNone(self.refresh()["preview"])
+        for behind in (1, False, None):
+            comparison["behind_by"] = behind
+            with self.subTest(behind=behind):
+                self.assertIsNone(self.refresh()["preview"])
+        comparison.clear()
+        self.assertIsNone(self.refresh()["preview"])
+        comparison["behind_by"] = 0
+        pr_b["base"]["sha"] = HEAD
+        self.assertIsNone(self.refresh()["preview"])
+
+        pr_b["base"]["sha"] = MERGE
+        head_comparison = self.api[f"compare/{MERGE}...{HEAD}"] = {"behind_by": 1}
+        self.assertIn("#12 旧基準のため更新待ち", self.refresh()["preview"])
+        for behind in (0, "1", True):
+            head_comparison["behind_by"] = behind
+            with self.subTest(updated_base_ref_behind=behind):
+                self.assertIsNone(self.refresh()["preview"])
+
+    def test_verified_receipt_survives_policy_and_source_revisions_for_the_same_request(self):
+        self.renumber_pr()
+        self.merge()
+        self.record_receipt()
+        self.assertIn("#11 受領済み", self.refresh()["preview"])
+
+        self.host["board"]["observed"]["issue-1"]["version"] = "v2"
+        self.assertIn("#11 受領済み", self.refresh()["preview"])
+        self.tasks[0]["sources"]["issue-1"] = "v2"
+        with patch.object(sync.dev, "binding", return_value="process:revised-policy"):
+            self.host["live"]["A"]["snapshot"]["run"] = "process:revised-policy"
+            received = self.refresh()
+            self.assertIn("#11 受領済み", received["preview"])
+            self.assertEqual(received["remaining"], ["B", "C"])
+            self.assertEqual(received["roadmap"]["assigned"], {"ag": "B"})
+            for bad in (dict(request="different-request"), dict(run="process:revised-policy"),
+                        dict(base=HEAD), dict(head=BASE), dict(commit=BASE), dict(recipient="other"),
+                        dict(ref=" "), dict(verified=False), dict(valid=False), dict(revoked=True)):
+                with self.subTest(record=bad), patch.dict(self.link["decision"], bad):
+                    held = self.refresh()
+                    self.assertIsNone(held["preview"])
+                    self.assertIn("A", held["remaining"])
+                    self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+            self.host["orders"]["A"]["run"] = "new-request"
+            replaced = self.refresh()
+            self.assertEqual(replaced["states"]["A"], "refresh")
+            self.assertIn("A", replaced["remaining"])
+            self.assertEqual(replaced["roadmap"]["assigned"], {"ag": "C"})
+
+    def test_removed_binding_and_previously_unbound_pr_stay_visible_after_merge(self):
+        self.renumber_pr()
+        unbound = self.add_draft()
+        unbound["head"]["repo"]["full_name"] = "fork/project"
+        abandoned = self.add_draft(13)
+        before = self.refresh()
+        self.assertIn("#12 進行役が作業との対応を確認", before["preview"])
+
+        self.tasks.pop(0)
+        self.merge()
+        unbound.update(state="closed", merged=True, merge_commit_sha=TREE)
+        abandoned["state"] = "closed"
+        self.api[f"compare/{TREE}...{MERGE}"] = {"behind_by": 0}
+        self.assertIn("#11 合流済み・作業との対応は未照合", self.refresh()["preview"])
+        self.links.pop("A")  # A plan revision also removed the task's original binding.
+        previous = json.loads(json.dumps(before["checkpoint"]))
+        after = self.refresh(previous=previous)
+        self.assertIn("#11 合流済み・作業との対応は未照合", after["preview"])
+        self.assertIn("#12 合流済み・作業との対応は未照合", after["preview"])
+        self.assertEqual(after["remaining"], ["B", "C"])
+        self.assertEqual(after["roadmap"]["assigned"], {"ag": "C"})
+        self.assertEqual(after["checkpoint"]["pending"], [11, 12])
+        self.assertEqual(after, self.refresh(previous=after["checkpoint"]))
+
+        del self.api["pulls/12"]
+        held = self.refresh(previous=after["checkpoint"])
+        self.assertEqual(held["pulls"][12], "unavailable")
+        self.assertIsNone(held["preview"])
+        self.assertEqual(held["checkpoint"], after["checkpoint"])
+
+    def test_invalid_pr_free_board_row_keeps_its_fault_and_independent_work(self):
+        self.tasks[1]["priority"] = "wrong"
+        report = self.project()
+        self.assertIn("B", report["remaining"])
+        self.assertEqual(report["roadmap"]["faults"], {"B": "B: invalid priority"})
+        self.assertEqual(report["roadmap"]["assigned"], {"ag": "C"})
+        self.assertNotIn("invalid priority", report["block"])
+
+    def test_pr_version_and_review_must_agree_with_the_open_inventory(self):
+        self.decide("reviewed")
+        self.assertEqual(self.project()["states"]["A"], "merge")
+        for field, value in (("head", BASE), ("mismatch", True), ("updated", "2026-12-30T00:00:00Z")):
+            with self.subTest(field=field), patch.dict(self.snapshot["pulls"][0], {field: value}):
+                self.assertEqual(self.project()["states"]["A"], "refresh")
+        with patch.dict(self.host["live"]["A"], accepted_head=BASE):
+            self.assertEqual(self.project()["states"]["A"], "refresh")
+        # Defaulting a missing review validity flag cannot enable the merge action.
+        self.link["decision"].pop("valid")
+        self.assertEqual(self.project()["states"]["A"], "check_independent_review")

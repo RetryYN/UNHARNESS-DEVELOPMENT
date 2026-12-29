@@ -9,13 +9,17 @@ Prints text only. Nothing is written to GitHub. Whatever the record lacks is sho
 import argparse
 from datetime import datetime, timedelta, timezone
 import difflib
+from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import sys
 
 UNKNOWN = "不明"
 BEGIN, END = "<!-- unharness:current -->", "<!-- /unharness:current -->"
-HAND = ("- **今の状態**", "- **待ちの理由と次の担当**")
+GENERATED = "<!-- unharness:current:generated"
+GENERATED_END = "<!-- /unharness:current:generated -->"
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 KINDS = {"candidate": "個別候補", "source": "取込み元", "proposal": "提案"}
 REVIEWS = {"pass": "合格", "reject": "差戻し", "rejected": "差戻し", "withdrawn": "撤回", "missing": "合格なし",
            "writers_unknown": "作成系列不明"}
@@ -66,13 +70,13 @@ def line(row, complete):
 def render(intake):
     mapping = lambda value: value if isinstance(value, dict) else {}  # Another shape records nothing.
     integration, timing = mapping(intake.get("integration")), mapping(intake.get("timing"))
-    out = [BEGIN, f"自動生成（照合記録の取得 {moment(timing.get('report_ms'))}、基準 {cell(str(integration.get('base') or '')[:7])}）。"
+    out = [f"自動生成（照合記録の取得 {moment(timing.get('report_ms'))}、基準 {cell(str(integration.get('base') or '')[:7])}）。"
            "手で直さず再生成する。", ""]
     if intake.get("status") != "ok":
         out += [f"- 新しいIssueの取りこぼし確認: {UNKNOWN}"]
     rows = integration.get("pulls")
     if not isinstance(rows, list):
-        return "\n".join(out + [f"- Open PR の待ち状態: {UNKNOWN}（照合できる記録が無い）", END])
+        return generated(out + [f"- Open PR の待ち状態: {UNKNOWN}（照合できる記録が無い）"])
     gaps = [f"#{cell(n)}" for n in integration.get("missing_pulls") or ()]
     broken = len(integration.get("invalid_rows") or ()) + sum(not isinstance(row, dict) for row in rows)
     rows = [row for row in rows if isinstance(row, dict)]
@@ -84,28 +88,70 @@ def render(intake):
                 + (f"（ほかに{UNKNOWN} {unclear}件）" if unclear else "")]
     out += ["- 待ち始めた時刻は、合流可の行を除き記録が無いため不明", "",
             "| PR | 区分 | 査読 | CI | 次の担当と再開条件 |", "|---|---|---|---|---|"]
-    return "\n".join(out + [line(row, not (gaps or broken)) for row in rows] + [END])
+    return generated(out + [line(row, not (gaps or broken)) for row in rows])
+
+
+def _generated_start(lines):
+    digest = sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return f"{GENERATED} {digest} -->"
+
+
+def generated(lines):
+    lines = list(lines)
+    return "\n".join([BEGIN, _generated_start(lines), *lines, GENERATED_END, END])
+
+
+class PlacementError(ValueError):
+    """The issue body needs a manual check before the preview can be edited."""
+
+
+def _markers(lines):
+    found, fence = [], None
+    for i, line in enumerate(lines):
+        match = FENCE.fullmatch(line)
+        if fence:
+            if match and match[1].startswith(fence) and not match[2].strip(" \t"):
+                fence = None
+            continue
+        if match and (match[1][0] == "~" or "`" not in match[2]):
+            fence = match[1]
+            continue
+        # A separator belongs to the surrounding issue unless it is inside the current section.
+        if line == "---" and (not found or found[-1][1] == END):
+            break
+        kind = GENERATED if line.startswith(GENERATED) else line
+        if kind in (BEGIN, END, GENERATED, GENERATED_END):
+            found.append((i, kind))
+    return found
 
 
 def place(body, block):
-    """Replace the generated block, or the two hand-written status lines. Everything else stays."""
-    end = "\r" if "\r\n" in body else ""  # For the new lines. Kept lines keep their own ending.
+    """Replace only verified generated lines, or fill an explicitly empty slot."""
     raw = body.split("\n")
-    lines = [text.removesuffix("\r") for text in raw]
-    head = lines[:lines.index("---")] if "---" in lines else lines
-    marks = [i for i, text in enumerate(head) if text in (BEGIN, END)]
-    if marks:
-        if len(marks) != 2 or head[marks[0]] != BEGIN or head[marks[1]] != END:
-            raise ValueError("generated block markers are broken")
-        first, last, hand = marks[0], marks[1] + 1, []
+    lines = [line.removesuffix("\r") for line in raw]
+    found = _markers(lines)
+    kinds = [kind for _, kind in found]
+    if kinds == [BEGIN, GENERATED, GENERATED_END, END]:
+        first, end = found[1][0], found[2][0]
+        if lines[first] != _generated_start(lines[first + 1:end]):
+            raise PlacementError("generated current state was edited; preserve changes and migrate the slot")
+        last, anchor = end + 1, first
+    elif kinds == [BEGIN, END]:
+        anchor, end = found[0][0], found[1][0]
+        if any(line.strip() for line in lines[anchor + 1:end]):
+            raise PlacementError("legacy current state needs manual migration to an empty slot")
+        first = last = anchor + 1
+    elif not kinds:
+        raise PlacementError("no current state slot; prepare an empty slot and preserve existing notes")
     else:
-        hand = [i for i, text in enumerate(head) if text.startswith(HAND)]
-        if not hand:
-            raise ValueError("no place for the current state")
-        first, last = hand[0], hand[0]
-    kept = [text for i, text in enumerate(raw) if i >= last and i not in hand]
-    out = "\n".join(raw[:first] + [text + end for text in block.split("\n")] + kept)
-    return out if kept else out.removesuffix(end)
+        raise PlacementError("current state markers are broken; check the original issue body")
+
+    new = block.split("\n")
+    if (len(new) < 4 or new[0] != BEGIN or new[-2:] != [GENERATED_END, END]
+            or new[1] != _generated_start(new[2:-2])):
+        raise ValueError("invalid generated current state")
+    ending = "\r" if raw[anchor].endswith("\r") else ""
+    return "\n".join(raw[:first] + [line + ending for line in new[1:-1]] + raw[last:])
 
 
 def plan(issue, block):

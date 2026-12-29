@@ -59,17 +59,40 @@ def consumption(runs, accepted):
             for unit, n in totals.items()}
 
 
+def count_receipts(plan, observations, results):
+    """Count verified, unique receipts independently of activity evidence."""
+    receipts = {}
+    for key, row in results.items():
+        received = (row.get("receipt_ms") is not None
+                    and row["state"] not in ("unobserved", "duplicate-result"))
+        receipts[key] = {"state": "assisted" if received else "unobserved"}
+
+    if any(row.get("receipt_ms") is not None
+           and row["state"] in ("no-observed-work", "no-observed-repair")
+           for row in results.values()):
+        # Activity can mask a duplicate state. Recover the scorer's claims,
+        # including claims retained when a later receipt is invalid.
+        seen, claims = {}, {}
+        for item in plan["changes"]:
+            try:
+                metrics.trace(plan, item, observations["changes"][item["id"]],
+                              observations["through_ms"], seen, claims)
+            except (KeyError, TypeError, ValueError):
+                continue
+        metrics.reconcile_activity(receipts, {}, claims, [])
+
+    return sum(row["state"] == "assisted" for row in receipts.values())
+
+
 def measure(plan, observations):
     score = metrics.measure(plan, observations)
     results, runs = score["changes"], observations["changes"]
     complete = True
-    accepted = 0
-    for key, row in results.items():
+    accepted = count_receipts(plan, observations, results)
+    for row in results.values():
         if row["state"] == "unobserved" or "started_ms" not in row:
             complete = False
             continue
-        if row["state"] in ("autonomous", "assisted"):
-            accepted += 1
     try:
         usage = consumption(runs.values(), accepted) if complete else None
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):

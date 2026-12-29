@@ -1,5 +1,6 @@
 """Isolated GUI peers, disposable clones, real SQLite bookings and receipts."""
 from dataclasses import replace
+import json
 import os
 from threading import Event
 import unittest
@@ -95,8 +96,8 @@ class HostLoop(unittest.TestCase):
         self.queue()
         self.allow("A", actors=("ag",))
         supply = supervisor.offers
-        def rebound(host, catalog):
-            offers = supply(host, catalog)
+        def rebound(host, catalog, **kwargs):
+            offers = supply(host, catalog, **kwargs)
             peer, candidate = catalog["A-scope"].routes[0]
             host.bind(replace(peer, epoch=2), candidate.route, "gemini", 600)
             return offers
@@ -104,6 +105,126 @@ class HostLoop(unittest.TestCase):
             self.assertFalse(self.new(next(self.loop())))
         self.assertFalse(self.g.source.active())
         self.assertIsInstance(supply(self.g.host, self.permits)["A-scope"], str)
+
+    def approved_handoff(self):
+        self.queue()
+        task = self.allow("A", actors=("ag",))
+        self.assertEqual(self.new(next(self.loop())), {task.operation: "ag"})
+        old = self.g.ui["ag"]
+        notice, = old.listen()
+        self.assertEqual(old.ack(notice["seq"]), "acknowledged")
+        self.allow("A", actors=("claude",))
+        handoff = supervisor.Handoff(task.operation, old.peer, self.g.ui["claude"].peer,
+                                     fixture.gui.Transfer(1, "stopped", "host-unused", "scope"), 100)
+        return task, replace(self.permits[task.operation], handoff=handoff)
+
+    def handoff_records(self):
+        with fixture.gui.transaction(self.g.path) as db:
+            jobs = [json.loads(row[0]) for row in db.execute("SELECT data FROM gui_jobs ORDER BY generation")]
+            usage = [row[0] for row in db.execute("SELECT actual FROM portions ORDER BY rowid")]
+            mail = [tuple(row) for row in db.execute("SELECT generation,kind FROM gui_mail ORDER BY seq")]
+        return jobs, usage, mail
+
+    def test_approved_handoff_books_and_starts_only_once_after_reopen(self):
+        task, permit = self.approved_handoff()
+        op, old = task.operation, self.g.ui["ag"]
+        self.g.host.revoke(old.peer)
+        before = self.handoff_records()
+        self.assertFalse(self.new(next(self.loop())))
+        self.assertEqual(self.handoff_records(), before)
+        self.permits[op] = permit
+        self.assertIsInstance(supervisor.offers(self.g.host, self.permits)[op], str)
+
+        # Discard the result as if the host lost the response. Reopen the same ledger.
+        next(self.loop())
+        self.assertEqual(self.g.host.status(op)["generation"], 2)
+        booked = self.handoff_records()
+        self.assertEqual(booked[1:], ([0, None], [(1, "request"), (2, "request")]))
+        self.assertFalse(self.new(next(self.loop())))
+        self.assertEqual(self.handoff_records(), booked)
+        returned = self.g.host.bind(replace(old.peer, epoch=2), fixture.gui.candidate("ag", task).route,
+                                    "gemini", 610)
+        for session in (old, returned):
+            for generation in (1, 2):
+                with self.assertRaises(ValueError):
+                    session.start(op, generation, task.target, "q1")
+        self.assertFalse(returned.listen() or returned.active())
+        run = self.g.complete("claude", task, "done", generation=2)
+        self.assertEqual(self.g.ui["claude"].start(op, 2, task.target, "q1"),
+                         dict(start=False, run=run, phase="received"))
+        self.assertFalse(self.new(next(self.loop())))
+        jobs, usage, mail = self.handoff_records()
+        self.assertEqual([(j["generation"], j["phase"], j.get("run")) for j in jobs],
+                         [(1, "transferred", None), (2, "received", run)])
+        self.assertEqual(jobs[0]["transfer"]["unused_proof"], "host-unused")
+        self.assertEqual(usage, [0, 2])
+        self.assertEqual(mail, [(1, "request"), (2, "request"), (2, "result"), (2, "decision"), (2, "received")])
+
+    def test_stale_or_unbound_handoff_leaves_original_booking(self):
+        task, permit = self.approved_handoff()
+        op, handoff = task.operation, permit.handoff
+        before = self.handoff_records()
+        for changes in (dict(operation="other"), dict(expires=self.g.now),
+                        dict(former=replace(handoff.former, epoch=2)),
+                        dict(successor=replace(handoff.successor, epoch=2)),
+                        dict(transfer=replace(handoff.transfer, generation=2)),
+                        dict(transfer=replace(handoff.transfer, unused_proof=""))):
+            with self.subTest(changes=changes):
+                self.permits[op] = replace(permit, handoff=replace(handoff, **changes))
+                self.assertFalse(self.new(next(self.loop())))
+                self.assertEqual(self.handoff_records(), before)
+
+    def test_handoff_rechecks_live_approval_before_commit(self):
+        task, permit = self.approved_handoff()
+        op = task.operation
+        before = self.handoff_records()
+        host = self.g.reopen()
+
+        def withdraw(job):
+            if job["generation"] == 2:
+                self.permits[op] = replace(permit, handoff=None)
+            return True
+
+        self.permits[op] = permit
+        with patch.object(host, "verify", side_effect=withdraw):
+            tick = next(supervisor.serve(host, self.g.source.peer, self.permits, self.stop, interval=1))
+        self.assertFalse(self.new(tick))
+        self.assertIsNone(self.permits[op].handoff)
+        self.assertEqual(self.handoff_records(), before)
+
+    def test_worker_start_after_offer_planning_blocks_handoff(self):
+        task, permit = self.approved_handoff()
+        op = task.operation
+        self.permits[op] = permit
+        supply = supervisor.offers
+
+        def worker_wins(host, catalog, **kwargs):
+            result = supply(host, catalog, **kwargs)
+            self.assertTrue(self.g.ui["ag"].start(op, 1, task.target, "q1")["start"])
+            return result
+
+        with patch.object(supervisor, "offers", worker_wins):
+            self.assertFalse(self.new(next(self.loop())))
+        before = self.handoff_records()
+        self.g.host.revoke(self.g.ui["ag"].peer)
+        self.assertFalse(self.new(next(self.loop())))
+        self.assertEqual(self.handoff_records(), before)
+        self.assertEqual([(j["generation"], j["phase"]) for j in before[0]], [(1, "started")])
+        self.assertEqual(before[1:], ([None], [(1, "request")]))
+
+    def test_handoff_waits_for_confirmed_successor_budget(self):
+        task, permit = self.approved_handoff()
+        op, gui = task.operation, fixture.gui
+        self.permits[op] = permit
+        window = permit.routes[0][1].needs[0].window
+        before = self.handoff_records()
+        self.g.host.ledger.observe(window, gui.Reading(2, 650, 0))
+        self.assertFalse(self.new(next(self.loop())))
+        self.assertEqual(self.handoff_records(), before)
+        self.g.host.ledger.observe(window, gui.Reading(3, 650, 60))
+        tick = next(self.loop())
+        self.assertEqual(self.new(tick), {op: "claude"})
+        self.assertEqual(tick["scheduled"]["claude"]["generation"], 2)
 
     def test_host_verification_still_required(self):
         self.queue()

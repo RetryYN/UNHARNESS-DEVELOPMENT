@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import current_state
-from current_state import BEGIN, END, place, render
+from current_state import BEGIN, END, GENERATED, GENERATED_END, PlacementError, generated, place, render
 
 BODY = "\r\n".join(["## 現在地", "", "- **目的**: A", "- **今の状態**: old", "- **待ちの理由と次の担当**: old",
                     "- **報告の見方**: B", "", "---", "", "- **今の状態**: original text"])
@@ -65,20 +65,58 @@ class Render(unittest.TestCase):
             with self.subTest(ci=ci):
                 self.assertIn("| 不明 | 不明 | 不明 |", render(intake(pulls=[row | dict(ci=ci)])))
 
-    def test_only_the_hand_written_status_is_replaced(self):
-        block = f"{BEGIN}\nnew\n{END}"
-        once = place(BODY, block)
-        self.assertEqual(once, BODY.replace("- **今の状態**: old\r\n- **待ちの理由と次の担当**: old",
-                                            block.replace("\n", "\r\n")))
+    def test_only_the_generated_span_is_replaced_each_time(self):
+        before = f"## 現在地\r\n{BEGIN}\r\n差戻し理由\r\n\r\n---\r\n"
+        after = f"\r\n## 追加の記録\n復旧課題\r\n{END}\r\n\r\n---\n{BODY}"
+        inner = lambda text: "\r\n".join(generated([text]).split("\n")[1:-1])
+        body = before + inner("old automatic") + after
+        for text in ("first update", "second update", "second update"):
+            body = place(body, generated([text]))
+            self.assertEqual(body, before + inner(text) + after)
+            self.assertEqual(body.count(GENERATED), 1)
+
+    def test_empty_slot_keeps_mixed_newlines_and_trailing_lines(self):
+        body = BODY.replace("\r\n---", f"\r\n{BEGIN}\r\n\n{END}\n---")
+        block = generated(["new"])
+        once = place(body, block)
+        opening = block.removesuffix(f"\n{END}").replace("\n", "\r\n") + "\r\n"
+        self.assertEqual(once, body.replace(f"{BEGIN}\r\n", opening))
         self.assertEqual(place(once, block), once)
-        self.assertIn("next", place(once, block.replace("new", "next")))
-        for body in ("no status here", once.replace(END, ""), f"{END}\n{BEGIN}"):
-            with self.subTest(body=body), self.assertRaises(ValueError):
+        self.assertEqual(place(f"{BEGIN}\n{END}", block), block)
+        self.assertEqual(place(f"{BEGIN}\n{END}\n", block), block + "\n")
+
+    def test_code_examples_and_headings_do_not_define_the_slot(self):
+        example = generated(["example"])
+        before = f"## Markdown の例\n````markdown\n```\n---\n{example}\n````\n    {BEGIN}\n    {END}\n\n"
+        inside = f"手順\n---\n\n   ~~~markdown\n{example}\n   ~~~~\n"
+        after = f"\n{END}\n\n---\n{example}\n"
+        opening = before + f"{BEGIN}\n" + inside
+        body = opening + "\n".join(generated(["old automatic"]).split("\n")[1:-1]) + after
+        block = generated(["新しい進捗"])
+        self.assertEqual(place(body, block), opening + "\n".join(block.split("\n")[1:-1]) + after)
+        with self.assertRaisesRegex(PlacementError, "no current state slot"):
+            place(before + "---\n" + example, block)
+
+    def test_legacy_and_damaged_slots_are_held(self):
+        block = generated(["new"])
+        legacy = f"{BEGIN}\n基準 abcdef0 / Open PR 1 件\n差戻し理由と復旧課題\n{END}"
+        for body, reason in ((BODY, "no current state slot"), (legacy, "manual migration"),
+                             (block.replace("new\n", "new\n復旧課題\n"), "was edited"),
+                             (block.replace(END, ""), "markers are broken"),
+                             (block.replace(GENERATED_END, ""), "markers are broken"),
+                             (f"{END}\n{BEGIN}", "markers are broken"),
+                             (f"{block}\n{block}", "markers are broken")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(PlacementError, reason):
                 place(body, block)
 
-    def test_mixed_newlines_lose_no_line(self):
-        body = "a\r\n- **今の状態**: old\nkept\r\n- **待ちの理由と次の担当**: old\n\n---\nlast"
-        self.assertEqual(place(body, f"{BEGIN}\n{END}"), f"a\r\n{BEGIN}\r\n{END}\r\nkept\r\n\n---\nlast")
+    def test_replacement_uses_the_slot_ending_and_rejects_invalid_generated_input(self):
+        slot = f"{BEGIN}\n{END}"
+        block = generated(["report"])
+        body = "keep\r\n" + slot
+        self.assertEqual(place(body, block), "keep\r\n" + block)
+        for broken in (block.replace("report", "edited"), block.replace(END, ""), slot):
+            with self.subTest(broken=broken), self.assertRaises(ValueError):
+                place(body, broken)
 
     def test_records_of_another_shape_are_unknown(self):
         for broken in (dict(timing="未確認"), dict(integration="未確認")):
@@ -91,12 +129,19 @@ class Render(unittest.TestCase):
         with TemporaryDirectory() as folder:
             paths = [Path(folder, name) for name in ("intake.json", "issue.json")]
             paths[0].write_text(json.dumps(intake()), encoding="utf-8")
-            paths[1].write_text(json.dumps(dict(body=BODY, updatedAt="T")), encoding="utf-8")
+            body = generated(["old automatic"]) + "\r\n" + BODY
+            paths[1].write_text(json.dumps(dict(body=body, updatedAt="T")), encoding="utf-8")
             run = [sys.executable, "-B", current_state.__file__, str(paths[0]), "--issue", str(paths[1])]
             done = subprocess.run(run, capture_output=True, encoding="utf-8", check=True)
             self.assertIn("--- #1 updatedAt=T", done.stdout)
-            self.assertIn("-- **今の状態**: old", done.stdout)
+            self.assertIn("-old automatic", done.stdout)
+            self.assertNotIn("-- **今の状態**", done.stdout)
             self.assertNotIn("-- **目的**", done.stdout)
+            paths[1].write_text(json.dumps(dict(body=BODY, updatedAt="T")), encoding="utf-8")
+            held = subprocess.run(run, capture_output=True, encoding="utf-8")
+            self.assertEqual(held.returncode, 2)
+            self.assertEqual(held.stdout, "")
+            self.assertIn("no current state slot", held.stderr)
             paths[1].write_text("{}", encoding="utf-8")
             self.assertEqual(subprocess.run(run, capture_output=True).returncode, 2)
 

@@ -37,6 +37,10 @@ CI 失敗の調査には `scope` の許可に `Incident(repository, number, base
 - 旧基準と確認できる Open PR は更新待ちと表示します。作業削除後も登録に残る PR と `checkpoint` に残る未登録 PR は、合流した場合も作業との対応が未照合と表示します。`remaining` はボードの未完作業、`roadmap.unplanned` は対象段階とその前提のうち作業が未登録の機能です。不正なボード行の理由は `roadmap.faults` で確認できます。
 - `refresh` は読取と再計算を行います。再取得が必要な場合や `preview` が `None` の場合は投稿を保留します。反映直前にホストが main、PR 一覧と対象版、CI、計画、対応、判定・受領の原本を再照合し、Issue #1 の `issue_updated` と `issue_digest` を確認します。変更があれば再計算し、公開確認した差分を委任範囲で反映します。最後の再読から投稿までに起きた変更の検出と再試行もホストの責任です。
 
+Issue #1 の差戻し理由や復旧課題は、マーカーの外の `## 運用記録` に追記します。`refresh` と `current_state.py --issue` は `unharness:current` 内で、内容の照合値が一致する `unharness:current:generated` の範囲を再生成します。旧形式の本文、壊れたマーカー、自動生成欄への追記がある場合は、本文の更新案を保留します。`refresh` の `preview_hold` に本文の確認が必要な理由を返します。
+
+旧形式を移行するときは、Issue の最新本文を控え、`## 運用記録` に手書きの記録を原文のまま移します。安全に特定できた旧自動表示だけを取り除き、最初の区切り `---` の手前に、空の `<!-- unharness:current -->` と `<!-- /unharness:current -->` を独立した行として残します。判断できない行が残る間は元の本文を保全して保留を続けます。移行後の再計算で、運用記録が保持され、自動表示が1つになった差分を確認してから反映します。
+
 ## 記録を採点する
 
 `python3 -B tools/supervisor_metrics.py PLAN.json OBSERVATIONS.json` は[合成例](../../tools/test_supervisor_metrics.py)と同じ形式の確認済み記録を読みます。対象3件、構成、受け手を開始前に固定します。時刻は同一の時計によるミリ秒です。`windows` は重ならない観測区間で、`eligible` は独立作業と適任者の一対一の対応、`running` は実際に着手して動いている作業です。未観測の時間や並列機会がない場合を区別します。

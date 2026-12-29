@@ -14,6 +14,9 @@ from test_merge_evidence import BASE, HEAD, MERGE, REPO, TREE
 from test_next_work import task
 
 
+CURRENT_BODY = current_state.generated(["old automatic"]) + "\nkeep"
+
+
 class Progress(unittest.TestCase):
     def setUp(self):
         api = api_fixture.Gate()
@@ -53,11 +56,11 @@ class Progress(unittest.TestCase):
         self.decide("received")
         self.link["decision"]["request"] = self.link["request"]
 
-    def refresh(self, *, previous=None):
+    def refresh(self, *, previous=None, body=CURRENT_BODY):
         """Exercise the real paginated inventory and PR detail reads."""
         prefix = f"repos/{REPO}/"
         issue = issue_row(1)
-        issue["body"] = current_state.BEGIN + "\nold\n" + current_state.END + "\nkeep"
+        issue["body"] = body
         pulls = [dict(pr, html_url=f"https://github.com/{REPO}/pull/{pr['number']}",
                       head=dict(pr["head"], ref="topic"))
                  for path, pr in self.api.items() if path.startswith("pulls/") and pr is not None]
@@ -153,7 +156,7 @@ class Progress(unittest.TestCase):
         block = self.project()["block"]
         self.assertIn("#1 作成者", block)
         self.assertNotIn(self.link["run"], block)
-        body = "## Header\n" + current_state.BEGIN + "\nold\n" + current_state.END + "\nkeep"
+        body = "## Header\n" + CURRENT_BODY
         first = current_state.place(body, block)
         self.assertEqual(current_state.place(first, block), first)
         self.assertTrue(first.endswith("keep"))
@@ -161,7 +164,7 @@ class Progress(unittest.TestCase):
     def test_refresh_preserves_text_and_refuses_a_moving_inventory(self):
         issue = dict(title="progress", comments=0, user={"login": "owner"},
                      updated_at=self.pr["updated_at"], html_url=f"https://github.com/{REPO}/issues/1",
-                     body=current_state.BEGIN + "\nold\n" + current_state.END + "\nkeep")
+                     body=CURRENT_BODY)
         self.api["issues/1"] = issue
         digest = sha256(json.dumps(["progress", issue["body"], 0, "owner"]).encode()).hexdigest()
         self.snapshot["issues"] = {"1": dict(updated=issue["updated_at"], url=issue["html_url"], digest=digest)}
@@ -185,6 +188,32 @@ class Progress(unittest.TestCase):
             issue["body"] += " same-second edit"
             with self.assertRaises(ValueError):
                 refresh()
+
+    def test_absent_body_holds_only_the_preview(self):
+        self.renumber_pr()
+        held = self.refresh(body=None)
+        self.assertIsNone(held["preview"])
+        self.assertIn("missing issue body", held["preview_hold"])
+        self.assertEqual(held["states"], {"A": "check_independent_review"})
+        self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+
+    def test_mixed_legacy_body_holds_publication_until_manual_migration(self):
+        self.renumber_pr()
+        begin, end = current_state.BEGIN, current_state.END
+        notes = "## 運用記録\r\n\r\n差戻し理由\r\n復旧課題\r\n"
+        legacy = f"{begin}\r\n基準 aaaaaaa / Open PR 9 件\r\n{notes}{end}\r\nkeep"
+        hold = self.refresh(body=legacy)
+        self.assertIsNone(hold["preview"])
+        self.assertIn("manual migration", hold["preview_hold"])
+        self.assertEqual(hold["states"], {"A": "check_independent_review"})
+        self.assertEqual(hold["roadmap"]["assigned"], {"ag": "C"})
+
+        migrated = f"{begin}\r\n{end}\r\n\r\n{notes}keep"
+        after = self.refresh(previous=hold["checkpoint"], body=migrated)
+        preview = after["preview"]
+        self.assertEqual(preview, migrated.replace(f"{begin}\r\n{end}", after["block"].replace("\n", "\r\n")))
+        self.assertNotIn("Open PR 9 件", preview)
+        self.assertEqual(self.refresh(previous=after["checkpoint"], body=preview)["preview"], preview)
 
     def test_missing_link_never_confirms_or_reassigns_a_task(self):
         self.links.pop("A")

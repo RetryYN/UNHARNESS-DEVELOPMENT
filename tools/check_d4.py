@@ -53,7 +53,7 @@ def by_name(rows, key, expected):
 
 
 def verify_origin(name, row):
-    """Check the actual origin and two consumer-owned seed files across both transitions."""
+    """Check the actual origin and consumer-owned record files across both transitions."""
     pin = row.get("pin")
     tag = "v0.2.0-canary." + name.removeprefix("canary")
     require(isinstance(pin, dict) and pin.get("repository") == "example-source/DEMO_AGENT-HARNESS-Pack"
@@ -80,7 +80,8 @@ def verify_origin(name, row):
             files[item[0]] = item[1]
         if before is None:
             before = files
-        require(all(key in before and files.get(key) == before[key] for key in seeds),
+        require(all(key in before for key in seeds)
+                and all(files.get(key) == value for key, value in before.items()),
                 name + " の利用者記録が欠落または変更されています")
 
 
@@ -110,10 +111,15 @@ def inspect_record(data, expected_sha, *, legacy=False):
     require(full_sha(sha) and sha != post["c1"], "本体SHAが不正です")
     require(sha == expected_sha, "別途確認した本体SHAと一致しません")
     post_digests = set()
+    origin_digests = set()
+    origin_shas = set()
     for name, row in by_name(data.get("results"), "origin", ORIGINS).items():
         require(successful(row), name + " の実行結果が不正です")
         if not legacy:
             verify_origin(name, row)
+            origin_sha = row["pin"]["tag_commit_sha"]
+            require(origin_sha not in (sha, post["c1"]), name + " の開始版SHAが更新先と重複しています")
+            origin_shas.add(origin_sha)
         steps = by_name(row.get("steps"), "id", STEPS)
         for step, result in steps.items():
             require(result.get("ok") is True and successful(result, exit_required=False),
@@ -138,7 +144,11 @@ def inspect_record(data, expected_sha, *, legacy=False):
         require(post_match and origin_match and post_match[1] != origin_match[1],
                 name + " の更新先または復旧先の識別値が不正です")
         post_digests.add(post_match[1])
+        origin_digests.add(origin_match[1])
     require(len(post_digests) == 1, "両起点が別の更新先を検査しています")
+    if not legacy:
+        require(len(origin_shas) == len(ORIGINS), "両起点の開始版SHAが重複しています")
+    require(len(origin_digests) == len(ORIGINS), "両起点の復旧先の識別値が重複しています")
     return sha
 
 

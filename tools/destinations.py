@@ -18,6 +18,7 @@ TOKENS = re.compile(
 CREDITS = re.compile(r"^(license|notice|copying|authors|copyright)(\.(txt|md|rst))?$")
 SECRET = re.compile(r"^(\.env(\..*)?|\.npmrc|\.netrc|id_rsa|.*\.(pem|key|p12|sqlite|db|log))$")
 SOURCE = {".ts", ".js", ".sh", ".cjs", ".mjs", ".ps1", ".cmd", ".py", ".tsx", ".bash"}
+LINE_BREAK = re.compile(r"\r\n|\r|\n")
 MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -65,9 +66,57 @@ def entries(directory):
             raise ValueError("Non-regular input")
 
 
+def physical_lines(content):
+    if not content:
+        return []
+    lines = LINE_BREAK.split(content)
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def decode_json_strings(line):
+    # Scan forward once without backtracking so unclosed quotes stay linear.
+    out, pos, end = [], 0, len(line)
+    while True:
+        start = line.find('"', pos)
+        if start < 0:
+            if pos < end:
+                out.append(line[pos:])
+            break
+        if start > pos:
+            out.append(line[pos:start])
+        i, escaped = start + 1, False
+        while i < end:
+            ch = line[i]
+            if ch == "\\":
+                escaped = True
+                i += 2
+            elif ch == '"':
+                break
+            else:
+                i += 1
+        if i >= end:
+            out.append(line[start:])
+            break
+        raw = line[start:i + 1]
+        if escaped:
+            try:
+                value = json.loads(raw)
+                out.append(f'"{value}"' if isinstance(value, str) else raw)
+            except ValueError:
+                out.append(raw)
+        else:
+            out.append(raw)
+        pos = i + 1
+    return "".join(out)
+
+
 def categories(line):
-    # Decode URL encoding once and account for literal separators within generated text.
-    text = unquote(line) if "%" in line else line
+    # Decode JSON string escapes and URL encoding once, and join literal separators.
+    text = decode_json_strings(line) if "\\" in line and '"' in line else line
+    if "%" in text:
+        text = unquote(text)
     if "+" in text:
         text = re.sub(r"""['"`]\s*\+\s*['"`]""", "", text)
     hits = {m.lastgroup for m in TOKENS.finditer(text)}
@@ -110,7 +159,7 @@ def scan(root):
             except (ValueError, RecursionError):
                 unsupported.append({"path": rel, "reason": "invalid-manifest"})
         files += 1
-        for line, text in enumerate(content.splitlines(), 1):
+        for line, text in enumerate(physical_lines(content), 1):
             for category in categories(text):
                 findings.append({"path": rel, "line": line, "role": role, "category": category})
     if not manifests:

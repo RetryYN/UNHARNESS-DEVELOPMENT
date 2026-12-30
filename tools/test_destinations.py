@@ -53,6 +53,79 @@ class Destinations(unittest.TestCase):
         self.assertNotIn(str(self.root), json.dumps(report))
         self.assertEqual(report, scan(self.root))
 
+        def put_at(root, name, body):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
+
+        with self.subTest("json_escaped_references"):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                put_at(root, "package.json",
+                       '{"name":"new","repository":"https:\\/\\/github.com\\/\\u0065xample-source\\/'
+                       '\\u0064emo_agent-harness-pack","marker":"\\u0073ecret_json_901"}')
+                put_at(root, ".demo-agent/cache/check.json",
+                       '{"a":"\\u0065xample-source/one","b":"example-source/two",'
+                       '"c":"\\u002565xample-source/three"}')
+                put_at(root, "dev/tests/fixtures/pin.json",
+                       '{"first":"demo_agent\\u002dharness","second":"\\u0044EMO_AGENT-HARNESS"}')
+                put_at(root, "config/clean.json",
+                       '{"literal":"\\\\u0065xample-source/new","other":"example-source\\u002dalternative/new"}')
+                report = scan(root)
+                self.assertEqual(report["state"], "blocked")
+                self.assertEqual(report["findings"], [
+                    {"path": ".demo-agent/cache/check.json", "line": 1, "role": "cache", "category": "owner"},
+                    {"path": "dev/tests/fixtures/pin.json", "line": 1, "role": "fixture", "category": "project"},
+                    {"path": "package.json", "line": 1, "role": "manifest", "category": "pack"},
+                ])
+                self.assertEqual(report["summary"]["by_category"], {"owner": 1, "project": 1, "pack": 1})
+                self.assertEqual(report["summary"]["hits"], 3)
+                self.assertEqual(report["summary"]["hit_files"], 3)
+                serialized = json.dumps(report)
+                for hidden in ("\\u0065", "example-source", "demo_agent-harness", "secret_json_901"):
+                    self.assertNotIn(hidden, serialized)
+
+        for sep in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest("unicode_line_separators", sep=hex(ord(sep))):
+                with TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    body = (
+                        '{"name":"new","a":"x' + sep + '\\u0065xample-source/one",'
+                        '"b":"x' + sep + '\\u0065xample-source/two","m":"secret_sep_777",\r\n'
+                        '"next":"\\u0064emo_agent-harness",\r'
+                        '"third":"\\u0064emoapp-migration"}\n'
+                    )
+                    (root / "package.json").write_bytes(body.encode("utf-8"))
+                    report = scan(root)
+                    self.assertEqual(report["state"], "blocked")
+                    self.assertEqual(report["unsupported"], [])
+                    self.assertEqual(report["summary"]["manifests"], 1)
+                    self.assertEqual(report["findings"], [
+                        {"path": "package.json", "line": 1, "role": "manifest", "category": "owner"},
+                        {"path": "package.json", "line": 2, "role": "manifest", "category": "project"},
+                        {"path": "package.json", "line": 3, "role": "manifest", "category": "temporary"},
+                    ])
+                    serialized = json.dumps(report)
+                    for hidden in ("secret_sep_777", "example-source", "demo_agent-harness", "demoapp-migration"):
+                        self.assertNotIn(hidden, serialized)
+
+        with self.subTest("unclosed_escaped_quotes_linear"):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                put_at(root, "package.json", '{"name":"new"}')
+                escaped_quotes = r'\"' * 20000
+                put_at(root, "product/parts/templates/gen.js",
+                       f"const a = '{escaped_quotes}';\n"
+                       f"const b = '\"{escaped_quotes}\\\\\n"
+                       'const c = "unclosed\\\\";\n'
+                       'const d = "https:\\/\\/github.com\\/\\u0065xample-source\\/new";\n')
+                report = scan(root)
+                self.assertEqual(report["state"], "blocked")
+                self.assertEqual(report["findings"], [
+                    {"path": "product/parts/templates/gen.js", "line": 4, "role": "generator", "category": "owner"},
+                ])
+                self.assertNotIn("example-source", json.dumps(report))
+
     def test_generated_only_temporary_origin(self):
         self.put("package.json", '{"name":"new"}')
         self.put("dist/package.json", '{"name":"new","repository":"example-owner/DEMOAPP-MIGRATION"}')

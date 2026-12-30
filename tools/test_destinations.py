@@ -150,6 +150,39 @@ class Destinations(unittest.TestCase):
                 for hidden in ("example-source", "\\u0065", "\\u002565"):
                     self.assertNotIn(hidden, serialized)
 
+        with self.subTest("non_json_backslash_paths_and_json_variants"):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                put_at(root, "package.json", '{"name":"new"}')
+                put_at(root, "dev/scripts/release.ps1",
+                       '$p="C:\\repos\\"+"example-source/x"\n'
+                       '$p="$env:TEMP\\release\\" + "demo_agent-harness"\n')
+                put_at(root, "product/parts/templates/win.js",
+                       'const x = "ok"; const y = "C:\\repos\\"+"example-source/z";\n'
+                       'const z = ["example-source/y", "\\u0064emo_agent-harness"];\n')
+                put_at(root, "config/clean.txt",
+                       '{\n'
+                       '  "large": ' + '9' * 4500 + ',\n'
+                       '  "other": "example-source\\u002dalternative/new",\n'
+                       '  "literal": "\\\\u0065xample-source/new"\n'
+                       '}\n')
+                put_at(root, "dev/tests/fixtures/stream.jsonl",
+                       '{"other":"example-source\\u002dalternative/new"}\n'
+                       '{"hit":"\\u0065xample-source/frag"}\n'
+                       '"example-source\\u002dalternative/new"\n')
+                report = scan(root)
+                self.assertEqual(report["state"], "blocked")
+                self.assertEqual(report["findings"], [
+                    {"path": "dev/scripts/release.ps1", "line": 1, "role": "script", "category": "owner"},
+                    {"path": "dev/scripts/release.ps1", "line": 2, "role": "script", "category": "project"},
+                    {"path": "dev/tests/fixtures/stream.jsonl", "line": 2, "role": "fixture", "category": "owner"},
+                    {"path": "product/parts/templates/win.js", "line": 1, "role": "generator", "category": "owner"},
+                    {"path": "product/parts/templates/win.js", "line": 2, "role": "generator", "category": "project"},
+                ])
+                serialized = json.dumps(report)
+                for hidden in ("example-source", "demo_agent-harness", "\\u0065", "C:\\repos"):
+                    self.assertNotIn(hidden, serialized)
+
     def test_generated_only_temporary_origin(self):
         self.put("package.json", '{"name":"new"}')
         self.put("dist/package.json", '{"name":"new","repository":"example-owner/DEMOAPP-MIGRATION"}')

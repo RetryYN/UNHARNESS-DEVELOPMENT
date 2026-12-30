@@ -119,14 +119,38 @@ def decode_json_strings(line):
     return "".join(out)
 
 
-def categories(line):
-    # Decode JSON string escapes and URL encoding once, and join literal separators.
-    text = decode_json_strings(line) if "\\" in line and '"' in line else line
+def is_json_value(text):
+    stripped = text.lstrip()
+    if not stripped or stripped[0] not in '{["':
+        return False
+    try:
+        # Validate syntax without converting arbitrarily long integers.
+        json.loads(text, parse_int=str)
+        return True
+    except (ValueError, RecursionError):
+        return False
+
+
+def match_tokens(text):
     if "%" in text:
         text = unquote(text)
     if "+" in text:
         text = re.sub(r"""['"`]\s*\+\s*['"`]""", "", text)
-    hits = {m.lastgroup for m in TOKENS.finditer(text)}
+    return {m.lastgroup for m in TOKENS.finditer(text)}
+
+
+def categories(line, json_document=False):
+    # Decode JSON string escapes and URL encoding once, and join literal separators.
+    if "\\" in line and '"' in line:
+        decoded = decode_json_strings(line)
+        if json_document or is_json_value(line):
+            hits = match_tokens(decoded)
+        elif decoded == line:
+            hits = match_tokens(line)
+        else:
+            hits = match_tokens(line) | match_tokens(decoded)
+    else:
+        hits = match_tokens(line)
     if hits & {"pack", "project", "canary"}:
         hits.discard("owner")
     return sorted(hits)
@@ -166,8 +190,9 @@ def scan(root):
             except (ValueError, RecursionError):
                 unsupported.append({"path": rel, "reason": "invalid-manifest"})
         files += 1
+        json_document = is_json_value(content)
         for line, text in enumerate(physical_lines(content), 1):
-            for category in categories(text):
+            for category in categories(text, json_document=json_document):
                 findings.append({"path": rel, "line": line, "role": role, "category": category})
     if not manifests:
         reasons.append("no-valid-manifest")

@@ -130,6 +130,66 @@ class Progress(unittest.TestCase):
         self.pr["merged"] = False
         self.assertEqual(self.project()["states"]["A"], "closed")
 
+    def test_missing_merge_evidence_stays_pending_across_a_replan(self):
+        self.renumber_pr()
+        self.merge()
+        self.decide("received")
+        for field, value, state in (("recipient", "other", "unavailable"), ("commit", HEAD, "unavailable"),
+                                    ("run", "other", "unavailable")):
+            with self.subTest(field=field), patch.dict(self.link["decision"], {field: value}):
+                held = self.refresh()
+                self.assertEqual(held["states"]["A"], state)
+                self.assertIsNone(held["preview"])
+                self.assertEqual(held["checkpoint"]["pending"], [11])
+                self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+                self.assertEqual(self.refresh(previous=held["checkpoint"])["checkpoint"], held["checkpoint"])
+        with patch.dict(self.pr["base"], sha="f" * 40):
+            held = self.refresh()
+            self.assertEqual(held["states"]["A"], "refresh")
+            self.assertEqual(held["checkpoint"]["pending"], [11])
+        for key, value in (("number", 91), ("number", 1), ("number", 9), ("repo", "another/owner")):
+            with self.subTest(key=key), patch.dict(self.link, {key: value}):
+                self.assertEqual(self.refresh()["checkpoint"]["pending"], [])
+        with patch.dict(self.links, B=self.link):
+            ambiguous = self.refresh()
+            self.assertEqual(ambiguous["checkpoint"]["pending"], [11])
+            self.assertEqual(ambiguous["pulls"], {})
+            self.assertIsNone(ambiguous["preview"])
+        previous = json.loads(json.dumps(held["checkpoint"]))
+        self.assertEqual(self.refresh(previous=previous)["checkpoint"]["pending"], [])
+        self.tasks.pop(0)
+        self.links.pop("A")
+        after = self.refresh(previous=previous)
+        self.assertEqual(after["pulls"][11], "unmatched_merge")
+        self.assertEqual(after["checkpoint"], previous)
+        self.assertEqual(after, self.refresh(previous=after["checkpoint"]))
+
+    def test_first_incomplete_read_survives_removal_of_the_task_and_link(self):
+        self.renumber_pr()
+        self.merge()
+        self.record_receipt()
+        for cause, change in (
+                ("no details", patch.object(self, "read", side_effect=OSError)),
+                ("missing merge", patch.dict(self.pr, merged=None)),
+                ("different head", patch.dict(self.link, head=BASE)),
+                ("different request", patch.dict(self.host["orders"]["A"], run="revised"))):
+            with self.subTest(cause=cause):
+                with change:
+                    held = self.refresh()
+                self.assertIsNone(held["preview"])
+                self.assertEqual(held["pulls"], {})
+                self.assertEqual(held["checkpoint"]["pending"], [11])
+                self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+                with patch.dict(self.links), patch.dict(self.host["board"], tasks=self.tasks[2:]):
+                    del self.links["A"]
+                    recovered = self.refresh(previous=held["checkpoint"])
+                    self.assertEqual(recovered["pulls"], {11: "unmatched_merge"})
+                    self.assertIn("#11 合流済み", recovered["preview"])
+                    with patch.dict(self.pr, merged=False):
+                        closed = self.refresh(previous=held["checkpoint"])
+                        self.assertEqual(closed["checkpoint"]["pending"], [])
+                self.assertEqual(self.refresh(previous=recovered["checkpoint"])["checkpoint"]["pending"], [])
+
     def test_changed_pr_base_requires_a_matching_plan_even_after_receipt(self):
         self.merge()
         self.decide("received")

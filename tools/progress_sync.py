@@ -181,6 +181,9 @@ def rebuild(host, snapshot, links, get=merge_evidence.github, phase=2, *, previo
         rows.append(dict(task, state=status))
     repo = snapshot["repo"]
     unmatched = set(numbers.values()) - active
+    # Keep the PR number across a replan even if the first detail read failed.
+    # The inventory proves only that the PR closed. Recheck the merge and receipt separately.
+    unmatched.update(active.intersection(snapshot.get("closed_pulls", ())))
     unmatched.update(n for n, action in pulls.items() if action == "unbound")
     if previous is not None:
         require(previous["repo"] == repo and isinstance(previous["pending"], list)

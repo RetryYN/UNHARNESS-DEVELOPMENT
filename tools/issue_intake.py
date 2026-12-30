@@ -37,7 +37,7 @@ def issue_page(repo, get):
     latest = get(prefix + "desc&per_page=1", False)
     require(rows and len(latest) == 1 and latest[0]["number"] == max(rows), "incomplete tail")
     require(max(rows) - len(rows) <= 100_000, "excessive gaps")  # Bound allocation on a corrupt tail.
-    issues, opened, invalid = {}, {}, []
+    issues, opened, closed, invalid = {}, {}, [], []
     for n, row in rows.items():
         try:
             is_pr = "pull_request" in row
@@ -46,6 +46,8 @@ def issue_page(repo, get):
             if is_pr:
                 if row["state"] == "open":
                     opened[n] = row["updated_at"]
+                else:
+                    closed.append(n)
                 continue
             content = [row["title"], row["body"], row["comments"], row["user"]["login"]]
             require(label(content[0]) and (content[1] is None or isinstance(content[1], str))
@@ -56,7 +58,7 @@ def issue_page(repo, get):
         except INVALID:
             invalid.append(n)
     return dict(issues=issues, last=max(rows), gaps=sorted(set(range(1, max(rows)+1)) - rows.keys()),
-                invalid_issues=sorted(invalid), opened=opened)
+                invalid_issues=sorted(invalid), opened=opened, closed_pulls=sorted(closed))
 
 
 def capture(repo, get, partial=False):
@@ -96,14 +98,16 @@ def collect(repo, get, partial=False):
     first, second = capture(repo, get, partial), capture(repo, get, partial)
     if not partial:
         require(first == second, "repository changed during scan")
-    if any(first.get(k) != second.get(k) for k in ("issues", "last", "gaps", "invalid_issues")):
-        for key in ("issues", "last", "gaps", "invalid_issues"):
+    issue_fields = ("issues", "last", "gaps", "invalid_issues", "closed_pulls")
+    if any(first.get(k) != second.get(k) for k in issue_fields):
+        for key in issue_fields:
             first.pop(key, None)
     if any(first.get(k) != second.get(k) for k in ("base", "pulls", "invalid_pulls")):
         first.pop("pulls", None)
     opened = first.pop("opened", None)
     if opened != second.get("opened"):
         first.pop("issues", None)
+        first.pop("closed_pulls", None)
         opened = None
     if opened is not None and "pulls" in first:
         actual = {p["number"]: p.get("updated") for p in first["pulls"]}

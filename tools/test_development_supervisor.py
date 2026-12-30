@@ -253,13 +253,19 @@ class HostLoop(unittest.TestCase):
             self.assertEqual(set(self.new(next(self.loop()))), {"A-scope"})
 
     def test_only_investigate_the_preapproved_failed_attempt(self):
-        self.queue()
-        task = self.allow("A")
-        failure = supervisor.Incident("sample/repo", 3, "b"*40, task.target, "design", 7)
-        self.permits["A-scope"] = replace(self.permits["A-scope"], incident=failure)
+        self.queue("AB")
+        task = self.allow("A", actors=("ag",))
+        self.allow("B", actors=("claude",))
+        original = self.permits["A-scope"]
         with patch.object(supervisor, "ci_route") as signal:
-            signal.return_value = dict(action="investigate", jobs={"design": 8})
-            self.assertFalse(self.new(next(self.loop())))
+            for permitted, observed in ((1, True), (1, False), (1, 1.0), (7, 7.0), (7, 8)):
+                with self.subTest(permitted=permitted, observed=observed):
+                    failure = supervisor.Incident("sample/repo", 3, "b"*40, task.target, "design", permitted)
+                    self.permits["A-scope"] = replace(original, incident=failure)
+                    signal.return_value = dict(action="investigate", jobs={"design": observed})
+                    self.assertIsInstance(supervisor.offers(self.g.host, self.permits)["A-scope"], str)
+            tick = next(self.loop())
+            self.assertEqual(self.new(tick), {"B-scope": "claude"})
             signal.return_value = dict(action="investigate", jobs={"design": 7})
             tick = next(self.loop())
             self.assertEqual(set(self.new(tick)), {"A-scope"})

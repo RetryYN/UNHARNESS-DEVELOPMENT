@@ -105,8 +105,9 @@ def _offer(data, key, step, grant, permit, now, *, allow_handoffs):
                         and all(type(v) is int and v > 0 for v in (*expected.values(), *actual.values()))
                         and incident.workflow not in signal["jobs"], "missing or changed run failure")
         else:
+            actual = signal["jobs"].get(incident.workflow)
             dev.require(type(incident.job) is int and incident.job > 0
-                        and signal["jobs"].get(incident.workflow) == incident.job
+                        and type(actual) is int and actual == incident.job
                         and incident.workflow not in signal.get("runs", {}), "missing or changed failure")
     candidates = []
     for peer, candidate in permit.routes:

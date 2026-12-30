@@ -450,7 +450,7 @@ class Receiver:
                             # The monitor cannot confirm continued authority. Stop here
                             # so the confirmed exit reaches the normal settlement path
                             # instead of being discarded by dispatch's cleanup.
-                            if self.witness is None and waiter.is_alive():
+                            if waiter.is_alive():
                                 return finish("stopped")
                             raise
                         waiter.join(left)

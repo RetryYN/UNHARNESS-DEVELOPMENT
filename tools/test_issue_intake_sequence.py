@@ -46,10 +46,11 @@ class Hub:
         return [n for n, r in self.rows.items() if ("pull_request" in r) == pull and state in (None, r["state"])]
 
     def random_op(self, rng):
-        op = rng.choice(("new", "edit", "close", "reopen", "comment", "comment", "open_pr", "close_pr"))
+        op = rng.choice(("new", "edit", "close", "reopen", "comment", "comment", "open_pr", "push", "close_pr"))
         tick = rng.choice((0, 1, 1, 60))
         targets = dict(edit=self.numbers(), comment=self.numbers(), close=self.numbers(state="open"),
-                       reopen=self.numbers(state="closed"), close_pr=self.numbers(True, "open")).get(op)
+                       reopen=self.numbers(state="closed"), push=self.numbers(True, "open"),
+                       close_pr=self.numbers(True, "open")).get(op)
         if op in ("new", "open_pr"):
             self.new(pull=op == "open_pr")
         elif targets:
@@ -59,6 +60,8 @@ class Hub:
                 self.put(n, tick, **{field: f"{field}{len(self.history)}"})
             elif op == "comment":
                 self.put(n, tick, comments=self.rows[n]["comments"] + 1)
+            elif op == "push":
+                self.put(n, tick)
             else:
                 self.put(n, tick, state="open" if op == "reopen" else "closed")
 
@@ -117,7 +120,9 @@ def signature(row):
 
 
 def consistent_view(served):
-    """The listing both captures agree on, or None where the design says the scan is unconfirmed."""
+    """The listing both captures agree on, or None where the design says the scan is unconfirmed.
+
+    A pull request whose two sources disagree only on its update time is held alone, so its number is returned too."""
     if set(served) != set(CALLS):
         return None
     views = []
@@ -130,10 +135,11 @@ def consistent_view(served):
             return None
         view = {n: signature(r) for n, r in rows.items()}
         opened = {n: s[2] for n, s in view.items() if s[:2] == ("pr", "open")}
-        if opened != {r["number"]: r["updated_at"] for page in pulls for r in page}:
+        actual = {r["number"]: r["updated_at"] for page in pulls for r in page}
+        if opened.keys() != actual.keys():
             return None
-        views.append(view)
-    return views[0] if views[0] == views[1] else None
+        views.append((view, actual, {n for n in opened if opened[n] != actual[n]}))
+    return (views[0][0], views[0][2]) if views[0] == views[1] else None
 
 
 def entry(n, seen):
@@ -160,9 +166,11 @@ class Patrol:
             snapshot, result = {}, None
         success = bool(result and result["status"] == "ok" and "pulls" in snapshot
                        and not snapshot["missing_pulls"] and not snapshot["invalid_pulls"])
-        view = consistent_view(response.served)
+        agreed = consistent_view(response.served)
         ok = False
-        if view is not None:
+        if agreed is not None:
+            view, disputed = agreed
+            self.test.assertEqual({p["number"] for p in snapshot["pulls"] if p.get("mismatch")}, disputed)
             issues = {n: s for n, s in view.items() if s[0] == "issue"}
             held = {n for n, s in view.items() if s[0] == "bad"}
             held |= {n for n, s in issues.items() if n in self.confirmed and s[2] < self.confirmed[n][2]}

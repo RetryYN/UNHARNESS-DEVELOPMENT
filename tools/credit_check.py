@@ -136,36 +136,43 @@ def hidden_cells(block):
     return False
 
 
-# Raw Markdown blocks can span blank lines. Track their boundaries before
-# the credit paragraph in each document, even when only the Pack was edited.
-RAW_START = re.compile(
-    r"(?P<end></template\s*>)|<!--|<\?|<!\[CDATA\[|<![A-Za-z]|<(?P<tag>script|style|textarea|pre|template|title)(?=[\s/>]|$)",
+# The supported README subset cannot prove visibility across arbitrary HTML.
+# Allow simple closed metadata without embedded markup and explicit block
+# boundaries. Never use a closing tag from an attribute, comment or code span.
+METADATA = re.compile(r"<!--(?!>)[^<]*?-->|<\?[^<]*?\?>|<!\[CDATA\[[^<]*?\]\]>|<![A-Za-z][^<>]*>")
+RAW_LINE = re.compile(
+    r"""<(script|style|textarea|pre|template|title)(?:[ \t]+[\w:-]+(?:=(?:"[^"<>]*"|'[^'<>]*'))?)*>""",
     re.IGNORECASE | re.ASCII,
 )
-RAW_END = {"<!--": "-->", "<?": "?>", "<![CDATA[": "]]>"}
 
 
 def inside_raw_block(prefix):
-    pos = depth = 0
-    while opening := RAW_START.search(prefix, pos):
-        pos = opening.end()
-        if opening["end"]:
-            depth = max(0, depth - 1)
-        elif tag := opening["tag"]:
-            if tag.lower() == "template":
-                depth += 1
+    pos = 0
+    stack = []
+    while marker := HTML_TAG.search(prefix, pos):
+        start = marker.start()
+        if not stack:
+            inline = BREAK.match(prefix, start) or AUTOLINK.match(prefix, start)
+            if inline:
+                pos = inline.end()
                 continue
-            closing = re.compile(r"</" + tag + r"\s*>", re.IGNORECASE | re.ASCII).search(prefix, pos)
-            if not closing:
-                return True
-            pos = closing.end()
+        line = max(pos, prefix.rfind("\n", pos, start) + 1)
+        if prefix[line:start].strip():
+            return True
+        meta = METADATA.match(prefix, start)
+        if not stack and meta:
+            pos = meta.end()
+        elif stack and prefix[start:start + len(stack[-1])].lower() == stack[-1]:
+            pos = start + len(stack.pop())
         else:
-            marker = RAW_END.get(opening[0].upper(), ">")
-            end = prefix.find(marker, pos)
-            if end < 0:
+            opening = RAW_LINE.match(prefix, start)
+            if not opening or (stack and stack[-1] != "</template>"):
                 return True
-            pos = end + len(marker)
-    return depth > 0
+            stack.append("</" + opening[1].lower() + ">")
+            pos = opening.end()
+        if pos < len(prefix) and prefix[pos] not in "\n<":
+            return True
+    return bool(stack)
 
 
 def credit_refs(block, *documents):

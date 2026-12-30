@@ -259,6 +259,29 @@ class Credits(unittest.TestCase):
                     self.put(root, "README.md", start + "\n" + end + "\n\n" + README)
                 self.assertEqual(self.compare()["modified_pairs"], 2)
 
+    def test_ambiguous_markup_before_credits_requires_review(self):
+        for prefix in (
+            '<template title="</template>">', "<template>\n`</template>`",
+            "<!-->\n<template>\n-->", "`<!--`\n<template>\n`-->`",
+            "`<?`\n<script>\n?>", "<script><!--<script></script>",
+            "<div hidden>", '<div style="display:none">', "<iframe>", "<noembed>",
+            "<noframes>", '<div title="', "<template>\n<!-- </template> -->",
+            "<script>\n<style>\n</script>", "<section hidden>",
+        ):
+            hidden = "./LICENSE.old and ./NOTICE.bak\n\n" + prefix + "\n" + README
+            for both in (True, False):
+                with self.subTest(prefix=prefix, both=both):
+                    self.put(self.source, "README.md", hidden if both else README)
+                    self.put(self.pack, "README.md", hidden)
+                    with self.assertRaisesRegex(ValueError, "incomplete-attribution"):
+                        self.compare()
+        for prefix in ("<!-- Intro -->", "<https://example.invalid>", "Intro<br />",
+                       "2 < 3", "<?test ?>", "<!-- Intro\ncontinued -->"):
+            with self.subTest(visible=prefix):
+                for root in (self.source, self.pack):
+                    self.put(root, "README.md", prefix + "\n\n" + README)
+                self.assertEqual(self.compare()["modified_pairs"], 2)
+
     def test_unmarked_or_empty_template_and_misplaced_marker(self):
         for value in ["", "different", "# Revised\n<!-- Modified by UNHARNESS -->",
                       "<!-- Modified by UNHARNESS -->\n", "// Modified by UNHARNESS\n# Title",

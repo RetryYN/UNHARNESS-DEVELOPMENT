@@ -149,6 +149,12 @@ class Credits(unittest.TestCase):
             '[l]: ./LICENSE.old\n"./LICENSE"\n[n]: ./NOTICE.bak\n"./NOTICE"\n',
             "> [l]: ./LICENSE\n> [n]: ./NOTICE\n",
             "- [l]: ./LICENSE\n- [n]: ./NOTICE\n",
+            "[![x](./LICENSE)](./LICENSE.old) and ./NOTICE.\n",
+            "![./LICENSE](https://example.invalid/b) and ./NOTICE.\n",
+            "[![./LICENSE](./LICENSE.old)](https://example.invalid/p) and ./NOTICE.\n",
+            '![badge](https://example.invalid/b "./LICENSE") and ./NOTICE.\n',
+            "See ./LICENSE_ and ./NOTICE.\n",
+            "See ./LICENSE* and ./NOTICE.\n",
         ]:
             with self.subTest(rejected=line):
                 for root in (self.source, self.pack):
@@ -178,6 +184,14 @@ class Credits(unittest.TestCase):
             "./LICENSE|./NOTICE\n",
             "./LICENSE!! ./NOTICE?\n",
             "See ./LICENSE and ./NOTICE.\n\n[other]: https://example.invalid\n",
+            "See [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE).\n",
+            "[![badge](img)](./LICENSE) and ./NOTICE.\n",
+            "[![badge](https://example.invalid/b)](https://example.invalid/p) ./LICENSE ./NOTICE\n",
+            "See [Apache\nLicense](./LICENSE) and [Notice](./NOTICE).\n",
+            "See <https://example.invalid><br>./LICENSE and ./NOTICE.\n",
+            "ライセンス：./LICENSEおよび./NOTICE\u3000参照\n",
+            "[LICENSE](./LICENSE)/[NOTICE](./NOTICE)\n",
+            "See ./LICENSE's terms and ./NOTICE's text.\n",
         ]:
             with self.subTest(accepted=line):
                 for root in (self.source, self.pack):

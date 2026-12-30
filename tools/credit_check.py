@@ -66,17 +66,22 @@ def text(index, name):
 CREDIT_TARGETS = {"./LICENSE", "./NOTICE"}
 # Accept only the entire supported construct. Never rescan the remainder
 # of a malformed link as prose, including its title or its display label.
-LABEL = re.compile(r"\[[^\[\]`\r\n]*\]")
+LABEL = re.compile(r"\[[^\[\]`]*(?:`[^\[\]`]+`[^\[\]`]*)*\]")
 LINK = re.compile(
     r"""\([ \t]*(?:<([^<>\r\n]+)>|([^\s()<>"']+))"""
     r"""(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)"""
 )
 CODE = re.compile(r"`([^`\r\n]+)`")
+# Image text and automatic URLs are never file references.
+IMAGE = re.compile("!" + LABEL.pattern + LINK.pattern)
+AUTOLINK = re.compile(r"<https?://[^<>\s]+>", re.IGNORECASE)
+BREAK = re.compile(r"<br[ \t]*/?>", re.IGNORECASE)
 HTML_TAG = re.compile(r"<!--|<[A-Za-z/!?]")
 PARTICLES = "はがをにへとやのもか"
 TOKEN_SPLIT = re.compile(
-    r"(?:[ \t\r\n|、。（）「」『』【】]+"
+    r"(?:[ \t\r\n|　：、。（）「」『』【】]+"
     rf"|(?<=[^\x00-\x7f])[{PARTICLES}](?=\./)"
+    r"|(?:(?<=\./LICENSE)|(?<=\./NOTICE))および(?=\./)"
     rf"|(?<=\./LICENSE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$)"
     rf"|(?<=\./NOTICE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$))"
 )
@@ -84,14 +89,14 @@ TOKEN_SPLIT = re.compile(
 # formatted prefix of a longer file name cannot establish a reference.
 PLAIN_REF = re.compile(
     r"""(?:(?i:see):)?[(\["'*_~]{0,8}(<\./(?:LICENSE|NOTICE)>|\./(?:LICENSE|NOTICE))"""
-    r"""(?:(?:\.{1,3}|[!?,;:]{1,2})|(?:\*{1,3}|_{1,2}|~~|["')\]])){0,4}""",
+    r"""(?:(?:\.{1,3}|[!?,;:]{1,2}|'s)|(?:\*{1,3}|_{1,2}|~~|["')\]])){0,4}""",
     re.ASCII,
 )
 
 
 def credit_refs(block, *documents):
     """Recognize simple attribution prose, code and inline link destinations."""
-    if "\\" in block or "]:" in block or HTML_TAG.search(block) or any(
+    if "\\" in block or "]:" in block or any(
         unicodedata.category(c) == "Cf" or (unicodedata.category(c) == "Cc" and c not in "\n\r\t")
         for c in block
     ):
@@ -107,9 +112,31 @@ def credit_refs(block, *documents):
                 return set()
             target = code[1].strip()
             i = code.end()
+        elif block[i] == "<" and HTML_TAG.match(block, i):
+            if br := BREAK.match(block, i):
+                plain.append(" ")
+                i = br.end()
+                continue
+            url = AUTOLINK.match(block, i)
+            if not url:
+                return set()
+            target, i = None, url.end()
+        elif block.startswith("![", i) or block.startswith("[![", i):
+            outer = block[i] == "["
+            image = IMAGE.match(block, i + int(outer))
+            if not image:
+                return set()
+            target, i = None, image.end()
+            if outer:
+                link = LINK.match(block, i + 1) if block.startswith("](", i) else None
+                if not link:
+                    return set()
+                target, i = link[1] or link[2], link.end()
         elif block[i] == "[":
             label = LABEL.match(block, i)
-            if not label or (i and block[i - 1] == "!"):
+            # Interior line breaks are supported. A dangling line break
+            # immediately before the closing bracket remains ambiguous.
+            if not label or label[0].endswith(("\n]", "\r]")):
                 return set()
             i = label.end()
             if not block.startswith("(", i):
@@ -121,6 +148,10 @@ def credit_refs(block, *documents):
             if not link:
                 return set()
             target = link[1] or link[2]
+            # A slash can join two inline references, never two bare paths.
+            if (len(plain) >= 2 and plain[-1] == "/" and
+                    plain[-2] in CREDIT_TARGETS and target in CREDIT_TARGETS):
+                plain[-1] = " "
             i = link.end()
         elif block[i] == "]":
             return set()
@@ -135,6 +166,10 @@ def credit_refs(block, *documents):
     for token in TOKEN_SPLIT.split("".join(plain)):
         match = PLAIN_REF.fullmatch(token)
         if match:
+            # Bare trailing emphasis markers can be literal filename suffixes.
+            prefix, suffix = token[:match.start(1)], token[match.end(1):]
+            if not suffix.startswith(".") and any(suffix.count(c) > prefix.count(c) for c in "*_~"):
+                continue
             found.add(match[1].strip("<>"))
     return found
 

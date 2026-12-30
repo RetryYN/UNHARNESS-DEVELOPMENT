@@ -16,7 +16,11 @@ TOKENS = re.compile(
     r"(?P<temporary>demoapp-migration)|(?P<override>demo_agent_update_check_remote)"
     r")(?![a-z0-9_-])", re.IGNORECASE | re.ASCII)
 CREDITS = re.compile(r"^(license|notice|copying|authors|copyright)(\.(txt|md|rst))?$")
-SECRET = re.compile(r"^(\.env(\..*)?|\.npmrc|\.netrc|id_rsa|.*\.(pem|key|p12|sqlite|db|log))$")
+SECRET = re.compile(
+    r"^(?:\.env(?:\..*)?|\.npmrc|\.netrc|\.pypirc|\.?credentials\.json|settings\.local\.json"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa)(?:_sk)?"
+    r"|.*\.(?:pem|key|p12|pfx|jks|keystore|sqlite[0-9]*(?:-(?:wal|shm|journal))?|db(?:-(?:wal|shm|journal))?|log))$"
+)
 SOURCE = {".ts", ".js", ".sh", ".cjs", ".mjs", ".ps1", ".cmd", ".py", ".tsx", ".bash"}
 LINE_BREAK = re.compile(r"\r\n|\r|\n")
 MAX_BYTES = 16 * 1024 * 1024

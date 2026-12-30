@@ -23,6 +23,24 @@ def read_codex(result, limit, checked):
     """Use only the selected bucket from account/rateLimits/read, never add the legacy view."""
     if not _name(limit) or not isinstance(result, dict):
         raise ValueError("invalid Codex response")
+    # This flag applies to the account, even if the selected bucket is missing.
+    allowed = result.get("ordinaryUsageAllowed")
+    invalid_flag = allowed is not None and type(allowed) is not bool
+    try:
+        snapshot = _codex_bucket(result, limit, checked, allowed)
+    except ValueError:
+        if invalid_flag:
+            raise ValueError("invalid availability") from None
+        if allowed is not False:
+            raise
+        # A malformed quota cannot invalidate an explicit account denial.
+        return _snapshot(checked, [], blocked=True)
+    if invalid_flag and not snapshot["blocked"]:
+        raise ValueError("invalid availability")
+    return snapshot
+
+
+def _codex_bucket(result, limit, checked, allowed):
     by_limit = result.get("rateLimitsByLimitId")
     if by_limit is None:
         item = result.get("rateLimits")
@@ -31,11 +49,20 @@ def read_codex(result, limit, checked):
     else:
         raise ValueError("invalid limits")
     if not isinstance(item, dict) or item.get("limitId") != limit:
-        return _snapshot(checked, [])
-    allowed = result.get("ordinaryUsageAllowed")
+        return _snapshot(checked, [], allowed is False)
     reached = item.get("rateLimitReachedType")
-    if (allowed is not None and type(allowed) is not bool) or (reached is not None and not _name(reached)):
+    if reached is not None and not _name(reached):
         raise ValueError("invalid availability")
+    try:
+        rows = _codex_windows(item)
+    except ValueError:
+        if reached is None:
+            raise
+        return _snapshot(checked, [], blocked=True)
+    return _snapshot(checked, rows, allowed is False or reached is not None)
+
+
+def _codex_windows(item):
     rows = []
     for label in ("primary", "secondary"):
         window = item.get(label)
@@ -48,7 +75,7 @@ def read_codex(result, limit, checked):
             raise ValueError("invalid reset")
         rows.append(_row(label, window.get("windowDurationMins"), _remaining(window.get("usedPercent")),
                          None if end is None else end * 1000))
-    return _snapshot(checked, rows, allowed is False or reached is not None)
+    return rows
 
 
 def read_ag(result, group, checked):
@@ -82,6 +109,12 @@ def read_ag(result, group, checked):
 
 def reading(snapshot, label, window, fresh_until):
     """The trusted caller binds the account, group, projects, interval and permitted freshness."""
+    if snapshot["blocked"] is True:
+        for row in snapshot["windows"]:
+            if row["id"] == label and (row["kind"], row["reset_ms"], row["duration_ms"]) != (
+                    window.kind, window.end, window.end - window.start):
+                snapshot = _snapshot(snapshot["checked_ms"], [], blocked=True)
+                break
     value = window_reading(snapshot, label, window, fresh_until)
     if value.remaining is not None:
         row, = [r for r in snapshot["windows"] if r["id"] == label]

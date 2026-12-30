@@ -56,13 +56,15 @@ def digest(*parts):
 class Change:
     def __init__(self, item, begin, end, offset):
         self.item, self.begin, self.end = item, begin, end
-        # Remote times move to the local axis. Half the measured range stays uncertain.
-        self.shift, self.spread = (offset[0] + offset[1]) // 2, (offset[1] - offset[0] + 1) // 2
-        self.reasons, self.events, self.spans, self.ids = set(), [], [], []
+        # A GitHub time is a range on the local axis: the measured offset plus the dropped fraction.
+        # Its earliest end stands for it, which is safe only because decisive() rejects overlaps.
+        self.shift, self.width = offset[1], SECOND - 1 + offset[1] - offset[0]
+        self.reasons, self.events, self.spans, self.waits, self.ids = set(), [], [], [], []
         self.worker = self.booked = self.done = None
         self.trees, self.reviewers = {}, {}
         self.checks, self.verdicts = [], []
         self.pr_intervals, self.main_intervals = [], []
+        self.decisions, self.limits, self.requests, self.remotes = [], [], [], []
 
     def each(self, rows, handle):
         """One bad record holds the change, but the remaining records stay usable."""
@@ -83,20 +85,26 @@ class Change:
         self.ids.append((kind, ident(value)))
         return ident(value)
 
+    def inside(self, first, last):
+        # The scorer works in milliseconds and excludes the one that fixed the plan.
+        check(self.begin // 1000 < first // 1000 and last <= self.end, "invalid-clock")
+        return first
+
     def clock(self, value):
         when = micros(value)
-        check(self.begin < when <= self.end, "invalid-clock")
-        return when
+        return self.inside(when, when)
 
     def remote(self, value):
         when = micros(value) - self.shift
-        check(self.begin < when <= self.end, "invalid-clock")
+        self.remotes.append(self.inside(when, when + self.width))
         return when
 
-    def order(self, local, remote):
-        """Hold a decision that depends on which of two clocks came first when that is unknown."""
-        if -self.spread < local - remote < SECOND + self.spread:
+    def decisive(self):
+        """One rule for every pair: hold the change unless its order is certain."""
+        if any(first <= at <= first + self.width for at in self.decisions + self.limits for first in self.remotes):
             self.reasons.add("unordered-clocks")
+        if len(set(self.decisions)) < len(self.decisions):
+            self.reasons.add("unordered-records")
 
     def version(self, row):
         head, tree = row["head"], row["tree"]
@@ -136,6 +144,7 @@ def run(change, row, attempts):
         check(worker == change.worker, "worker-mismatch")
         change.spans.append((started, change.end if completed is None else completed))
         attempts.append((started, ref, purpose, observed))
+        change.decisions.append(started)
     elif role == "reviewer":
         check(worker != change.worker, "worker-mismatch")
         change.reviewers[ref] = started, change.end if completed is None else completed
@@ -146,14 +155,14 @@ def human_input(change, row):
     at = micros(row["at"])
     check(origin in ("assignment", "system", "human"), "unknown-input")
     if origin == "human":
-        check(change.begin < at <= change.end, "invalid-clock")
-        change.emit("intervention", at, ref)
+        change.emit("intervention", change.inside(at, at), ref)
 
 
 def in_flight(intervals, tree, at):
     # No attempt ID orders overlapping runs. An earlier green result cannot
     # establish that the required job was finished at this decision point.
-    return any(tested == tree and start <= at and (end is None or at < end)
+    # A finish within the same GitHub second may still be later.
+    return any(tested == tree and start <= at and (end is None or at <= end)
                for tested, start, end in intervals)
 
 
@@ -195,7 +204,12 @@ def review(change, row):
     version = change.version(row)
     ran = change.reviewers.get(ident(row["run"]))
     check(ran is not None and ran[0] <= at <= ran[1], "review-run-mismatch")
-    expires = micros(row["expires"]) if result == "pass" else None
+    change.decisions.append(at)
+    change.requests.append(requested)
+    expires = None
+    if result == "pass":
+        expires = micros(row["expires"])
+        change.limits.append(expires)
     change.verdicts.append((at, result, row["family"], version["tree"],
                             row.get("independent") is True, expires))
     if result == "pass":
@@ -213,9 +227,8 @@ def approved(change, at, tree):
     for completed, name, tested, conclusion in change.checks:
         if completed <= at and tested == tree:
             jobs_then[name] = conclusion
-    # The latest verdict of each family counts; on a tie the objection wins.
-    for when, result, family, reviewed, independent, expires in sorted(
-            change.verdicts, key=lambda v: (v[0], v[1] != "pass")):
+    # The latest verdict of each family counts. decisive() holds a tie.
+    for when, result, family, reviewed, independent, expires in sorted(change.verdicts, key=lambda v: v[0]):
         if when <= at and reviewed == tree:
             verdicts[family] = result, independent, expires
     return (not in_flight(change.pr_intervals, tree, at)
@@ -237,15 +250,9 @@ def delivery(change, source):
         check(merge is not None or rows == [], "unmerged-main-check")
     else:
         at, ref, version = main[0]
-        for when, _, _, tree, _, expires in change.verdicts:
-            for edge in (when, expires):
-                if tree == version["tree"] and edge is not None:
-                    change.order(edge, at)
         if not approved(change, at, version["tree"]):
             change.reasons.add("merged-before-approval")
-        finished, results, failures = None, {}, False
-        receipt = source.get("receipt")
-        cutoff = change.clock(receipt["at"]) if receipt is not None else None
+        failures = False
         # Main checks run on the merge commit, so they are bound to the merged tree.
         for completed, job, _, started, conclusion, tested, results in jobs(change, rows, change.main_intervals):
             if tested["tree"] != version["tree"] or started < at:
@@ -254,28 +261,21 @@ def delivery(change, source):
             elif conclusion != "success":
                 failures = True
                 change.emit("failed", completed, job, started, **version)
-            elif passed(results):
-                # A successful rerun begun after receipt cannot move the original
-                # completion. Without earlier evidence, keep the late time to
-                # expose the reversed order. Failures still reach the scorer.
-                if finished is None or cutoff is None or started <= cutoff:
-                    finished = completed
-        if finished is not None and passed(results):
-            change.done = finished
-            change.emit("completed", finished, ref, **version, merged_ms=at)
+            elif passed(results) and change.done is None:
+                # A later success cannot move the completion. A later failure still reaches the scorer.
+                change.done = completed
+        if change.done is not None:
+            change.emit("completed", change.done, ref, **version, merged_ms=at)
         elif not failures:
             change.reasons.add("missing-main-checks")
     if source.get("receipt") is not None:
         def received(row):
             at, ref = change.clock(row["at"]), change.use("receipt", row["ref"])
+            change.decisions.append(at)
             check(row["recipient"] == change.item["recipient"], "recipient-mismatch")
             if change.done is not None and change.done > at:
                 change.reasons.add("reversed-time")
             version = change.version(row)
-            for tree, *edges in change.main_intervals:
-                for edge in edges:
-                    if tree == version["tree"] and edge is not None:
-                        change.order(at, edge)
             if in_flight(change.main_intervals, version["tree"], at):
                 change.reasons.add("received-before-main-checks")
             change.emit("received", at, ref, **version, recipient=change.item["recipient"])
@@ -294,58 +294,65 @@ def convert(change, source):
             change.emit("failed", completed, job, started, **version)
         elif passed(results):
             change.emit("checked", completed, [results[n][1] for n in WORKFLOWS],
-                        max(results[n][2] for n in WORKFLOWS), **version)
+                        min(results[n][2] for n in WORKFLOWS), **version)
     change.each(source["reviews"], lambda row: review(change, row))
     delivery(change, source)
 
-    # Which attempt a check belongs to depends on both clocks.
-    for at, *_ in attempts:
-        for _, *edges in change.pr_intervals:
-            for edge in edges:
-                if edge is not None:
-                    change.order(at, edge)
-    failures = [e["at"] for e, _ in change.events if e["kind"] in ("failed", "rejected")]
-    if not any(purpose == "start" for _, _, purpose, _ in attempts):
-        change.reasons.add("missing-start-record")
-    started = repaired = None
-    for at, ref, purpose, observed in sorted(attempts):
-        if purpose == "start":
-            if started is not None:
-                change.reasons.add("duplicate-start")
+    change.decisive()
+    phases(change, sorted(attempts))
+
+
+def phases(change, attempts):
+    """The first run starts the work. A later one is a repair only after a failure of the current attempt."""
+    if not attempts or attempts[0][2] != "start":
+        raise Held("missing-start-record")
+    if any(purpose == "start" for _, _, purpose, _ in attempts[1:]):
+        change.reasons.add("duplicate-start")
+    first = attempts[0][0]
+    if change.booked is not None and first < change.booked:
+        change.reasons.add("reversed-time")
+    requests = change.requests + [start for _, start, _ in change.pr_intervals]
+    if any(at < first for at in requests):
+        change.reasons.add("evidence-before-work")
+    if {at for at, *_ in attempts} & set(requests):
+        change.reasons.add("unordered-records")
+    failures = [(origin, e["at"]) for e, origin in change.events if e["kind"] in ("failed", "rejected")]
+    starts, due = [], change.booked
+    for at, ref, _, observed in attempts:
+        if starts:
+            due = min((failed for origin, failed in failures if origin >= starts[-1][0]), default=None)
+            if due is None or due >= at:
                 continue
-            if change.booked is not None and at < change.booked:
-                change.reasons.add("reversed-time")
-            started = at
-            change.emit("started", at, ref, observed_ms=observed)
-        elif repaired is None or any(repaired < f <= at for f in failures):
-            # Later runs without a new failure only continue the same repair.
-            repaired = at
-            change.emit("repair_started", at, ref, observed_ms=observed)
+        change.emit("repair_started" if starts else "started", at, ref, observed_ms=observed)
+        starts.append((at, change.events[-1][0]["ref"]))
+        if due is not None:
+            change.waits.append((due, at))
+    due = min((failed for origin, failed in failures if origin >= starts[-1][0]), default=None)
+    if due is not None:
+        change.waits.append((due, change.end))
+    for event, origin in change.events:
+        if event["kind"] not in ("reserved", "intervention") and origin >= first:
+            event["phase_ref"] = [ref for at, ref in starts if at <= origin][-1]
 
 
-def phased(change):
-    rows = sorted(change.events, key=lambda r: (r[0]["at"], ORDER.index(r[0]["kind"]), r[0]["ref"]))
-    starts = [e for e, _ in rows if e["kind"] in ("started", "repair_started")]
-    for event, origin in rows:
-        if event["kind"] in ("started", "repair_started"):
-            event["phase_ref"] = event["ref"]
-        elif event["kind"] not in ("reserved", "intervention"):
-            earlier = [s["ref"] for s in starts if s["at"] <= origin]
-            if earlier:
-                event["phase_ref"] = earlier[-1]
-    # Preserve source order and phase ownership before converting to the scorer's unit.
-    for event, _ in rows:
+def scored(change):
+    """Order by source time before converting to the scorer's unit."""
+    rows = sorted((e for e, _ in change.events), key=lambda e: (e["at"], ORDER.index(e["kind"]), e["ref"]))
+    for event in rows:
         for field in ("at", "requested_ms", "observed_ms", "merged_ms", "expires"):
             if field in event:
                 event[field] //= 1000
-    return [e for e, _ in rows]
+    return rows
 
 
 def windows(changes, begin, end):
-    """A held change appears only while actually observed running, never as idle."""
+    """Work can be assigned until it starts and from a failure until its repair, not during CI or review.
+
+    A held change appears only while actually observed running, never as idle.
+    """
     edges = {begin, end}
     for c in changes.values():
-        edges.update(t for span in c.spans for t in span)
+        edges.update(t for span in c.spans + c.waits for t in span)
         edges.update(t for t in (c.booked, c.done) if t is not None)
     edges = sorted(edges)
     result = []
@@ -357,7 +364,8 @@ def windows(changes, begin, end):
             if c.booked is None or c.booked > left or c.done is not None and c.done <= left:
                 continue
             active = any(a <= left and right <= b for a, b in c.spans)
-            if active or not c.reasons:
+            waiting = any(a <= left and right <= b for a, b in c.waits)
+            if active or waiting and not c.reasons:
                 matched[key] = c.worker
                 running.update([key] if active else [])
         # One worker takes one change: the running one, else the earliest booking.
@@ -416,7 +424,7 @@ def build(plan, sources):
                 changes[key].reasons.add(f"duplicate-{kind}")
     observed = {key: dict(request=c.item["request"], target=c.item["target"], config=plan["config"],
                           mode=plan["mode"], complete=not c.reasons, reasons=sorted(c.reasons),
-                          events=phased(c))
+                          events=scored(c))
                 for key, c in changes.items()}
     return dict(through_ms=end // 1000, changes=observed, windows=windows(changes, begin, end))
 

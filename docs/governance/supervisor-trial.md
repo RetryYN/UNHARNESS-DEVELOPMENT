@@ -65,7 +65,7 @@ permits[operation] = replace(
 
 ## 記録を採点する
 
-`python3 -B tools/trial_record.py PLAN.json SOURCES.json` は、実行・入力・CI・査読・合流・受領の原本の記録（時差付き ISO 8601）を `OBSERVATIONS` の形式に変換します。入力の形は[合成例](../../tools/test_trial_record.py)を参照してください。確認できない依頼は `complete` を偽にし、`reasons` に理由コードを残します。`github_offset_us` には、GitHub の時刻から記録側の時刻を引いた差の範囲をマイクロ秒で入れます。試行の前後に GitHub へ書き込み、その直前と直後の手元の時刻で挟んで測ります。前後関係がこの範囲で決まらない依頼は保留します。採点はこの出力を次の採点器に渡します。
+`python3 -B tools/trial_record.py PLAN.json SOURCES.json` は、実行・入力・CI・査読・合流・受領の原本の記録（時差付き ISO 8601）を `OBSERVATIONS` の形式に変換します。入力の形は[合成例](../../tools/test_trial_record.py)を参照してください。確認できない依頼は `complete` を偽にし、`reasons` に理由コードを残します。`github_offset_us` には、GitHub の時刻から記録側の時刻を引いた差の範囲をマイクロ秒で入れます。試行の前後に GitHub へ書き込み、その直前と直後の手元の時刻で挟んで測ります。GitHub の時刻は秒未満が切り捨てられるため、この差の範囲に1秒を加えた区間として扱います。着手・査読判定・査読期限・受領のどれかがその区間に重なる依頼は、前後を推定せず保留します。最初の着手より前に始まった CI や査読も保留します。採点はこの出力を次の採点器に渡します。
 
 `python3 -B tools/supervisor_metrics.py PLAN.json OBSERVATIONS.json` は[合成例](../../tools/test_supervisor_metrics.py)と同じ形式の確認済み記録を読みます。対象3件、構成、受け手を開始前に固定します。時刻は同一の時計によるミリ秒です。`windows` は重ならない観測区間で、`eligible` は独立作業と適任者の一対一の対応、`running` は実際に着手して動いている作業です。未観測の時間や並列機会がない場合を区別します。
 

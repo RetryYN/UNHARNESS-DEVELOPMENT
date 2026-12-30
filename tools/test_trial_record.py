@@ -273,14 +273,14 @@ class TrialRecord(unittest.TestCase):
             return lambda a: [edit(a) for edit in edits]
 
         allowed = (
-            check_end(17), approval(17), approval(15, expires=iso(17.002)),
+            check_end(16), approval(17), approval(15, expires=iso(17.002)),
             lambda a: a["checks"][1].update(head="9" * 40),  # Same tree, other commit.
             verdict(18, "reject"), verdict(18, "withdrawn"),
             both(verdict(14, "reject"), verdict(16, "pass")),
             verdict(16, "withdrawn", "third"),
         )
         refused = (
-            check_end(17.002), approval(17.002), approval(15, expires=iso(17)),
+            check_end(17), check_end(17.002), approval(17.002), approval(15, expires=iso(17)),
             approval(15, independent=False),
             approval(15, head="9" * 40, tree="9" * 40),  # Approves another tree.
             lambda a: a["checks"][1].update(tree="9" * 40, head="9" * 40),
@@ -302,7 +302,7 @@ class TrialRecord(unittest.TestCase):
             a["runs"][1].update(completed=None, status="running")
 
         for edit in (review(at=iso(15)), review(at=iso(13)), running):
-            self.assertEqual(self.reasons(edit), [])
+            self.assertNotIn("review-run-mismatch", self.reasons(edit))
         for edit in (review(run="unknown"), review(run="A-run-2"), review(at=iso(15.002)),
                      review(at=iso(12), requested=iso(12)), lambda a: a["runs"].pop()):
             self.assertIn("review-run-mismatch", self.reasons(edit))
@@ -343,6 +343,20 @@ class TrialRecord(unittest.TestCase):
         for row in observed["windows"]:
             self.assertEqual(len(row["eligible"]), len(set(row["eligible"].values())))
 
+    def test_waiting_for_ci_or_review_is_not_waiting_for_assignment(self):
+        def waits(plan, sources):
+            return self.score(plan, sources)[1]["capacity"]["dispatch_wait_ms"]
+
+        self.assertEqual(waits(*example()), {"A": 1000, "B": 1000, "C": 1000})
+        # A waits from the first failure at 5 until its repair starts at 7.
+        plan, sources = repaired()
+        self.assertEqual(waits(plan, sources)["A"], 3000)
+        # Without a repair, that wait lasts until the end of the record.
+        a = sources["changes"]["A"]
+        a["runs"] = a["runs"][:1]
+        a.update(checks=a["checks"][:2], reviews=[], merge=None, main_checks=[], receipt=None)
+        self.assertEqual(waits(plan, sources)["A"], 96000)
+
     def test_events_are_ordered_and_output_is_deterministic(self):
         plan, sources = repaired()
         first = record.build(plan, sources)
@@ -376,8 +390,8 @@ class TrialRecord(unittest.TestCase):
         for seconds in (-3, 3):
             plan, sources = example()
             shift(sources, seconds)
-            # Uncorrected, a slow remote clock moves the merge before its approval.
-            self.assertEqual(self.score(plan, sources)[1]["live_confirmed"], seconds > 0)
+            # Uncorrected, the remote times no longer fit around the local ones.
+            self.assertFalse(self.score(plan, sources)[1]["live_confirmed"])
             sources["github_offset_us"] = [seconds * 1_000_000] * 2
             self.assertEqual(record.build(plan, sources), record.build(plan, expected))
 
@@ -395,8 +409,8 @@ class TrialRecord(unittest.TestCase):
         def start(second):
             return lambda r: r["A"]["runs"][0].update(requested=iso(2), started=iso(second), observed=iso(12))
 
-        for edit, inside, outside in ((review, 16.6, 16.5), (expiry, 18.4, 18.5), (receipt, 21.4, 21.5),
-                                      (start, 9.6, 9.5)):
+        for edit, inside, outside in ((review, 16.5, 16.499999), (expiry, 21.499999, 21.5), (receipt, 21.499999, 21.5),
+                                      (start, 9.5, 9.499999)):
             for second, held in ((inside, True), (outside, False)):
                 with self.subTest(edit=edit.__name__, second=second):
                     plan, sources = example()
@@ -430,7 +444,7 @@ class TrialRecord(unittest.TestCase):
             for end in (None, cutoff + 1):
                 self.held(reason, rerun(stream, cutoff - 1, end))
             self.held(reason, rerun(stream, cutoff, None))
-            for start, end in ((cutoff - 1, cutoff), (cutoff + 1, None), (cutoff + 1, cutoff + 2)):
+            for start, end in ((cutoff - 3, cutoff - 1), (cutoff + 1, None), (cutoff + 1, cutoff + 2)):
                 plan, sources = example()
                 rerun(stream, start, end)(sources["changes"])
                 _, report = self.score(plan, sources)
@@ -453,6 +467,92 @@ class TrialRecord(unittest.TestCase):
                 self.assertEqual(report["changes"]["A"]["receipt_ms"], 4000)
             for key in ("B", "C"):
                 self.assertEqual(report["changes"][key]["state"], "autonomous")
+
+    def test_a_shared_github_second_is_never_ordered(self):
+        """Each local decision, moved to either end of a remote second, is held. Just outside, it is not."""
+        def receipt(rows, second):
+            rows["A"]["receipt"].update(at=iso(second))
+
+        def approval(rows, second):
+            rows["A"]["runs"][1].update(completed=iso(16.9))
+            rows["A"]["reviews"][0].update(at=iso(second))
+
+        def repair(rows, second):
+            rows["A"]["runs"][1].update(requested=iso(4), started=iso(second), observed=iso(8))
+
+        # Main CI ends within second 20, PR CI within 13 and the failed job within 6.
+        for edit, second, factory in ((receipt, 20, example), (approval, 13, example), (repair, 6, repaired)):
+            for at, held in ((second, True), (second + 0.999999, True), (second + 1, False)):
+                with self.subTest(edit=edit.__name__, at=at):
+                    plan, sources = factory()
+                    edit(sources["changes"], at)
+                    observed, report = self.score(plan, sources)
+                    self.assertEqual("unordered-clocks" in observed["changes"]["A"]["reasons"], held)
+                    self.assertEqual(report["live_confirmed"], not held, observed["changes"]["A"]["reasons"])
+
+    def test_evidence_from_before_the_work_is_held(self):
+        def early_review(rows):
+            a = rows["A"]
+            a["runs"][0].update(requested=iso(2), started=iso(3))
+            a["runs"][-1].update(requested=iso(0), started=iso(1), observed=iso(2))
+            a["reviews"][0].update(requested=iso(1))
+
+        def early_jobs(count):
+            def edit(rows):
+                for row in rows["A"]["checks"][-count:]:
+                    row.update(started=iso(0.5))
+            return edit
+
+        # CI began 1.5 seconds before the author.
+        self.held("evidence-before-work", lambda rows: rows["A"]["runs"][0].update(
+            requested=iso(11.5), started=iso(11.5), completed=iso(12), observed=iso(12)))
+        for factory in (example, repaired):
+            for edit in (early_review, early_jobs(1), early_jobs(2)):
+                self.held("evidence-before-work", edit, factory=factory)
+
+    def test_evidence_split_between_attempts_is_not_current(self):
+        plan, sources = repaired()
+        # One job for the new version began before the repair did.
+        sources["changes"]["A"]["checks"][2]["started"] = iso(4)
+        self.assertNotEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], "autonomous")
+
+    def test_simultaneous_decisions_are_held(self):
+        def withdrawn(rows):
+            a = rows["A"]
+            a["runs"][1]["completed"] = iso(19.5)
+            a["reviews"][0]["expires"] = iso(18.5)
+            for ref, result in (("second", "pass"), ("third", "withdrawn")):
+                a["reviews"].append(a["reviews"][0] | dict(ref=ref, family="f2", at=iso(19.2), result=result,
+                                                          expires=iso(40)))
+
+        self.held("unordered-records", withdrawn)
+        # A review requested at the instant of the repair belongs to neither attempt.
+        self.held("unordered-records", lambda rows: rows["A"]["reviews"][0].update(requested=iso(7)), factory=repaired)
+
+    def test_late_failure_of_the_old_attempt_is_not_a_new_repair(self):
+        plan, sources = repaired()
+        a = sources["changes"]["A"]
+        a["checks"][1].update(completed=iso(8), conclusion="failure")
+        a["runs"].append(author("A", "private-worker-A", 9, 12, "repair"))
+        observed, report = self.score(plan, sources)
+        self.assertEqual([e["kind"] for e in observed["changes"]["A"]["events"]].count("repair_started"), 1)
+        self.assertTrue(report["live_confirmed"], report)
+
+    def test_remaining_hold_rules(self):
+        self.held("duplicate-start", lambda rows: rows["A"]["runs"].append(author("A", "private-worker-A", 11, 12)))
+        self.held("missing-start-record", lambda rows: rows["A"]["runs"][0].update(purpose="repair"))
+        for kind, row in (("booking", "booking"), ("merge", "merge"), ("receipt", "receipt")):
+            self.held("duplicate-" + kind, lambda rows: rows["B"][row].update(ref=rows["A"][row]["ref"]), "AB")
+        self.held("unmerged-main-check", lambda rows: rows["A"].update(merge=None))
+        self.held("invalid-clock", lambda rows: rows["A"]["inputs"].append(
+            dict(at=iso(101), ref="late", origin="human")))
+        self.held("invalid-record", lambda rows: rows["A"]["runs"][0].update(thread=None))
+        # The scorer cannot separate the first millisecond from the fixed plan.
+        self.held("invalid-clock", lambda rows: rows["A"]["booking"].update(at=iso(0.0005)))
+        plan, sources = example()
+        sources["mode"] = "trial"
+        self.assertTrue(all("mode-mismatch" in row["reasons"]
+                            for row in record.build(plan, sources)["changes"].values()))
 
     def test_command_line(self):
         plan, sources = example()

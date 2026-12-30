@@ -190,6 +190,54 @@ class Inventory(unittest.TestCase):
         self.put(".git/config", "PRIVATE_TEXT")
         self.assertEqual(self.cli(2)["state"], "error")
 
+    def test_private_files_excluded_without_reading(self):
+        private_paths = (
+            "id_ed25519",
+            "id_ecdsa",
+            "id_dsa",
+            "cert.pfx",
+            "trust.jks",
+            "app.keystore",
+            "state.sqlite-wal",
+            "state.sqlite-shm",
+            "state.db-wal",
+            "state.db-shm",
+            "credentials.json",
+            ".pypirc",
+            ".claude/settings.local.json",
+        )
+        for rel in private_paths:
+            self.put(rel, b"PRIVATE_TEXT demo-agent\xff")
+        result = self.cli(1)
+        self.assertEqual(result["reasons"], ["no-active-candidates", "unsupported"])
+        self.assertEqual({r["path"] for r in result["findings"]}, set(private_paths))
+        self.assertEqual({(r["role"], r["category"], r["action"]) for r in result["findings"]},
+                         {("private", "private", "exclude")})
+        self.assertEqual({(u["path"], u["reason"]) for u in result["unsupported"]},
+                         {(rel, "private-not-read") for rel in private_paths})
+
+    def test_protected_attribution_files_preserved(self):
+        protected_paths = (
+            "COPYING.LESSER",
+            "THIRD_PARTY_LICENSES",
+            "THIRD_PARTY_LICENSES.md",
+            "THIRD_PARTY_LICENSES.txt",
+            "PATENTS",
+            "PATENTS.txt",
+            "PATENTS.md",
+            "UNLICENSE",
+            "UNLICENSE.txt",
+            "UNLICENSE.md",
+        )
+        for rel in protected_paths:
+            self.put(rel, "demo-agent")
+        result = scan(self.root)
+        self.assertEqual(result["reasons"], ["no-active-candidates"])
+        self.assertEqual(result["unsupported"], [])
+        self.assertEqual({(r["path"], r["role"], r["action"]) for r in result["findings"] if r["line"] == 0},
+                         {(rel, "attribution", "preserve") for rel in protected_paths})
+        self.assertTrue(all(r["action"] == "preserve" for r in result["findings"]))
+
     def test_links_refused(self):
         path = self.put("real", "PRIVATE_TEXT")
         try:

@@ -119,7 +119,8 @@ def inspect_file(path, rel, unsupported):
             elif data.startswith("version https://git-lfs.github.com/spec/v1"):
                 unsupported.append({"path": rel, "reason": "lfs-pointer"})
             else:
-                for line, text in enumerate(data.splitlines(), 1):
+                # Only LF, CRLF and CR end a line. Splitting at U+2028 would detach a credit from its name.
+                for line, text in enumerate(re.split(r"\r\n?|\n", data), 1):
                     match(text, line)
     if not rows and role in {"workflow", "instructions"} and not lower.endswith("/.gitkeep"):
         add(0, 1, "operational-file", "review")

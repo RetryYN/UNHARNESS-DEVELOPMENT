@@ -63,6 +63,30 @@ class Inventory(unittest.TestCase):
         reviews = {r["category"] for r in result["findings"] if r["action"] == "review"}
         self.assertEqual(reviews, {"issue-reference", "unclassified", "distribution"})
 
+    def test_credit_covers_its_whole_physical_line(self):
+        def found():
+            return [(r["line"], r["column"], r["category"], r["action"]) for r in scan(self.root)["findings"]]
+
+        for sep in ("\u2028", "\u2029", "\x85", "\v", "\f", "\x1c", "\x1d", "\x1e"):
+            with self.subTest(sep=hex(ord(sep))):
+                self.put("about.ts", f"x\n// Copyright{sep}demo-agent{sep}DEFAULT_PACK_REPO\ndemo-agent")
+                self.assertEqual(found(), [(2, 14, "identity", "preserve"), (2, 25, "distribution", "review"),
+                                           (3, 1, "identity", "convert")])
+                self.put("about.ts", f"demo-agent{sep}// Copyright")
+                self.assertEqual(found(), [(1, 1, "identity", "preserve")])
+                self.put("about.ts", f"x{sep}demo-agent")
+                self.assertEqual(found(), [(1, 3, "identity", "convert")])
+
+    def test_line_endings_separate_credit_from_other_items(self):
+        for end in ("\n", "\r\n", "\r"):
+            with self.subTest(end=end):
+                self.put("about.ts", end.join(("demo-agent", "// Copyright Example-Source | DEFAULT_PACK_REPO", "",
+                                               "demo-agent", "")))
+                self.assertEqual([(r["line"], r["column"], r["category"], r["action"])
+                                  for r in scan(self.root)["findings"]],
+                                 [(1, 1, "identity", "convert"), (2, 14, "organization", "preserve"),
+                                  (2, 31, "distribution", "review"), (4, 1, "identity", "convert")])
+
     def test_unsupported_inputs(self):
         self.put("app.zip", b"PK\x03\x04")
         self.put("binary", b"\0demo-agent")

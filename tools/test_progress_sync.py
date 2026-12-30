@@ -50,6 +50,16 @@ class Progress(unittest.TestCase):
     def merge(self):
         self.snapshot.update(pulls=[], base=MERGE)
         self.pr.update(state="closed", merged=True)
+        self.main_query = f"actions/runs?event=push&branch=main&head_sha={MERGE}&per_page=100"
+        self.runs, self.jobs = [], []
+        self.api[self.main_query] = dict(total_count=2, workflow_runs=self.runs)
+        for i, (name, path) in enumerate(sync.merge_evidence.WORKFLOWS.items(), 3):
+            result = dict(head_sha=MERGE, run_attempt=2, status="completed", conclusion="success")
+            self.runs.append(dict(result, id=i, repository=dict(full_name=REPO), head_branch="main",
+                                  event="push", path=path))
+            job = dict(result, id=i+10, run_id=i, name=name)
+            self.jobs.append(job)
+            self.api[f"actions/runs/{i}/attempts/2/jobs?per_page=100"] = dict(total_count=1, jobs=[job])
 
     def record_receipt(self):
         self.link.update(request=self.host["orders"]["A"]["run"], base=BASE)
@@ -129,6 +139,72 @@ class Progress(unittest.TestCase):
         self.decide("received")
         self.pr["merged"] = False
         self.assertEqual(self.project()["states"]["A"], "closed")
+
+    def test_main_push_wait_incident_and_success_before_receipt(self):
+        self.renumber_pr()
+        self.merge()
+        # A later main commit cannot substitute for the particular merge.
+        self.snapshot["base"] = TREE
+        self.api[f"compare/{MERGE}...{TREE}"] = {"behind_by": 0}
+        run, job = self.runs[1], self.jobs[1]
+        for status in ("queued", "in_progress"):
+            run.update(status=status, conclusion=None)
+            waiting = self.refresh()
+            self.assertEqual(waiting["states"], {"A": "check_main_ci"})
+            self.assertIn("#11 本線 CI 待ち", waiting["preview"])
+            self.assertEqual(waiting["checkpoint"]["pending"], [11])
+            self.assertEqual(waiting["roadmap"]["assigned"], {"ag": "C"})
+        run["status"] = "completed"
+        for run["conclusion"], job["conclusion"] in (("failure", "timed_out"), ("success", "skipped"),
+                                                      ("cancelled", "cancelled")):
+            failed = self.refresh(previous=waiting["checkpoint"])
+            self.assertEqual(failed["states"], {"A": "investigate_main_ci"})
+            self.assertIn("#11 本線 CI 異常", failed["preview"])
+            self.assertEqual(failed["roadmap"]["assigned"], {"ag": "C"})
+        run["conclusion"] = job["conclusion"] = "success"
+        ready = self.refresh(previous=failed["checkpoint"])
+        self.assertEqual(ready["states"], {"A": "receive"})
+        self.assertIn("#11 受領担当", ready["preview"])
+        self.assertEqual(ready["roadmap"]["assigned"], {"ag": "C"})
+
+    def test_main_push_requires_complete_bound_current_attempts(self):
+        self.renumber_pr()
+        self.merge()
+        run, job = self.runs[0], self.jobs[0]
+        for record, change in (
+            (self.api[self.main_query], dict(total_count=3)),
+            (self.api[self.main_query], dict(total_count=1, workflow_runs=self.runs[:1])),
+            (self.api[self.main_query], dict(total_count=3, workflow_runs=self.runs+[run])),
+            (run, dict(event="pull_request")), (run, dict(head_branch="topic")),
+            (run, dict(repository=dict(full_name="other/project"))), (run, dict(head_sha=HEAD)),
+            (run, dict(path=self.runs[1]["path"])), (run, dict(status="unknown")),
+            (job, dict(run_id=4)), (job, dict(run_attempt=1)), (job, dict(head_sha=HEAD)),
+            (job, dict(name="other")), (job, dict(conclusion="failure")),
+        ):
+            with self.subTest(change=change), patch.dict(record, change):
+                held = self.refresh()
+                self.assertEqual(held["states"], {"A": "unavailable"})
+                self.assertIsNone(held["preview"])
+                self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+        del self.api[self.main_query]
+        self.assertEqual(self.refresh()["states"], {"A": "unavailable"})
+        self.decide("received")
+        self.assertEqual(self.refresh()["states"], {"A": "received"})
+        self.record_receipt()
+        self.assertEqual(self.refresh()["states"], {"A": "received"})
+
+    def test_rerun_during_main_job_lookup_holds_stale_results(self):
+        self.merge()
+        self.runs[0]["conclusion"] = self.jobs[0]["conclusion"] = "failure"
+
+        def read(path):
+            if path.endswith("runs/4/attempts/2/jobs?per_page=100"):
+                self.runs[0].update(run_attempt=3, status="queued", conclusion=None)
+            return self.read(path)
+
+        result = sync.rebuild(self.host, self.snapshot, self.links, read)
+        self.assertEqual(result["states"], {"A": "unavailable"})
+        self.assertEqual(self.project()["states"], {"A": "check_main_ci"})
 
     def test_missing_merge_evidence_stays_pending_across_a_replan(self):
         self.renumber_pr()

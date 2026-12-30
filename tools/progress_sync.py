@@ -24,6 +24,8 @@ NEXT = {
     "merge": "合流担当が対象版と権限を再照合",
     "rejected": "作成者が差戻しに対応",
     "closed": "進行役が見送り後の残作業を確認",
+    "check_main_ci": "本線 CI 待ち。進行役が合流版の結果を照合",
+    "investigate_main_ci": "本線 CI 異常。調査担当が合流版の結果を確認",
     "receive": "受領担当が合流結果を照合",
     "received": "受領済み",
     "update_base": "旧基準のため更新待ち。作成者が main を反映後、進行役が版を照合",
@@ -54,6 +56,50 @@ def merged_commit(pr, repo, base, get):
     require(pr["merged"] is True and intake.SHA.fullmatch(merge), "unknown merge")
     require_ancestor(repo, merge, base, get)
     return merge
+
+
+def main_ci_action(repo, merge, get):
+    """Only the main push for this merge can advance an unreceived task."""
+    def rows(path, field):
+        response = get(f"repos/{repo}/actions/{path}")
+        items = response[field]
+        require(isinstance(items, list) and type(response["total_count"]) is int
+                and len(items) == response["total_count"], "incomplete Actions list")
+        return intake.index(items, "id").values()
+
+    def attempts():
+        runs = rows(f"runs?event=push&branch=main&head_sha={merge}&per_page=100", "workflow_runs")
+        current = {}
+        for name, path in merge_evidence.WORKFLOWS.items():
+            run, = [row for row in runs if row["path"] == path]
+            attempt = run["run_attempt"]
+            require(run["event"] == "push" and run["repository"]["full_name"] == repo
+                    and run["head_branch"] == "main" and run["head_sha"] == merge
+                    and type(attempt) is int and attempt > 0, "wrong main push")
+            current[name] = run["id"], attempt, run["status"], run["conclusion"]
+        return current
+
+    before = attempts()
+    waiting = failed = False
+    for name, (run, attempt, status, outcome) in before.items():
+        if status in ("queued", "in_progress", "waiting", "requested", "pending") and outcome is None:
+            waiting = True
+            continue
+        require(status == "completed", "unknown main run status")
+        jobs = rows(f"runs/{run}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        job, = [row for row in jobs if row["name"] == name]
+        require(type(job["run_id"]) is int and job["run_id"] == run and job["head_sha"] == merge
+                and type(job["run_attempt"]) is int and job["run_attempt"] == attempt
+                and job["status"] == "completed", "wrong main job")
+        if supervisor._incident(dict(conclusions=(job["conclusion"], outcome))):
+            failed = True
+        else:
+            require(job["conclusion"] == outcome == "success", "inconsistent main results")
+    # A rerun keeps its run ID, even when an earlier failure has been superseded.
+    require(before == attempts(), "main CI changed during observation")
+    if failed:
+        return "investigate_main_ci"
+    return "check_main_ci" if waiting else "receive"
 
 
 def checked_decision(link, original):
@@ -146,7 +192,7 @@ def state(task, host, link, snapshot, opened, get):
     if receipt:
         require_receipt(decision, link, original, merge)
         return "received"
-    return "receive"
+    return main_ci_action(repo, merge, get)
 
 
 def rebuild(host, snapshot, links, get=merge_evidence.github, phase=2, *, previous=None):

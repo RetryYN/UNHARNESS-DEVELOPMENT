@@ -61,6 +61,93 @@ class Limits(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_codex(dict(rateLimits=dict(limitId="codex", primary=W1 | bad)), "codex", 10)
 
+    def test_denial_with_unconfirmed_period_or_malformed_window(self):
+        for window in (dict(W1, resetsAt=1), dict(W1, windowDurationMins=300), []):
+            for fields in ({"ordinaryUsageAllowed": False}, {"ordinaryUsageAllowed": True}):
+                with self.subTest(window=window, fields=fields), TemporaryDirectory() as folder:
+                    bucket = dict(limitId="codex", primary=window)
+                    if fields["ordinaryUsageAllowed"]:
+                        bucket["rateLimitReachedType"] = "usageLimit"
+                    snap = read_codex(dict(fields, rateLimits=bucket), "codex", 1)
+                    value = reading(snap, "primary", WEEK, 100)
+                    self.assertIsNone(value.remaining)
+                    ledger = Ledger(Path(folder) / "local")
+                    ledger.configure(WEEK, Policy())
+                    ledger.observe(WEEK, value)
+                    self.assertTrue(ledger.balance(WEEK, 2).refused)
+                    with self.assertRaises(ValueError):
+                        reading(snap, "primary", WEEK, WEEK.end + 1)
+
+    def test_selected_bucket_denial_survives_invalid_account_flag(self):
+        from test_placement import TASK, option, place
+
+        window = replace(WEEK, contract="plan")
+        bucket = dict(limitId="codex", primary=dict(W1, usedPercent=10))
+        invalid = dict(ordinaryUsageAllowed="false")
+        with TemporaryDirectory() as folder:
+            ledger = Ledger(Path(folder) / "local")
+            ledger.configure(window, Policy())
+            initial = read_codex(dict(rateLimits=bucket), "codex", 1)
+            ledger.observe(window, reading(initial, "primary", window, 100))
+            self.assertEqual(ledger.balance(window, 1).available, 9000)
+            with self.assertRaisesRegex(ValueError, "invalid availability"):
+                read_codex(dict(invalid, rateLimits=bucket), "codex", 2)
+            denied = dict(bucket, rateLimitReachedType="usageLimit")
+            with self.assertRaisesRegex(ValueError, "invalid availability"):
+                read_codex(dict(invalid, rateLimitsByLimitId={"other": denied}), "codex", 2)
+            snap = read_codex(dict(invalid, rateLimitsByLimitId={"codex": denied}), "codex", 2)
+            ledger.observe(window, reading(snap, "primary", window, 100))
+            self.assertTrue(ledger.balance(window, 2).refused)
+            result = place(ledger, TASK, [option(window)], 10, reserve=True)
+            self.assertNotEqual(result["state"], "reserved")
+
+    def test_malformed_bucket_keeps_explicit_account_denial(self):
+        for payload in (dict(rateLimitsByLimitId=[]),
+                        dict(rateLimits=dict(limitId="codex", rateLimitReachedType=1)),
+                        dict(rateLimits=dict(limitId="codex", primary=[])),
+                        dict(rateLimits=dict(limitId="codex", primary=W1, secondary={}))):
+            with self.subTest(payload=payload), TemporaryDirectory() as folder:
+                for flags in ({}, {"ordinaryUsageAllowed": True}, {"ordinaryUsageAllowed": None}):
+                    with self.assertRaises(ValueError):
+                        read_codex(payload | flags, "codex", 1)
+                snapshot = read_codex(dict(payload, ordinaryUsageAllowed=False), "codex", 1)
+                self.assertEqual(snapshot["windows"], [])
+                ledger = Ledger(Path(folder) / "local")
+                ledger.configure(WEEK, Policy())
+                ledger.observe(WEEK, reading(snapshot, "primary", WEEK, 100))
+                self.assertTrue(ledger.balance(WEEK, 2).refused)
+
+    def test_missing_bucket_cannot_clear_an_existing_denial(self):
+        for flags in ({}, {"ordinaryUsageAllowed": None}, {"ordinaryUsageAllowed": True}):
+            with self.subTest(flags=flags), TemporaryDirectory() as folder:
+                ledger = Ledger(Path(folder) / "local")
+                ledger.configure(WEEK, Policy())
+                for t, fields, refused in ((1, flags, False), (2, {"ordinaryUsageAllowed": False}, True),
+                                           (3, flags, True), (4, dict(rateLimits=dict(limitId="codex", primary=W1)), False)):
+                    snapshot = read_codex(fields, "codex", t)
+                    ledger.observe(WEEK, reading(snapshot, "primary", WEEK, 100))
+                    self.assertEqual(ledger.balance(WEEK, t).refused, refused)
+
+    def test_denial_without_selected_bucket_prevents_advisory_reservation(self):
+        from test_placement import TASK, WEEK as TASK_WEEK, option, place
+
+        window = replace(TASK_WEEK, unit="bp")
+
+        for buckets in ({}, {"codex": {"limitId": "other", "primary": W1}}):
+            for allowed in (False, True):
+                with self.subTest(buckets=buckets, allowed=allowed), TemporaryDirectory() as folder:
+                    ledger = Ledger(Path(folder) / "local")
+                    ledger.configure(window, Policy())
+                    source = dict(rateLimitsByLimitId=buckets, ordinaryUsageAllowed=allowed)
+                    snapshot = read_codex(source, "codex", 1)
+                    self.assertEqual(snapshot["status"], "missing")
+                    self.assertEqual(snapshot["windows"], [])
+                    ledger.observe(window, reading(snapshot, "primary", window, 100))
+                    result = place(ledger, TASK, [option(window)], 10, reserve=True)
+                    self.assertEqual(result["state"] == "reserved", allowed)
+                    with self.assertRaises(ValueError):
+                        read_codex(dict(source, ordinaryUsageAllowed="false"), "codex", 1)
+
     def test_explicit_denial_retained_and_stale_usage_cannot_enable_reservations(self):
         bucket = dict(limitId="codex", primary=W1)
         with TemporaryDirectory() as folder:

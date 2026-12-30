@@ -178,9 +178,22 @@ def ambiguous_html(prefix):
     # Raw HTML continues through the next blank line. Markdown backticks,
     # fences and autolinks have no escaping power in that context. Check
     # before consuming any Markdown tokens, including list continuations.
+    # Metadata closes at its delimiter, but its line is still raw HTML.
+    # Do not interpret anything following it as a Markdown shortcut.
+    suffix = re.compile(r"[^\n<]*<")
+    for token in re.finditer(r"<[!?]", prefix):
+        meta = COMMENT.match(prefix, token.start()) or METADATA.match(prefix, token.start())
+        if meta and suffix.match(prefix, meta.end()):
+            return True
     for paragraph in re.split(r"\n[ \t]*\n", prefix):
         if not (RAW_START.search(paragraph) or PRESENTATION.search(paragraph) or BREAK.search(paragraph)):
             continue
+        # A fence after a raw block opener can become literal until a blank
+        # line. Its apparent closer would then start a new block.
+        opening = RAW_START.search(paragraph)
+        fence = NESTED_FENCE.search(paragraph)
+        if opening and fence and opening.start() < fence.start():
+            return True
         for angle in re.finditer("<", paragraph):
             if not (PRESENTATION.match(paragraph, angle.start())
                     or BREAK.match(paragraph, angle.start())

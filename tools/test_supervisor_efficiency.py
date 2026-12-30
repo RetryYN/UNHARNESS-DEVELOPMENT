@@ -180,6 +180,31 @@ class Efficiency(unittest.TestCase):
                     postings.append(extra)
                     self.assertEqual(efficiency.measure(plan, altered), baseline | {"usage": None})
 
+    def test_invisible_boundary_in_settlement_ref_or_unit_only_invalidates_usage(self):
+        plan, log = observed()
+        baseline = efficiency.measure(plan, log)
+        dedup = deepcopy(log)
+        dedup["changes"]["A"]["usage"].append(dict(dedup["changes"]["A"]["usage"][0]))
+        self.assertEqual(efficiency.measure(plan, dedup), baseline)
+        for field in ("ref", "unit"):
+            for char in ("\u200b", "\ufeff"):
+                for mode, value in (
+                    ("leading", char + log["changes"]["A"]["usage"][0][field]),
+                    ("trailing", log["changes"]["A"]["usage"][0][field] + char),
+                    ("only", char),
+                ):
+                    with self.subTest(field=field, code=hex(ord(char)), mode=mode):
+                        altered = deepcopy(log)
+                        altered["changes"]["A"]["usage"][0][field] = value
+                        self.assertEqual(efficiency.measure(plan, altered), baseline | {"usage": None})
+                        if mode != "only":
+                            appended = deepcopy(log)
+                            posting = appended["changes"]["A"]["usage"][0]
+                            extra = posting | {"ref": "additional-runner"}
+                            extra[field] = value
+                            appended["changes"]["A"]["usage"].append(extra)
+                            self.assertEqual(efficiency.measure(plan, appended), baseline | {"usage": None})
+
     def test_reusing_a_settlement_on_another_request_is_ambiguous(self):
         plan, log = observed()
         log["changes"]["B"]["usage"].append(log["changes"]["A"]["usage"][0])

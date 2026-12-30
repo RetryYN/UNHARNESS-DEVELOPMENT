@@ -100,6 +100,9 @@ def waits(events, result, end):
                 receipt_ms=result["receipt_ms"], pending_receipt_ms=result["pending_receipt_ms"])
 
 
+INVISIBLE_BOUNDARY = "\u200b\ufeff"
+
+
 def consumption(runs, accepted):
     """Include failed attempts, but not duplicate postings or unverified estimates."""
     seen, totals = {}, Counter()
@@ -112,7 +115,10 @@ def consumption(runs, accepted):
             require(row.keys() == {"ref", "unit", "amount"}, "unreconciled actual")
             key, unit, amount = row["ref"], row["unit"], row["amount"]
             require(text(key) and text(unit) and type(amount) is int and amount >= 0, "invalid actual")
-            require(key == key.strip() and unit == unit.strip(), "whitespace in actual reference or unit")
+            require(key == key.strip() and unit == unit.strip()
+                    and key == key.strip(INVISIBLE_BOUNDARY)
+                    and unit == unit.strip(INVISIBLE_BOUNDARY),
+                    "whitespace or invisible boundary in actual reference or unit")
             entry = run["request"], unit, amount
             if key in seen:
                 require(seen[key] == entry, "conflicting actual")

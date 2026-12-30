@@ -81,12 +81,16 @@ def main_ci_action(repo, merge, get):
 
     before = attempts()
     waiting = failed = False
+    seen = set()
     for name, (run, attempt, status, outcome) in before.items():
         if status in ("queued", "in_progress", "waiting", "requested", "pending") and outcome is None:
             waiting = True
             continue
         require(status == "completed", "unknown main run status")
         jobs = rows(f"runs/{run}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        ids = {job["id"] for job in jobs}
+        require(seen.isdisjoint(ids), "main workflows share a job")  # Each job belongs to one run.
+        seen |= ids
         if not jobs:
             # A complete empty list can explain a run-level incident, never a job result.
             require(outcome in ("failure", "cancelled", "timed_out", "action_required", "startup_failure",

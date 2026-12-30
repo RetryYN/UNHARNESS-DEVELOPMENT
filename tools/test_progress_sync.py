@@ -270,6 +270,42 @@ class Progress(unittest.TestCase):
         self.record_receipt()
         self.assertEqual(self.refresh()["states"], {"A": "received"})
 
+    def test_main_workflows_cannot_share_a_job(self):
+        self.renumber_pr()
+        self.merge()
+        (first, second), (one, two) = self.runs, self.jobs
+        self.assertEqual(self.refresh()["states"], {"A": "receive"})
+        for outcomes in (("success", "success"), ("success", "failure"), ("failure", "success"),
+                         ("cancelled", "timed_out")):
+            for record, outcome in zip(((first, one), (second, two)), outcomes):
+                for row in record:
+                    row["conclusion"] = outcome
+            expected = "receive" if outcomes == ("success", "success") else "investigate_main_ci"
+            with self.subTest(outcomes=outcomes):
+                with patch.dict(two, id=one["id"]):
+                    held = self.refresh()
+                    self.assertEqual(held["states"], {"A": "unavailable"})
+                    self.assertIsNone(held["preview"])
+                    self.assertEqual(held["checkpoint"]["pending"], [11])
+                    self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+                self.assertEqual(self.refresh()["states"], {"A": expected})
+
+    def test_shared_job_check_covers_extra_jobs_but_not_unread_runs(self):
+        self.merge()
+        run, (one, two) = self.runs[1], self.jobs
+        jobs = self.api["actions/runs/4/attempts/2/jobs?per_page=100"]
+        for extra, expected in ((one["id"], "unavailable"), (99, "receive")):
+            with self.subTest(extra=extra), patch.dict(
+                    jobs, total_count=2, jobs=[two, dict(two, id=extra, name="other")]):
+                self.assertEqual(self.project()["states"], {"A": expected})
+        # Jobs of an unfinished run are not evidence yet, so they are not read.
+        with patch.dict(two, id=one["id"]), patch.dict(run, status="in_progress", conclusion=None):
+            self.assertEqual(self.project()["states"], {"A": "check_main_ci"})
+            with patch.dict(self.runs[0], conclusion="failure"), patch.dict(one, conclusion="failure"):
+                self.assertEqual(self.project()["states"], {"A": "investigate_main_ci"})
+        with patch.dict(run, conclusion="startup_failure"), patch.dict(jobs, total_count=0, jobs=[]):
+            self.assertEqual(self.project()["states"], {"A": "investigate_main_ci"})
+
     def test_rerun_during_main_job_lookup_holds_stale_results(self):
         self.merge()
         self.runs[0]["conclusion"] = self.jobs[0]["conclusion"] = "failure"

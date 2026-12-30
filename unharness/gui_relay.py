@@ -62,6 +62,27 @@ class Auxiliary:
     expires: int
 
 
+@dataclass(frozen=True)
+class ReceiptDelegation:
+    """Host-attested designation of a recipient for one confirmed result."""
+    scope: tuple[str, str, str]
+    request: str
+    source: str
+    operation: str
+    generation: int
+    target: str
+    run: str
+    evidence: str
+    recipient: Peer
+    authority: str
+    approval: str
+    expires: int
+
+    @classmethod
+    def from_record(cls, record):
+        return cls(**dict(record, scope=tuple(record["scope"]), recipient=Peer(**record["recipient"])))
+
+
 def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
 
@@ -215,10 +236,12 @@ def _check_reviewer(db, host, job):
 
 class Supervisor:
     """Local single authority. Only the bound Session methods belong in an agent adapter."""
-    def __init__(self, ledger, tenant, contract, project, *, verify, clock=now_ms, verify_renewal=None):
+    def __init__(self, ledger, tenant, contract, project, *, verify, clock=now_ms, verify_renewal=None,
+                 verify_receipt_delegation=None):
         self.ledger, self.path, self.clock = ledger, ledger.path, clock
         self._verify = verify  # Host observes the target, write scope, authority and question again.
         self._verify_renewal = verify_renewal  # Trusted receipt lookup, never a peer assertion.
+        self._verify_receipt_delegation = verify_receipt_delegation
         self.ids = tuple(map(ref, (tenant, contract, project)))
         self.scope = _encode(self.ids)
         with transaction(self.path) as db:
@@ -229,6 +252,14 @@ class Supervisor:
             db.execute("""CREATE TABLE IF NOT EXISTS gui_jobs(
                 scope TEXT, operation TEXT, generation INTEGER, booking TEXT UNIQUE, data TEXT,
                 PRIMARY KEY(scope,operation,generation))""")
+            # An older receiver can open this ledger but cannot record receipt under the old source.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS gui_delegation_receipt
+                BEFORE UPDATE OF data ON gui_jobs
+                WHEN json_type(OLD.data,'$.receipt_delegations') IS NOT NULL
+                    AND json_extract(OLD.data,'$.phase') <> 'received'
+                    AND json_extract(NEW.data,'$.phase') = 'received'
+                    AND json_type(NEW.data,'$.receipt') IS NULL
+                BEGIN SELECT RAISE(ABORT,'delegated receipt requires an updated supervisor'); END""")
             db.execute("""CREATE TABLE IF NOT EXISTS gui_failures(
                 scope TEXT, subject TEXT, attempt TEXT, cause TEXT,
                 PRIMARY KEY(scope,subject,attempt))""")
@@ -488,6 +519,60 @@ class Supervisor:
             if job["purpose"] == "review" and merged and job.get("decision") != "pass":
                 return "merged-without-pass"
             return job["phase"]
+
+    def _receipt_authority(self, db, job, grant):
+        _expect((grant.scope, grant.request, grant.source, grant.operation, grant.generation,
+                 grant.target, grant.run, grant.evidence) ==
+                (self.ids, job["brief"]["request"], job["source"], job["operation"], job["generation"],
+                 job["target"], job["run"], job["submission"])
+                and grant.recipient.actor not in (job["source"], job["actor"]), "unrelated receipt delegation")
+        ref(grant.authority)
+        ref(grant.approval)
+        try:
+            verified = self._verify_receipt_delegation and self._verify_receipt_delegation(grant)
+        except OSError:
+            verified = False
+        _expect(verified is True, "unverified receipt delegation")
+        at = self.clock()
+        _expect(count(grant.expires) and at < grant.expires, "expired receipt delegation")
+        peer = _current(db, self.scope, grant.recipient, at)
+        _expect(peer["channel"] == "gui", "expected GUI recipient")
+        return at
+
+    def delegate_receipt(self, grant: ReceiptDelegation):
+        """Host only. Verify an explicit final recipient for this single, still-unreceived result."""
+        _expect(type(grant.generation) is int, "missing generation")
+        with transaction(self.path) as db:
+            job = _load(db, self.scope, grant.operation, grant.generation)
+            _expect(job["phase"] == "confirmed" and self.verify(job), "unconfirmed result")
+            at = self._receipt_authority(db, job, grant)
+            history = job.setdefault("receipt_delegations", [])
+            if history:
+                last = history[-1]
+                prior = ReceiptDelegation.from_record(last["grant"])
+                if grant == prior and "revoked" not in last and last["granted"] <= at:
+                    return "delegated"
+                _expect(prior.recipient.actor == grant.recipient.actor and
+                        (prior.recipient.epoch != grant.recipient.epoch or
+                         "revoked" in last or prior.expires <= at)
+                        and all(entry["grant"]["approval"] != grant.approval for entry in history),
+                        "conflicting receipt delegation")
+            history.append(dict(grant=asdict(grant), granted=at))
+            _save(db, self.scope, job)
+            return "delegated"
+
+    def revoke_receipt(self, grant: ReceiptDelegation):
+        """Host only. Withdraw the exact current grant without restoring the former receiver."""
+        _expect(type(grant.generation) is int, "missing generation")
+        with transaction(self.path) as db:
+            job = _load(db, self.scope, grant.operation, grant.generation)
+            history = job.get("receipt_delegations")
+            _expect(history and grant == ReceiptDelegation.from_record(history[-1]["grant"]),
+                    "unrelated receipt delegation")
+            if "revoked" not in history[-1]:
+                history[-1]["revoked"] = self.clock()
+                _save(db, self.scope, job)
+            return "revoked"
 
     def schedule(self, source, brief, task, candidates, *, review_plan=None, contributors=None,
                  switch=None, required_by_route=None, defer=False, auxiliary=None, renewal=None,
@@ -911,17 +996,50 @@ class Session:
                  "progress" if kind == "progress" else "result", evidence)
             return job["phase"]
 
+    def _recipient(self, db, operation, generation):
+        """Check the designated receiver before inspecting the development process."""
+        _expect(type(generation) is int, "missing generation")
+        _current(db, self.host.scope, self.peer, self.host.clock())
+        job = _load(db, self.host.scope, operation, generation)
+        history = job.get("receipt_delegations")
+        if not history:
+            _expect(job["source"] == self.peer.actor, "not assigned")
+            return job, None
+        last = history[-1]
+        grant = ReceiptDelegation.from_record(last["grant"])
+        _expect(grant.recipient == self.peer, "not assigned")
+        _expect("revoked" not in last, "revoked receipt delegation")
+        at = self.host._receipt_authority(db, job, grant)
+        _expect(last["granted"] <= at, "receipt delegation not yet active")
+        return job, grant
+
     def receive(self, operation, generation, run, evidence):
+        # Preparation may read Git. Keep it outside the write lock and recheck
+        # the same designation under lock before consulting the live controls.
+        with transaction(self.host.path) as db:
+            _, expected = self._recipient(db, operation, generation)
         process = self.host._process(operation, starting=False)
         with transaction(self.host.path) as db:
-            job = self._get(db, operation, generation)
-            _expect(job["source"] == self.peer.actor and job["phase"] in ("confirmed", "received")
-                    and job["run"] == run and job["submission"] == evidence, "unconfirmed result")
+            job, grant = self._recipient(db, operation, generation)
+            _expect(grant == expected, "changed recipient")
+            if not self.host.verify(job):
+                raise _Unavailable("changed evidence or authority")
+            _expect(job["phase"] in ("confirmed", "received") and job["run"] == run
+                    and job["submission"] == evidence, "unconfirmed result")
             if job["phase"] == "confirmed":
                 _check_reviewer(db, self.host, job)
                 process(db, job)
-                job.update(phase="received", received=self.host.clock())
+            if grant:
+                at = self.host._receipt_authority(db, job, grant)
+                _expect(job["receipt_delegations"][-1]["granted"] <= at, "receipt delegation not yet active")
+                receipt = dict(actor=self.peer.actor, epoch=self.peer.epoch, approval=grant.approval)
+                if job["phase"] == "received":
+                    _expect(job.get("receipt") == receipt, "unrelated receipt")
+            if job["phase"] == "confirmed":
+                job.update(phase="received", received=at if grant else self.host.clock())
+                if grant:
+                    job["receipt"] = receipt
                 _save(db, self.host.scope, job)
-                post(db, self.host.scope, operation, generation, job["source"], job["actor"],
+                post(db, self.host.scope, operation, generation, self.peer.actor, job["actor"],
                      "received", evidence)
             return job["decision"]

@@ -95,3 +95,51 @@ class Destinations(unittest.TestCase):
             self.skipTest("Symlinks unavailable")
         with self.assertRaises(ValueError):
             scan(self.root)
+
+    def test_json_escaped_references_detected_without_leaking_or_duplicating(self):
+        self.put("package.json",
+                 '{"name":"new","repository":"https:\\/\\/github.com\\/\\u0065xample-source\\/'
+                 '\\u0064emo_agent-harness-pack","marker":"\\u0073ecret_json_901"}')
+        self.put(".demo-agent/cache/check.json",
+                 '{"a":"\\u0065xample-source/one","b":"example-source/two",'
+                 '"c":"\\u002565xample-source/three"}')
+        self.put("dev/tests/fixtures/pin.json",
+                 '{"first":"demo_agent\\u002dharness","second":"\\u0044EMO_AGENT-HARNESS"}')
+        self.put("config/clean.json",
+                 '{"literal":"\\\\u0065xample-source/new","other":"example-source\\u002dalternative/new"}')
+        report = scan(self.root)
+        self.assertEqual(report["state"], "blocked")
+        self.assertEqual(report["findings"], [
+            {"path": ".demo-agent/cache/check.json", "line": 1, "role": "cache", "category": "owner"},
+            {"path": "dev/tests/fixtures/pin.json", "line": 1, "role": "fixture", "category": "project"},
+            {"path": "package.json", "line": 1, "role": "manifest", "category": "pack"},
+        ])
+        self.assertEqual(report["summary"]["by_category"], {"owner": 1, "project": 1, "pack": 1})
+        self.assertEqual(report["summary"]["hits"], 3)
+        self.assertEqual(report["summary"]["hit_files"], 3)
+        serialized = json.dumps(report)
+        for hidden in ("\\u0065", "example-source", "demo_agent-harness", "secret_json_901"):
+            self.assertNotIn(hidden, serialized)
+
+    def test_unicode_line_separators_inside_json_strings_preserve_physical_lines(self):
+        for sep in ("\u2028", "\u2029", "\u0085"):
+            with self.subTest(sep=hex(ord(sep))):
+                body = (
+                    '{"name":"new","a":"x' + sep + '\\u0065xample-source/one",'
+                    '"b":"x' + sep + '\\u0065xample-source/two","m":"secret_sep_777",\r\n'
+                    '"next":"\\u0064emo_agent-harness",\r'
+                    '"third":"\\u0064emoapp-migration"}\n'
+                )
+                (self.root / "package.json").write_bytes(body.encode("utf-8"))
+                report = scan(self.root)
+                self.assertEqual(report["state"], "blocked")
+                self.assertEqual(report["unsupported"], [])
+                self.assertEqual(report["summary"]["manifests"], 1)
+                self.assertEqual(report["findings"], [
+                    {"path": "package.json", "line": 1, "role": "manifest", "category": "owner"},
+                    {"path": "package.json", "line": 2, "role": "manifest", "category": "project"},
+                    {"path": "package.json", "line": 3, "role": "manifest", "category": "temporary"},
+                ])
+                serialized = json.dumps(report)
+                for hidden in ("secret_sep_777", "example-source", "demo_agent-harness", "demoapp-migration"):
+                    self.assertNotIn(hidden, serialized)

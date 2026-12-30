@@ -18,6 +18,8 @@ TOKENS = re.compile(
 CREDITS = re.compile(r"^(license|notice|copying|authors|copyright)(\.(txt|md|rst))?$")
 SECRET = re.compile(r"^(\.env(\..*)?|\.npmrc|\.netrc|id_rsa|.*\.(pem|key|p12|sqlite|db|log))$")
 SOURCE = {".ts", ".js", ".sh", ".cjs", ".mjs", ".ps1", ".cmd", ".py", ".tsx", ".bash"}
+JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+LINE_BREAK = re.compile(r"\r\n|\r|\n")
 MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -65,9 +67,31 @@ def entries(directory):
             raise ValueError("Non-regular input")
 
 
+def physical_lines(content):
+    if not content:
+        return []
+    lines = LINE_BREAK.split(content)
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def _decode_json_string(match):
+    raw = match.group(0)
+    if "\\" not in raw:
+        return raw
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return raw
+    return f'"{value}"' if isinstance(value, str) else raw
+
+
 def categories(line):
-    # Decode URL encoding once and account for literal separators within generated text.
-    text = unquote(line) if "%" in line else line
+    # Decode JSON string escapes and URL encoding once, and join literal separators.
+    text = JSON_STRING.sub(_decode_json_string, line) if "\\" in line else line
+    if "%" in text:
+        text = unquote(text)
     if "+" in text:
         text = re.sub(r"""['"`]\s*\+\s*['"`]""", "", text)
     hits = {m.lastgroup for m in TOKENS.finditer(text)}
@@ -110,7 +134,7 @@ def scan(root):
             except (ValueError, RecursionError):
                 unsupported.append({"path": rel, "reason": "invalid-manifest"})
         files += 1
-        for line, text in enumerate(content.splitlines(), 1):
+        for line, text in enumerate(physical_lines(content), 1):
             for category in categories(text):
                 findings.append({"path": rel, "line": line, "role": role, "category": category})
     if not manifests:

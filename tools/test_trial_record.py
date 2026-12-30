@@ -29,6 +29,10 @@ def author(key, worker, start, end, purpose="start"):
                 completed=iso(end), status="completed", observed=iso(start + 1))
 
 
+def reviewer(key, start, end):
+    return author(key, "private-reviewer", start, end) | dict(role="reviewer", run=f"{key}-review-run")
+
+
 def example(mode="live"):
     plan = dict(mode=mode, fixed_ms=BASE * 1000, config="host-1", changes=[])
     sources = dict(config="host-1", mode=mode, through=iso(100), changes={})
@@ -39,11 +43,11 @@ def example(mode="live"):
         sources["changes"][key] = dict(
             request=item["request"], target=item["target"], sources_complete=True,
             booking=dict(at=iso(at(1)), ref=key + "-book", worker="private-worker-" + key),
-            runs=[author(key, "private-worker-" + key, at(2), at(10))],
+            runs=[author(key, "private-worker-" + key, at(2), at(10)), reviewer(key, at(13), at(15))],
             inputs=[dict(at=iso(at(2)), ref=key + "-input", origin="assignment", body="secret text")],
             checks=[job(key, "design", head, at(10), at(12)), job(key, "regression", head, at(10), at(13))],
             reviews=[dict(ref=key + "-review", at=iso(at(15)), requested=iso(at(13)), head=head, tree=head,
-                          result="pass", family="other", independent=True, expires=iso(at(40)))],
+                          run=key + "-review-run", result="pass", family="other", independent=True, expires=iso(at(40)))],
             merge=dict(at=iso(at(17)), head=head, tree=head, ref=key + "-merge"),
             main_checks=[job(key + "-main", n, "d" * 39 + letter, at(18), at(20), tree=head)
                          for n in ("design", "regression")],
@@ -56,7 +60,8 @@ def repaired():
     plan, sources = example()
     a = sources["changes"]["A"]
     old, new = "a" * 40, "e" * 40
-    a["runs"] = [author("A", "private-worker-A", 2, 4), author("A", "private-worker-A", 7, 10, "repair")]
+    a["runs"] = [author("A", "private-worker-A", 2, 4), author("A", "private-worker-A", 7, 10, "repair"),
+                 reviewer("A", 13, 15)]
     a["checks"] = [job("A", "design", old, 4, 5, "failure"), job("A", "regression", old, 4, 6)]
     a["checks"] += [job("A", n, new, 10, 12) for n in ("design", "regression")]
     for row in (a["reviews"][0], a["merge"], a["receipt"]):
@@ -176,6 +181,7 @@ class TrialRecord(unittest.TestCase):
             self.assertEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], state)
         # A late verdict on the earlier attempt does not replace the current approval.
         plan, sources = repaired()
+        sources["changes"]["A"]["runs"][-1]["completed"] = iso(16)
         reviews = sources["changes"]["A"]["reviews"]
         reviews.append(reviews[0] | stale | dict(ref="late", requested=iso(5), at=iso(16)))
         self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
@@ -183,6 +189,7 @@ class TrialRecord(unittest.TestCase):
     def test_review_rejection_withdrawal_and_dependence(self):
         for result, state in (("reject", "repair"), ("withdrawn", "premature-completion")):
             plan, sources = example()
+            sources["changes"]["A"]["runs"][1]["completed"] = iso(16)
             reviews = sources["changes"]["A"]["reviews"]
             reviews.append(reviews[0] | dict(ref="second", result=result, at=iso(16)))
             report = self.score(plan, sources)[1]
@@ -219,6 +226,83 @@ class TrialRecord(unittest.TestCase):
         sources["changes"]["A"]["main_checks"][0]["conclusion"] = "failure"
         del sources["changes"]["A"]["receipt"]
         self.assertEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], "repair")
+
+    def reasons(self, edit):
+        plan, sources = example()
+        edit(sources["changes"]["A"])
+        return record.build(plan, sources)["changes"]["A"]["reasons"]
+
+    def test_merge_needs_checks_and_approval_already_in_place(self):
+        def verdict(second, result, family="other"):
+            def edit(a):
+                a["runs"][1]["completed"] = iso(19)
+                a["reviews"].append(a["reviews"][0] | dict(
+                    ref=f"extra-{second}-{result}", at=iso(second), result=result, family=family))
+            return edit
+
+        def approval(second, **values):
+            def edit(a):
+                a["runs"][1]["completed"] = iso(19)
+                a["reviews"][0].update(at=iso(second), **values)
+            return edit
+
+        def check_end(second):
+            return lambda a: a["checks"][1].update(completed=iso(second))
+
+        def both(*edits):
+            return lambda a: [edit(a) for edit in edits]
+
+        allowed = (
+            check_end(17), approval(17), approval(15, expires=iso(17.002)),
+            lambda a: a["checks"][1].update(head="9" * 40),  # Same tree, other commit.
+            verdict(18, "reject"), verdict(18, "withdrawn"),
+            both(verdict(14, "reject"), verdict(16, "pass")),
+            verdict(16, "withdrawn", "third"),
+        )
+        refused = (
+            check_end(17.002), approval(17.002), approval(15, expires=iso(17)),
+            approval(15, independent=False),
+            approval(15, head="9" * 40, tree="9" * 40),  # Approves another tree.
+            lambda a: a["checks"][1].update(tree="9" * 40, head="9" * 40),
+            lambda a: a["checks"].append(job("A", "design", "a" * 40, 13, 16, "failure")),
+            lambda a: a.update(reviews=[]),
+            verdict(16, "reject"), verdict(17, "reject"), verdict(15, "reject"),
+            verdict(17, "withdrawn"), verdict(16, "reject", "third"),
+        )
+        for expected, edits in ((False, allowed), (True, refused)):
+            for index, edit in enumerate(edits):
+                with self.subTest(expected=expected, index=index):
+                    self.assertEqual("merged-before-approval" in self.reasons(edit), expected)
+
+    def test_review_belongs_to_a_reviewer_run(self):
+        def review(**values):
+            return lambda a: a["reviews"][0].update(values)
+
+        def running(a):
+            a["runs"][1].update(completed=None, status="running")
+
+        for edit in (review(at=iso(15)), review(at=iso(13)), running):
+            self.assertEqual(self.reasons(edit), [])
+        for edit in (review(run="unknown"), review(run="A-run-2"), review(at=iso(15.002)),
+                     review(at=iso(12), requested=iso(12)), lambda a: a["runs"].pop()):
+            self.assertIn("review-run-mismatch", self.reasons(edit))
+        self.assertIn("invalid-record", self.reasons(lambda a: a["reviews"][0].pop("run")))
+        self.held("review-run-mismatch",
+                  lambda rows: rows["A"]["reviews"][0].update(run="B-review-run"))
+
+    def test_only_completed_or_still_running_runs_pass(self):
+        def run(index, status, **values):
+            return lambda a: a["runs"][index].update(values, status=status)
+
+        for status in ("running", "in_progress"):
+            self.assertEqual(self.reasons(run(1, status, completed=None)), [])
+            self.assertIn("run-not-completed", self.reasons(run(0, status)))
+        for index in (0, 1):
+            for status in ("interrupted", "cancelled", "failed", "done", None):
+                self.assertIn("run-not-completed", self.reasons(run(index, status)))
+                self.assertIn("run-not-completed", self.reasons(run(index, status, completed=None)))
+            self.assertIn("run-not-completed", self.reasons(run(index, "completed", completed=None)))
+        self.held("run-not-completed", lambda rows: rows["A"]["runs"][0].update(status="interrupted"))
 
     def test_windows_split_overlaps_without_filling(self):
         plan, sources = example()

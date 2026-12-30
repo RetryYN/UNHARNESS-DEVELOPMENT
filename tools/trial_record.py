@@ -53,7 +53,8 @@ class Change:
         self.item, self.begin, self.end = item, begin, end
         self.reasons, self.events, self.spans, self.ids = set(), [], [], []
         self.worker = self.booked = self.done = None
-        self.trees = {}
+        self.trees, self.reviewers = {}, {}
+        self.checks, self.verdicts = [], []
 
     def each(self, rows, handle):
         """One bad record holds the change, but the remaining records stay usable."""
@@ -102,7 +103,7 @@ def run(change, row, attempts):
     role, purpose = row["role"], row["purpose"]
     check(role in ("author", "reviewer", "recipient") and purpose in ("start", "repair"), "invalid-record")
     ref = change.use("run", row["run"])
-    ident(row["thread"]), ident(row["status"])
+    ident(row["thread"])
     worker = ident(row["worker"])
     check(row.get("started") is not None, "missing-start-record")
     started = change.clock(row["started"])
@@ -110,12 +111,16 @@ def run(change, row, attempts):
     completed = None if row["completed"] is None else change.clock(row["completed"])
     check(requested <= started <= observed and (completed is None or started <= completed),
           "reversed-time")
+    # An interrupted run may hide a human stop, so only a clean or still running one passes.
+    if row["status"] not in (("running", "in_progress") if completed is None else ("completed",)):
+        change.reasons.add("run-not-completed")
     if role == "author":
         check(worker == change.worker, "worker-mismatch")
         change.spans.append((started, change.end if completed is None else completed))
         attempts.append((started, ref, purpose, observed))
     elif role == "reviewer":
         check(worker != change.worker, "worker-mismatch")
+        change.reviewers[ref] = started, change.end if completed is None else completed
 
 
 def human_input(change, row):
@@ -147,7 +152,7 @@ def jobs(change, rows):
     for completed, job, name, started, conclusion, version in sorted(parsed, key=lambda r: r[:2]):
         results = latest.setdefault(version["head"], {})
         results[name] = conclusion, job, started
-        yield completed, job, started, conclusion, version, results
+        yield completed, job, name, started, conclusion, version, results
 
 
 def passed(results):
@@ -160,13 +165,35 @@ def review(change, row):
     check(requested <= at, "reversed-time")
     check(text(row["family"]) and result in ("pass", "reject", "withdrawn"), "invalid-record")
     version = change.version(row)
+    ran = change.reviewers.get(ident(row["run"]))
+    check(ran is not None and ran[0] <= at <= ran[1], "review-run-mismatch")
+    expires = millis(row["expires"]) if result == "pass" else None
+    change.verdicts.append((at, result, row["family"], version["tree"],
+                            row.get("independent") is True, expires))
     if result == "pass":
         change.emit("reviewed", at, ref, requested, **version, requested_ms=requested,
-                    independent=row["independent"] is True, expires=millis(row["expires"]))
+                    independent=row["independent"] is True, expires=expires)
     elif result == "reject":
         change.emit("rejected", at, ref, requested, **version, requested_ms=requested)
     else:
         change.emit("revoked", at, ref, requested, **version)
+
+
+def approved(change, at, tree):
+    """Both required jobs and an independent approval must already hold at the merge."""
+    jobs_then, verdicts = {}, {}
+    for completed, name, tested, conclusion in change.checks:
+        if completed <= at and tested == tree:
+            jobs_then[name] = conclusion
+    # The latest verdict of each family counts; on a tie the objection wins.
+    for when, result, family, reviewed, independent, expires in sorted(
+            change.verdicts, key=lambda v: (v[0], v[1] != "pass")):
+        if when <= at and reviewed == tree:
+            verdicts[family] = result, independent, expires
+    return (all(jobs_then.get(name) == "success" for name in WORKFLOWS)
+            and not any(result == "reject" for result, _, _ in verdicts.values())
+            and any(result == "pass" and independent and expires > at
+                    for result, independent, expires in verdicts.values()))
 
 
 def delivery(change, source):
@@ -181,9 +208,11 @@ def delivery(change, source):
         check(merge is not None or rows == [], "unmerged-main-check")
     else:
         at, ref, version = main[0]
+        if not approved(change, at, version["tree"]):
+            change.reasons.add("merged-before-approval")
         finished, results, failures = None, {}, False
         # Main checks run on the merge commit, so they are bound to the merged tree.
-        for completed, job, started, conclusion, tested, results in jobs(change, rows):
+        for completed, job, _, started, conclusion, tested, results in jobs(change, rows):
             if tested["tree"] != version["tree"] or started < at:
                 change.reasons.add("main-check-mismatch")
                 results.clear()
@@ -211,7 +240,8 @@ def convert(change, source):
     change.each([source["booking"]], lambda row: booking(change, row))
     change.each(source["runs"], lambda row: run(change, row, attempts))
     change.each(source["inputs"], lambda row: human_input(change, row))
-    for completed, job, started, conclusion, version, results in jobs(change, source["checks"]):
+    for completed, job, name, started, conclusion, version, results in jobs(change, source["checks"]):
+        change.checks.append((completed, name, version["tree"], conclusion))
         if conclusion != "success":
             change.emit("failed", completed, job, started, **version)
         elif passed(results):

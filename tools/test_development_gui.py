@@ -1749,6 +1749,37 @@ class DevelopmentGUI(unittest.TestCase):
         self.assertEqual([m["kind"] for m in self.worker.listen()], ["received"])
         self.assertEqual(self.g.host.status("A-scope")["windows"][0]["actual"], 2)
 
+    def test_delegated_receipt_revalidates_live_control_and_unblocks_next_step(self):
+        from gui_relay import ReceiptDelegation
+
+        self.live["snapshot"].update(origin_ms=0, as_of=0)
+        self.save()
+        self.reserve()
+        run = self.g.take("ag", self.task)
+        self.assertEqual(self.g.host.confirm("A-scope", 1, **self.submit(run)), "confirmed")
+        recipient = self.g.ui["claude"].peer
+        grant = ReceiptDelegation(self.g.host.ids, "A", self.g.source.peer.actor, "A-scope", 1,
+                                  self.task.target, run, "proof", recipient, "owner", "grant-A-scope", 99)
+        host = self.g.reopen(verify_receipt_delegation=(grant,).__contains__)
+        self.assertEqual(host.delegate_receipt(grant), "delegated")
+        next_task = replace(self.task, operation="A-spec")
+        offers = {"A-spec": dict(task=next_task, brief=replace(self.brief, remaining="spec"),
+                                 candidates=[gui.candidate("ag", next_task)])}
+        source = self.g.source.peer
+        self.assertFalse(dev.dispatch(host, source, offers)["scheduled"])
+        self.path.write_text("{}", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            gui.Session(host, recipient).receive("A-scope", 1, run, "proof")
+        self.assertEqual(host.status("A-scope")["phase"], "confirmed")
+        self.save()
+        control = self.path.read_bytes()
+        reopened = self.g.reopen(verify_receipt_delegation=(grant,).__contains__)
+        self.assertEqual(gui.Session(reopened, recipient).receive("A-scope", 1, run, "proof"), "done")
+        self.assertEqual(dev.dispatch(reopened, source, offers)["scheduled"]["ag"]["state"], "reserved")
+        self.assertEqual(self.path.read_bytes(), control)
+        self.assertEqual(reopened.status("A-scope")["source"], source.actor)
+        self.assertEqual(reopened.status("A-spec")["source"], source.actor)
+
     def second_reviewer(self):
         """A third lineage that may observe and judge."""
         added = patch.dict(gui.ACTORS, glm=("gemini", "glm"))

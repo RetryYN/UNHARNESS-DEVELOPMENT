@@ -42,6 +42,32 @@ class Placement(unittest.TestCase):
     def book(self, task, *options, at=10, pin=None):
         return place(self.db, task, options, at, reserve=True, pin=pin)
 
+    def test_legacy_write_preserves_last_decision_across_rotation(self):
+        next_week = replace(WEEK, start=700, end=1400)
+        for window in (WEEK, next_week):
+            self.db.configure(window, Policy())
+        self.db.observe(WEEK, Reading(695, 699, None, blocked=True))
+        with transaction(self.path) as db:
+            db.execute("DELETE FROM quota_access")
+            # Simulate an older writer before and after a successful observation.
+            db.execute("UPDATE allowance SET reading=? WHERE k=?", ("[701,710,20,false]", next_week.key()))
+            db.execute("UPDATE allowance SET reading=? WHERE k=?", ("[702,710,null,false]", next_week.key()))
+        self.db = Ledger(self.path)
+        self.assertTrue(self.db.balance(next_week, 700).refused)
+        self.assertFalse(self.db.balance(next_week, 702).refused)
+
+    def test_old_clock_cannot_bypass_newer_denial(self):
+        next_week = replace(WEEK, start=700, end=1400)
+        for window in (WEEK, next_week):
+            self.db.configure(window, Policy())
+        self.db.observe(WEEK, Reading(690, 699, 20))
+        self.db.observe(next_week, Reading(705, 710, None, blocked=True))
+        self.assertTrue(self.db.balance(WEEK, 695).refused)
+        self.assertTrue(self.db.balance(next_week, 704).refused)
+        self.db.observe(next_week, Reading(706, 710, 20))
+        self.assertTrue(self.db.balance(next_week, 705).refused)
+        self.assertFalse(self.db.balance(next_week, 706).refused)
+
     def test_provider_denial_survives_rotation_and_only_new_evidence_clears_it(self):
         first = replace(WEEK, pool="provider")
         next_week = replace(first, start=700, end=1400, unit="bp")

@@ -24,12 +24,15 @@ MARKERS = re.compile(
 )
 ISSUE = re.compile(r"(?<![a-z0-9/#&])#([1-9][0-9]*)(?![a-z0-9])", re.I)
 PROTECTED = re.compile(
-    r"^(?:licen[cs]e|notice|copying|copyright|authors|third[-_]party[-_]notices)"
-    r"(?:[-_.](?:mit|apache(?:[-_.]2(?:\.0)?)?|bsd|gpl|lgpl))?(?:\.(?:txt|md|rst|html))?$", re.I)
+    r"^(?:licen[cs]e|notice|copying|copyright|authors|patents|unlicense|third[-_]party[-_](?:notices|licenses?))"
+    r"(?:[-_.](?:mit|apache(?:[-_.]2(?:\.0)?)?|bsd|gpl|lgpl|lesser))?(?:\.(?:txt|md|rst|html))?$", re.I)
 LEGACY = re.compile(r"^(?:dev/)?\.demo-agent/(?:audit|cache|evidence|handover|memory|review|state)/")
 PROGRAM = re.compile(r"\.(?:[cm]?[jt]sx?|py|sh|ps1)$")
 CREDIT = re.compile(r"copyright\b|spdx-(?:license-identifier|filecopyrighttext):|©", re.I)
-PRIVATE = re.compile(r"^(?:\.env(?:\..+)?|\.npmrc|\.netrc|id_rsa|.+\.(?:pem|key|p12|sqlite[0-9]*|db|log))$", re.I)
+PRIVATE = re.compile(
+    r"^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|credentials\.json|settings\.local\.json"
+    r"|id_(?:rsa|ed25519|ecdsa|dsa)"
+    r"|.+\.(?:pem|key|p12|pfx|jks|keystore|sqlite[0-9]*(?:-(?:wal|shm))?|db(?:-(?:wal|shm))?|log))$", re.I)
 ARCHIVE = re.compile(r"\.(zip|tgz|gz|tar|bz2|xz|7z|jar|zst)$", re.I)
 DELIVERY = re.compile(r"(?:^|/)(?:\.github/workflows/|distribution|update-check|release-upgrade|pack-repo)")
 PATH_RULE = re.compile(rf"(?<![a-z0-9])(?:{PRODUCT}|demo[-_]agent)(?![a-z0-9])", re.I)

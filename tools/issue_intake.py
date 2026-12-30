@@ -113,7 +113,7 @@ def collect(repo, get, partial=False):
         actual = {p["number"]: p.get("updated") for p in first["pulls"]}
         if opened.keys() != actual.keys() and not partial:
             raise ValueError("PR lists differ")
-        first["missing_pulls"] = sorted(opened.keys() - actual.keys())
+        first["missing_pulls"] = sorted(opened.keys() ^ actual.keys())
         for pr in first["pulls"]:
             if opened.get(pr["number"]) != pr.get("updated"):
                 pr["mismatch"] = True

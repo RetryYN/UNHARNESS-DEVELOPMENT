@@ -80,6 +80,21 @@ _TABLES = (
          k TEXT PRIMARY KEY, policy TEXT NOT NULL, reading TEXT)""",
     """CREATE TABLE IF NOT EXISTS quota_access (
          k TEXT PRIMARY KEY, checked INTEGER NOT NULL, blocked INTEGER NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS quota_last_denial (
+         k TEXT PRIMARY KEY, checked INTEGER NOT NULL)""",
+    # Older writers update only allowance. Preserve the previous decision before
+    # a missing reading overwrites it, including the first write after migration.
+    """CREATE TRIGGER IF NOT EXISTS quota_keep_decision BEFORE UPDATE OF reading ON allowance
+       WHEN json_extract(OLD.reading, '$[2]') IS NOT NULL OR json_extract(OLD.reading, '$[3]')=1
+       BEGIN
+         INSERT INTO quota_last_denial
+         SELECT OLD.k, json_extract(OLD.reading, '$[0]') WHERE json_extract(OLD.reading, '$[3]')=1
+         ON CONFLICT(k) DO UPDATE SET checked=max(checked,excluded.checked);
+         INSERT INTO quota_access VALUES(OLD.k, json_extract(OLD.reading, '$[0]'),
+                                         coalesce(json_extract(OLD.reading, '$[3]'), 0))
+         ON CONFLICT(k) DO UPDATE SET checked=excluded.checked, blocked=excluded.blocked
+         WHERE excluded.checked>quota_access.checked;
+       END""",
     """CREATE TABLE IF NOT EXISTS placements (
          op TEXT PRIMARY KEY, binding TEXT NOT NULL, route TEXT NOT NULL, booked INTEGER NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS portions (
@@ -108,21 +123,21 @@ def _access_decision(reading):
     return reading is not None and (reading.blocked or reading.remaining is not None)
 
 
-def _provider_blocked(db, w, now, reading):
-    if _access_decision(reading) and (reading.blocked or reading.checked <= now):
-        return reading.blocked
+def _provider_blocked(db, w, now):
     # The JSON keys have a canonical prefix through the period kind. Range
     # bounds use the existing key indexes and avoid scanning unrelated pools.
     prefix = json.dumps(astuple(w)[:5])[:-1] + ","
     bounds = (prefix, prefix[:-1] + "-")
     row = db.execute("""SELECT blocked FROM (
+        SELECT checked, 1 AS blocked FROM quota_last_denial WHERE k>=? AND k<?
+        UNION ALL
         SELECT checked, blocked FROM quota_access WHERE k>=? AND k<?
         UNION ALL
         SELECT json_extract(reading, '$[0]'), coalesce(json_extract(reading, '$[3]'), 0)
         FROM allowance WHERE k>=? AND k<? AND
             (json_extract(reading, '$[2]') IS NOT NULL OR json_extract(reading, '$[3]')=1)
-    ) WHERE checked<=? ORDER BY checked DESC, blocked DESC LIMIT 1""",
-        (*bounds, *bounds, now)).fetchone()
+    ) WHERE blocked=1 OR checked<=? ORDER BY checked DESC, blocked DESC LIMIT 1""",
+        (*bounds, *bounds, *bounds, now)).fetchone()
     return bool(row and row[0])
 
 
@@ -345,6 +360,6 @@ def inspect(db, w, now, purpose):
         values = [v for v in amounts if v is not None]
         return min(values) - keep if values else None
     hard = room(left, provider if policy.protect else None)
-    refused = not current or _provider_blocked(db, w, now, r) or (policy.protect and remaining is None)
+    refused = not current or _provider_blocked(db, w, now) or (policy.protect and remaining is None)
     return Balance(state, r.checked if r else None, w.end, remaining, pending, left, keep,
                    room(left, provider), hard, refused or unmatched, unattributed, unmatched, refused)

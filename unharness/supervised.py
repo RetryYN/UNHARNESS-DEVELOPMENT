@@ -154,11 +154,11 @@ class Watch:
                            (ended, -signal.SIGKILL, *key(t)))
                 self.write(db, t, "phase='exited',ended=?,code=?,outcome='stopped'", ended, -signal.SIGKILL)
             elif row["state"] == "running" and proof["phase"] == "exited":
-                check(proof["outcome"] == "finished" and type(proof["code"]) is int
+                check(proof["outcome"] in ("finished", "stopped", "timeout") and type(proof["code"]) is int
                       and proof["child"] > 0 and proof["child"] != self.receiver
                       and row["started"] == proof["started"] <= proof["ended"] <= rt.now_ms())
-                db.execute("UPDATE launches SET state='finished',finished=?,code=?" + WHERE,
-                           (proof["ended"], proof["code"], *key(t)))
+                db.execute("UPDATE launches SET state=?,finished=?,code=?" + WHERE,
+                           (proof["outcome"], proof["ended"], proof["code"], *key(t)))
             else:
                 return
             check(rt.now_ms() < proof["expires"])

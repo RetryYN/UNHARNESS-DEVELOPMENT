@@ -1,5 +1,6 @@
 """Isolated GUI peers, disposable clones, real SQLite bookings and receipts."""
 from dataclasses import replace
+import hashlib
 import json
 import os
 from threading import Event
@@ -669,6 +670,128 @@ class HostLoop(unittest.TestCase):
                 current_state = next(t["state"] for t in projected["board"]["tasks"] if t["id"] == "A")
                 self.assertEqual(overlay_state, expected)
                 self.assertEqual(current_state, expected)
+
+    def _inject_control_json_mandate_grant(self, path, mandate, key, step="scope"):
+        external = json.loads(path.read_text(encoding="utf-8"))
+        live = external["live"][key]
+        snap = live["snapshot"]
+        order = external["orders"][key]
+        target_sha = fixture.dev.target(order, live)
+        round_index = sum(
+            1 for a in snap["attempts"]
+            if (a["plan"], a["run"], a["step"]) == (snap["plan"], snap["run"], step)
+            and a.get("received") is not None
+        )
+        digest = hashlib.sha256(json.dumps(
+            [mandate.id, key, snap["run"], step, target_sha, round_index],
+            separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()[:16]
+        op = f"mandate:{mandate.id}:{key}:{step}:{digest}"
+        live["grants"][step] = {
+            "operation": op,
+            "question": mandate.question,
+            "workers": list(mandate.workers),
+        }
+        tmp = path.with_name(path.name + ".ext_tmp")
+        tmp.write_text(json.dumps(external, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        return op
+
+    def test_materialize_rechecks_fresh_control_json_mandate_grants_inside_transaction(self):
+        import runtime
+
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(
+            id="race-ctrl",
+            features=("F-009", "F-019"),
+            steps=("scope",),
+            max_operations=1,
+        )
+        orig_tx = runtime.transaction
+        injected_op = None
+
+        def inject_before_tx(path, *args, **kwargs):
+            nonlocal injected_op
+            if injected_op is None:
+                injected_op = self._inject_control_json_mandate_grant(
+                    self.g.host.development_path(), mandate, "C", "scope"
+                )
+            return orig_tx(path, *args, **kwargs)
+
+        with patch.object(runtime, "transaction", side_effect=inject_before_tx):
+            auto, mandated = supervisor.materialize_permits(self.g.host, (mandate,))
+
+        self.assertIsNotNone(injected_op)
+        self.assertEqual(auto, {})
+        self.assertEqual(mandated, {})
+        self.assertFalse(any(op.startswith(f"mandate:{mandate.id}:A:") for op in auto))
+
+        snap = fixture.dev.snapshot(self.g.host)
+        prefix = f"mandate:{mandate.id}:"
+        mandate_grants = [
+            (key, step, grant["operation"])
+            for key, step, grant in fixture.dev.granted(snap)
+            if grant.get("operation", "").startswith(prefix)
+        ]
+        self.assertEqual(mandate_grants, [("C", "scope", injected_op)])
+
+        offered = supervisor.offers(self.g.host, auto, _mandated_ops=mandated)
+        self.assertFalse(any(op.startswith(f"mandate:{mandate.id}:A:") for op in offered))
+        self.assertFalse(self.g.source.active())
+
+    def test_offers_and_verify_reject_when_fresh_control_json_exceeds_mandate_cap(self):
+        # (a) offers() rejects A with "mandate operation limit exceeded" when C appears in control JSON.
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(
+            id="cap-ctrl-offers",
+            features=("F-009", "F-019"),
+            steps=("scope",),
+            max_operations=1,
+        )
+        auto, mandated = supervisor.materialize_permits(self.g.host, (mandate,))
+        self.assertEqual(len(auto), 1)
+        op_a = next(iter(auto))
+        self.assertEqual(op_a.split(":")[2], "A")
+
+        self._inject_control_json_mandate_grant(
+            self.g.host.development_path(), mandate, "C", "scope"
+        )
+        offered = supervisor.offers(self.g.host, auto, _mandated_ops=mandated)
+        self.assertEqual(offered[op_a], "mandate operation limit exceeded")
+
+        # (b) verify() returns False and books nothing when C appears in control JSON after offers().
+        self.case.data["live"]["C"]["grants"] = {}
+        self.case.save()
+        mandate2 = self.make_mandate(
+            id="cap-ctrl-verify",
+            features=("F-009", "F-019"),
+            steps=("scope",),
+            max_operations=1,
+        )
+        # Clear previous grant row for clean cap-ctrl-verify check with max_operations=1.
+        from runtime import transaction
+        with transaction(self.g.host.path) as db:
+            db.execute("DELETE FROM gui_mandate_grants WHERE scope=?", (self.g.host.scope,))
+
+        host = self.g.reopen()
+        injected_for_verify = False
+
+        def inject_before_verify(job):
+            nonlocal injected_for_verify
+            if not injected_for_verify:
+                injected_for_verify = True
+                self._inject_control_json_mandate_grant(
+                    host.development_path(), mandate2, "C", "scope"
+                )
+            return True
+
+        with patch.object(host, "verify", side_effect=inject_before_verify) as verified:
+            result = next(supervisor.serve(host, self.g.source.peer, self.permits, self.stop,
+                                           interval=1, mandates=(mandate2,)))
+        self.assertTrue(verified.called)
+        self.assertTrue(injected_for_verify)
+        self.assertEqual(self.new(result), {})
+        self.assertFalse(self.g.source.active())
 
 
 if __name__ == "__main__":

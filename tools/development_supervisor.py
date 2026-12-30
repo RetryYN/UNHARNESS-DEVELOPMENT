@@ -505,13 +505,15 @@ def materialize_permits(host, mandates, *, permits=None):
                 live_grants_map[(req, step, run)] = parsed_grant
                 if isinstance(parsed_grant, dict):
                     live_all_ops.append(parsed_grant.get("operation"))
-            raw_live_map = raw.get("live", {})
-            if isinstance(raw_live_map, dict):
-                for raw_live_item in raw_live_map.values():
-                    if isinstance(raw_live_item, dict) and isinstance(raw_live_item.get("grants"), dict):
-                        for raw_grant in raw_live_item["grants"].values():
-                            if isinstance(raw_grant, dict):
-                                live_all_ops.append(raw_grant.get("operation"))
+            raw_live_map = {}
+            fresh_raw = dev.read(host.development_path())
+            if isinstance(fresh_raw, dict) and isinstance(fresh_raw.get("live"), dict):
+                raw_live_map = fresh_raw["live"]
+            for raw_live_item in raw_live_map.values():
+                if isinstance(raw_live_item, dict) and isinstance(raw_live_item.get("grants"), dict):
+                    for raw_grant in raw_live_item["grants"].values():
+                        if isinstance(raw_grant, dict):
+                            live_all_ops.append(raw_grant.get("operation"))
 
             live_used_ops = {m.id: set() for m in active}
             for op in live_all_ops:
@@ -523,6 +525,19 @@ def materialize_permits(host, mandates, *, permits=None):
 
             grants_to_write = []
             for op, m, key, run, step, grant in pending_candidates:
+                fresh_live = raw_live_map.get(key)
+                fresh_snap = fresh_live.get("snapshot") if isinstance(fresh_live, dict) else None
+                fresh_grants = fresh_live.get("grants") if isinstance(fresh_live, dict) else None
+                if (
+                    not isinstance(fresh_live, dict)
+                    or not isinstance(fresh_snap, dict)
+                    or fresh_snap.get("run") != run
+                    or not isinstance(fresh_grants, dict)
+                    or fresh_grants.get(step)
+                ):
+                    generated.pop(op, None)
+                    mandated_ops.pop(op, None)
+                    continue
                 existing_live = live_grants_map.get((key, step, run))
                 if (key, run, step) in live_active_steps and existing_live != grant:
                     generated.pop(op, None)
@@ -559,21 +574,42 @@ def materialize_permits(host, mandates, *, permits=None):
     return generated, mandated_ops
 
 
-def offers(host, permits, *, allow_handoffs=False, mandates=()):
+def offers(host, permits, *, allow_handoffs=False, mandates=(), _mandated_ops=None):
     """Join grants with the separate host catalog. Leave readiness and placement to dispatch."""
     merged = permits
+    mandated_ops = dict(_mandated_ops) if _mandated_ops else {}
     if mandates:
-        auto_permits, _ = materialize_permits(host, mandates, permits=permits)
+        auto_permits, auto_mandates = materialize_permits(host, mandates, permits=permits)
         merged = {**auto_permits, **permits}
+        mandated_ops = {
+            **{k: v for k, v in auto_mandates.items() if k not in permits},
+            **mandated_ops,
+        }
     data, now = dev.snapshot(host), host.clock()
+    granted_rows = list(dev.granted(data))
+    used_ops_by_mandate = {}
+    if mandated_ops:
+        all_ops = [job.get("operation") for job in data.get("_jobs", ())]
+        all_ops.extend(grant.get("operation") for _, _, grant in granted_rows)
+        for m in mandated_ops.values():
+            if m.id not in used_ops_by_mandate:
+                prefix = f"mandate:{m.id}:"
+                used_ops_by_mandate[m.id] = {
+                    op for op in all_ops if dev.text(op) and op.startswith(prefix)
+                }
     result = {}
-    for key, step, grant in dev.granted(data):
+    for key, step, grant in granted_rows:
         operation = grant.get("operation")
         if not dev.text(operation) or operation not in merged:
             continue
         if operation in result:
             result[operation] = "ambiguous operation"
             continue
+        if operation in mandated_ops:
+            m = mandated_ops[operation]
+            if len(used_ops_by_mandate.get(m.id, ())) > m.max_operations:
+                result[operation] = "mandate operation limit exceeded"
+                continue
         try:
             result[operation] = _offer(data, key, step, grant, merged[operation], now,
                                        allow_handoffs=allow_handoffs)
@@ -592,15 +628,30 @@ def serve(host, source, permits, stop, *, interval, mandates=()):
     from gui_relay import Supervisor
     issued = {}
     mandated_ops = {}
+    supply_used_ops = {}
 
     def supply():
-        nonlocal mandated_ops
+        nonlocal mandated_ops, supply_used_ops
         auto_permits, auto_mandates = materialize_permits(host, mandates, permits=permits)
         issued.clear()
         issued.update(auto_permits)
         issued.update(permits)
         mandated_ops = auto_mandates
-        return offers(host, issued, allow_handoffs=True)
+        next_used = {}
+        if mandated_ops:
+            snap_data = dev.snapshot(host)
+            all_ops = [j.get("operation") for j in snap_data.get("_jobs", ())]
+            all_ops.extend(g.get("operation") for _, _, g in dev.granted(snap_data))
+            all_ops.extend(auto_permits)
+            for m in mandated_ops.values():
+                if m.id not in next_used:
+                    prefix = f"mandate:{m.id}:"
+                    next_used[m.id] = {
+                        item_op for item_op in all_ops
+                        if dev.text(item_op) and item_op.startswith(prefix)
+                    }
+        supply_used_ops = next_used
+        return offers(host, issued, allow_handoffs=True, _mandated_ops=mandated_ops)
 
     def verify(job):
         # A connection or authorization can change between plan selection and booking.
@@ -617,6 +668,39 @@ def serve(host, source, permits, stop, *, interval, mandates=()):
                 return False
             active = {item.id: item for item in _valid_mandates(mandates, host.clock())}
             if active.get(m.id) is not m:
+                return False
+            try:
+                fresh_raw = dev.read(host.development_path())
+            except Exception:
+                return False
+            if not isinstance(fresh_raw, dict):
+                return False
+            fresh_live_map = fresh_raw.get("live", {})
+            if not isinstance(fresh_live_map, dict):
+                return False
+            fresh_live = fresh_live_map.get(permit.request)
+            if not isinstance(fresh_live, dict):
+                return False
+            fresh_snap = fresh_live.get("snapshot")
+            if not isinstance(fresh_snap, dict) or fresh_snap.get("run") != permit.run:
+                return False
+            fresh_grants = fresh_live.get("grants")
+            if not isinstance(fresh_grants, dict):
+                return False
+            fresh_grant = fresh_grants.get(permit.step)
+            if fresh_grant and (not isinstance(fresh_grant, dict) or fresh_grant.get("operation") != op):
+                return False
+            prefix = f"mandate:{m.id}:"
+            fresh_ops = set(supply_used_ops.get(m.id, ()))
+            fresh_ops.add(op)
+            for live_item in fresh_live_map.values():
+                if isinstance(live_item, dict) and isinstance(live_item.get("grants"), dict):
+                    for grant_item in live_item["grants"].values():
+                        if isinstance(grant_item, dict):
+                            g_op = grant_item.get("operation")
+                            if dev.text(g_op) and g_op.startswith(prefix):
+                                fresh_ops.add(g_op)
+            if len(fresh_ops) > m.max_operations:
                 return False
         handoff = permit.handoff
         actor_epoch = job["actor"], job["epoch"]

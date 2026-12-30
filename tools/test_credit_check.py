@@ -165,6 +165,12 @@ class Credits(unittest.TestCase):
             "> ~~~ ./LICENSE ./NOTICE\n> See ./LICENSE.old and ./NOTICE.bak\n> ~~~\n",
             "See ./LICENSE.old and ./NOTICE.bak\n~~~ ./LICENSE ./NOTICE\n~~~\n",
             "| Files |\n|---|\n| ./LICENSE.old ./NOTICE.bak | ./LICENSE | ./NOTICE |\n",
+            "| Files |\n:-:\n| ./LICENSE.old ./NOTICE.bak | ./LICENSE | ./NOTICE |\n",
+            "| Files |\n:--\n| ./LICENSE.old ./NOTICE.bak | ./LICENSE | ./NOTICE |\n",
+            "> | Files |\n> :-:\n> | ./LICENSE.old ./NOTICE.bak | ./LICENSE | ./NOTICE |\n",
+            "_参照 ./LICENSE_と./NOTICE を参照\n",
+            "- _x\n- ./LICENSE_\n- ./NOTICE\n",
+            "| A | B | C |\n|---|---|---|\n| _x | ./LICENSE_ | ./NOTICE |\n",
         ]:
             with self.subTest(rejected=line):
                 for root in (self.source, self.pack):
@@ -212,6 +218,7 @@ class Credits(unittest.TestCase):
             "./LICENSEまたは./NOTICE\n",
             "./LICENSE及び./NOTICE\n",
             "**./LICENSE**と**./NOTICE**を参照\n",
+            "| Files |\n:-:\n| ./LICENSE |\n| ./NOTICE |\n",
         ]:
             with self.subTest(accepted=line):
                 for root in (self.source, self.pack):
@@ -221,6 +228,13 @@ class Credits(unittest.TestCase):
             head = "# Intro\n\n" + base + "See [./LICENSE] and [./NOTICE].\n"
             self.put(self.source, "README.md", head + "\n## More\n")
             self.put(self.pack, "README.md", head + "\n[./LICENSE]: ./LICENSE.old\n[./NOTICE]: ./NOTICE.bak\n\n## More\n")
+            with self.assertRaises(ValueError):
+                self.compare()
+        with self.subTest("pack_commented_after_alias"):
+            self.put(self.source, "README.md", "# Intro\n\n" + README + "\n## More\n")
+            self.put(self.pack, "README.md",
+                     "# Intro\n\n" + README.replace("./NOTICE", "./NOTICE.bak")
+                     + "\n<!--\n" + README + "-->\n\n## More\n")
             with self.assertRaises(ValueError):
                 self.compare()
 

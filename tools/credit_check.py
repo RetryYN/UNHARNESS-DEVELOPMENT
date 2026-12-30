@@ -79,11 +79,11 @@ BREAK = re.compile(r"<br[ \t]*/?>", re.IGNORECASE)
 HTML_TAG = re.compile(r"<[A-Za-z/!?]")
 PARTICLES = "はがをにへとやのもか"
 TOKEN_SPLIT = re.compile(
-    r"(?:[ \t\r\n|　：、。（）「」『』【】]+"
+    r"(?:[ \t\r\n|　：、。（）「」『』【】“”‘’]+"
     rf"|(?<=[^\x00-\x7f])[{PARTICLES}](?=\./)"
     r"|(?:(?<=\./LICENSE)|(?<=\./NOTICE))"
-    r"(?:(?:および|及び|または)(?=\./)|です(?=[。！？\s]|$)"
-    rf"|[{PARTICLES}](?=[^\x00-\x7f]|\./|$)))"
+    r"(?:(?:および|及び|または|ならびに)(?=\s|\./)|(?:です|である|で)(?=[。！？\s]|$)"
+    rf"|[{PARTICLES}](?=[^\x00-\x7f]|\s|\./|$)))"
 )
 # Keep punctuation bounded and require the complete token, so even a
 # formatted prefix of a longer file name cannot establish a reference.
@@ -99,18 +99,24 @@ def unformat(text):
     parts = []
     opened = {}
     pos = 0
-    for mark in re.finditer(r"\*+|_+|~+", text):
+    for mark in re.finditer(r"\*+|_+|~+|\||\n(?=[ \t>]*(?:[-+*]|\d+[.)])[ \t])", text):
         tag = mark[0]
+        if tag in ("|", "\n"):
+            opened.clear()  # Cells and list items have independent inline markup.
+            continue
         if tag not in ("*", "**", "***", "_", "__", "~~"):
             continue
         left = text[mark.start() - 1] if mark.start() else " "
         right = text[mark.end()] if mark.end() < len(text) else " "
         parts.append(text[pos:mark.start()])
         pos = mark.end()
-        if tag in opened and not left.isspace() and not (right.isascii() and right.isalnum()):
+        # Underscores cannot delimit emphasis inside a Unicode word.
+        left_word = left.isalnum() and (left.isascii() or tag.startswith("_"))
+        right_word = right.isalnum() and (right.isascii() or tag.startswith("_"))
+        if tag in opened and not left.isspace() and not right_word:
             parts[opened.pop(tag)] = ""
         else:
-            if not (left.isascii() and left.isalnum()) and not right.isspace():
+            if not left_word and not right.isspace():
                 opened[tag] = len(parts)
             parts.append(tag)
     return "".join(parts) + text[pos:]
@@ -121,8 +127,7 @@ def hidden_cells(block):
     width = None
     for line in block.split("\n"):
         row = line.lstrip(" \t>").rstrip(" \t")
-        if "|" not in row:
-            continue
+        # A one-column delimiter may omit both outer pipes.
         cells = row.removeprefix("|").removesuffix("|").split("|")
         if width is not None and len(cells) > width:
             return True
@@ -138,8 +143,9 @@ def credit_refs(block, *documents):
     if "~~~" in block or "```" in block or hidden_cells(block):
         return set()
     for doc in documents:
-        before = doc.partition(block)[0]
-        if before.rfind("<!--") > before.rfind("-->"):
+        # Match the same complete lines used by compare, never an alias prefix.
+        before, matched, _ = ("\n" + doc + "\n").partition("\n" + block + "\n")
+        if not matched or before.rfind("<!--") > before.rfind("-->"):
             return set()
     # Inspect the full paragraph before skipping labels, titles or images.
     # Only simple breaks and automatic URLs may occur inside angle brackets.

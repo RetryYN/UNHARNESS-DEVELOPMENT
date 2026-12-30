@@ -171,7 +171,23 @@ MAIL = re.compile(r"<[\w.+-]+@[\w.-]+>", re.ASCII)
 COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--|<!--)[^\n])*-->")
 
 
+def ambiguous_html(prefix):
+    # Raw HTML continues through the next blank line. Markdown backticks,
+    # fences and autolinks have no escaping power in that context. Check
+    # before consuming any Markdown tokens, including list continuations.
+    for paragraph in re.split(r"\n[ \t]*\n", prefix):
+        if not (PRESENTATION.search(paragraph) or BREAK.search(paragraph)):
+            continue
+        for angle in re.finditer("<", paragraph):
+            if not (PRESENTATION.match(paragraph, angle.start())
+                    or BREAK.match(paragraph, angle.start())):
+                return True
+    return False
+
+
 def inside_raw_block(prefix):
+    if ambiguous_html(prefix):
+        return True
     pos = 0
     stack = []
     details = 0

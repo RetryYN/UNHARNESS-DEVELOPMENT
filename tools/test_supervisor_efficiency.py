@@ -232,6 +232,27 @@ class Efficiency(unittest.TestCase):
         self.assertEqual([event["ref"] for event in timelines["A"] if event["kind"] == "failed"],
                          [events[2]["ref"], first["ref"], second["ref"]])
 
+    def test_every_deferred_verdict_is_timed_once_when_its_version_returns(self):
+        cases = (("failed", "rejected", [4]), ("rejected", "failed", [3]),
+                 ("rejected", "rejected", [3, 4]))
+        for first, second, expected in cases:
+            with self.subTest(first=first, second=second):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                check = events[4]
+                prior = dict(head="e" * 40, tree="f" * 40)
+                objections = [dict(kind=kind, ref=f"prior-{at}", at=at, requested_ms=2, **prior)
+                              for at, kind in enumerate((first, second), 5)]
+                events[2:] = [check | prior | dict(at=3, ref="prior-check"), check | dict(at=4),
+                              *objections,
+                              check | prior | dict(at=7, ref="restore"), deepcopy(objections[-1]),
+                              dict(kind="repair_started", at=8, ref="repair")]
+                waits = efficiency.measure(plan, log)["waits"]["A"]
+                self.assertEqual(waits["review_ms"], expected)
+                self.assertEqual([item["repair_ms"] for item in waits["ci"]],
+                                 [8 - e["at"] for e in objections if e["kind"] == "failed"])
+                self.assertEqual(efficiency.metrics.measure(plan, log)["changes"]["A"]["repair_ms"], [3])
+
     def test_first_valid_investigation_across_jobs_before_one_repair(self):
         for first, second, delay in ((6, 5, 2), (None, 4, 1), (6, 3, 3), (8, 7, 4), (True, 8, None)):
             with self.subTest(first=first, second=second):

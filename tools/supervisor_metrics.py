@@ -203,13 +203,11 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
             active = candidate()
             for prior, objections in list(delayed.items()):
                 if active and overlaps(active, [prior]):
-                    first, *later = objections
                     if timeline is not None:
-                        # Preserve the verdict chosen by scoring and include the
-                        # other failed jobs on this version for CI timing.
-                        timeline.append(first)
-                        timeline.extend(event for event in later if event["kind"] == "failed")
-                    fail(first, active)
+                        # Time every distinct job and verdict. Only the first
+                        # objection sets the scorer's original repair clock.
+                        timeline.extend(objections)
+                    fail(objections[0], active)
                     del delayed[prior]
     state = ("unobserved" if run["complete"] is not True else "not-started" if start is None
              else "repair" if failed is not None else "check" if not checked

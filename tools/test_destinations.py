@@ -203,32 +203,34 @@ class Destinations(unittest.TestCase):
         self.assertEqual(len(report["unsupported"]), 4)
         self.assertIn("no-valid-manifest", report["reasons"])
 
-    def test_extended_secret_files_not_read(self):
-        self.put("package.json", '{"name":"new"}')
-        secret_files = [
-            "id_ed25519", "id_ed25519_sk", "id_ecdsa", "id_ecdsa_sk", "id_dsa",
-            "cert.pfx", "trust.jks", "app.keystore",
-            "state.sqlite3", "state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal",
-            "state.db-wal", "state.db-shm", "state.db-journal",
-            ".pypirc", "credentials.json", ".credentials.json", ".claude/settings.local.json",
-        ]
-        payload = b"example-source/DEMO_AGENT-HARNESS\xff"
-        for name in secret_files:
-            path = self.root / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(payload)
-        report = scan(self.root)
-        self.assertEqual(report["state"], "review")
-        self.assertEqual(report["findings"], [])
-        self.assertEqual(report["reasons"], ["uninspected-input"])
-        expected_unsupported = sorted(
-            ({"path": name, "reason": "sensitive-or-oversize"} for name in secret_files),
-            key=lambda item: item["path"],
-        )
-        self.assertEqual(
-            sorted(report["unsupported"], key=lambda item: item["path"]),
-            expected_unsupported,
-        )
+        with self.subTest("extended_secret_files"):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / "package.json").write_text('{"name":"new"}', encoding="utf-8")
+                secret_files = [
+                    "id_ed25519", "id_ed25519_sk", "id_ecdsa", "id_ecdsa_sk", "id_dsa",
+                    "cert.pfx", "trust.jks", "app.keystore",
+                    "state.sqlite3", "state.sqlite-wal", "state.sqlite-shm", "state.sqlite-journal",
+                    "state.db-wal", "state.db-shm", "state.db-journal",
+                    ".pypirc", "credentials.json", ".credentials.json", ".claude/settings.local.json",
+                ]
+                payload = b"example-source/DEMO_AGENT-HARNESS\xff"
+                for name in secret_files:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(payload)
+                report = scan(root)
+                self.assertEqual(report["state"], "review")
+                self.assertEqual(report["findings"], [])
+                self.assertEqual(report["reasons"], ["uninspected-input"])
+                expected_unsupported = sorted(
+                    ({"path": name, "reason": "sensitive-or-oversize"} for name in secret_files),
+                    key=lambda item: item["path"],
+                )
+                self.assertEqual(
+                    sorted(report["unsupported"], key=lambda item: item["path"]),
+                    expected_unsupported,
+                )
 
     def test_cli_codes_and_git_safety(self):
         def run():

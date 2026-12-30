@@ -29,7 +29,9 @@ def _declaration(body):
 
 
 def _item(row, url):
-    body = row.get("body") or ""
+    body = row.get("body")
+    if body is None:
+        body = ""
     account = row.get("user") or row.get("author")
     actual = row.get("html_url") or row.get("url")
     author = account.get("login") if isinstance(account, dict) else None

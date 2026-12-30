@@ -44,8 +44,12 @@ def micros(value):
     return (when - EPOCH) // timedelta(microseconds=1)
 
 
+def identifier(value):
+    return text(value) or type(value) is int
+
+
 def ident(value):
-    check(text(value) or type(value) is int, "invalid-record")
+    check(identifier(value), "invalid-record")
     return str(value)
 
 
@@ -124,7 +128,7 @@ def used(source):
                               ("merge", "merge", "ref"), ("receipt", "receipt", "ref")):
         rows = source.get(field)
         for row in rows if isinstance(rows, list) else [rows]:
-            if isinstance(row, dict) and isinstance(row.get(name), (str, int)):
+            if isinstance(row, dict) and identifier(row.get(name)):
                 yield kind, str(row[name])
 
 

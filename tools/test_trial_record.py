@@ -570,6 +570,16 @@ class TrialRecord(unittest.TestCase):
         for name in ("booking", "merge", "receipt"):
             self.held("duplicate-" + name, lambda rows: rows["A"][name].update(ref=rows["B"][name]["ref"], at="bad"), "AB")
 
+    def test_identifiers_are_compared_by_value(self):
+        def pair(first, second):
+            def edit(rows):
+                rows["A"]["checks"][0]["job"], rows["B"]["checks"][0]["job"] = first, second
+            return edit
+
+        self.held("duplicate-job", pair(123, "123"), "AB")
+        # A malformed value is not an identifier, so it cannot collide with a valid one.
+        self.held("invalid-record", pair(True, "True"))
+
     def test_malformed_values_are_held(self):
         def put(path, name, value):
             def edit(rows):

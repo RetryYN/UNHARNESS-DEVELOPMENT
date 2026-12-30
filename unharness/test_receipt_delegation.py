@@ -1,6 +1,7 @@
 """One-result delegation in a disposable supervisor ledger."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import sqlite3
 from threading import Barrier
 import unittest
 from unittest.mock import patch
@@ -170,6 +171,47 @@ class ReceiptDelegationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "revoked receipt delegation"):
             Session(self.reopen(), new.peer).receive(*self.args)
         self.assertEqual(self.host.status("one")["phase"], "received")
+
+    def test_legacy_write_cannot_receive_a_delegated_result(self):
+        from gui_relay import _load, _save
+
+        self.confirm()
+        self.host.delegate_receipt(self.grant)
+        before = self.snapshot()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "updated supervisor"):
+            with transaction(self.relay.path) as db:
+                job = _load(db, self.host.scope, *self.args[:2])
+                # The previous receiver marked the result received without recording a recipient.
+                job.update(phase="received", received=self.host.clock())
+                _save(db, self.host.scope, job)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.successor.receive(*self.args), "done")
+
+    def test_reissue_cannot_reuse_an_earlier_approval_id(self):
+        self.confirm()
+        for grant in (self.grant, replace(self.grant, approval="approval-2")):
+            self.approved.add(grant)
+            self.host.delegate_receipt(grant)
+            self.host.revoke_receipt(grant)
+        reused = replace(self.grant, expires=190)
+        self.approved.add(reused)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "conflicting receipt delegation"):
+            self.reopen().delegate_receipt(reused)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_fresh_approval_cannot_redirect_to_another_recipient(self):
+        self.confirm()
+        self.host.delegate_receipt(self.grant)
+        self.host.revoke_receipt(self.grant)
+        route = replace(gui.candidate("claude", gui.TASK).route, model="other-model")
+        other = self.host.bind(Peer("other", 1), route, "claude", 610)
+        redirected = replace(self.grant, recipient=other.peer, approval="approval-2")
+        self.approved.add(redirected)
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "conflicting receipt delegation"):
+            self.reopen().delegate_receipt(redirected)
+        self.assertEqual(self.snapshot(), before)
 
     def test_old_and_new_receivers_cannot_both_record(self):
         self.confirm()

@@ -42,6 +42,86 @@ class Placement(unittest.TestCase):
     def book(self, task, *options, at=10, pin=None):
         return place(self.db, task, options, at, reserve=True, pin=pin)
 
+    def test_missing_after_denial_keeps_blocked_reading_for_older_clients(self):
+        self.db.observe(WEEK, Reading(10, 50, None, blocked=True))
+        self.db.observe(WEEK, Reading(15, 50, None))
+        with transaction(self.path) as db:
+            blocked, = db.execute("SELECT json_extract(reading, '$[3]') FROM allowance WHERE k=?",
+                                  (WEEK.key(),)).fetchone()
+        self.assertEqual(blocked, 1)
+
+    def test_repeated_allow_keeps_first_clearance_time(self):
+        for start, first, second, at in ((0, 20, 30, 25), (700, 705, 800, 750)):
+            with self.subTest(start=start):
+                w = replace(WEEK, pool=str(start))
+                target = replace(w, start=start, end=start + 700)
+                for window in (w, target):
+                    self.db.configure(window, Policy())
+                self.db.observe(w, Reading(10, 50, None, blocked=True))
+                self.db.observe(target, Reading(first, target.end, 30))
+                self.db.observe(target, Reading(second, target.end, 25))
+                ledger = Ledger(self.path)
+                self.assertTrue(ledger.balance(target, first - 1).refused)
+                for now in (first, at, second - 1):
+                    self.assertFalse(ledger.balance(target, now).refused)
+                task = replace(TASK, operation=str(start))
+                self.assertEqual(self.book(task, option(target, task=task), at=at)["state"], "reserved")
+
+    def test_legacy_write_preserves_last_decision_across_rotation(self):
+        next_week = replace(WEEK, start=700, end=1400)
+        for window in (WEEK, next_week):
+            self.db.configure(window, Policy())
+        self.db.observe(WEEK, Reading(695, 699, None, blocked=True))
+        with transaction(self.path) as db:
+            db.execute("DELETE FROM quota_access")
+            # Simulate an older writer before and after a successful observation.
+            db.execute("UPDATE allowance SET reading=? WHERE k=?", ("[701,710,20,false]", next_week.key()))
+            db.execute("UPDATE allowance SET reading=? WHERE k=?", ("[702,710,null,false]", next_week.key()))
+        self.db = Ledger(self.path)
+        self.assertTrue(self.db.balance(next_week, 700).refused)
+        self.assertFalse(self.db.balance(next_week, 702).refused)
+
+    def test_old_clock_cannot_bypass_newer_denial(self):
+        next_week = replace(WEEK, start=700, end=1400)
+        for window in (WEEK, next_week):
+            self.db.configure(window, Policy())
+        self.db.observe(WEEK, Reading(690, 699, 20))
+        self.db.observe(next_week, Reading(705, 710, None, blocked=True))
+        self.assertTrue(self.db.balance(WEEK, 695).refused)
+        self.assertTrue(self.db.balance(next_week, 704).refused)
+        self.db.observe(next_week, Reading(706, 710, 20))
+        self.assertTrue(self.db.balance(next_week, 705).refused)
+        self.assertFalse(self.db.balance(next_week, 706).refused)
+
+    def test_provider_denial_survives_rotation_and_only_new_evidence_clears_it(self):
+        first = replace(WEEK, pool="provider")
+        next_week = replace(first, start=700, end=1400, unit="bp")
+        later = replace(next_week, start=1400, end=2100)
+        other = replace(next_week, source="other")
+        other_kind = replace(next_week, kind="session")
+        for window in (first, next_week, later, other, other_kind):
+            self.db.configure(window, Policy())
+        self.db.observe(first, Reading(695, 699, None, blocked=True))
+        with transaction(self.path) as db:
+            db.execute("DELETE FROM quota_access")  # Before upgrading, only the reading existed.
+        self.db = Ledger(self.path)
+        self.assertTrue(self.db.balance(first, 699).blocked)
+        self.assertTrue(self.db.balance(next_week, 700).blocked)
+        self.assertNotEqual(self.book(TASK, option(next_week), at=700)["state"], "reserved")
+        self.assertFalse(self.db.balance(other, 700).blocked)
+        self.assertFalse(self.db.balance(other_kind, 700).blocked)
+
+        self.db.observe(next_week, Reading(701, 710, None))
+        self.assertTrue(self.db.balance(next_week, 701).blocked)
+        self.db.observe(next_week, Reading(705, 710, 20))
+        self.assertTrue(self.db.balance(next_week, 704).blocked)
+        self.assertFalse(self.db.balance(next_week, 705).blocked)
+        self.db.observe(next_week, Reading(706, 710, None))
+        self.db.observe(first, Reading(696, 699, None, blocked=True))
+        self.db = Ledger(self.path)
+        self.assertFalse(self.db.balance(next_week, 710).blocked)
+        self.assertFalse(self.db.balance(later, 1400).blocked)
+
     def test_codex_blocked_claude_works_ag_can_review(self):
         limited = replace(WEEK, source="codex")
         self.db.configure(limited, Policy(protect=True))

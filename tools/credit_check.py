@@ -139,21 +139,61 @@ def hidden_cells(block):
 # The supported README subset cannot prove visibility across arbitrary HTML.
 # Allow simple closed metadata without embedded markup and explicit block
 # boundaries. Never use a closing tag from an attribute, comment or code span.
-METADATA = re.compile(r"<!--(?!>)[^<]*?-->|<\?[^<]*?\?>|<!\[CDATA\[[^<]*?\]\]>|<![A-Za-z][^<>]*>")
+METADATA = re.compile(r"<!--(?!-?>)[^<]*?-->|<\?[^<]*?\?>|<!\[CDATA\[[^<]*?\]\]>|<![A-Za-z][^<>]*>")
 RAW_LINE = re.compile(
     r"""<(script|style|textarea|pre|template|title)(?:[ \t]+[\w:-]+(?:=(?:"[^"<>]*"|'[^'<>]*'))?)*>""",
     re.IGNORECASE | re.ASCII,
 )
 
 
+# Only skip complete top-level fences. Consume their contents before HTML
+# recognition, so examples cannot close a real block or open a fake one.
+PREFIX_TOKEN = re.compile(r"^ {0,3}(`{3,}|~{3,}|\$\$)[^\n]*|<[A-Za-z/!?]|`+", re.M)
+PRESENTATION = re.compile(
+    r"""<(?:/(?:p|a|details|summary|kbd)|(?:p|img|a|details|summary|kbd)"""
+    r"""(?:[ \t]+(?:align|src|alt|width|height|name|href|id|title)=(?:"[^"<>\n]*"|'[^'<>\n]*'))*[ \t]*/?)>""",
+    re.I | re.ASCII,
+)
+COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--|<!--)[^\n])*-->")
+
+
 def inside_raw_block(prefix):
     pos = 0
     stack = []
-    while marker := HTML_TAG.search(prefix, pos):
+    details = 0
+    while marker := PREFIX_TOKEN.search(prefix, pos):
         start = marker.start()
         if not stack:
-            inline = BREAK.match(prefix, start) or AUTOLINK.match(prefix, start)
+            if fence := marker[1]:
+                if fence == "$$" or (fence[0] == "`" and "`" in marker[0].split(fence, 1)[1]):
+                    return True
+                closing = re.compile(r"^ {0,3}" + fence[0] + "{%d,}[ \t]*$" % len(fence), re.M)
+                end = closing.search(prefix, marker.end())
+                if not end:
+                    return True
+                pos = end.end()
+                continue
+            if marker[0].startswith("`"):
+                # Only simple code spans outside HTML. Never mask escapes,
+                # delimiters or markup split across a line.
+                code = CODE.match(prefix, start)
+                if (code and not prefix.startswith("`", code.end())
+                        and "\\" not in prefix[prefix.rfind("\n", 0, start)+1:code.end()]
+                        and re.fullmatch(r"[^<>]*<[A-Za-z][\w-]*>[^<>]*", code[1])):
+                    pos = code.end()
+                else:
+                    pos = marker.end()
+                continue
+            inline = (BREAK.match(prefix, start) or AUTOLINK.match(prefix, start)
+                      or PRESENTATION.match(prefix, start) or COMMENT.match(prefix, start))
             if inline:
+                tag = inline[0].lower()
+                if tag.startswith("<details"):
+                    details += 1
+                elif tag == "</details>":
+                    if not details:
+                        return True
+                    details -= 1
                 pos = inline.end()
                 continue
         # Accept only flush-left metadata and contiguous empty raw blocks.
@@ -179,7 +219,7 @@ def inside_raw_block(prefix):
             pos = opening.end()
         if pos < len(prefix) and prefix[pos] not in "\n<":
             return True
-    return bool(stack)
+    return bool(stack or details)
 
 
 def credit_refs(block, *documents):

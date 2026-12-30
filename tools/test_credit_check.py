@@ -267,8 +267,12 @@ class Credits(unittest.TestCase):
             "<div hidden>", '<div style="display:none">', "<iframe>", "<noembed>",
             "<noframes>", '<div title="', "<template>\n<!-- </template> -->",
             "<script>\n<style>\n</script>", "<section hidden>",
+            "```text", "~~~", "  ````\n```", "```mermaid\naccDescr {",
+            "<!--->\n```\n-->", "```\n~~~", "$$", "<details hidden>",
+            '<p style="display:none">', '<a title="<template>">',
             "<template>\n\n```\n</template>\n```",
             "<title>\n\n~~~\n</title>\n~~~",
+            "<details>", "<details><details></details>",
             "<template>\n\n    </template>", "<template>\n\n\t</template>",
             "<template><template>\n\n    </template>\n</template>",
             "- item\n\n  <!-- a\n\n-->", "1. item\n\n   <!-- a\n\n-->",
@@ -281,7 +285,12 @@ class Credits(unittest.TestCase):
                     self.put(self.pack, "README.md", hidden)
                     with self.assertRaisesRegex(ValueError, "incomplete-attribution"):
                         self.compare()
-        for prefix in ("<!-- Intro -->", "<https://example.invalid>", "Intro<br />",
+        for prefix in ('<p align="center"><img src="badge.png" alt="badge"></p>',
+                       '<a name="intro"></a>', '<details><summary>Intro</summary></details>',
+                       '<kbd>Enter</kbd>', '`<div>`', '`ut run <file>`',
+                       '```ts\nArray<string>\n```', '~~~html\n<template>\n~~~~',
+                       '# Intro <!-- omit in toc -->', '  <!-- note -->', '<!-- <b>note</b> -->',
+                       "<!-- Intro -->", "<https://example.invalid>", "Intro<br />",
                        "2 < 3", "<?test ?>", "<!-- Intro\ncontinued -->"):
             with self.subTest(visible=prefix):
                 for root in (self.source, self.pack):

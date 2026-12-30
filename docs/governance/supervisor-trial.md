@@ -65,6 +65,8 @@ permits[operation] = replace(
 
 ## 記録を採点する
 
+`python3 -B tools/trial_record.py PLAN.json SOURCES.json` は、実行・入力・CI・査読・合流・受領の原本の記録（時差付き ISO 8601）を `OBSERVATIONS` の形式に変換します。入力の形は[合成例](../../tools/test_trial_record.py)を参照してください。確認できない依頼は `complete` を偽にし、`reasons` に理由コードを残します。採点はこの出力を次の採点器に渡します。
+
 `python3 -B tools/supervisor_metrics.py PLAN.json OBSERVATIONS.json` は[合成例](../../tools/test_supervisor_metrics.py)と同じ形式の確認済み記録を読みます。対象3件、構成、受け手を開始前に固定します。時刻は同一の時計によるミリ秒です。`windows` は重ならない観測区間で、`eligible` は独立作業と適任者の一対一の対応、`running` は実際に着手して動いている作業です。未観測の時間や並列機会がない場合を区別します。
 
 - `eligible` のキーと `running` の各要素には計画の `changes[].id` と同じ作業 ID を使います。各作業の着手から完了までと、その作業が実際に動いた区間の重なりをミリ秒で合計します。区間の終端は含めません。`active_ms` が 0 なら、予約、別件の稼働、完了後の活動があっても無介入完了に数えません。並列機会がない逐次実行でも採点できます。

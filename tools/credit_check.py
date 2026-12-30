@@ -154,6 +154,10 @@ PRESENTATION = re.compile(
     r"""(?:[ \t]+(?:align|src|alt|width|height|name|href|id|title)=(?:"[^"<>\n]*"|'[^'<>\n]*'))*[ \t]*/?)>""",
     re.I | re.ASCII,
 )
+# Never skip a visibility-changing delimiter based on inferred code context.
+EXAMPLE_TAG = re.compile(r"</?(?!(?:details|template|script|style|title|textarea|iframe|noembed|noframes)\b)[a-z][\w-]*(?:, [a-z][\w-]*)*>", re.I | re.ASCII)
+EXAMPLE = re.compile(r"(?:[^<>`\n]|" + EXAMPLE_TAG.pattern + ")*", re.I | re.ASCII)
+MAIL = re.compile(r"<[\w.+-]+@[\w.-]+>", re.ASCII)
 COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--|<!--)[^\n])*-->")
 
 
@@ -171,29 +175,40 @@ def inside_raw_block(prefix):
                 end = closing.search(prefix, marker.end())
                 if not end:
                     return True
+                body = prefix[marker.end():end.start()]
+                # Lists and HTML blocks can change Markdown fence boundaries.
+                # Only standalone examples can contain raw markup.
+                if (not all(EXAMPLE.fullmatch(line) for line in body.splitlines())
+                        and (prefix[start] == " " or (start > 1 and not prefix.endswith("\n\n", 0, start))
+                             or not end[0].startswith(fence))):
+                    return True
                 pos = end.end()
                 continue
             if marker[0].startswith("`"):
-                # Only simple code spans outside HTML. Never mask escapes,
-                # delimiters or markup split across a line.
                 code = CODE.match(prefix, start)
-                if (code and not prefix.startswith("`", code.end())
-                        and "\\" not in prefix[prefix.rfind("\n", 0, start)+1:code.end()]
-                        and re.fullmatch(r"[^<>]*<[A-Za-z][\w-]*>[^<>]*", code[1])):
+                if code and EXAMPLE.fullmatch(code[1]):
                     pos = code.end()
                 else:
                     pos = marker.end()
                 continue
+            if prefix.startswith("    ", prefix.rfind("\n", 0, start) + 1):
+                example = EXAMPLE_TAG.match(prefix, start)
+                if example:
+                    pos = example.end()
+                    continue
             inline = (BREAK.match(prefix, start) or AUTOLINK.match(prefix, start)
-                      or PRESENTATION.match(prefix, start) or COMMENT.match(prefix, start))
+                      or PRESENTATION.match(prefix, start) or COMMENT.match(prefix, start)
+                      or MAIL.match(prefix, start))
             if inline:
                 tag = inline[0].lower()
                 if tag.startswith("<details"):
-                    details += 1
-                elif tag == "</details>":
-                    if not details:
+                    if details or (start and prefix[start - 1] != "\n"):
                         return True
-                    details -= 1
+                    details = inline.end()
+                elif tag == "</details>":
+                    if not details or re.search(r"[`\\\n]", prefix[details:start]):
+                        return True
+                    details = 0
                 pos = inline.end()
                 continue
         # Accept only flush-left metadata and contiguous empty raw blocks.
@@ -220,6 +235,10 @@ def inside_raw_block(prefix):
         if pos < len(prefix) and prefix[pos] not in "\n<":
             return True
     return bool(stack or details)
+
+
+def visible_label(label):
+    return any(c.isalnum() for c in label[0][1:-1])
 
 
 def credit_refs(block, *documents):
@@ -273,6 +292,8 @@ def credit_refs(block, *documents):
                 if not link:
                     return set()
                 target, i = link[1] or link[2], link.end()
+                if target in CREDIT_TARGETS and not visible_label(LABEL.match(image[0], 1)):
+                    return set()
         elif block[i] == "[":
             label = LABEL.match(block, i)
             # Interior line breaks are supported. A dangling line break
@@ -289,6 +310,8 @@ def credit_refs(block, *documents):
             if not link:
                 return set()
             target = link[1] or link[2]
+            if target in CREDIT_TARGETS and not visible_label(label):
+                return set()
             # A slash can join two inline references, never two bare paths.
             if (len(plain) >= 2 and plain[-1] == "/" and
                     plain[-2] in CREDIT_TARGETS and target in CREDIT_TARGETS):

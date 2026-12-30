@@ -62,8 +62,110 @@ def text(index, name):
     return value
 
 
-def exact_ref(block, name):
-    return re.search(rf"(?<![\w./\\~:-])\./{re.escape(name)}(?![\w/\\~?#-]|\.(?!\s|$))", block) is not None
+CREDIT_TARGETS = {"./LICENSE", "./NOTICE"}
+LINK_TARGET = re.compile(
+    r"""^(?:<([^<>\r\n]+)>|([^\s()<>]+))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?$"""
+)
+CLOSE_MARK = r"""(?:\*{1,2}|_{1,2}|~~)(?=$|\s|[)"'.,;:!?）】」』])"""
+PLAIN_REF = re.compile(
+    r"""(?<![A-Za-z0-9./\\+@=%&#?-])(?<![A-Za-z0-9]_)(\./(?:LICENSE|NOTICE))"""
+    rf"""(?=$|\s|[^\x00-\x7f]|[)"']|{CLOSE_MARK}|(?:(?:\.{{3}}|[.,;:!?])(?=$|\s|[)"'）】」』]|{CLOSE_MARK})))"""
+)
+
+
+def credit_refs(block):
+    """Collect exact ./LICENSE and ./NOTICE references in a single forward pass."""
+    found, plain, i, end = set(), [], 0, len(block)
+    next_ticks, last_by_len = {}, {}
+    p = 0
+    while p < end:
+        if block[p] == "`":
+            q = p
+            while q < end and block[q] == "`":
+                q += 1
+            n = q - p
+            if n in last_by_len:
+                next_ticks[last_by_len[n]] = p
+            last_by_len[n] = p
+            p = q
+        else:
+            p += 1
+    while i < end:
+        ch = block[i]
+        if block.startswith("<!--", i):
+            close = block.find("-->", i + 4)
+            plain.append(" ")
+            i = end if close < 0 else close + 3
+            continue
+        if ch == "`":
+            j = i
+            while j < end and block[j] == "`":
+                j += 1
+            close = next_ticks.get(i)
+            if close is not None:
+                body = block[j:close].strip()
+                if body in CREDIT_TARGETS:
+                    found.add(body)
+                plain.append(" ")
+                i = close + (j - i)
+            else:
+                plain.append(" ")
+                i = j
+            continue
+        if ch == "[":
+            depth, j, multiline = 1, i + 1, False
+            while j < end and depth > 0:
+                if block[j] == "[":
+                    depth += 1
+                elif block[j] == "]":
+                    depth -= 1
+                elif block[j] in "\r\n":
+                    multiline = True
+                j += 1
+            plain.append(" ")
+            if depth > 0:
+                i = end
+                continue
+            if j < end and block[j] == "(":
+                k = j + 1
+                while k < end and block[k] not in ")\r\n":
+                    if block[k] == "<":
+                        gt = k + 1
+                        while gt < end and block[gt] not in ">\r\n":
+                            gt += 1
+                        k = gt + 1 if gt < end and block[gt] == ">" else gt
+                    else:
+                        k += 1
+                if k < end and block[k] == ")":
+                    if not multiline:
+                        target = LINK_TARGET.match(block[j + 1:k].strip())
+                        dest = (target.group(1) or target.group(2)) if target else None
+                        if dest in CREDIT_TARGETS:
+                            found.add(dest)
+                    i = k + 1
+                else:
+                    i = k
+                continue
+            i = j
+            continue
+        if ch == "<":
+            j = i + 1
+            while j < end and block[j] not in "><\r\n":
+                j += 1
+            plain.append(" ")
+            if j < end and block[j] == ">":
+                body = block[i + 1:j].strip()
+                if body in CREDIT_TARGETS:
+                    found.add(body)
+                i = j + 1
+            else:
+                i = j
+            continue
+        plain.append(ch)
+        i += 1
+    for match in PLAIN_REF.finditer("".join(plain)):
+        found.add(match.group(1))
+    return found
 
 
 def compare(source, pack, changed):
@@ -93,7 +195,7 @@ def compare(source, pack, changed):
     start = "Apache License, Version 2.0.\n\n" + owner.group() + "\n\n"
     require(readme.count(start) == 1, "unknown-readme")
     block = start + readme.split(start)[1].split("\n\n", 1)[0].rstrip("\n")
-    require(exact_ref(block, "LICENSE") and exact_ref(block, "NOTICE"), "incomplete-attribution")
+    require(credit_refs(block) == CREDIT_TARGETS, "incomplete-attribution")
     license_out, notice_out, readme_out = [text(after, name) for name in ROOT_FILES]
     require(license_out == source_license, "license-changed")
     for fragment, output in ((notice, notice_out), (block, readme_out)):

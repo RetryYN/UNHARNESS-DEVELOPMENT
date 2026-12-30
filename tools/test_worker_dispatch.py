@@ -1,5 +1,7 @@
 """Real Git and SQLite in temporary folders. Seats, threads and replies are synthetic."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from copy import deepcopy
 import io
 import json
 from pathlib import Path
@@ -35,15 +37,25 @@ class WorkerDispatch(unittest.TestCase):
         live["snapshot"]["origin_ms"] = now - 100_000
         cases.receipts(data, "scope", "spec", "red")
         self.control = self.write("control.json", data)
-        proof = dict(judged_at=1, expires_at=now + 3_600_000, elapsed_ms=1, usage=1)
+        rule = dict(revision="r1", conditions="c1", version="v1", cases=["repair"], required=["repair"], unit="runs")
+        suites = {stage: dict(rule, min_correct=1) for stage in ("implementation", "review")}
+
+        def proofs(name, provider):
+            return {stage: dict(suite=dict(rule, stage=stage), actual_model=name + "-model", judged_at=1,
+                                route=[provider, name + "-model", "t3-thread", "t3-reply/" + name, "v1"],
+                                expires_at=now + 3_600_000, independent=True,
+                                trials=[dict(case="repair", correct=True, elapsed_ms=1, usage=1, redos=0)])
+                    for stage in suites}
+
+        self.now = now
         seats = {name: dict(family=family, provider=provider, model=name + "-model", epoch=1,
-                            thread="thread-" + name, proof=proof)
+                            thread="thread-" + name, proofs=proofs(name, provider))
                  for name, provider, family in (("lead", "openai", "gpt"), ("dev", "anthropic", "claude"),
                                                 ("check", "gemini", "gemini"))}
         permit = dict(request="A", run=live["snapshot"]["run"], step="build", question="q1",
-                      deadline=now + 1_800_000, worker="dev", reviewer="check")
+                      deadline=now + 1_800_000, worker="dev", reviewer="check", contributors=[])
         self.config = dict(ledger="ledger.sqlite", control="control.json", ids=["tenant", "contract", "project"],
-                           window=[0, now + 7_200_000], runs=5, lead="lead", seats=seats, permits={OP: permit})
+                           window=[0, now + 7_200_000], runs=5, lead="lead", seats=seats, suites=suites, permits={OP: permit})
         self.host = self.write("host.json", self.config)
 
     def write(self, name, value):
@@ -84,7 +96,21 @@ class WorkerDispatch(unittest.TestCase):
 
     def begin(self):
         self.send()
-        return self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
+        run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-run")
+        return run
+
+    def edited(self, change):
+        """Write a changed copy of the configuration, as a hand edit would."""
+        config = deepcopy(self.config)
+        change(config)
+        self.write("host.json", config)
+
+    def records(self):
+        with wd.transaction(self.dir / "ledger.sqlite") as db:
+            log = [tuple(r) for r in db.execute("SELECT * FROM dispatch_log ORDER BY rowid")]
+        return log, self.control.read_bytes()
 
     def commit(self, path="area/done"):
         (self.repo.root / path).write_bytes(b"built")
@@ -92,7 +118,7 @@ class WorkerDispatch(unittest.TestCase):
 
     def done(self, run, head, **changed):
         return dict(dict(operation=OP, generation=1, run=run, verdict="done", output=head, summary="built",
-                         checks=[dict(command="unit", exit=0)], children=[]), **changed)
+                         checks=[dict(command="unit", exit=0)], children=[], imported=[]), **changed)
 
     def phase(self):
         return wd.Dispatch(self.host).job(OP)["phase"]
@@ -103,18 +129,29 @@ class WorkerDispatch(unittest.TestCase):
         self.assertEqual(self.ok("reserve")["assigned"].get("dev", {}).get("operation"), OP)
         letter = self.ok("letter", OP)
         self.assertEqual(letter, self.ok("letter", OP))
-        for part in (OP, self.repo.base, "area/", "q1", "build", '"verdict": "done"'):
+        for part in (OP, self.repo.base, "area/", "q1", "build", '"verdict": "done"',
+                     "他の系譜の変更を持ち込んだら、受領時に元のコミットか担当を申告してください。"):
             self.assertIn(part, letter)
         self.assertEqual(self.ok("status")[0]["next"], "letter, then sending")
         self.assertEqual(self.ok("sending", OP)["send"], "thread-dev")
-        self.assertIn("sending --undelivered", self.ok("status")[0]["next"])
+        self.assertIn("--undelivered --attempt 1", self.ok("status")[0]["next"])
         for _ in range(2):
             self.ok("sent", OP, "--message", "m-sent")
         start = self.reply("start", self.ack(), "m-start")
         first, again = self.ok(*start), self.ok(*start)
         self.assertEqual((first["start"], again["start"], again["run"]), (True, False, first["run"]))
+        # The start confirmation can be recovered and is recorded like the letter.
+        row, = self.ok("status")
+        self.assertEqual((row["next"], first["run"] in row["text"]), ("sending, for the start confirmation", True))
         head = self.commit()
         result = self.reply("result", self.done(first["run"], head), "m-result")
+        self.refused("record the sent run", *result)
+        self.assertEqual(self.ok("sending", OP)["text"], row["text"])
+        self.refused("unknown send result", "sending", OP)
+        for _ in range(2):
+            self.ok("sent", OP, "--message", "m-run")
+        self.refused("already sent", "sending", OP)
+        self.assertEqual(self.ok("status")[0]["next"], "result")
         with patch.object(wd.Supervisor, "confirm", side_effect=OSError("stopped here")):
             self.refused("stopped here", *result)
         self.assertEqual((self.phase(), self.ok("status")[0]["next"]), ("submitted", "result again"))
@@ -126,25 +163,40 @@ class WorkerDispatch(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*),sum(actual) FROM portions WHERE actual IS NOT NULL")
                              .fetchone()[:], (1, 1))
             self.assertEqual([r[0] for r in db.execute("SELECT kind FROM dispatch_log ORDER BY rowid")],
-                             ["sending", "sent", "start", "result"])
+                             ["letter sending", "letter sent", "start", "run sending", "run sent", "result"])
 
     def test_no_resend_while_the_result_is_unknown(self):
         self.ok("reserve")
         self.refused("no open send", "sent", OP, "--message", "m-early")
+        self.refused("not started", *self.reply("result", self.done("none", self.repo.base), "m-early"))
         self.ok("sending", OP)
-        self.refused("unknown send result", "sending", OP)
-        self.ok("sending", OP, "--undelivered", "read the thread, no such message")
+        again = ("sending", OP, "--undelivered", "read the thread, no such message")
+        for args in (("sending", OP), again, (*again, "--attempt", "2"), ("sending", OP, "--attempt", "1")):
+            self.refused("unknown send result", *args)
+        self.refused("record the sent letter", *self.reply("start", self.ack(), "m-start"))
+        self.assertEqual(self.ok(*again, "--attempt", "1")["attempt"], 2)
+        self.refused("unknown send result", *again, "--attempt", "1")  # A second caller checked the same attempt.
+        self.refused("no message ID", "sent", OP, "--message", " ")
         self.ok("sent", OP, "--message", "m-sent")
-        self.refused("already sent", "sending", OP, "--undelivered", "again")
+        self.refused("already sent", *again, "--attempt", "2")
+        self.ok(*self.reply("start", self.ack(), "m-start"))
+        with patch.object(wd.Dispatch, "part", return_value="letter"):
+            self.refused("already sent", "sending", OP)
+        with wd.transaction(self.dir / "ledger.sqlite") as db:
+            job = json.loads(db.execute("SELECT data FROM gui_jobs").fetchone()[0])
+            db.execute("UPDATE gui_jobs SET data=?", (json.dumps(dict(job, phase="submitted")),))
+        self.refused("nothing to send in phase submitted", "sending", OP)
 
     def test_start_requires_the_matching_reply(self):
         self.ok("reserve")
-        self.refused("nothing was sent", *self.reply("start", self.ack(), "m-unsent"))
+        self.refused("record the sent letter", *self.reply("start", self.ack(), "m-unsent"))
         self.ok("sending", OP)
         self.ok("sent", OP, "--message", "m-sent")
         for reason, value, message, sender in (
                 ("another operation", self.ack(operation="A-test"), "m-1", "thread-dev"),
                 ("another generation", self.ack(generation=2), "m-2", "thread-dev"),
+                ("another generation", self.ack(generation=True), "m-2", "thread-dev"),
+                ("no message ID", self.ack(), " ", "thread-dev"),
                 ("not from the assigned worker", self.ack(), "m-3", "thread-check"),
                 ("message ID already used", self.ack(), "m-sent", "thread-dev")):
             with self.subTest(reason):
@@ -156,17 +208,25 @@ class WorkerDispatch(unittest.TestCase):
 
     def test_result_is_checked_against_git_and_the_run(self):
         run = self.begin()
-        before = self.control.read_bytes()
+        before = self.records()
 
         def refuse(reason, message, value, **kw):
-            with self.subTest(reason):
+            with self.subTest(reason, message=message):
                 self.refused(reason, *self.reply("result", value, message, **kw))
+                self.assertEqual(self.records(), before)  # A refusal writes nothing.
 
         refuse("no new commit", "r-0", self.done(run, self.repo.base))
         head = self.commit()
         refuse("another run", "r-1", self.done("other", head))
         refuse("checks did not pass", "r-2", self.done(run, head, checks=[dict(command="unit", exit=1)]))
-        refuse("checks did not pass", "r-3", self.done(run, head, checks=[]))
+        for checks in ([], [dict(command=" ", exit=0)], [dict(command="unit", exit=False)]):
+            refuse("checks did not pass", "r-3", self.done(run, head, checks=checks))
+        for changed in (dict(verdict="fail"), dict(summary=" ")):
+            refuse("missing verdict or summary", "r-3", self.done(run, head, **changed))
+        for name in ("children", "imported"):
+            for people in ([dict(actor="sub", family="gemini")], ["ag"], ["sub"], [["sub"]], [["sub", "unknown"]],
+                           [["sub", "不明"]], [["sub", 1]], "ag", {}, None):
+                refuse("[actor, family] pairs", "r-3", self.done(run, head, **{name: people}))
         refuse("observed model", "r-4", self.done(run, head), model="other-model")
         refuse("message ID already used", "m-start", self.done(run, head))
         (self.repo.root / "area" / "loose").write_bytes(b"x")
@@ -176,7 +236,29 @@ class WorkerDispatch(unittest.TestCase):
         refuse("outside the permitted paths", "r-6", self.done(run, outside))
         self.repo.git("checkout", "-q", "--detach", self.parent)
         refuse("descend", "r-7", self.done(run, self.commit("area/sibling")))
-        self.assertEqual((self.phase(), self.control.read_bytes()), ("started", before))
+        self.assertEqual(self.phase(), "started")
+        # The same message can be read again after a copying mistake.
+        self.repo.git("checkout", "-q", "--detach", head)
+        refuse("another run", "m-real", self.done("typo", head))
+        self.write("host.json", dict(self.config, permits={}))
+        refuse("permit withdrawn", "m-real", self.done(run, head))
+        self.write("host.json", self.config)
+        data = json.loads(before[1])
+        data["live"]["A"]["enabled"] = False
+        disabled = self.write("control.json", data).read_bytes()
+        self.refused("disabled", *self.reply("result", self.done(run, head), "m-real"))
+        self.assertEqual(self.control.read_bytes(), disabled)
+        self.control.write_bytes(before[1])
+        with patch.object(wd.Session, "report", side_effect=OSError("stopped here")):
+            self.refused("stopped here", *self.reply("result", self.done(run, head), "m-real"))
+        self.assertEqual(self.records()[0], before[0])
+        self.assertEqual(json.loads(self.control.read_bytes()), json.loads(before[1]))
+        people = dict(children=[["sub1", "claude"]], imported=[["sub2", "gemini"]])
+        self.assertEqual(self.ok(*self.reply("result", self.done(run, head, **people), "m-real"))["phase"], "received")
+        dispatch = wd.Dispatch(self.host)
+        authors = wd.dev.contributors(wd.dev.snapshot(dispatch.host), "A", head)
+        self.assertEqual(authors, {("dev", "claude"), ("sub1", "claude"), ("sub2", "gemini")})
+        self.assertFalse(wd.dev.independent("check", "gemini", authors))
 
     def test_a_submitted_result_cannot_change(self):
         run = self.begin()
@@ -185,20 +267,112 @@ class WorkerDispatch(unittest.TestCase):
             self.refused("stopped here", *self.reply("result", self.done(run, head), "m-result"))
         self.refused("cannot change", *self.reply("result", self.done(run, head, summary="other"), "m-second"))
 
-    def test_withdrawn_permit_stops_the_send_and_the_start(self):
+    def test_a_changed_or_expired_permit_stops_every_step(self):
         self.ok("reserve")
-        self.write("host.json", dict(self.config, permits={}))
-        self.assertIn("permit withdrawn", self.ok("status")[0]["next"])
-        self.refused("withdrawn or expired", "sending", OP)
+        permit = self.config["permits"][OP]
+        for change in (
+                lambda c: c.update(permits={}), lambda c: c["permits"][OP].update(deadline=self.now - 1000),
+                lambda c: c["permits"][OP].update(deadline=permit["deadline"] + 1),
+                lambda c: c["permits"][OP].update(step="test"), lambda c: c["permits"][OP].update(reviewer="dev"),
+                lambda c: c["permits"][OP].update(question="q2"), lambda c: c["seats"]["dev"].update(model="other"),
+                lambda c: c["seats"]["dev"].update(thread="other"),
+                lambda c: c["seats"]["check"].update(family="claude"),
+                lambda c: c["suites"]["implementation"].update(min_correct=0)):
+            self.edited(change)
+            self.assertIn("permit withdrawn", self.ok("status")[0]["next"])
+            self.refused("permit withdrawn", "sending", OP)
+        self.edited(lambda c: c["seats"]["dev"].update(epoch=2))  # A reconnect does not change the permission.
+        self.assertEqual(self.ok("status")[0]["next"], "letter, then sending")
         self.write("host.json", self.config)
-        later = wd.now_ms() + 7_200_000
-        with patch.object(wd, "now_ms", return_value=later):
+        job = wd.Dispatch(self.host).job(OP)
+        self.assertIn("withdrawn", wd.Dispatch(self.host).problem(dict(job, actor="check")))
+        with patch.object(wd, "now_ms", return_value=self.now + 1_800_000):
             self.assertIn("expired", self.ok("status")[0]["next"])
-            self.refused("withdrawn or expired", "sending", OP)
+            self.refused("expired", "sending", OP)
         self.ok("sending", OP)
         self.ok("sent", OP, "--message", "m-sent")
         self.write("host.json", dict(self.config, permits={}))
-        self.refused("changed evidence or authority", *self.reply("start", self.ack(), "m-start"))
+        before = self.records()
+        self.refused("permit withdrawn", *self.reply("start", self.ack(), "m-start"))
+        self.assertEqual(self.records(), before)
+        self.write("host.json", self.config)
+        run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-run")
+        result = self.reply("result", self.done(run, self.commit()), "m-result")
+        late = patch.object(wd, "now_ms", return_value=self.now + 2_400_000)  # The request itself is still open.
+        with late:
+            self.refused("expired", *result)
+            self.assertIn("expired", self.ok("status")[0]["next"])
+        with patch.object(wd.Supervisor, "confirm", side_effect=OSError("stopped here")):
+            self.refused("stopped here", *result)
+        with late:  # Handed in on time, so an interruption does not lose it.
+            self.assertEqual(self.ok(*result)["phase"], "received")
+
+    def test_the_booking_ends_with_the_grading_record_of_the_worker(self):
+        until = self.now + 60_000
+        self.edited(lambda c: c["seats"]["dev"]["proofs"]["implementation"].update(expires_at=until))
+        self.ok("reserve")
+        self.assertEqual(wd.Dispatch(self.host).job(OP)["brief"]["deadline"], until)
+        with patch.object(wd, "now_ms", return_value=until):
+            self.refused("expired", "sending", OP)
+
+    def test_only_a_matching_grading_record_is_booked(self):
+        def proof(seat, stage="implementation", **changes):
+            return lambda c: c["seats"][seat]["proofs"][stage].update(changes)
+
+        failed = [dict(case="repair", correct=False, elapsed_ms=1, usage=1, redos=0)]
+        for epoch, (reason, change) in enumerate((
+                ("benchmark-route", lambda c: c["seats"]["dev"].update(model="unjudged")),
+                ("benchmark-unmeasured", lambda c: c["seats"]["dev"].update(proofs={})),
+                ("benchmark-suite", lambda c: c["seats"]["dev"]["proofs"].update(
+                    implementation=c["seats"]["dev"]["proofs"]["review"])),
+                ("benchmark-suite", lambda c: c["suites"]["implementation"].update(revision="r2")),
+                ("benchmark-route", proof("dev", actual_model="other")),
+                ("benchmark-independence", proof("dev", independent=False)),
+                ("benchmark-required", proof("dev", trials=failed)),
+                ("benchmark-time", proof("dev", judged_at=self.now + 3_000_000)),
+                ("no-review-route", proof("check", "review", trials=failed)),
+                ("no-review-route", lambda c: c["seats"]["check"].update(proofs={}))), 1):
+            def reconnected(config):
+                change(config)
+                for seat in config["seats"].values():
+                    seat["epoch"] = epoch
+
+            with self.subTest(reason, epoch=epoch):
+                self.edited(reconnected)
+                out = self.ok("reserve")
+                self.assertFalse(out["assigned"])
+                self.assertIn(reason, json.dumps(out["held"]))
+
+    def test_earlier_contributors_leave_no_independent_reviewer(self):
+        for change in (lambda c: c["permits"][OP].update(contributors=[["someone", "gemini"]]),
+                       lambda c: c["seats"]["check"].update(family="claude")):
+            self.edited(change)
+            self.assertIn("no-review-route", json.dumps(self.ok("reserve")["held"]))
+        self.edited(lambda c: c["permits"][OP].pop("contributors"))
+        self.refused("contributors", "reserve")  # Unknown is not the same as none.
+        self.write("host.json", self.config)
+        with patch.object(wd.dev, "contributors", side_effect=wd.dev.LineageHold("unexplained")):
+            self.assertIn("unknown lineage", json.dumps(self.ok("reserve")["held"]))
+        wd.Dispatch(self.host).host.declare_origin(self.repo.base, "prior-step", (("check", "gemini"),))
+        self.assertIn("no-review-route", json.dumps(self.ok("reserve")["held"]))
+        self.assertEqual(self.ok("status")[0]["phase"], "unreserved")
+
+    def test_two_commands_keep_both_outputs_in_the_control_file(self):
+        data = json.loads(self.control.read_bytes())
+        data["live"]["B"] = deepcopy(data["live"]["A"])
+        self.write("control.json", data)
+        outputs = {key: dict(operation=key + "-build", head=key * 40) for key in ("A", "B")}
+        sides = [wd.Dispatch(self.host) for _ in outputs]
+        with ThreadPoolExecutor(2) as pool:
+            for _ in range(10):
+                self.write("control.json", data)
+                list(pool.map(lambda side, key: side.register(key, outputs[key]), sides, outputs))
+                live = json.loads(self.control.read_bytes())["live"]
+                self.assertEqual({k: live[k]["build_output"] for k in outputs}, outputs)
+        self.assertEqual(sides[0].register("A", None, expected=outputs["B"]), outputs["A"])  # Not ours to undo.
+        self.assertEqual(json.loads(self.control.read_bytes())["live"]["A"]["build_output"], outputs["A"])
 
     def test_only_build_permits_are_used(self):
         self.config["permits"][OP]["step"] = "test"
@@ -213,6 +387,18 @@ class WorkerDispatch(unittest.TestCase):
         self.write("host.json", dict(self.config, ledger=str(self.repo.root / "area" / "ledger")))
         self.refused("OutputOverlap", "status")
         self.assertFalse((self.repo.root / "area" / "ledger").exists())
+        with patch.object(wd.dev, "ROOT", self.dir / "checkout"):
+            (self.dir / "checkout").mkdir()
+            for name, config in (("checkout/host.json", dict(config)),
+                                 ("host.json", dict(self.config, ledger="checkout/ledger.sqlite"))):
+                path = self.write(name, config)
+                self.refused("must be outside the checkout", "status", host=path)
+
+    def test_the_ledger_stays_with_its_control_file(self):
+        self.ok("reserve")
+        self.write("other.json", json.loads(self.control.read_bytes()))
+        self.write("host.json", dict(self.config, control="other.json"))
+        self.refused("changed control path", "reserve")
 
 
 if __name__ == "__main__":

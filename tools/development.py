@@ -341,6 +341,41 @@ def receipt_floor(data, job):
                         if r.get(k) is not None])
 
 
+def _is_mandate_done(task, order, live, jobs, now):
+    """Return True only when task is currently complete and unreturned per inspect() and jobs."""
+    if not isinstance(task, dict) or not isinstance(order, dict) or not isinstance(live, dict):
+        return False
+    if live.get("invalid_reason"):
+        return False
+    snap = live.get("snapshot")
+    if not isinstance(snap, dict) or not text(snap.get("run")):
+        return False
+    key = task.get("id")
+    run = snap["run"]
+    if any(
+        isinstance(j, dict)
+        and j.get("phase") in ACTIVE
+        and isinstance(j.get("brief"), dict)
+        and j["brief"].get("request") == key
+        and j["brief"].get("scope") == run
+        for j in jobs
+    ):
+        return False
+    try:
+        info, dirty = inspect(task, order, live, now)
+    except INVALID:
+        return False
+    steps = info.get("steps")
+    return (
+        not dirty
+        and not info.get("questions")
+        and isinstance(steps, dict)
+        and bool(steps)
+        and all(isinstance(step_info, dict) and step_info.get("state") == "received"
+                for step_info in steps.values())
+    )
+
+
 def mandate_done_overlay(host, db, control):
     """Return a copy of control['board'] with SQLite-confirmed mandate done states overlaid."""
     board = control.get("board")
@@ -356,18 +391,26 @@ def mandate_done_overlay(host, db, control):
     ).fetchall()
     done_pairs = {(req, run) for req, run in rows}
     tasks = board.get("tasks")
-    live_map = control.get("live")
-    if not done_pairs or not isinstance(tasks, list) or not isinstance(live_map, dict):
+    if not done_pairs or not isinstance(tasks, list):
         return board
+    projected = current(host, db)
+    projected_live = projected.get("live", {})
+    projected_tasks = {
+        t.get("id"): t for t in projected.get("board", {}).get("tasks", ())
+        if isinstance(t, dict)
+    }
     new_tasks = []
     changed = False
     for task in tasks:
         if isinstance(task, dict) and task.get("state") == "open":
             key = task.get("id")
-            live = live_map.get(key)
-            if (isinstance(live, dict) and not live.get("invalid_reason")
-                    and isinstance(live.get("snapshot"), dict)
-                    and (key, live["snapshot"].get("run")) in done_pairs):
+            proj_task = projected_tasks.get(key)
+            proj_live = projected_live.get(key)
+            if (isinstance(proj_task, dict) and proj_task.get("state") == "done"
+                    and isinstance(proj_live, dict)
+                    and not proj_live.get("invalid_reason")
+                    and isinstance(proj_live.get("snapshot"), dict)
+                    and (key, proj_live["snapshot"].get("run")) in done_pairs):
                 task = dict(task, state="done")
                 changed = True
         new_tasks.append(task)
@@ -495,14 +538,17 @@ def current(host, db):
         )}
         tasks = data["board"].get("tasks")
         if done_pairs and isinstance(tasks, list):
+            now = host.clock()
             for task in tasks:
                 if not isinstance(task, dict) or task.get("state") != "open":
                     continue
                 key = task.get("id")
                 live = data["live"].get(key)
+                order = data["orders"].get(key)
                 if (key not in malformed and isinstance(live, dict)
                         and not live.get("invalid_reason") and isinstance(live.get("snapshot"), dict)
-                        and (key, live["snapshot"].get("run")) in done_pairs):
+                        and (key, live["snapshot"].get("run")) in done_pairs
+                        and _is_mandate_done(task, order, live, data["_jobs"], now)):
                     task["state"] = "done"
     return data
 

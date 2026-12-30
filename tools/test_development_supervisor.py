@@ -646,11 +646,23 @@ class HostLoop(unittest.TestCase):
             ).fetchall()
         self.assertEqual(rows_a, [])
 
+    def _bind_run(self, key, order_run):
+        task = next(t for t in self.case.data["board"]["tasks"] if t["id"] == key)
+        order = self.case.data["orders"][key]
+        order["run"] = order_run
+        live = self.case.data["live"][key]
+        run_id = fixture.dev.identity(task, order)["run"]
+        live["snapshot"].update(run=run_id, origin_ms=0, as_of=0, attempts=[])
+        live["returns"] = {}
+        return run_id
+
     def test_mandate_done_overlay_matches_multiple_runs_for_same_request(self):
         from runtime import transaction
 
         self.queue("A")
-        r1, r2, r3 = "run-multi-1", "run-multi-2", "run-multi-3"
+        r1 = self._bind_run("A", "multi-1")
+        r2 = self._bind_run("A", "multi-2")
+        r3 = self._bind_run("A", "multi-3")
         with transaction(self.g.host.path) as db:
             supervisor._ensure_mandate_tables(db)
             db.executemany(
@@ -658,9 +670,11 @@ class HostLoop(unittest.TestCase):
                 [(self.g.host.scope, "A", r1), (self.g.host.scope, "A", r2)],
             )
 
-        for run_val, expected in ((r1, "done"), (r2, "done"), (r3, "open")):
-            with self.subTest(run=run_val):
-                self.case.data["live"]["A"]["snapshot"]["run"] = run_val
+        all_steps = ("scope", "spec", "red", "build", "test", "observe", "judge", "feedback")
+        for order_run, expected in (("multi-1", "done"), ("multi-2", "done"), ("multi-3", "open")):
+            with self.subTest(run=order_run):
+                self._bind_run("A", order_run)
+                fixture.cases.receipts(self.case.data, *all_steps, key="A")
                 self.case.save()
                 control = fixture.dev.read(self.g.host.development_path())
                 with transaction(self.g.host.path) as db:
@@ -670,6 +684,200 @@ class HostLoop(unittest.TestCase):
                 current_state = next(t["state"] for t in projected["board"]["tasks"] if t["id"] == "A")
                 self.assertEqual(overlay_state, expected)
                 self.assertEqual(current_state, expected)
+
+    def _prepare_ac_done_before_return(self, *, max_operations=4):
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(
+            id="retfix",
+            features=("F-009", "F-019", "F-038"),
+            steps=("scope",),
+            max_operations=max_operations,
+        )
+        # Tick 1: reserve A and C scope.
+        tick1 = next(self.loop(mandates=(mandate,)))
+        first = self.new(tick1)
+        op_by_key = {op.split(":")[2]: op for op in first}
+        self.assertEqual(set(op_by_key), {"A", "C"})
+
+        # Complete A and C scope via GUI and add remaining step receipts.
+        for key in ("A", "C"):
+            op = op_by_key[key]
+            self.g.complete(first[op], self._task_for_op(op), "done")
+            fixture.cases.receipts(
+                self.case.data, "spec", "red", "build", "test", "observe", "judge", "feedback", key=key
+            )
+        self.case.save()
+
+        # Persist A and C in gui_mandate_done via materialize_permits (without yet booking D).
+        supervisor.materialize_permits(self.g.host, (mandate,))
+        with transaction(self.g.host.path) as db:
+            done_rows = {
+                tuple(r) for r in db.execute(
+                    "SELECT request, run FROM gui_mandate_done WHERE scope=?",
+                    (self.g.host.scope,),
+                ).fetchall()
+            }
+        run_a = self.case.data["live"]["A"]["snapshot"]["run"]
+        run_c = self.case.data["live"]["C"]["snapshot"]["run"]
+        self.assertEqual(done_rows, {("A", run_a), ("C", run_c)})
+        return mandate, op_by_key, run_a, run_c
+
+    def test_mandate_done_invalidated_by_return_blocks_dependency_and_cleans_sqlite(self):
+        from runtime import transaction
+
+        mandate, op_by_key, run_a, run_c = self._prepare_ac_done_before_return(max_operations=2)
+        spec_attempt = next(
+            a for a in self.case.data["live"]["A"]["snapshot"]["attempts"] if a["step"] == "spec"
+        )
+        spec_attempt["cause"] = "目的と期待が不一致"
+        self.case.data["live"]["A"]["returns"] = {spec_attempt["id"]: "目的と期待が不一致"}
+        self.case.save()
+
+        # Even with max_operations exhausted (no new grants/candidates), stale gui_mandate_done is purged.
+        tick = next(self.loop(mandates=(mandate,)))
+        self.assertEqual(self.new(tick), {})
+
+        # A must be in rework, D must NOT be reserved, and roadmap must show A's feature remaining / A open.
+        snap = fixture.dev.snapshot(self.g.host)
+        task_a = next(t for t in snap["board"]["tasks"] if t["id"] == "A")
+        info_a, _ = fixture.dev.inspect(task_a, snap["orders"]["A"], snap["live"]["A"], self.g.host.clock())
+        self.assertEqual(info_a["steps"]["scope"]["state"], "rework")
+        self.assertEqual(task_a["state"], "open")
+        self.assertIn("F-009", tick["roadmap"]["remaining"])
+        self.assertNotIn("D", {entry["id"] for entry in tick["roadmap"]["ready"]})
+
+        with transaction(self.g.host.path) as db:
+            done_rows = {
+                tuple(r) for r in db.execute(
+                    "SELECT request, run FROM gui_mandate_done WHERE scope=?",
+                    (self.g.host.scope,),
+                ).fetchall()
+            }
+        self.assertEqual(done_rows, {("C", run_c)})
+
+    def test_mandate_done_recovers_after_rework_received_and_allows_dependency(self):
+        from runtime import transaction
+
+        mandate, op_by_key, run_a, run_c = self._prepare_ac_done_before_return(max_operations=4)
+        op_a = op_by_key["A"]
+        spec_attempt = next(
+            a for a in self.case.data["live"]["A"]["snapshot"]["attempts"] if a["step"] == "spec"
+        )
+        spec_attempt["cause"] = "目的と期待が不一致"
+        self.case.data["live"]["A"]["returns"] = {spec_attempt["id"]: "目的と期待が不一致"}
+        self.case.save()
+
+        # Return A -> stale done deleted, D held, A is open with scope in rework.
+        tick_rework = next(self.loop(mandates=(mandate,)))
+        self.assertEqual(self.new(tick_rework), {})
+        with transaction(self.g.host.path) as db:
+            done_rows = {
+                tuple(r) for r in db.execute(
+                    "SELECT request, run FROM gui_mandate_done WHERE scope=?",
+                    (self.g.host.scope,),
+                ).fetchall()
+            }
+        self.assertEqual(done_rows, {("C", run_c)})
+        snap_rework = fixture.dev.snapshot(self.g.host)
+        task_a_rework = next(t for t in snap_rework["board"]["tasks"] if t["id"] == "A")
+        self.assertEqual(task_a_rework["state"], "open")
+        info_a, _ = fixture.dev.inspect(
+            task_a_rework, snap_rework["orders"]["A"], snap_rework["live"]["A"], self.g.host.clock()
+        )
+        self.assertEqual(info_a["steps"]["scope"]["state"], "rework")
+
+        # Complete rework (scope + downstream steps) strictly after the return receipt.
+        with transaction(self.g.host.path) as db:
+            snap_after = fixture.dev.current(self.g.host, db)
+        latest_stamp = max(
+            a["received"] for a in snap_after["live"]["A"]["snapshot"]["attempts"]
+            if a.get("received") is not None
+        )
+        snap_a = self.case.data["live"]["A"]["snapshot"]
+        base_start = latest_stamp + 1
+        for idx, step in enumerate(("scope", "spec", "red", "build", "test", "observe", "judge", "feedback")):
+            start = base_start + idx * 3
+            snap_a["attempts"].append(dict(
+                plan=snap_a["plan"], run=snap_a["run"], id=f"rework-{idx}", step=step,
+                start=start, delivered=start + 1, received=start + 2,
+                delivered_version="v2", received_version="v2",
+            ))
+            snap_a["as_of"] = max(snap_a["as_of"], start + 2)
+        self.case.save()
+
+        # Next tick: A returns to done in SQLite overlay and D is reserved.
+        tick_recovered = next(self.loop(mandates=(mandate,)))
+        second = self.new(tick_recovered)
+        self.assertEqual(len(second), 1)
+        op_d = next(iter(second))
+        self.assertEqual(op_d.split(":")[2], "D")
+        snap_final = fixture.dev.snapshot(self.g.host)
+        states = {t["id"]: t["state"] for t in snap_final["board"]["tasks"]}
+        self.assertEqual(states["A"], "done")
+        self.assertEqual(states["C"], "done")
+        with transaction(self.g.host.path) as db:
+            final_done_rows = {
+                tuple(r) for r in db.execute(
+                    "SELECT request, run FROM gui_mandate_done WHERE scope=?",
+                    (self.g.host.scope,),
+                ).fetchall()
+            }
+        self.assertEqual(final_done_rows, {("A", run_a), ("C", run_c)})
+
+    def test_mandate_done_multiple_runs_isolated_when_one_returned(self):
+        from runtime import transaction
+
+        self.queue("A")
+        r1 = self._bind_run("A", "iso-1")
+        r2 = self._bind_run("A", "iso-2")
+        all_steps = ("scope", "spec", "red", "build", "test", "observe", "judge", "feedback")
+        with transaction(self.g.host.path) as db:
+            supervisor._ensure_mandate_tables(db)
+            db.executemany(
+                "INSERT INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                [(self.g.host.scope, "A", r1), (self.g.host.scope, "A", r2)],
+            )
+
+        # Query r1 (all steps received, no return) -> done.
+        self._bind_run("A", "iso-1")
+        fixture.cases.receipts(self.case.data, *all_steps, key="A")
+        self.case.save()
+        control_r1 = fixture.dev.read(self.g.host.development_path())
+        with transaction(self.g.host.path) as db:
+            overlaid_r1 = fixture.dev.mandate_done_overlay(self.g.host, db, control_r1)
+            projected_r1 = fixture.dev.current(self.g.host, db)
+        self.assertEqual(next(t["state"] for t in overlaid_r1["tasks"] if t["id"] == "A"), "done")
+        self.assertEqual(next(t["state"] for t in projected_r1["board"]["tasks"] if t["id"] == "A"), "done")
+
+        # Query r2 (all steps received, then spec returned to scope) -> open, never overwritten to done.
+        self._bind_run("A", "iso-2")
+        fixture.cases.receipts(self.case.data, *all_steps, key="A")
+        spec_attempt = next(
+            a for a in self.case.data["live"]["A"]["snapshot"]["attempts"] if a["step"] == "spec"
+        )
+        spec_attempt["cause"] = "目的と期待が不一致"
+        self.case.data["live"]["A"]["returns"] = {spec_attempt["id"]: "目的と期待が不一致"}
+        self.case.save()
+        control_r2 = fixture.dev.read(self.g.host.development_path())
+        with transaction(self.g.host.path) as db:
+            overlaid_r2 = fixture.dev.mandate_done_overlay(self.g.host, db, control_r2)
+            projected_r2 = fixture.dev.current(self.g.host, db)
+        self.assertEqual(next(t["state"] for t in overlaid_r2["tasks"] if t["id"] == "A"), "open")
+        self.assertEqual(next(t["state"] for t in projected_r2["board"]["tasks"] if t["id"] == "A"), "open")
+
+        # materialize_permits prunes r2 while keeping historical r1 intact.
+        mandate = self.make_mandate(id="iso-clean", features=("F-009",), steps=("scope",), max_operations=1)
+        supervisor.materialize_permits(self.g.host, (mandate,))
+        with transaction(self.g.host.path) as db:
+            remaining_runs = {
+                r[0] for r in db.execute(
+                    "SELECT run FROM gui_mandate_done WHERE scope=? AND request='A'",
+                    (self.g.host.scope,),
+                ).fetchall()
+            }
+        self.assertEqual(remaining_runs, {r1})
 
     def _inject_control_json_mandate_grant(self, path, mandate, key, step="scope"):
         external = json.loads(path.read_text(encoding="utf-8"))

@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 import instruction_watch
-from instruction_watch import Watch, instant
+from instruction_watch import Watch, exact_instant, instant
 import next_work
 from design_views import ROOT
 
@@ -1938,6 +1938,69 @@ class Records(Case):
         self.assertEqual(main(self.folder / "cli.db", "--report")[0], 0)
         self.assertEqual(json.loads(main(self.folder / "cli.db", "--view")[1])["board"]["tasks"][4:], self.board["tasks"][4:])
         self.assertEqual(calls, [])
+
+class Precision(Case):
+    """Which Issue text is newer is told in milliseconds. A time that does not fit is not taken as the same."""
+
+    def test_uncertain_time_is_refused_for_an_issue(self):
+        day = "2026-12-28T"
+        for value in (day + "01:11:09.123999Z", day + "01:11:09,1230001Z", day + "01:11:09.000000000001Z",
+                      day + "10:11:09.123999+0900", "20261228T101109.123999+09:00",
+                      "2026W52T01.123999Z", "2026W52T01,000001Z", "2026-W52-1T01:11:09.123999Z",
+                      day + "01:11:09+00:00:00.500", day + "01:11:09-00:00:00.500", day + "01:11:09+000000.500",
+                      day + "01:11:09+00:00:00.001", day + "01:11:09+00.500",
+                      day + "01:11.5Z", day + "01.5Z", day + "01:11:09+09.5", day + "01:11Z",
+                      day + "10:11:09.000100+09:00:00.000100", day + "01:11:09", "2026-12-28.01:11:09Z",
+                      day + "09:11:09+08:99", day + "09:11:09+0860", day + "01:11:09-00:60"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                exact_instant(value)
+
+    def test_equal_times_in_other_forms_stay_equal(self):
+        second = instant("2026-12-28T01:11:09Z")
+        for value, later in (("2026-12-28T01:11:09Z", 0), ("2026-12-28T01:11:09.000000000Z", 0),
+                             ("2026-12-28T10:11:09+09:00", 0), ("2026-12-28 10:11:09+0900", 0),
+                             ("20261228T101109+09", 0), ("2026-12-27t20:11:09-05:00", 0),
+                             ("2026-12-28T01:11:09-00:00", 0), ("2026-12-29T01:10:09+23:59", 0),
+                             ("2026-12-28T01:11:09.1Z", 100), ("2026-12-28T10:11:09,1000000+09:00", 100)):
+            with self.subTest(value=value):
+                self.assertEqual(exact_instant(value), second + later)
+
+    def test_other_times_keep_their_precision(self):
+        second = instant("2026-12-28T01:11:09Z")
+        for value in ("2026-12-28T01:11:09.123456+00:00", "2026-12-28T10:11:09.123999+09:00"):
+            with self.subTest(value=value):
+                self.assertEqual(instant(value), second + 123)
+        self.board["tasks"][0]["registered"] = "2026-12-28T01:00:00.123456Z"
+        self.assertEqual(self.patrol()["unavailable"], {})
+
+    def test_neighbouring_milliseconds_stay_apart(self):
+        for read in (instant, exact_instant):
+            self.assertEqual([read(f"2004-01-10T13:37:04.00{n}Z") for n in range(3)],
+                             [1073741824000, 1073741824001, 1073741824002])
+
+    def test_one_uncertain_entry_holds_its_issue_only(self):
+        ref = self.comment(1, "A", "2026-12-28T02:00:00.123Z")
+        self.patrol()
+
+        def recorded():
+            with instruction_watch.transaction(self.folder / "watch.db") as db:
+                return [tuple(r) for r in db.execute("SELECT * FROM refs ORDER BY ref")]
+
+        before = recorded()
+        for at in ("2026-12-28T02:00:00.123999Z", "2026-12-28T02:00:00.123+00:00:00.500"):
+            with self.subTest(at=at):
+                self.issues[ISSUE][1][0].update(body="B", updated_at=at)
+                other = self.comment(int(at[20:23]) + len(at), "C", "2026-12-28T02:00:00Z", OTHER)
+                self.asked.clear()
+                found = self.patrol()
+                self.assertEqual(list(found["unavailable"]), [ISSUE])
+                self.assertEqual((ref in self.asked, other in self.asked), (False, True))
+                self.assertEqual([r for r in recorded() if r[1] == ISSUE], [r for r in before if r[1] == ISSUE])
+        self.edit(ref, "B", "2026-12-28T02:00:00.124Z")
+        self.asked.clear()
+        found = self.patrol()
+        self.assertEqual((found["unavailable"], ref in self.asked), ({}, True))
+
 
 load_tests = in_workers(globals())
 

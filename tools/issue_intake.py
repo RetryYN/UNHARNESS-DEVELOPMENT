@@ -9,7 +9,7 @@ import subprocess
 import time
 
 from design_views import read, require
-from instruction_watch import INVALID, SOURCE, instant
+from instruction_watch import INVALID, SOURCE, exact_instant, floor_instant, instant
 
 UNKNOWN = "未確認"
 MAIN = "main"
@@ -132,6 +132,14 @@ def known_gap(proof):
         return False
 
 
+def not_older(when, before):
+    """A saved time finer than a millisecond lies inside one, so only a later millisecond is surely not older.
+
+    A saved time that cannot be read with certainty raises, and only its Issue is held."""
+    at, finer = floor_instant(before)
+    return when >= at + finer
+
+
 def intake(snapshot, previous, known=None):
     repo, issues = snapshot["repo"], snapshot["issues"]
     require(previous.get("repo", repo) == repo, "another repository")
@@ -155,9 +163,9 @@ def intake(snapshot, previous, known=None):
             require(row["state"] in ("open", "closed")
                     and re.fullmatch("[0-9a-f]{64}", row["digest"])
                     and row["url"].casefold() == f"https://github.com/{repo}/issues/{n}".casefold(), "Issue")
-            when, prior = instant(row["updated"]), old.get(n)
+            when, prior = exact_instant(row["updated"]), old.get(n)
             if prior:
-                require(when >= instant(prior["updated"]), "older Issue")
+                require(not_older(when, prior["updated"]), "older Issue")
         except INVALID:
             invalid.add(int(n))
             continue
@@ -168,11 +176,13 @@ def intake(snapshot, previous, known=None):
             if prior and prior["state"] == "closed" and row["state"] == "open":
                 event = "reopened"
             detected.append(dict(row, number=int(n), event=event))
+    # Keep what was read before a refusal, here or in the scan, so that the next scan is still compared with it.
+    held = {n: old[n] for n in old if n.isdecimal() and int(n) in invalid}
     return dict(status=UNKNOWN if invalid or unknown else "ok", gaps=sorted(gaps), disappeared=disappeared,
                 invalid_issues=sorted(invalid, key=str), unknown_gaps=unknown,
                 detected=sorted(detected, key=lambda row: row["number"]),
                 watch_args=[part for url in sources for part in ("--source", url)],
-                checkpoint=dict(repo=repo, issues=good, last=last, gaps=sorted(gaps)))
+                checkpoint=dict(repo=repo, issues={**held, **good}, last=last, gaps=sorted(gaps)))
 
 
 def ancestor(head, base):

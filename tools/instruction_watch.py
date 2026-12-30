@@ -1,7 +1,7 @@
 """Carry confirmed Issue instructions into the next selection. No approval, reservation, launch or posting."""
 import argparse
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
@@ -26,6 +26,9 @@ EVENTS = ("noticed", "removed", "received", "dismissed", "conflicted")
 # Covers a patrol or two at the same moment. A change that keeps coming can wait for the next patrol.
 ATTEMPTS = 3
 UNKNOWN = "不明"
+# Date, time with seconds and its fraction, then Z or an offset in hours and minutes.
+EXACT = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})[Tt ](?:[0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{6})"
+                   r"(?:[.,]([0-9]+))?(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)")
 INVALID = (KeyError, TypeError, ValueError, OSError, AttributeError, RecursionError,
            subprocess.SubprocessError)
 RESUME = {
@@ -50,9 +53,26 @@ READOPT = "台帳で受領か停止を照合した後。停止した場合は、
 
 
 def instant(value):
+    """Milliseconds since the epoch, rounded down, for times of any precision."""
     result = datetime.fromisoformat(value)
     require(result.tzinfo is not None, "missing timezone")
-    return int(result.timestamp() * 1000)
+    return (result - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1)
+
+
+def floor_instant(value):
+    """The millisecond a time lies in, and whether it is later than the start of that millisecond.
+
+    fromisoformat alone drops digits and reads a fraction of a minute or of an offset as something else."""
+    found = EXACT.fullmatch(value)
+    require(found, "uncertain time")
+    return instant(value), bool((found[1] or "")[3:].strip("0"))
+
+
+def exact_instant(value):
+    """For telling which Issue text is newer. Only a form whose milliseconds are certain is taken."""
+    at, finer = floor_instant(value)
+    require(not finer, "not an exact millisecond")
+    return at
 
 
 def github(url):
@@ -75,7 +95,8 @@ def entries(url, issue, comments):
     rows = {url: issue, **{f"{url}#issuecomment-{row['id']}": row for row in comments}}
     require(rows.keys() == versions.keys() and issue["comments"] == len(rows) - 1, "incomplete comment list")
     return {ref: dict(reference=ref, version=versions[ref], author=row["user"]["login"],
-                      issued=instant(row["created_at"]), updated=instant(row.get("updated_at") or row["created_at"]),
+                      issued=exact_instant(row["created_at"]),
+                      updated=exact_instant(row.get("updated_at") or row["created_at"]),
                       body=row.get("body") or "") for ref, row in rows.items()}
 
 

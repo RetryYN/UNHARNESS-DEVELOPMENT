@@ -141,6 +141,76 @@ class Scan(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PR lists differ"):
             self.scan()
 
+    def test_uncertain_or_older_time_keeps_what_was_read(self):
+        def at(value):
+            snapshot = self.scan()
+            snapshot["issues"]["1"]["updated"] = value
+            return snapshot
+
+        old = feed.intake(at("2026-12-28T02:00:00.123Z"), {})["checkpoint"]
+        for value in ("2026-12-28T02:00:00.123999Z", "2026W52T02.123999Z", "2026-12-28T02:00:00.500+00:00:00.500",
+                      "2026-12-28T01:59:59Z"):
+            with self.subTest(value=value):
+                held = feed.intake(at(value), old)
+                self.assertEqual((held["invalid_issues"], held["status"]), ([1], feed.UNKNOWN))
+                self.assertEqual(held["checkpoint"]["issues"]["1"], old["issues"]["1"])
+                self.assertEqual(feed.intake(at(value), held["checkpoint"])["invalid_issues"], [1])
+
+    def test_saved_finer_time_is_passed_only_by_a_later_millisecond(self):
+        first = self.scan()
+        old = deepcopy(feed.intake(first, {})["checkpoint"])
+        old["issues"]["1"]["updated"] = "2026-12-28T01:11:09.123456Z"
+        for value, invalid in (("2026-12-28T01:11:09.123Z", [1]), ("2026-12-28T01:11:09.124Z", []),
+                               ("2026-12-28T01:11:10Z", [])):
+            with self.subTest(value=value):
+                first["issues"]["1"]["updated"] = value
+                self.assertEqual(feed.intake(first, old)["invalid_issues"], invalid)
+
+    def test_unreadable_saved_time_holds_that_issue_only(self):
+        first = self.scan()
+        base = deepcopy(feed.intake(first, {})["checkpoint"])
+        first["issues"]["2"]["digest"] = "e"*64
+        for saved in ("2026-12-28T01:11:09-00:00:00.500", "2026-12-28T01:11:09+00:00:00.500",
+                      "2026-12-28T09:11:09+08:99", "2026-12-28T09:11:09+08:60", "2026-12-28T01:11.5Z"):
+            for value in ("2026-12-28T01:11:09.001Z", "2026-12-29T00:00:00Z"):
+                with self.subTest(saved=saved, value=value):
+                    old = deepcopy(base)
+                    old["issues"]["1"]["updated"] = saved
+                    first["issues"]["1"]["updated"] = value
+                    result = feed.intake(first, old)
+                    self.assertEqual(result["invalid_issues"], [1])
+                    self.assertEqual([x["number"] for x in result["detected"]], [2])
+                    self.assertEqual(result["checkpoint"]["issues"]["1"], old["issues"]["1"])
+
+    def test_saved_time_with_trailing_zeros_or_offset_compares_by_millisecond(self):
+        first = self.scan()
+        old = deepcopy(feed.intake(first, {})["checkpoint"])
+        for saved in ("2026-12-28T01:11:09.123000000Z", "2026-12-28T10:11:09.123+09:00",
+                      "2026-12-28T10:11:09.123000001+09:00"):
+            later = saved.endswith("001+09:00")
+            old["issues"]["1"]["updated"] = saved
+            for value, invalid in (("2026-12-28T01:11:09.122Z", [1]), ("2026-12-28T01:11:09.123Z", [1] if later else []),
+                                   ("2026-12-28T01:11:09.124Z", [])):
+                with self.subTest(saved=saved, value=value):
+                    first["issues"]["1"]["updated"] = value
+                    self.assertEqual(feed.intake(first, old)["invalid_issues"], invalid)
+
+    def test_refused_row_or_unreadable_time_never_drops_what_was_read(self):
+        old = feed.intake(self.scan(), {})["checkpoint"]
+        for field, value in (("updated_at", "invalid"), ("body", 1)):
+            with self.subTest(field=field):
+                self.rows[0] = dict(issue(1), **{field: value})
+                held = feed.intake(self.scan(), old)
+                self.assertEqual((held["invalid_issues"], held["disappeared"]), ([1], []))
+                self.assertEqual(held["checkpoint"]["issues"]["1"], old["issues"]["1"])
+                self.rows[0] = dict(issue(1), updated_at="2026-12-27T01:11:09Z")
+                self.assertEqual(feed.intake(self.scan(), held["checkpoint"])["invalid_issues"], [1])
+        self.rows[0] = issue(1)
+        old["issues"]["1"]["updated"] = "invalid"
+        held = feed.intake(self.scan(), old)
+        self.assertEqual(held["checkpoint"]["issues"]["1"], old["issues"]["1"])
+        self.assertEqual(feed.intake(self.scan(), held["checkpoint"])["invalid_issues"], [1])
+
     def test_issue_82_and_missed_comment_reach_watch_before_confirmation(self):
         c = Case()
         c.setUp()

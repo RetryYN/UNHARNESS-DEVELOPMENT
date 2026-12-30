@@ -70,6 +70,7 @@ def observe_actions(get, number, base, head, repository=None):
     before = attempts()
     checks = rows(f"commits/{head}/check-runs?filter=latest&per_page=100", "check_runs")
     jobs = {}
+    seen_jobs = set()
     for name, path in WORKFLOWS.items():
         run, attempt, suite, status, conclusion = before[name]
         require(identity(get(f"actions/runs/{run}"), path) == before[name], "workflow changed")
@@ -97,6 +98,9 @@ def observe_actions(get, number, base, head, repository=None):
             require(positive(job["run_id"]) and job["run_id"] == run and job["head_sha"] == head
                     and positive(job["run_attempt"]) and job["run_attempt"] == n
                     and all(job[k] == check[k] for k in ("id", "status", "conclusion")), "wrong attempt")
+            job_ids = {j["id"] for j in history}
+            require(seen_jobs.isdisjoint(job_ids), "duplicate workflow job ID")
+            seen_jobs.update(job_ids)
         if not current:
             incident = status == "completed" and conclusion in ABNORMAL
             require(incident or (status in ("queued", "in_progress", "waiting", "requested", "pending")

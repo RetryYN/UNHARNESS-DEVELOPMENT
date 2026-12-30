@@ -111,6 +111,53 @@ class Gate(unittest.TestCase):
             self.check(self.writers | {"families": ["Codex", "AG"]}, rejected, resolved)
         self.assertEqual(self.check(self.approval | {"at": "2025-01-01T00:00:04Z"})["tree"], TREE)
 
+    def _add_job(self, run_id, attempt, job_id, name="extra"):
+        page = self.api[f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"]
+        page["jobs"].append(dict(status="completed", conclusion="success", head_sha=HEAD,
+                                 id=job_id, name=name, run_id=run_id, run_attempt=attempt))
+        page["total_count"] = len(page["jobs"])
+
+    def test_duplicate_job_ids_across_required_workflows_hold(self):
+        for label, extra in (("design-reuses-regression-id", [(1, 1, 2, "extra")]),
+                             ("regression-reuses-design-id", [(2, 1, 1, "extra")]),
+                             ("shared-extra-job-id", [(1, 1, 9, "extra-a"), (2, 1, 9, "extra-b")])):
+            with self.subTest(case=label):
+                self.setUp()
+                for args in extra:
+                    self._add_job(*args)
+                with self.assertRaisesRegex(ValueError, "duplicate workflow job"):
+                    self.check(self.writers, self.approval)
+
+    def test_duplicate_job_id_in_prior_attempt_holds(self):
+        self.runs[1].update(run_attempt=2, conclusion="startup_failure")
+        self.api["actions/runs/2/attempts/2/jobs?per_page=100"] = dict(total_count=0, jobs=[])
+        self._add_job(2, 1, 1, "extra")
+        read = lambda url: self.api[url.removeprefix(f"repos/{REPO}/")]
+        with self.assertRaisesRegex(ValueError, "duplicate workflow job"):
+            gate.observe_actions(read, 1, BASE, HEAD, REPO)
+
+    def test_distinct_extra_jobs_prior_attempt_and_jobless_incident_preserved(self):
+        self._add_job(1, 1, 10, "extra-design")
+        self._add_job(2, 1, 20, "extra-regression")
+        self.assertEqual(self.check(self.writers, self.approval)["jobs"], {"design": 1, "regression": 2})
+
+        read = lambda url: self.api[url.removeprefix(f"repos/{REPO}/")]
+        self.runs[1].update(run_attempt=2, conclusion="startup_failure")
+        self.api["actions/runs/2/attempts/2/jobs?per_page=100"] = dict(total_count=0, jobs=[])
+        observed = gate.observe_actions(read, 1, BASE, HEAD, REPO)
+        self.assertEqual(observed["design"]["outcome"], "success")
+        self.assertEqual(observed["regression"]["incident"], {"id": 2, "attempt": 2})
+        with self.assertRaises(ValueError):
+            self.check(self.writers, self.approval)
+
+        self.setUp()
+        self.checks.pop()
+        self.api[f"commits/{HEAD}/check-runs?filter=latest&per_page=100"]["total_count"] = 1
+        self.runs[1].update(conclusion="startup_failure")
+        self.api["actions/runs/2/attempts/1/jobs?per_page=100"] = dict(total_count=0, jobs=[])
+        observed = gate.observe_actions(read, 1, BASE, HEAD, REPO)
+        self.assertEqual(observed["regression"]["incident"], {"id": 2, "attempt": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

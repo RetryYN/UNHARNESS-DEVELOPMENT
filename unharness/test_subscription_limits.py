@@ -61,6 +61,26 @@ class Limits(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_codex(dict(rateLimits=dict(limitId="codex", primary=W1 | bad)), "codex", 10)
 
+    def test_denial_without_selected_bucket_prevents_advisory_reservation(self):
+        from test_placement import TASK, WEEK as TASK_WEEK, option, place
+
+        window = replace(TASK_WEEK, unit="bp")
+
+        for buckets in ({}, {"codex": {"limitId": "other", "primary": W1}}):
+            for allowed in (False, True):
+                with self.subTest(buckets=buckets, allowed=allowed), TemporaryDirectory() as folder:
+                    ledger = Ledger(Path(folder) / "local")
+                    ledger.configure(window, Policy())
+                    source = dict(rateLimitsByLimitId=buckets, ordinaryUsageAllowed=allowed)
+                    snapshot = read_codex(source, "codex", 1)
+                    self.assertEqual(snapshot["status"], "missing")
+                    self.assertEqual(snapshot["windows"], [])
+                    ledger.observe(window, reading(snapshot, "primary", window, 100))
+                    result = place(ledger, TASK, [option(window)], 10, reserve=True)
+                    self.assertEqual(result["state"] == "reserved", allowed)
+                    with self.assertRaises(ValueError):
+                        read_codex(dict(source, ordinaryUsageAllowed="false"), "codex", 1)
+
     def test_explicit_denial_retained_and_stale_usage_cannot_enable_reservations(self):
         bucket = dict(limitId="codex", primary=W1)
         with TemporaryDirectory() as folder:

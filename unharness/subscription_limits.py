@@ -23,6 +23,10 @@ def read_codex(result, limit, checked):
     """Use only the selected bucket from account/rateLimits/read, never add the legacy view."""
     if not _name(limit) or not isinstance(result, dict):
         raise ValueError("invalid Codex response")
+    # This flag applies to the account, even if the selected bucket is missing.
+    allowed = result.get("ordinaryUsageAllowed")
+    if allowed is not None and type(allowed) is not bool:
+        raise ValueError("invalid availability")
     by_limit = result.get("rateLimitsByLimitId")
     if by_limit is None:
         item = result.get("rateLimits")
@@ -31,10 +35,9 @@ def read_codex(result, limit, checked):
     else:
         raise ValueError("invalid limits")
     if not isinstance(item, dict) or item.get("limitId") != limit:
-        return _snapshot(checked, [])
-    allowed = result.get("ordinaryUsageAllowed")
+        return _snapshot(checked, [], allowed is False)
     reached = item.get("rateLimitReachedType")
-    if (allowed is not None and type(allowed) is not bool) or (reached is not None and not _name(reached)):
+    if reached is not None and not _name(reached):
         raise ValueError("invalid availability")
     rows = []
     for label in ("primary", "secondary"):

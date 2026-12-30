@@ -7,7 +7,7 @@ python -B experiments/reserve/test_controllers.py
 """
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from itertools import product
 from pathlib import Path
 import random
@@ -15,7 +15,6 @@ import sqlite3
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -424,18 +423,31 @@ def patient(limit):
         if key is not None:
             return begin(db, key, **kwargs)
         until = time.monotonic() + limit
-        while True:
-            try:
-                result = begin(db, **kwargs)
-            except sqlite3.OperationalError as error:
-                if str(error) != "database is locked" or db.in_transaction or time.monotonic() >= until:
-                    raise
-                again.append(1)
-                continue
-            # SQLite の1回の待ちは期限をまたぐので、取れた後にも確かめる。呼出し元が閉じて戻す。
-            if time.monotonic() > until:
-                raise sqlite3.OperationalError("database is locked: obtained after the limit")
-            return result
+        if kwargs.get("deadline") is not None:
+            until = min(until, kwargs["deadline"])
+        original = db.execute("PRAGMA busy_timeout").fetchone()[0]
+        try:
+            while True:
+                remaining = int((until - time.monotonic()) * 1000)
+                if remaining <= 0:
+                    raise sqlite3.OperationalError("database is locked: wait limit reached")
+                # Only BEGIN may borrow the remaining budget. Restore before the body/COMMIT.
+                if remaining < original:
+                    db.execute(f"PRAGMA busy_timeout={remaining}")
+                try:
+                    result = begin(db, **kwargs)
+                except sqlite3.OperationalError as error:
+                    if (not runtime._can_wait(db, error) or not original
+                            or time.monotonic() >= until):
+                        raise
+                    again.append(1)
+                    continue
+                # SQLite and scheduling can still overshoot. The caller rolls back.
+                if time.monotonic() >= until:
+                    raise sqlite3.OperationalError("database is locked: obtained after the limit")
+                return result
+        finally:
+            db.execute(f"PRAGMA busy_timeout={original}")
 
     with patch.object(runtime, "lock_step", wait):
         yield again
@@ -455,26 +467,136 @@ class Together(unittest.TestCase):
             finally:
                 holder.close()
 
-    def retry(self, attempts, *args):
+    def retry(self, attempts, *args, code=sqlite3.SQLITE_BUSY, active=False):
         """時計と lock_step を差し替えて呼ぶ。attempts は試行ごとの（終わる時刻, 成功するか）。"""
         now, calls = [0.0], []
 
         def fake(db, *rest, **kwargs):
             now[0], free = attempts[len(calls)]
-            calls.append(rest)
+            calls.append(db.execute("PRAGMA busy_timeout").fetchone()[0])
             if not free:
-                raise sqlite3.OperationalError("database is locked")
+                error = sqlite3.OperationalError("database is locked")
+                error.sqlite_errorcode = code
+                raise error
 
         with patch.object(time, "monotonic", lambda: now[0]), patch.object(runtime, "lock_step", fake):
-            with patient(30), self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
-                runtime.lock_step(SimpleNamespace(in_transaction=False), *args)
-        return len(calls)
+            with closing(sqlite3.connect(":memory:", timeout=3)) as db:
+                if active:
+                    db.execute("BEGIN")
+                with patient(30), self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    runtime.lock_step(db, *args)
+                self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 3000)
+        return calls
 
     def test_a_lock_obtained_after_the_limit_fails(self):
-        self.assertEqual(self.retry([(29.5, False), (32.45, True)]), 2)
+        for end in (30, 32.45):
+            self.assertEqual(self.retry([(29.5, False), (end, True)]), [3000, 500])
 
-    def test_a_keyed_read_is_not_retried(self):
-        self.assertEqual(self.retry([(10, False), (20, False), (30, False)], ("ns", "run", "step")), 1)
+    def test_only_transient_entry_failures_are_retried(self):
+        attempts = [(10, False)]
+        self.assertEqual(self.retry(attempts, ("ns", "run", "step")), [3000])
+        self.assertEqual(self.retry(attempts, active=True), [3000])
+        for code in (None, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY_SNAPSHOT):
+            self.assertEqual(self.retry(attempts, code=code), [3000])
+
+    def test_caller_deadline_and_original_timeout_survive_the_wrapper(self):
+        with closing(sqlite3.connect(":memory:", timeout=3, isolation_level=None)) as db:
+            with patch.object(time, "monotonic", return_value=10), patient(30):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    runtime.lock_step(db, deadline=10, short=True)
+                self.assertFalse(db.in_transaction)
+                runtime.lock_step(db, deadline=10.5, short=True)
+                self.assertTrue(db.in_transaction)
+                self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 3000)
+
+    def test_withdrawal_committed_between_attempts_blocks_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ledger.db"
+            world = World(path, {"J1": "p"}, ["w"], 1)
+            desk = world.host.desk
+            begin = runtime.lock_step
+            with reserve.transaction(path) as holder:
+                board = board_of(["J1", "T9"], ["w"], {})
+                self.assertEqual(desk._publish(holder, board, {}, ["w"], 1, 2), "published")
+
+                def release_on_busy(db, **kwargs):
+                    db.execute("PRAGMA busy_timeout=10")
+                    try:
+                        return begin(db, **kwargs)
+                    except sqlite3.OperationalError:
+                        holder.commit()
+                        raise
+
+                with patch.object(runtime, "lock_step", release_on_busy), patient(5) as again:
+                    result = desk.reserve("request", "J1", "w", TARGET, 100)
+                    self.assertEqual(len(again), 1)
+                    self.assertEqual(result, ("outside_grant", None))
+            self.assertEqual(world.rows("SELECT request FROM leases"), [])
+
+    @contextmanager
+    def commit_busy(self, desk):
+        # A reader allows BEGIN IMMEDIATE and changes, but prevents COMMIT.
+        with closing(sqlite3.connect(desk.path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM leases").fetchall()
+            statements = []
+            advance = desk._advance
+
+            def observe(db):
+                db.set_trace_callback(statements.append)
+                db.execute("PRAGMA busy_timeout=10")
+                return advance(db)
+
+            with patient(1) as again, patch.object(desk, "_advance", observe):
+                with self.assertRaises(sqlite3.OperationalError) as caught:
+                    yield
+                self.assertEqual(caught.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+                self.assertEqual(statements.count("COMMIT"), 1)
+                self.assertEqual(statements.count("ROLLBACK"), 1)
+                self.assertFalse(again)
+
+    def test_commit_busy_does_not_repeat_or_leave_a_reservation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ledger.db"
+            world = World(path, {"J1": "p"}, ["w"], 1)
+            desk = world.host.desk
+            args = ("request", "J1", "w", TARGET, 100)
+            with self.commit_busy(desk):
+                desk.reserve(*args)
+            self.assertEqual(world.rows("SELECT request FROM leases"), [])
+            self.assertEqual(desk.reserve(*args), ("reserved_once", 1))
+            self.assertEqual(desk.reserve(*args), ("replay", 1))
+
+    def test_recover_only_the_missing_phase_after_commit_busy(self):
+        for phase in ("write", "stop"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                world = World(Path(tmp) / "ledger.db", {"J1": "p", "J2": "q"}, ["w"], 1)
+                desk = world.host.desk
+                args = ("request", "J1", "w", TARGET, 100)
+                self.assertEqual(desk.reserve(*args), ("reserved_once", 1))
+                if phase == "stop":
+                    self.assertEqual(world.write(world.host, "J1", 1, "w"), "written")
+                with self.commit_busy(desk):
+                    if phase == "write":
+                        world.write(world.host, "J1", 1, "w")
+                    else:
+                        desk.stop("J1", 1)
+
+                # A refusal is not a completed cycle, even though no exception is raised.
+                other = ("other", "J2", "w", TARGET, 100)
+                self.assertEqual(desk.reserve(*other), ("worker_busy", None))
+                restarted = Link(world.desk())
+                self.assertEqual(restarted.desk.reserve(*args), ("replay", 1))
+                lease = restarted.listed()["leases"]["J1"]
+                self.assertEqual((lease["state"], lease["generation"]), ("pending", 1))
+                self.assertEqual(lease["written"], phase == "stop")
+                if not lease["written"]:
+                    self.assertEqual(world.write(restarted, "J1", 1, "w"), "written")
+                self.assertEqual(restarted.desk.stop("J1", 1), 1)
+                self.assertEqual(world.rows("SELECT task,generation FROM writes"), [("J1", 1)])
+                self.assertEqual(restarted.desk.reserve(*other), ("reserved_once", 1))
+                self.assertEqual(restarted.desk.stop("J2", 1), 1)
+                self.assertFalse(world.rows("SELECT task FROM leases WHERE state='pending'"))
 
     def test_threads_on_one_file(self):
         """2つの指揮担当の12手を、実際に同時に動かす。"""

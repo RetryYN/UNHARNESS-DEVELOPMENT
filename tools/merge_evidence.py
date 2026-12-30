@@ -73,11 +73,10 @@ def observe_actions(get, number, base, head, repository=None):
     for name, path in WORKFLOWS.items():
         run, attempt, suite, status, conclusion = before[name]
         require(identity(get(f"actions/runs/{run}"), path) == before[name], "workflow changed")
-        candidates = [c for c in checks if c["name"] == name]
+        candidates = [c for c in checks if c["name"] == name and c["app"]["id"] == ACTIONS_APP]
         if candidates:
             check, = candidates
-            require(positive(check["app"]["id"]) and check["app"]["id"] == ACTIONS_APP
-                    and check["head_sha"] == head
+            require(positive(check["app"]["id"]) and check["head_sha"] == head
                     and positive(check["check_suite"]["id"]) and check["check_suite"]["id"] == suite
                     and check["details_url"] == f"https://github.com/{repository}/actions/runs/{run}/job/{check['id']}",
                     "unbound check")
@@ -87,10 +86,14 @@ def observe_actions(get, number, base, head, repository=None):
 
         current = issued(attempt)
         if current or candidates:
-            # An earlier check may still be the latest visible one when a rerun never issued a job.
-            n = attempt if current else attempt - 1
-            require(candidates and n > 0, "missing job or check")
-            job, = [j for j in (current or issued(n)) if j["name"] == name]
+            # A stale check must match the most recent nonempty attempt. Never
+            # skip a conflicting job or use history as evidence of current success.
+            require(candidates, "missing check")
+            n, history = attempt, current
+            while not history and n > 1:
+                n -= 1
+                history = issued(n)
+            job, = [j for j in history if j["name"] == name]
             require(positive(job["run_id"]) and job["run_id"] == run and job["head_sha"] == head
                     and positive(job["run_attempt"]) and job["run_attempt"] == n
                     and all(job[k] == check[k] for k in ("id", "status", "conclusion")), "wrong attempt")

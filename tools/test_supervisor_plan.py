@@ -167,6 +167,39 @@ class Jobless(unittest.TestCase):
         self.run.update(status="queued", conclusion=None)
         self.assertEqual(self.route()["action"], "check_ci")
 
+    def test_multiple_empty_attempts_do_not_hide_either_failure(self):
+        self.run.update(run_attempt=4)
+        for n in (3, 4):
+            self.api[f"actions/runs/2/attempts/{n}/jobs?per_page=100"] = self.empty
+        self.assertEqual(self.route()["runs"], {"regression": {"id": 2, "attempt": 4}})
+        with self.assertRaises(ValueError):
+            self.gate.check(self.gate.writers, self.gate.approval)
+        previous = self.api["actions/runs/2/attempts/1/jobs?per_page=100"]["jobs"][0]
+        self.gate.checks[1]["conclusion"] = previous["conclusion"] = "failure"
+        self.run.update(status="queued", conclusion=None)
+        self.assertEqual(self.route()["action"], "check_ci")
+        self.run.update(status="completed", conclusion="timed_out")
+        self.gate.checks[0]["conclusion"] = self.gate.runs[0]["conclusion"] = "failure"
+        self.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]["conclusion"] = "failure"
+        signal = self.route()
+        self.assertEqual(signal["jobs"], {"design": 1})
+        self.assertEqual(signal["runs"], {"regression": {"id": 2, "attempt": 4}})
+        self.api[self.path] = dict(total_count=1, jobs=[dict(previous, id=9, run_attempt=2)])
+        self.assertEqual(self.route()["action"], "unavailable")
+        self.api[self.path] = dict(total_count=1, jobs=[])
+        self.assertEqual(self.route()["action"], "unavailable")
+
+    def test_another_app_cannot_supply_or_shadow_a_required_check(self):
+        self.gate.checks.append(dict(self.gate.checks[0], id=9, app={"id": 123}))
+        page = self.api[f"commits/{HEAD}/check-runs?filter=latest&per_page=100"]
+        page["total_count"] += 1
+        self.assertEqual(self.route()["action"], "investigate")
+        with patch.dict(self.gate.checks[0]["app"], id=15368.0):
+            self.assertEqual(self.route()["action"], "unavailable")
+        self.gate.checks.pop(0)
+        page["total_count"] -= 1
+        self.assertEqual(self.route()["action"], "unavailable")
+
     def test_keep_job_and_run_incidents_distinct(self):
         self.gate.pr["draft"] = True
         self.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]["conclusion"] = "failure"

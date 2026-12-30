@@ -25,7 +25,7 @@ for tick in serve(host, source, permits, stop, interval=30):
 
 `source` は委任された送信元の接続です。`permits` は操作 ID をキーとするホスト管理の辞書、`record` は運用側が用意する非公開の記録先です。`roadmap` はボードに基づく見通しです。新規予約は `scheduled` の `state` が `reserved` の項目だけです。再接続時は同じ台帳を開き、旧担当の停止が確認できない仕事を再発行しません。`development.py --watch` は表示専用のままです。
 
-CI 失敗の調査には `scope` の許可に `Incident(repository, number, base, head, workflow, job)` を結び付けます。照合に失敗したら該当する調査だけ保留します。原因が判明したら既存の差戻し手順で修正と再検査を選び、新版について独立判定をやり直します。失敗を根拠に書き込み権限を増やしません。
+CI 失敗の調査には `scope` の許可に `Incident(repository, number, base, head, workflow, job)` を結び付けます。必須ジョブを発行できずに終了した場合は、`runs` に記録した実行 ID と試行番号を `RunIncident(repository, number, base, head, workflow, run, attempt)` に結び付けます。以前のチェックが残るときは、ジョブを発行した直近の試行までさかのぼって照合します。以前のジョブを今回の調査や合流の根拠には使いません。照合に失敗したら該当する調査だけ保留します。原因が判明したら既存の差戻し手順で修正と再検査を選び、新版について独立判定をやり直します。失敗を根拠に書き込み権限を増やしません。
 
 ## 受領・差戻し・合流・計画改訂と進捗の同期
 

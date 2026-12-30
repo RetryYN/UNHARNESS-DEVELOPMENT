@@ -11,8 +11,9 @@ BASE = "e86af072c8de80e851b47fbf66c15f30e0994146"
 
 def origin_pin(name):
     tag = "v0.2.0-canary." + name.removeprefix("canary")
+    commit = "1" * 40 if name == "canary14" else "2" * 40
     return {"repository": "example-source/DEMO_AGENT-HARNESS-Pack", "tag": tag,
-            "tag_commit_sha": "1" * 40, "assets": [{"name": tag + ".tar.gz", "sha256": "sha256:" + "1" * 64}]}
+            "tag_commit_sha": commit, "assets": [{"name": tag + ".tar.gz", "sha256": "sha256:" + "1" * 64}]}
 
 
 def records():
@@ -111,6 +112,40 @@ class CheckD4(unittest.TestCase):
             mutate(data["results"][0])
             with self.assertRaises(ValueError):
                 inspect_record(data, SHA)
+
+    def test_distinct_origin_shas(self):
+        data = fixture()
+        data["results"][1]["pin"]["tag_commit_sha"] = data["results"][0]["pin"]["tag_commit_sha"]
+        with self.assertRaises(ValueError):
+            inspect_record(data, SHA)
+
+    def test_distinct_origin_esm_digests(self):
+        data = fixture()
+        data["results"][1]["steps"][7]["detail"] = data["results"][0]["steps"][7]["detail"]
+        with self.assertRaises(ValueError):
+            inspect_record(data, SHA)
+
+    def test_origin_sha_cannot_match_post(self):
+        for post_key in ("sourceSha", "c1"):
+            with self.subTest(post_key=post_key):
+                data = fixture()
+                data["results"][0]["pin"]["tag_commit_sha"] = data["post"][post_key]
+                with self.assertRaises(ValueError):
+                    inspect_record(data, SHA)
+
+    def test_non_seed_user_records_must_be_kept(self):
+        extra = ["docs/records/user-note.md", "644 " + "9" * 64]
+        for phase, mutate in (
+            ("afterUpgrade", lambda items: items.pop()),
+            ("afterRollback", lambda items: items[-1].__setitem__(1, "644 " + "8" * 64)),
+        ):
+            with self.subTest(phase=phase):
+                data = fixture()
+                for p in ("before", "afterUpgrade", "afterRollback"):
+                    data["results"][0]["records"][p].append(list(extra))
+                mutate(data["results"][0]["records"][phase])
+                with self.assertRaises(ValueError):
+                    inspect_record(data, SHA)
 
     def test_distinct_commit(self):
         with self.assertRaises(ValueError):

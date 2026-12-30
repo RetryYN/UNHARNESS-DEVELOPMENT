@@ -74,11 +74,13 @@ def inspect_file(path, rel, unsupported):
         rows.append({"path": rel, "line": line, "column": column, "role": role,
                      "category": kind, "action": action, "check": CHECKS[action]})
 
-    def match(text, line):
+    def match(text, line, offset=0, ambiguous=False):
         credit = role == "attribution" or (line and CREDIT.search(text))
         for marker in MARKERS.finditer(text):
             kind = marker.lastgroup
             if credit and role != "attribution" and kind in {"pack", "environment", "distribution"}:
+                action = "review"
+            elif ambiguous and not credit:
                 action = "review"
             elif credit:
                 action = "preserve"
@@ -88,11 +90,15 @@ def inspect_file(path, rel, unsupported):
                 action = "replace"
             else:
                 action = "convert"
-            add(line, marker.start() + 1, "temporary-identity" if kind == "temporary" else kind, action)
-        if line and role in {"instructions", "documentation", "generator"} and not credit:
-            for issue in ISSUE.finditer(text):
-                add(line, issue.start() + 1, "issue-reference", "review")
-                rows[-1]["number"] = issue.group(1)
+            add(line, offset + marker.start() + 1, "temporary-identity" if kind == "temporary" else kind, action)
+        if line and role in {"instructions", "documentation", "generator"}:
+            # Keep references from other fragments even when the name must be preserved.
+            for part in re.finditer(r"[^\v\f\x1c-\x1e\x85\u2028\u2029]+", text):
+                if CREDIT.search(part[0]):
+                    continue
+                for issue in ISSUE.finditer(part[0]):
+                    add(line, offset + part.start() + issue.start() + 1, "issue-reference", "review")
+                    rows[-1]["number"] = issue.group(1)
 
     if role == "legacy-record":
         # Old audit records, evidence and operator memory are never conversion inputs.
@@ -121,7 +127,14 @@ def inspect_file(path, rel, unsupported):
             else:
                 # Only LF, CRLF and CR end a line. Splitting at U+2028 would detach a credit from its name.
                 for line, text in enumerate(re.split(r"\r\n?|\n", data), 1):
-                    match(text, line)
+                    # ECMAScript LS/PS end a line comment. Across that boundary
+                    # neither convert a possible credit nor silently preserve code.
+                    if (re.search(r"\.[cm]?[jt]sx?$", lower) and CREDIT.search(text)
+                            and ("\u2028" in text or "\u2029" in text)):
+                        for part in re.finditer(r"[^\u2028\u2029]+", text):
+                            match(part[0], line, part.start(), ambiguous=True)
+                    else:
+                        match(text, line)
     if not rows and role in {"workflow", "instructions"} and not lower.endswith("/.gitkeep"):
         add(0, 1, "operational-file", "review")
 

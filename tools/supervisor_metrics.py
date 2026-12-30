@@ -62,6 +62,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
     phase, previous, retired, observed = None, set(), set(), set()
 
     delayed = {}
+    disputed = set()
     # Index explicit provenance across the whole trace, even if a result arrived
     # after completion. This only tightens attribution, never grants approval.
     bound = {}
@@ -88,6 +89,9 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
     def fail(event, version):
         nonlocal failed, checked, reviewed
         require(completed is None, "failed-after-completion")
+        # Clearing the approvals must not hide other jobs for this output.
+        if timeline is not None:
+            disputed.add(version or candidate())
         if failed is None:
             failed = event["at"]
             phases.append((phase_start, min(failed, cutoff(version, failed))))
@@ -138,10 +142,12 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
                 elif (source != phase or legacy or overlaps(version, first_evidence)) and (
                         not active or not overlaps(version, [active])):
                     # A later check may identify this objection as relevant again.
+                    if timeline is not None and source == phase and not legacy and version in disputed:
+                        timeline.add(ref)
                     delayed.setdefault(version, []).append(event)
                     continue
         if timeline is not None:
-            timeline.append(event)
+            timeline.add(ref)
         if kind == "intervention":
             interventions += 1
         elif kind in ("decision", "reserved"):
@@ -161,6 +167,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
             previous.add(phase)
             phase, phase_start = ref, when
             delayed.clear()
+            disputed.clear()
             retired.update(observed)
             observed.clear()
             checked = reviewed = None  # A late result cannot validate a repair that has yet to start.
@@ -206,7 +213,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
                     if timeline is not None:
                         # Time every distinct job and verdict. Only the first
                         # objection sets the scorer's original repair clock.
-                        timeline.extend(objections)
+                        timeline.update(e["ref"] for e in objections)
                     fail(objections[0], active)
                     del delayed[prior]
     state = ("unobserved" if run["complete"] is not True else "not-started" if start is None
@@ -262,11 +269,13 @@ def measure(plan, observations, *, timelines=None):
     for item in changes:
         key = item["id"]
         try:
-            timeline = []
+            timeline = set()
             results[key], completed = trace(plan, item, runs[key], end, seen, claims,
                                             timeline if timelines is not None else None)
             if timelines is not None:
-                timelines[key] = timeline
+                # A later check can make a deferred objection relevant. Use
+                # its original position, before any subsequent revocation.
+                timelines[key] = [e for ref, (owner, e) in seen.items() if owner == key and ref in timeline]
             if completed is not None:
                 completions[key] = completed
         except (KeyError, TypeError):

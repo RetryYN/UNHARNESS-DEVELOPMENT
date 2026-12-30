@@ -232,6 +232,46 @@ class Efficiency(unittest.TestCase):
         self.assertEqual([event["ref"] for event in timelines["A"] if event["kind"] == "failed"],
                          [events[2]["ref"], first["ref"], second["ref"]])
 
+    def test_objections_after_an_approval_survive_until_repair(self):
+        cases = (("reviewed", "failed", "failed", [(3, 7)], [2]),
+                 ("checked", "rejected", "failed", [(2, 6)], [1]),
+                 ("checked", "rejected", "rejected", [], [1, 2]),
+                 ("checked", "failed", "rejected", [(6, 7)], [2]))
+        for approval, first, second, ci, reviews in cases:
+            for explicit in (False, True):
+                with self.subTest(approval=approval, first=first, second=second, explicit=explicit):
+                    plan, log = observed()
+                    events = log["changes"]["A"]["events"]
+                    version = {k: events[4][k] for k in ("head", "tree")}
+                    if explicit:
+                        version["phase_ref"] = events[1]["ref"]
+                    def signal(kind, at, **extra):
+                        return dict(kind=kind, at=at, ref=f"signal-{at}", **version, **extra)
+                    last = signal(second, 6, requested_ms=4, investigation_started_ms=8)
+                    events[2:4] = [
+                        signal(approval, 4, requested_ms=2, independent=True, expires=30),
+                        signal(first, 5, requested_ms=4, investigation_started_ms=11),
+                        last, deepcopy(last), dict(kind="repair_started", at=12, ref="retry")]
+                    for event, at in zip(events[7:], (14, 15, 18, 24)):
+                        event.update(at=at, phase_ref="retry")
+                    waits = efficiency.measure(plan, log)["waits"]["A"]
+                    self.assertEqual([(x["investigation_ms"], x["repair_ms"]) for x in waits["ci"]], ci)
+                    self.assertEqual(waits["review_ms"], reviews + [2])
+                    result = efficiency.metrics.measure(plan, log)["changes"]["A"]
+                    self.assertEqual((result["state"], result["repair_ms"]), ("autonomous", [7]))
+
+    def test_deferred_verdict_uses_the_request_boundary_at_the_original_time(self):
+        plan, log = observed()
+        events = log["changes"]["A"]["events"]
+        other = dict(head="e" * 40, tree="f" * 40)
+        events[2:] = [events[4] | other | dict(at=3, ref="old-check"),
+                      events[5] | dict(at=4, requested_ms=3),
+                      dict(kind="rejected", at=6, requested_ms=3, ref="old-rejection", **other),
+                      dict(kind="revoked", at=7, ref="withdraw"),
+                      events[4] | other | dict(at=8),
+                      dict(kind="repair_started", at=12, ref="retry")]
+        self.assertEqual(efficiency.measure(plan, log)["waits"]["A"]["review_ms"], [1, 3])
+
     def test_every_deferred_verdict_is_timed_once_when_its_version_returns(self):
         cases = (("failed", "rejected", [4]), ("rejected", "failed", [3]),
                  ("rejected", "rejected", [3, 4]))

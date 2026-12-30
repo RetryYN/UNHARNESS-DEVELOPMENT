@@ -46,7 +46,7 @@ def between(value, start, end):
 
 
 def response(incidents, end, repair=None):
-    # A deferred failure can enter the timeline after a newer one.
+    # The response starts with the first failure in the group.
     start = min(event["at"] for event in incidents)
     until = repair if repair is not None else end
     # Investigation order can differ from failure order. Each start must

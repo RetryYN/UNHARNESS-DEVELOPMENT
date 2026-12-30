@@ -8,7 +8,6 @@ import unittest
 import issue_intake as feed
 
 REPO = "example/project"
-BASE, HEAD = "b"*40, "c"*40
 CALLS = [(kind, turn) for turn in (0, 1) for kind in ("asc", "desc", "ref", "pulls")]
 
 
@@ -25,6 +24,7 @@ class Hub:
 
     def __init__(self, size):
         self.rows, self.history, self.log, self.second = {}, [], [], 0
+        self.base, self.shortened = "b"*40, 0
         for _ in range(size):
             self.new()
 
@@ -36,23 +36,28 @@ class Hub:
         self.log.append(f"#{n} {change or 'touch'} tick={tick}")
         return n
 
-    def new(self, pull=False):
+    def new(self, pull=False, tick=1):
         n = len(self.rows) + 1
         row = dict(number=n, state="open", html_url=url(n, pull))
-        row.update(dict(pull_request={}) if pull else dict(title=f"t{n}", body="", comments=0, user={"login": "owner"}))
-        return self.put(n, **row)
+        row.update(dict(pull_request={}, head=f"{n:040x}") if pull else
+                   dict(title=f"t{n}", body=None, comments=0, user={"login": "owner"}))
+        return self.put(n, tick, **row)
 
     def numbers(self, pull=False, state=None):
         return [n for n, r in self.rows.items() if ("pull_request" in r) == pull and state in (None, r["state"])]
 
     def random_op(self, rng):
-        op = rng.choice(("new", "edit", "close", "reopen", "comment", "comment", "open_pr", "push", "close_pr"))
+        op = rng.choice(("new", "edit", "close", "reopen", "comment", "comment", "open_pr", "push", "close_pr",
+                         "reopen_pr", "advance"))
         tick = rng.choice((0, 1, 1, 60))
         targets = dict(edit=self.numbers(), comment=self.numbers(), close=self.numbers(state="open"),
                        reopen=self.numbers(state="closed"), push=self.numbers(True, "open"),
-                       close_pr=self.numbers(True, "open")).get(op)
+                       close_pr=self.numbers(True, "open"), reopen_pr=self.numbers(True, "closed")).get(op)
         if op in ("new", "open_pr"):
-            self.new(pull=op == "open_pr")
+            self.new(op == "open_pr", tick)
+        elif op == "advance":
+            self.base = f"{len(self.log):040x}"
+            self.log.append("main " + self.base)
         elif targets:
             n = rng.choice(targets)
             if op == "edit":
@@ -61,9 +66,9 @@ class Hub:
             elif op == "comment":
                 self.put(n, tick, comments=self.rows[n]["comments"] + 1)
             elif op == "push":
-                self.put(n, tick)
+                self.put(n, tick, head=f"{len(self.log):040x}")
             else:
-                self.put(n, tick, state="open" if op == "reopen" else "closed")
+                self.put(n, tick, state="open" if op.startswith("reopen") else "closed")
 
 
 class Response:
@@ -92,19 +97,20 @@ class Response:
         for row in rows:
             row.update(fault.get("bad", {}).get(row["number"], {}))
         if kind == "ref":
-            result = {"object": {"sha": BASE}}
+            result = {"object": {"sha": self.hub.base}}
         elif kind == "desc":
             result = rows[-1:]
         else:
             if kind == "pulls":
                 rows = [dict(number=r["number"], state="open", html_url=r["html_url"], draft=False,
                              updated_at=r["updated_at"], base={"ref": "main"},
-                             head={"sha": HEAD, "ref": f"topic{r['number']}", "repo": {"full_name": REPO}})
+                             head={"sha": r["head"], "ref": f"topic{r['number']}", "repo": {"full_name": REPO}})
                         for r in rows if "pull_request" in r and r["state"] == "open"]
             if fault.get("reverse"):
                 rows.reverse()
             result = paged(rows)
             if fault.get("short") and len(result) > 1:
+                self.hub.shortened += 1
                 result[1].insert(0, result[0].pop())  # Every row arrives, but the first page is short.
         self.served[key] = result
         return result
@@ -122,7 +128,7 @@ def signature(row):
 def consistent_view(served):
     """The listing both captures agree on, or None where the design says the scan is unconfirmed.
 
-    A pull request whose two sources disagree only on its update time is held alone, so its number is returned too."""
+    With it come the open pull requests found in one list only, and those held because the two lists differ on them."""
     if set(served) != set(CALLS):
         return None
     views = []
@@ -131,15 +137,14 @@ def consistent_view(served):
         if any(len(page) != 100 for pages in (listing, pulls) for page in pages[:-1]):
             return None
         rows = {r["number"]: r for page in listing for r in page}
-        if not rows or served["desc", turn][0]["number"] != max(rows):
+        if not rows or [r["number"] for r in served["desc", turn]] != [max(rows)]:
             return None
         view = {n: signature(r) for n, r in rows.items()}
         opened = {n: s[2] for n, s in view.items() if s[:2] == ("pr", "open")}
         actual = {r["number"]: r["updated_at"] for page in pulls for r in page}
-        if opened.keys() != actual.keys():
-            return None
-        views.append((view, actual, {n for n in opened if opened[n] != actual[n]}))
-    return (views[0][0], views[0][2]) if views[0] == views[1] else None
+        versions = served["ref", turn], {r["number"]: r for page in pulls for r in page}
+        views.append((view, opened.keys() ^ actual.keys(), {n for n in actual if opened.get(n) != actual[n]}, versions))
+    return views[0][:3] if views[0] == views[1] else None
 
 
 def entry(n, seen):
@@ -169,13 +174,14 @@ class Patrol:
         agreed = consistent_view(response.served)
         ok = False
         if agreed is not None:
-            view, disputed = agreed
+            view, one_sided, disputed = agreed
+            self.test.assertEqual(snapshot["missing_pulls"], sorted(one_sided))
             self.test.assertEqual({p["number"] for p in snapshot["pulls"] if p.get("mismatch")}, disputed)
             issues = {n: s for n, s in view.items() if s[0] == "issue"}
             held = {n for n, s in view.items() if s[0] == "bad"}
             held |= {n for n, s in issues.items() if n in self.confirmed and s[2] < self.confirmed[n][2]}
             gaps = set(range(1, max(self.last, *view) + 1)) - view.keys()
-            ok = not held and not gaps
+            ok = not held and not gaps and not one_sided
             events = []
             for n in sorted(issues.keys() - held):
                 before, seen = self.confirmed.get(n), issues[n]
@@ -183,10 +189,11 @@ class Patrol:
                     event = "new" if not before else "updated"
                     if before and (before[1], seen[1]) == ("closed", "open"):
                         event = "reopened"
-                    events.append((n, event, seen[1], seen[2]))
+                    events.append(dict(entry(n, seen), number=n, event=event))
             self.test.assertIsNotNone(result, "a readable listing returned no detection")
-            self.test.assertEqual([(r["number"], r["event"], r["state"], r["updated"])
-                                   for r in result["detected"]], events)
+            self.test.assertEqual(result["detected"], events)
+            self.test.assertLessEqual(set(result["watch_args"][::2]), {"--source"})
+            self.test.assertCountEqual(result["watch_args"][1::2], [url(n) for n in issues.keys() - held])
             self.test.assertCountEqual(result["invalid_issues"], held)
             self.test.assertEqual(result["unknown_gaps"], sorted(gaps))
             for n in held & self.confirmed.keys():
@@ -271,6 +278,22 @@ class Sequence(unittest.TestCase):
         self.assertEqual(patrol.run(every(stale=middle)), (False, []))
         self.settle(patrol, [])
 
+    def test_pull_in_one_list_only_is_refused_and_keeps_the_checkpoint(self):
+        for state, kind in (("closed", "pulls"), ("open", "asc")):
+            with self.subTest(state=state, stale=kind):
+                patrol, hub = self.patrol(3)
+                pull = hub.new(pull=True)
+                if state == "open":
+                    hub.put(pull, state="closed")
+                self.assertTrue(patrol.run()[0])
+                before, saved = len(hub.history) - 1, patrol.saved
+                hub.put(pull, state=state)
+                hub.put(1, comments=1)
+                expected = [(1, "updated")] if kind == "pulls" else []
+                self.assertEqual(patrol.run(both(kind, stale=before)), (False, expected))
+                self.assertEqual(patrol.saved, saved)
+                self.settle(patrol, [(1, "updated")])
+
     def test_short_page_or_missing_tail_is_refused(self):
         patrol, hub = self.patrol()
         hub.put(2, comments=1)
@@ -321,6 +344,7 @@ class Sequence(unittest.TestCase):
                     success, detected = patrol.run(self.faults(rng, patrol.hub, seen))
                     seen["success" if success else "refused"] += 1
                     seen["reopened"] += any(event == "reopened" for _, event in detected or [])
+                seen["short"] += patrol.hub.shortened
                 self.assertTrue(patrol.run()[0])
                 truth = {n: signature(patrol.hub.rows[n]) for n in patrol.hub.numbers()}
                 self.assertEqual(patrol.confirmed, truth)
@@ -335,7 +359,8 @@ class Sequence(unittest.TestCase):
         faults = {}
         for _ in range(rng.choice((0, 0, 0, 1, 1, 2))):
             kind = rng.choice(("raise", "short", "lose", "drift", "stale", "reverse", "bad"))
-            keys = rng.choice(([rng.choice(CALLS)], CALLS, [("asc", 0), ("asc", 1)]))
+            keys = rng.choice(([rng.choice(CALLS)], CALLS, [("asc", 0), ("asc", 1)], [("pulls", 0), ("pulls", 1)],
+                               [(name, turn) for name in ("asc", "desc") for turn in (0, 1)]))
             if kind in ("raise", "drift"):
                 keys = [rng.choice(CALLS)]
             value = True
@@ -348,7 +373,7 @@ class Sequence(unittest.TestCase):
                 value = lambda target, op=op: target.random_op(op)
             elif kind == "bad":
                 value = {rng.choice(hub.numbers() or [0]): rng.choice((dict(title=""), dict(updated_at="???")))}
-            seen[kind] += 1
+            seen[kind] += kind != "short"  # Counted where a page was really shortened.
             for key in keys:
                 faults.setdefault(key, {})[kind] = value
         return faults

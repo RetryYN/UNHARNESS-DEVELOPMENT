@@ -78,6 +78,29 @@ class Limits(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         reading(snap, "primary", WEEK, WEEK.end + 1)
 
+    def test_selected_bucket_denial_survives_invalid_account_flag(self):
+        from test_placement import TASK, option, place
+
+        window = replace(WEEK, contract="plan")
+        bucket = dict(limitId="codex", primary=dict(W1, usedPercent=10))
+        invalid = dict(ordinaryUsageAllowed="false")
+        with TemporaryDirectory() as folder:
+            ledger = Ledger(Path(folder) / "local")
+            ledger.configure(window, Policy())
+            initial = read_codex(dict(rateLimits=bucket), "codex", 1)
+            ledger.observe(window, reading(initial, "primary", window, 100))
+            self.assertEqual(ledger.balance(window, 1).available, 9000)
+            with self.assertRaisesRegex(ValueError, "invalid availability"):
+                read_codex(dict(invalid, rateLimits=bucket), "codex", 2)
+            denied = dict(bucket, rateLimitReachedType="usageLimit")
+            with self.assertRaisesRegex(ValueError, "invalid availability"):
+                read_codex(dict(invalid, rateLimitsByLimitId={"other": denied}), "codex", 2)
+            snap = read_codex(dict(invalid, rateLimitsByLimitId={"codex": denied}), "codex", 2)
+            ledger.observe(window, reading(snap, "primary", window, 100))
+            self.assertTrue(ledger.balance(window, 2).refused)
+            result = place(ledger, TASK, [option(window)], 10, reserve=True)
+            self.assertNotEqual(result["state"], "reserved")
+
     def test_malformed_bucket_keeps_explicit_account_denial(self):
         for payload in (dict(rateLimitsByLimitId=[]),
                         dict(rateLimits=dict(limitId="codex", rateLimitReachedType=1)),

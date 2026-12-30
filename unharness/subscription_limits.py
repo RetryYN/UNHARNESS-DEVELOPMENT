@@ -25,15 +25,19 @@ def read_codex(result, limit, checked):
         raise ValueError("invalid Codex response")
     # This flag applies to the account, even if the selected bucket is missing.
     allowed = result.get("ordinaryUsageAllowed")
-    if allowed is not None and type(allowed) is not bool:
-        raise ValueError("invalid availability")
+    invalid_flag = allowed is not None and type(allowed) is not bool
     try:
-        return _codex_bucket(result, limit, checked, allowed)
+        snapshot = _codex_bucket(result, limit, checked, allowed)
     except ValueError:
+        if invalid_flag:
+            raise ValueError("invalid availability") from None
         if allowed is not False:
             raise
         # A malformed quota cannot invalidate an explicit account denial.
         return _snapshot(checked, [], blocked=True)
+    if invalid_flag and not snapshot["blocked"]:
+        raise ValueError("invalid availability")
+    return snapshot
 
 
 def _codex_bucket(result, limit, checked, allowed):

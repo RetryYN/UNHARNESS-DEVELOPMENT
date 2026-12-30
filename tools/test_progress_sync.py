@@ -147,7 +147,7 @@ class Progress(unittest.TestCase):
         self.snapshot["base"] = TREE
         self.api[f"compare/{MERGE}...{TREE}"] = {"behind_by": 0}
         run, job = self.runs[1], self.jobs[1]
-        for status in ("queued", "in_progress"):
+        for status in ("queued", "in_progress", "waiting", "requested", "pending"):
             run.update(status=status, conclusion=None)
             waiting = self.refresh()
             self.assertEqual(waiting["states"], {"A": "check_main_ci"})
@@ -161,23 +161,100 @@ class Progress(unittest.TestCase):
             self.assertEqual(failed["states"], {"A": "investigate_main_ci"})
             self.assertIn("#11 本線 CI 異常", failed["preview"])
             self.assertEqual(failed["roadmap"]["assigned"], {"ag": "C"})
+            with patch.dict(self.runs[0], status="in_progress", conclusion=None):
+                self.assertEqual(self.refresh()["states"]["A"], "investigate_main_ci")
         run["conclusion"] = job["conclusion"] = "success"
         ready = self.refresh(previous=failed["checkpoint"])
         self.assertEqual(ready["states"], {"A": "receive"})
         self.assertIn("#11 受領担当", ready["preview"])
         self.assertEqual(ready["roadmap"]["assigned"], {"ag": "C"})
 
+    def test_main_run_without_jobs_can_only_trigger_investigation(self):
+        self.renumber_pr()
+        self.merge()
+        self.snapshot["base"] = TREE
+        self.api[f"compare/{MERGE}...{TREE}"] = {"behind_by": 0}
+        run = self.runs[0]
+        self.api["actions/runs/3/attempts/2/jobs?per_page=100"] = dict(total_count=0, jobs=[])
+        for outcome in ("startup_failure", "action_required", "cancelled", "timed_out",
+                        "failure", "stale", "skipped", "neutral"):
+            with self.subTest(outcome=outcome):
+                run["conclusion"] = outcome
+                report = self.refresh()
+                self.assertEqual(report["states"]["A"], "investigate_main_ci")
+                self.assertIn("#11 本線 CI 異常", report["preview"])
+                self.assertEqual(report["checkpoint"]["pending"], [11])
+                self.assertEqual(report["roadmap"]["assigned"], {"ag": "C"})
+        run["conclusion"] = "startup_failure"
+        with patch.dict(self.runs[1], status="queued", conclusion=None):
+            self.assertEqual(self.refresh()["states"]["A"], "investigate_main_ci")
+        with patch.dict(self.runs[1], head_sha=TREE):
+            self.assertEqual(self.refresh()["states"]["A"], "unavailable")
+        with patch.dict(self.jobs[1], run_attempt=1):
+            self.assertEqual(self.refresh()["states"]["A"], "unavailable")
+
+    def test_empty_main_jobs_require_a_verified_terminal_run_and_complete_list(self):
+        self.renumber_pr()
+        self.merge()
+        run = self.runs[1]
+        run["conclusion"] = "startup_failure"
+        path = "actions/runs/4/attempts/2/jobs?per_page=100"
+        self.api[path] = empty = dict(total_count=0, jobs=[])
+        for record, change in (
+            (run, dict(conclusion="success")), (run, dict(conclusion=None)), (run, dict(conclusion="unknown")),
+            (run, dict(status="queued")), (run, dict(head_sha=HEAD)), (run, dict(event="pull_request")),
+            (empty, dict(total_count=1)), (empty, dict(total_count=False)), (empty, dict(jobs=None)),
+            (empty, dict(jobs={})),
+            (empty, dict(total_count=2, jobs=[dict(self.jobs[1], conclusion=run["conclusion"])])),
+            (empty, dict(total_count=1, jobs=[dict(self.jobs[1], name="other", conclusion="failure")])),
+        ):
+            with self.subTest(change=change), patch.dict(record, change):
+                held = self.refresh()
+                self.assertEqual(held["states"]["A"], "unavailable")
+                self.assertIsNone(held["preview"])
+                self.assertEqual(held["checkpoint"]["pending"], [11])
+        for missing in ("jobs", "total_count"):
+            with self.subTest(missing=missing), patch.dict(empty):
+                del empty[missing]
+                self.assertEqual(self.refresh()["states"]["A"], "unavailable")
+        del self.api[path]
+        self.assertEqual(self.refresh()["states"]["A"], "unavailable")
+
+    def test_old_empty_attempt_cannot_report_a_new_main_run_as_cancelled(self):
+        self.merge()
+        self.runs[1]["conclusion"] = "cancelled"
+        path = "actions/runs/4/attempts/2/jobs?per_page=100"
+        self.api[path] = dict(total_count=0, jobs=[])
+
+        def read(url):
+            if url.endswith(path):
+                self.runs[1].update(run_attempt=3, status="queued", conclusion=None)
+            return self.read(url)
+
+        held = sync.rebuild(self.host, self.snapshot, self.links, read)
+        self.assertEqual(held["states"]["A"], "unavailable")
+        self.assertEqual(self.project()["states"]["A"], "check_main_ci")
+        self.runs[1].update(status="completed", conclusion="success")
+        self.api["actions/runs/4/attempts/3/jobs?per_page=100"] = dict(
+            total_count=1, jobs=[dict(self.jobs[1], run_attempt=3)])
+        self.assertEqual(self.project()["states"]["A"], "receive")
+
     def test_main_push_requires_complete_bound_current_attempts(self):
         self.renumber_pr()
         self.merge()
         run, job = self.runs[0], self.jobs[0]
+        jobs = self.api["actions/runs/3/attempts/2/jobs?per_page=100"]
         for record, change in (
+            (jobs, dict(total_count=0)), (jobs, dict(total_count=2)),
+            (jobs, dict(total_count=2, jobs=[job, dict(job, name="other")])),
+            (jobs, dict(total_count=2, jobs=[job, dict(job, id=15)])),
             (self.api[self.main_query], dict(total_count=3)),
             (self.api[self.main_query], dict(total_count=1, workflow_runs=self.runs[:1])),
             (self.api[self.main_query], dict(total_count=3, workflow_runs=self.runs+[run])),
             (run, dict(event="pull_request")), (run, dict(head_branch="topic")),
             (run, dict(repository=dict(full_name="other/project"))), (run, dict(head_sha=HEAD)),
             (run, dict(path=self.runs[1]["path"])), (run, dict(status="unknown")),
+            (run, dict(status="waiting", conclusion="success")), (job, dict(status="in_progress")),
             (job, dict(run_id=4)), (job, dict(run_attempt=1)), (job, dict(head_sha=HEAD)),
             (job, dict(name="other")), (job, dict(conclusion="failure")),
         ):

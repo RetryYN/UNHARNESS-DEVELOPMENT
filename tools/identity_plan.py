@@ -23,6 +23,17 @@ FOLLOWUPS = [
     {"owner": "#7", "check": "verify-unpacked-manifest-and-no-old-network-attempts"},
 ]
 
+# Only forms known to resolve through a registry or remote host. Anything else, such as file:,
+# link:, workspace: or a bare path, may lead outside the trial tree, so it is held unopened.
+REMOTE = r"(?:(?:git\+)?(?:https?|ssh)|git)://[^\s/\\]+/\S+"
+ORDINARY = re.compile(
+    r"(?!\s*\.)(?!.*\.(?:tgz|tar|tar\.gz)\s*$)[^/\\:]*"  # version, range or tag
+    r"|npm:(?:@[^\s/\\:@]+/)?[^\s/\\:@.][^\s/\\:@]*(?:@[^/\\:]*)?"  # registry alias
+    r"|(?:github|gitlab|bitbucket|gist):[^\s/\\:.~#][^\s\\:#]*(?:#.*)?"
+    r"|git[@](?:github\.com|gitlab\.com|bitbucket\.org):[^\s/\\:.~#][^\s\\:#]*(?:#.*)?"
+    r"|(?!.*\.(?:tgz|tar|tar\.gz)\s*$)[^\s/\\:@.~#][^\s/\\:@#]*/(?!\.{1,2}(?:#|$))[^\s/\\:@#]+(?:#.*)?"  # owner/repo
+    r"|" + REMOTE, re.I | re.S)
+
 
 class Hold(ValueError):
     pass
@@ -50,6 +61,33 @@ def read(root, path):
 
 def linked(path):
     return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+
+def contained(path):
+    return not re.search(r"[\\:]", path) and not {"", ".", ".."}.intersection(path.split("/"))
+
+
+def ordinary(dependencies):
+    return isinstance(dependencies, dict) and all(
+        contained(name) and isinstance(spec, str) and ORDINARY.fullmatch(spec)
+        for name, spec in dependencies.items())
+
+
+def ordinary_entry(path, entry):
+    resolved = entry.get("resolved")
+    return (contained(path) and entry.get("link", False) is False
+            and (resolved is None or isinstance(resolved, str) and re.fullmatch(REMOTE, resolved, re.I))
+            and all(ordinary(entry.get(k, {})) for k in
+                    ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")))
+
+
+def check_installed(root, package, lock):
+    """Inspect only link metadata of declared install paths. Stop at a link and never follow it."""
+    paths = {p for p in lock["packages"] if p}
+    paths.update("node_modules/" + name for k in ("dependencies", "devDependencies") for name in package[k])
+    prefixes = {"/".join(parts[:n]) for parts in (p.split("/") for p in paths) for n in range(1, len(parts) + 1)}
+    for path in sorted(prefixes, key=lambda p: (p.count("/"), p)):
+        check(not linked(root / path), "link-or-local-dependency:node_modules")
 
 
 def invalid_number(_):
@@ -80,12 +118,15 @@ def verify(doc, raw):
           and all(isinstance(package[k], dict) and package[k] and
                   all(isinstance(v, str) and v for v in package[k].values())
                   for k in ("dependencies", "devDependencies", "scripts", "engines")), "package-shape")
+    check(all(ordinary(package[k]) for k in ("dependencies", "devDependencies")),
+          "link-or-local-dependency:" + PACKAGE)
     check(set(lock) == {"name", "version", "lockfileVersion", "requires", "packages"}
           and type(lock["lockfileVersion"]) is int and lock["lockfileVersion"] == 3
           and lock["requires"] is True and lock["name"] == package["name"]
           and lock["version"] == package["version"] and isinstance(lock["packages"], dict)
           and all((k == "" or k.startswith("node_modules/")) and isinstance(v, dict)
                   for k, v in lock["packages"].items()), "unsupported-lock-or-workspace")
+    check(all(ordinary_entry(k, v) for k, v in lock["packages"].items() if k), "link-or-local-dependency:" + LOCK)
     mirrored = {k: package[k] for k in ("name", "license", "version", "dependencies", "devDependencies", "engines")}
     check(lock["packages"].get("") == {**mirrored, "bin": {"demo-agent": "src/cli.ts"}}, "lock-root-mismatch")
     check(raw[CONSTANTS].count((SOURCE + "-Pack").encode()) == 1 and b"DEFAULT_PACK_REPO" in raw[CONSTANTS]
@@ -110,6 +151,7 @@ def render_manifests(root):
            for p in names}
     check(all(isinstance(v, dict) for v in doc.values()), "invalid-manifest")
     verify(doc, raw)
+    check_installed(root, doc[PACKAGE], doc[LOCK])
     edits = []
 
     def change(path, pointer, value=None, move=None):

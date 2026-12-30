@@ -1,11 +1,25 @@
 """Synthetic input only. Never import, run or check out the project under inspection."""
+from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 from identity_plan import CONSTANTS, GENERATOR, IDENTITY, LOCK, PACKAGE, PRODUCT, PROJECT, SOURCE, plan
+
+AT = chr(64)  # Keep package selectors distinct from addresses in the public text check.
+OPENED = None
+
+
+def record(event, args):
+    if OPENED is not None and event in ("open", "os.listdir", "os.scandir"):
+        OPENED.append(os.fspath(args[0]) if isinstance(args[0], (str, os.PathLike)) else args[0])
+
+
+sys.addaudithook(record)
 
 
 class ManifestPreview(unittest.TestCase):
@@ -119,6 +133,113 @@ class ManifestPreview(unittest.TestCase):
         self.assertEqual(result["edits"], [])
         self.assertEqual(result["files"], [])
         self.assertNotIn("SECRET", json.dumps(result))
+
+    def dependencies(self, spec=None, entry=None, path="node_modules/fake", name="fake"):
+        package, lock = (json.loads((self.root / n).read_bytes()) for n in (PACKAGE, LOCK))
+        if spec is not None:
+            package["dependencies"] = lock["packages"][""]["dependencies"] = {name: spec}
+        lock["packages"] = {"": lock["packages"][""], **({path: entry} if entry is not None else {})}
+        self.save(PACKAGE, package)
+        self.save(LOCK, lock)
+
+    def held_unopened(self, reason, outside):
+        """The preview may open its fixed inputs, but nothing in the referenced directory."""
+        global OPENED
+        before = {p: p.read_bytes() for p in outside.rglob("*") if p.is_file()}
+        OPENED = []
+        try:
+            result = plan(self.root)
+        finally:
+            opened, OPENED = OPENED, None
+        self.assertEqual((result["state"], result["blockers"]), ("hold", [reason]))
+        self.assertEqual((result["files"], result["edits"]), ([], []))
+        self.assertNotIn("SECRET", json.dumps(result))
+        self.assertTrue(any(str(p).endswith(PACKAGE) for p in opened))
+        self.assertFalse([p for p in opened if "SECRET" in str(p) or "node_modules" in str(p)])
+        self.assertEqual({p: p.read_bytes() for p in outside.rglob("*") if p.is_file()}, before)
+
+    def outside(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        outside = Path(tmp.name).resolve() / "SECRET"
+        outside.mkdir()
+        (outside / PACKAGE).write_bytes(b'{"name":"fake"}')
+        return outside
+
+    def test_ordinary_dependencies_remain_previewable(self):
+        for spec in ("1", "^1.2.3", "~1.2", ">=1 <2 || 3.x", "1.0.0 - 2.0.0", "*", "latest",
+                     "npm:other" + AT + "^1", "npm:" + AT + "scope/other" + AT + "1.x", "owner/repo",
+                     "owner/.github#v1", "github:owner/repo#semver:^1", "gitlab:group/sub/repo",
+                     "git" + AT + "github.com:owner/repo.git", "git+ssh://git" + AT + "example.invalid/a/b.git#main",
+                     "https://example.invalid/a/-/a-1.0.0.tgz", "git://example.invalid/a.git"):
+            with self.subTest(spec=spec):
+                self.dependencies(spec)
+                self.assertEqual(plan(self.root)["state"], "preview")
+        entry = {"version": "1.0.0", "resolved": "https://registry.example.invalid/fake/-/fake-1.0.0.tgz",
+                 "integrity": "sha512-fixture", "dependencies": {"other": "^2"}, "peerDependencies": {"peer": "*"}}
+        for path in ("node_modules/fake", "node_modules/" + AT + "scope/a/node_modules/b"):
+            for row in (entry, {"version": "1.0.0", "inBundle": True}, {**entry, "link": False}):
+                with self.subTest(path=path, row=row):
+                    self.dependencies("1", row, path)
+                    self.assertEqual(plan(self.root)["state"], "preview")
+        (self.root / "node_modules/fake").mkdir(parents=True)
+        self.assertEqual(plan(self.root)["state"], "preview")
+
+    def test_local_dependency_specs_are_held_unopened(self):
+        outside = self.outside()
+        for spec in ("file:../SECRET", "FILE:../SECRET", "file:" + outside.as_posix(), outside.as_uri(),
+                     "link:../SECRET", "portal:../SECRET", "workspace:*", "workspace:../SECRET", "../SECRET",
+                     "./vendor/SECRET", "file:vendor/SECRET", " ../SECRET", "..", "~/SECRET", "/SECRET",
+                     "..\\SECRET", "Z:SECRET", "Z:/SECRET", "\\\\host\\SECRET", "a/b/SECRET", "a/..",
+                     "SECRET.tgz", "vendor/SECRET.tar.gz", "git+file:///SECRET", "git+file://host/SECRET",
+                     "file://host/SECRET", "npm:file:../SECRET",
+                     "npm:other" + AT + "../SECRET", "https:/SECRET", "1\n../SECRET", str(outside)):
+            with self.subTest(spec=spec):
+                self.dependencies(spec)
+                self.held_unopened("link-or-local-dependency:" + PACKAGE, outside)
+        self.dependencies("1", name="../SECRET")
+        self.held_unopened("link-or-local-dependency:" + PACKAGE, outside)
+
+    def test_lock_links_are_held_unopened(self):
+        outside = self.outside()
+        for row in ({"resolved": "../SECRET", "link": True}, {"link": True}, {"link": "true"},
+                    {"resolved": "../SECRET"}, {"resolved": "file:../SECRET.tgz"}, {"resolved": "vendor/SECRET"},
+                    {"resolved": outside.as_uri()}, {"resolved": ["../SECRET"]},
+                    *({k: {"other": "file:../SECRET"}} for k in
+                      ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")),
+                    {"dependencies": {"other": None}}, {"dependencies": ["../SECRET"]}):
+            with self.subTest(row=row):
+                self.dependencies("1", {"version": "1.0.0", **row})
+                self.held_unopened("link-or-local-dependency:" + LOCK, outside)
+        for path in ("node_modules/../../SECRET", "node_modules/..\\..\\SECRET", "node_modules/Z:/SECRET"):
+            with self.subTest(path=path):
+                self.dependencies("1", {"version": "1.0.0"}, path)
+                self.held_unopened("link-or-local-dependency:" + LOCK, outside)
+
+    @contextmanager
+    def link(self, path, target):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":  # A junction needs no symlink privilege.
+            import _winapi
+            _winapi.CreateJunction(str(target), str(path))
+        else:
+            path.symlink_to(target, target_is_directory=True)
+        try:
+            yield
+        finally:  # Remove the link itself, so that a failed case cannot redirect the next one.
+            (os.rmdir if os.name == "nt" else os.unlink)(path)
+
+    def test_installed_links_are_held_unopened(self):
+        outside = self.outside()
+        (outside / "fake").mkdir()
+        for path, key in (("node_modules", None), ("node_modules/fake", None),
+                          ("node_modules/a/node_modules/b", "node_modules/a/node_modules/b"),
+                          ("node_modules/" + AT + "scope", "node_modules/" + AT + "scope/a")):
+            with self.subTest(path=path):
+                self.dependencies("1", {"version": "1.0.0"} if key else None, key)
+                with self.link(self.root / path, outside):
+                    self.held_unopened("link-or-local-dependency:node_modules", outside)
+                self.assertEqual(plan(self.root)["state"], "preview")
 
     def test_manifest_drift(self):
         for name, patch in [

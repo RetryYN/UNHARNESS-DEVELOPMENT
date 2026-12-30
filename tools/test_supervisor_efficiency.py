@@ -277,6 +277,35 @@ class Efficiency(unittest.TestCase):
                 self.assertEqual(waits["ci"][-1], dict(investigation_ms=2 if same else 4, repair_ms=5))
                 self.assertEqual(waits["review_ms"], [None] if same else [])
 
+    def test_withdrawal_removes_approval_without_losing_current_failures(self):
+        for order in ("withdraw", "withdraw-extra", "pending", "restore", "recommit", "recommit-ci"):
+            with self.subTest(order=order):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                def signal(kind, at, head="e", tree="e", **extra):
+                    return dict(kind=kind, at=at, head=head*40, tree=tree*40,
+                                ref=f"event-{at}", phase_ref=events[1]["ref"], **extra)
+                review = signal("reviewed", 3, independent=True, expires=40)
+                first = signal("checked", 3)
+                failure = signal("failed", 5, investigation_started_ms=5)
+                sequence = [review, signal("revoked", 4), failure]
+                if order == "withdraw-extra":
+                    sequence.append(dict(kind="failed", at=6, ref="job"))
+                if order == "restore":
+                    sequence = [first, signal("reviewed", 4, "f", "f", independent=True, expires=40),
+                                failure, signal("revoked", 6, "f", "f"), signal("failed", 7)]
+                if order.startswith("recommit"):
+                    kind = "failed" if order == "recommit-ci" else "rejected"
+                    sequence = [first, signal(kind, 4, head="f"), failure]
+                retry = events[3] | dict(at=10)
+                events[2:] = sequence + ([] if order == "pending" else [retry, *events[4:]])
+                waits = efficiency.measure(plan, log)["waits"]["A"]
+                delay = int(order == "recommit-ci")
+                self.assertEqual(waits["ci"], [dict(investigation_ms=delay,
+                                 repair_ms=None if order == "pending" else 5 + delay)])
+                row = efficiency.metrics.measure(plan, log)["changes"]["A"]
+                self.assertEqual(row["state"], "repair" if order == "pending" else "autonomous")
+
     def test_deferred_verdict_uses_the_request_boundary_at_the_original_time(self):
         plan, log = observed()
         events = log["changes"]["A"]["events"]

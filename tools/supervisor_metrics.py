@@ -62,6 +62,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
     phase, previous, retired, observed = None, set(), set(), set()
 
     delayed = {}
+    withdrawn = None
     disputed = None
     # Index explicit provenance across the whole trace, even if a result arrived
     # after completion. This only tightens attribution, never grants approval.
@@ -84,10 +85,10 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
         # While CI and review disagree, an old counterpart arriving late cannot
         # make an earlier artifact current. Both signals must agree for delivery.
         waiting = (checked, reviewed and reviewed[0])
-        return next((v for v in reversed(first_evidence) if v in waiting), None)
+        return next((v for v in reversed(first_evidence) if v in waiting), withdrawn)
 
     def fail(event, version):
-        nonlocal failed, checked, reviewed, disputed
+        nonlocal failed, checked, reviewed, disputed, withdrawn
         require(completed is None, "failed-after-completion")
         # Clearing the approvals must not hide other jobs for this output.
         if timeline is not None:
@@ -96,7 +97,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
         if failed is None:
             failed = event["at"]
             phases.append((phase_start, min(failed, cutoff(version, failed))))
-        checked = reviewed = None
+        checked = reviewed = withdrawn = None
         if event["kind"] == "failed":
             claims.pop(item["id"], None)
 
@@ -169,13 +170,16 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
             previous.add(phase)
             phase, phase_start = ref, when
             delayed.clear()
-            disputed = None
+            disputed = withdrawn = None
             retired.update(observed)
             observed.clear()
             checked = reviewed = None  # A late result cannot validate a repair that has yet to start.
             first_evidence.clear()
             failed = None
         elif kind == "revoked":
+            # Withdrawal removes approval, not the identity of the output.
+            # A remaining check takes precedence over the withdrawn review.
+            withdrawn = candidate()
             reviewed = None
         elif kind in ("checked", "reviewed", "completed", "received"):
             require(completed is None or completed[0] == version, "recheck")
@@ -208,7 +212,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
                 received = when
         else:
             raise ValueError("unknown-event")
-        if kind in ("checked", "reviewed") and delayed:
+        if kind in ("checked", "reviewed", "revoked") and delayed:
             active = candidate()
             for prior, objections in list(delayed.items()):
                 if active and overlaps(active, [prior]):

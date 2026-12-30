@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import re
 import stat
+import unicodedata
 
 from snapshot import portable, require
 
@@ -66,22 +67,46 @@ CREDIT_TARGETS = {"./LICENSE", "./NOTICE"}
 LINK_TARGET = re.compile(
     r"""^(?:<([^<>\r\n]+)>|([^\s()<>]+))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?$"""
 )
-CLOSE_MARK = r"""(?:\*{1,2}|_{1,2}|~~)(?=$|\s|[)"'.,;:!?）】」』])"""
+HTML_TAG = re.compile(r"<!--|<[A-Za-z/!?]")
+REF_DEF = re.compile(r"^[ \t]{0,3}\[[^\]\r\n]+\]:")
+PARTICLES = "はがをにへとやのもか"
+TOKEN_SPLIT = re.compile(
+    r"(?:[\s|、。（）「」『』【】]+"
+    rf"|(?<=[^\x00-\x7f])[{PARTICLES}](?=\./)"
+    rf"|(?<=\./LICENSE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$)"
+    rf"|(?<=\./NOTICE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$))"
+)
+# Match the entire visible token, including optional surrounding punctuation.
+# Bound the amount of formatting we interpret; unfamiliar markup needs review.
 PLAIN_REF = re.compile(
-    r"""(?<![A-Za-z0-9./\\+@=%&#?-])(?<![A-Za-z0-9]_)(\./(?:LICENSE|NOTICE))"""
-    rf"""(?=$|\s|[^\x00-\x7f]|[)"']|{CLOSE_MARK}|(?:(?:\.{{3}}|[.,;:!?])(?=$|\s|[)"'）】」』]|{CLOSE_MARK})))"""
+    r"""(?:See:)?[(\["'*_~]{0,8}(<\./(?:LICENSE|NOTICE)>|\./(?:LICENSE|NOTICE))"""
+    r"""(?:(?:\.{1,3}|[!?,;:]{1,2})|(?:\*{1,3}|_{1,2}|~~|["')\]])){0,4}""",
+    re.ASCII,
 )
 
 
 def credit_refs(block):
-    """Collect exact ./LICENSE and ./NOTICE references in a single forward pass."""
-    found, plain, i, end = set(), [], 0, len(block)
+    """Check the supported README forms without opening the referenced files.
+
+    A recognized code span or link contributes its literal target to the
+    surrounding token. A non-reference contributes a non-printing barrier,
+    never a space that could turn a prefix into a separate file name.
+    """
+    if HTML_TAG.search(block) or any(
+        unicodedata.category(c) == "Cf" or (unicodedata.category(c) == "Cc" and c not in "\n\r\t")
+        for c in block
+    ):
+        return set()
+    lines = block.splitlines()
+    has_ref_def = any(REF_DEF.match(line) for line in lines)
+    text = "\n".join(line for line in lines if not REF_DEF.match(line))
+    plain, i, end = [], 0, len(text)
     next_ticks, last_by_len = {}, {}
     p = 0
     while p < end:
-        if block[p] == "`":
+        if text[p] == "`":
             q = p
-            while q < end and block[q] == "`":
+            while q < end and text[q] == "`":
                 q += 1
             n = q - p
             if n in last_by_len:
@@ -91,80 +116,84 @@ def credit_refs(block):
         else:
             p += 1
     while i < end:
-        ch = block[i]
-        if block.startswith("<!--", i):
-            close = block.find("-->", i + 4)
-            plain.append(" ")
-            i = end if close < 0 else close + 3
-            continue
+        ch = text[i]
         if ch == "`":
             j = i
-            while j < end and block[j] == "`":
+            while j < end and text[j] == "`":
                 j += 1
             close = next_ticks.get(i)
             if close is not None:
-                body = block[j:close].strip()
-                if body in CREDIT_TARGETS:
-                    found.add(body)
-                plain.append(" ")
-                i = close + (j - i)
+                span_end = close + (j - i)
+                body = text[j:close].strip()
+                plain.append(body if body in CREDIT_TARGETS else "\x01")
+                i = span_end
             else:
-                plain.append(" ")
+                plain.append("\x01")
                 i = j
             continue
         if ch == "[":
             depth, j, multiline = 1, i + 1, False
             while j < end and depth > 0:
-                if block[j] == "[":
+                if text[j] == "[":
                     depth += 1
-                elif block[j] == "]":
+                elif text[j] == "]":
                     depth -= 1
-                elif block[j] in "\r\n":
+                elif text[j] in "\r\n":
                     multiline = True
                 j += 1
-            plain.append(" ")
             if depth > 0:
+                plain.append("\x01")
                 i = end
                 continue
-            if j < end and block[j] == "(":
-                k = j + 1
-                while k < end and block[k] not in ")\r\n":
-                    if block[k] == "<":
+            if j < end and text[j] == "(":
+                k, quote = j + 1, None
+                while k < end and text[k] not in "\r\n":
+                    c = text[k]
+                    if quote:
+                        if c == quote:
+                            quote = None
+                        k += 1
+                    elif c in ('"', "'"):
+                        quote = c
+                        k += 1
+                    elif c == "<":
                         gt = k + 1
-                        while gt < end and block[gt] not in ">\r\n":
+                        while gt < end and text[gt] not in ">\r\n":
                             gt += 1
-                        k = gt + 1 if gt < end and block[gt] == ">" else gt
+                        k = gt + 1 if gt < end and text[gt] == ">" else gt
+                    elif c == ")":
+                        break
                     else:
                         k += 1
-                if k < end and block[k] == ")":
-                    if not multiline:
-                        target = LINK_TARGET.match(block[j + 1:k].strip())
-                        dest = (target.group(1) or target.group(2)) if target else None
-                        if dest in CREDIT_TARGETS:
-                            found.add(dest)
+                if k < end and text[k] == ")" and quote is None:
+                    target = None if multiline else LINK_TARGET.fullmatch(text[j + 1:k].strip())
+                    dest = (target.group(1) or target.group(2)) if target else None
+                    plain.append(dest if dest in CREDIT_TARGETS else "\x01")
                     i = k + 1
                 else:
+                    plain.append("\x01")
                     i = k
                 continue
-            i = j
-            continue
-        if ch == "<":
-            j = i + 1
-            while j < end and block[j] not in "><\r\n":
-                j += 1
-            plain.append(" ")
-            if j < end and block[j] == ">":
-                body = block[i + 1:j].strip()
-                if body in CREDIT_TARGETS:
-                    found.add(body)
-                i = j + 1
+            if j < end and text[j] == "[":
+                k = j + 1
+                while k < end and text[k] not in "]\r\n":
+                    k += 1
+                plain.append("\x01")
+                i = k + 1 if k < end and text[k] == "]" else k
+                continue
+            if not multiline and not has_ref_def and "[" not in text[i + 1:j - 1]:
+                plain.append(text[i:j])
             else:
-                i = j
+                plain.append("\x01")
+            i = j
             continue
         plain.append(ch)
         i += 1
-    for match in PLAIN_REF.finditer("".join(plain)):
-        found.add(match.group(1))
+    found = set()
+    for token in TOKEN_SPLIT.split("".join(plain)):
+        match = PLAIN_REF.fullmatch(token)
+        if match:
+            found.add(match.group(1).strip("<>"))
     return found
 
 

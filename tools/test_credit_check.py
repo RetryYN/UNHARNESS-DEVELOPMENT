@@ -112,6 +112,31 @@ class Credits(unittest.TestCase):
             "See [LICENSE](./LICENSE.) and [NOTICE](./NOTICE).\n",
             "See ./LICENSE~ and ./NOTICE~.\n",
             "See ./LICENSE?raw=1 and ./NOTICE#top.\n",
+            'See <a href="./LICENSE.old">./LICENSE</a> and ./NOTICE.\n',
+            "See **./LICENSE**.old and ./NOTICE.\n",
+            "See ./LICENSE**.old** and ./NOTICE.\n",
+            "See ./LICENSE~~.old~~ and ./NOTICE.\n",
+            "See `./LICENSE`.old and ./NOTICE.\n",
+            "See sub/`./LICENSE` and ./NOTICE.\n",
+            "See <./LICENSE>.old and ./NOTICE.\n",
+            "See ./LICENSE<b>.old</b> and ./NOTICE.\n",
+            "See ./LICENSE<!-- x -->.old and ./NOTICE.\n",
+            'See ./LICENSE"old" and ./NOTICE.\n',
+            "See ./LICENSE'old and ./NOTICE.\n",
+            "See ./LICENSE).old and ./NOTICE.\n",
+            "See ./LICENSE*.old and ./NOTICE.\n",
+            "See ./LICENSE\uff0eold and ./NOTICE.\n",
+            "See ./LICENSE\u2010old and ./NOTICE.\n",
+            "See ./LICENSE\u200b.old and ./NOTICE.\n",
+            'See [l](./LICENSE.old "a) ./LICENSE b") and ./NOTICE.\n',
+            "[l]: ./LICENSE\n[n]: ./NOTICE\n",
+            "[see [ ./LICENSE ]( ./LICENSE.old )] and ./NOTICE.\n",
+            "./LICENSE旧と./NOTICEを参照\n",
+            "See **`./LICENSE`**.old and ./NOTICE.\n",
+            "See `./LICENSE`.**old** and ./NOTICE.\n",
+            "See `./LICENSE`*.old and ./NOTICE.\n",
+            "See `./LICENSE`..old and ./NOTICE.\n",
+            "(" * 4000 + "./LICENSE" + ")" * 4000 + " ./NOTICE\n",
         ]:
             with self.subTest(rejected=line):
                 for root in (self.source, self.pack):
@@ -135,6 +160,11 @@ class Credits(unittest.TestCase):
             "See ./LICENSE. Also see ./NOTICE.\n",
             "Files: `./LICENSE`, `./NOTICE`.\n",
             "[Note] See ./LICENSE and ./NOTICE.\n",
+            "***./LICENSE*** and ***./NOTICE***\n",
+            'See [LICENSE](./LICENSE "Apache License (2.0)") and [NOTICE](./NOTICE).\n',
+            "[see ./LICENSE and ./NOTICE]\n",
+            "./LICENSE|./NOTICE\n",
+            "./LICENSE!! ./NOTICE?\n",
         ]:
             with self.subTest(accepted=line):
                 for root in (self.source, self.pack):

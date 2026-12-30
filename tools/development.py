@@ -341,16 +341,67 @@ def receipt_floor(data, job):
                         if r.get(k) is not None])
 
 
+def mandate_done_overlay(host, db, control):
+    """Return a copy of control['board'] with SQLite-confirmed mandate done states overlaid."""
+    board = control.get("board")
+    if not isinstance(board, dict):
+        return board
+    has_table = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_done'"
+    ).fetchone()
+    if not has_table:
+        return board
+    rows = db.execute(
+        "SELECT request, run FROM gui_mandate_done WHERE scope=?", (host.scope,)
+    ).fetchall()
+    done_runs = {req: run for req, run in rows}
+    tasks = board.get("tasks")
+    live_map = control.get("live")
+    if not done_runs or not isinstance(tasks, list) or not isinstance(live_map, dict):
+        return board
+    new_tasks = []
+    changed = False
+    for task in tasks:
+        if isinstance(task, dict) and task.get("state") == "open":
+            key = task.get("id")
+            live = live_map.get(key)
+            if (key in done_runs and isinstance(live, dict) and not live.get("invalid_reason")
+                    and isinstance(live.get("snapshot"), dict)
+                    and live["snapshot"].get("run") == done_runs[key]):
+                task = dict(task, state="done")
+                changed = True
+        new_tasks.append(task)
+    return dict(board, tasks=new_tasks) if changed else board
+
+
 def current(host, db):
     """Project host-confirmed GUI receipts without letting workers advance their own steps."""
     path = host.development_path()
     require(control_path(path) == path, "changed control path")
     data = read(path)
+    existing = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('gui_mandate_grants', 'gui_mandate_done')"
+    )}
+    mandate_grants = (
+        db.execute("SELECT request, step, run, grant_json FROM gui_mandate_grants WHERE scope=?",
+                   (host.scope,)).fetchall()
+        if "gui_mandate_grants" in existing else ()
+    )
     data["_peers"] = {row["actor"]: dict(row) for row in db.execute(
         "SELECT actor,family,route,expires,channel,epoch FROM gui_peers WHERE scope=?", (host.scope,))}
     require(isinstance(data["live"], dict) and isinstance(data["orders"], dict), "invalid live or orders")
     data["board"], data["_faults"] = isolate(data["board"])
     malformed = set()
+    for key, step, run, grant_json in mandate_grants:
+        live = data["live"].get(key)
+        if (isinstance(live, dict) and isinstance(live.get("grants"), dict)
+                and isinstance(live.get("snapshot"), dict) and live["snapshot"].get("run") == run
+                and not live["grants"].get(step)):
+            try:
+                live["grants"][step] = json.loads(grant_json)
+            except ValueError as exc:
+                malformed.add(key)
+                data["live"][key] = dict(live, invalid_reason=str(exc))
     for key, live in data["live"].items():
         if isinstance(live, dict):
             live.pop("accepted_head", None)  # Derived only from host-received GUI builds.
@@ -358,7 +409,10 @@ def current(host, db):
             live.pop("accepted_at", None)
             live.pop("resume_from", None)
             live.pop("output_base", None)
-            live.pop("invalid_reason", None)
+            if key not in malformed:
+                live.pop("invalid_reason", None)
+        if key in malformed:
+            continue
         try:
             check_types(live, LIVE, "live")
         except ValueError as exc:  # Hold this request only, before anything below reads it.
@@ -435,6 +489,21 @@ def current(host, db):
                         "this start, restore it and return a later step")
         except INVALID as exc:
             live["invalid_reason"] = f'{job["operation"]}: {exc}'
+    if "gui_mandate_done" in existing:
+        done_runs = {req: run for req, run in db.execute(
+            "SELECT request, run FROM gui_mandate_done WHERE scope=?", (host.scope,)
+        )}
+        tasks = data["board"].get("tasks")
+        if done_runs and isinstance(tasks, list):
+            for task in tasks:
+                if not isinstance(task, dict) or task.get("state") != "open":
+                    continue
+                key = task.get("id")
+                live = data["live"].get(key)
+                if (key in done_runs and key not in malformed and isinstance(live, dict)
+                        and not live.get("invalid_reason") and isinstance(live.get("snapshot"), dict)
+                        and live["snapshot"].get("run") == done_runs[key]):
+                    task["state"] = "done"
     return data
 
 

@@ -329,6 +329,7 @@ class HostLoop(unittest.TestCase):
 
     def test_mandate_e2e_parallel_receipt_advances_and_restart_idempotent(self):
         self._setup_roadmap_five_tasks()
+        before_initial = self.case.path.read_bytes()
         mandate = self.make_mandate(
             id="core01",
             features=("F-009", "F-019", "F-038"),
@@ -343,15 +344,17 @@ class HostLoop(unittest.TestCase):
         self.assertEqual(set(first.values()), {"ag", "claude"})
         op_by_key = {op.split(":")[2]: op for op in first}
         self.assertEqual(set(op_by_key), {"A", "C"})
+        self.assertEqual(self.case.path.read_bytes(), before_initial)
 
-        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
-        self.assertEqual(disk["live"]["B"]["grants"], {})
-        self.assertEqual(disk["live"]["D"]["grants"], {})
-        self.assertEqual(disk["live"]["E"]["grants"], {})
+        snap1 = fixture.dev.snapshot(self.g.host)
+        self.assertEqual(snap1["live"]["B"]["grants"], {})
+        self.assertEqual(snap1["live"]["D"]["grants"], {})
+        self.assertEqual(snap1["live"]["E"]["grants"], {})
 
         # Supervisor restart while A and C are in flight: zero duplicate issuance.
         tick_restart = next(self.loop(mandates=(mandate,)))
         self.assertEqual(self.new(tick_restart), {})
+        self.assertEqual(self.case.path.read_bytes(), before_initial)
 
         # Complete A and C scope receipts and remaining steps so A and C project to done.
         for key in ("A", "C"):
@@ -362,30 +365,34 @@ class HostLoop(unittest.TestCase):
                 self.case.data, "spec", "red", "build", "test", "observe", "judge", "feedback", key=key
             )
         self.case.save()
+        before_after_receipts = self.case.path.read_bytes()
 
-        # Tick 2: A and C projected to done, D automatically materialized and reserved; B and E still held.
+        # Tick 2: A and C projected to done in SQLite overlay, D automatically materialized and reserved.
         tick2 = next(self.loop(mandates=(mandate,)))
         second = self.new(tick2)
         self.assertEqual(len(second), 1)
         op_d, actor_d = next(iter(second.items()))
         self.assertEqual(op_d.split(":")[2], "D")
+        self.assertEqual(self.case.path.read_bytes(), before_after_receipts)
 
-        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
-        state_by_id = {t["id"]: t["state"] for t in disk["board"]["tasks"]}
+        snap2 = fixture.dev.snapshot(self.g.host)
+        state_by_id = {t["id"]: t["state"] for t in snap2["board"]["tasks"]}
         self.assertEqual(state_by_id["A"], "done")
         self.assertEqual(state_by_id["C"], "done")
         self.assertEqual(state_by_id["D"], "open")
-        self.assertEqual(disk["live"]["B"]["grants"], {})
-        self.assertEqual(disk["live"]["E"]["grants"], {})
+        self.assertEqual(snap2["live"]["B"]["grants"], {})
+        self.assertEqual(snap2["live"]["E"]["grants"], {})
 
         # Restart with D in flight: no duplicate issuance.
         tick_restart2 = next(self.loop(mandates=(mandate,)))
         self.assertEqual(self.new(tick_restart2), {})
+        self.assertEqual(self.case.path.read_bytes(), before_after_receipts)
 
         # Complete D: no further ops issued and A, C, D are all received.
         self.g.complete(actor_d, self._task_for_op(op_d), "done")
         tick_done = next(self.loop(mandates=(mandate,)))
         self.assertEqual(self.new(tick_done), {})
+        self.assertEqual(self.case.path.read_bytes(), before_after_receipts)
         for op in (op_by_key["A"], op_by_key["C"], op_d):
             self.assertEqual(self.g.host.status(op)["phase"], "received")
 
@@ -477,30 +484,41 @@ class HostLoop(unittest.TestCase):
         # (f) max_operations cap across restart (separate fixture to avoid double use_development).
     def test_mandate_max_operations_cap_across_restart(self):
         self._setup_roadmap_five_tasks()
+        before_bytes = self.case.path.read_bytes()
         m_cap = self.make_mandate(id="cap1", features=("F-009", "F-019"), steps=("scope",), max_operations=1)
         tick_cap1 = next(self.loop(mandates=(m_cap,)))
         first_cap = self.new(tick_cap1)
         self.assertEqual(len(first_cap), 1)
         tick_cap2 = next(self.loop(mandates=(m_cap,)))
         self.assertEqual(self.new(tick_cap2), {})
-        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
-        granted_keys = [k for k in ("A", "C") if disk["live"][k]["grants"]]
+        self.assertEqual(self.case.path.read_bytes(), before_bytes)
+        snap = fixture.dev.snapshot(self.g.host)
+        granted_keys = [k for k in ("A", "C") if snap["live"][k]["grants"]]
         self.assertEqual(len(granted_keys), 1)
 
-    def test_materialize_aborts_on_concurrent_control_json_update(self):
+    def test_external_atomic_control_json_replace_never_lost(self):
         self._setup_roadmap_five_tasks()
         mandate = self.make_mandate(id="race1", features=("F-009",), steps=("scope",), max_operations=1)
-        original_write = supervisor._atomic_write_json
+        original_materialize = supervisor.materialize_permits
+        replaced = False
 
-        def concurrent_write(path, payload, **kwargs):
-            external = json.loads(path.read_text(encoding="utf-8"))
-            external["free"] = []
-            path.write_text(json.dumps(external, ensure_ascii=False, indent=2), encoding="utf-8")
-            return original_write(path, payload, **kwargs)
+        def replace_after_materialize(host, mandates, *, permits=None):
+            nonlocal replaced
+            result = original_materialize(host, mandates, permits=permits)
+            if not replaced:
+                replaced = True
+                path = host.development_path()
+                external = json.loads(path.read_text(encoding="utf-8"))
+                external["free"] = []
+                tmp = path.with_name(path.name + ".ext_tmp")
+                tmp.write_text(json.dumps(external, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(tmp, path)
+            return result
 
-        with patch.object(supervisor, "_atomic_write_json", side_effect=concurrent_write) as hooked:
+        with patch.object(supervisor, "materialize_permits", side_effect=replace_after_materialize) as hooked:
             result = next(self.loop(mandates=[mandate]))
         self.assertTrue(hooked.called)
+        self.assertTrue(replaced)
         self.assertEqual(self.new(result), {})
         self.assertFalse(self.g.source.active())
         disk = json.loads(self.case.path.read_text(encoding="utf-8"))

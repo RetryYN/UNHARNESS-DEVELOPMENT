@@ -3,9 +3,7 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 import re
-import tempfile
 from typing import TYPE_CHECKING
 
 import development as dev
@@ -97,27 +95,25 @@ def _valid_mandates(mandates, now):
     return [m for m in mandates if _mandate_active(m, now) and counts.get(m.id) == 1]
 
 
-def _atomic_write_json(path, payload, *, expected_bytes=None):
-    fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=".dev_sup_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if expected_bytes is not None and path.read_bytes() != expected_bytes:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            return False
-        os.replace(tmp_path, path)
-        return True
-    except Exception:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+def _ensure_mandate_tables(db):
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS gui_mandate_grants(
+            scope TEXT NOT NULL,
+            request TEXT NOT NULL,
+            step TEXT NOT NULL,
+            run TEXT NOT NULL,
+            grant_json TEXT NOT NULL,
+            PRIMARY KEY(scope, request, step, run)
+        );
+        CREATE TABLE IF NOT EXISTS gui_mandate_done(
+            scope TEXT NOT NULL,
+            request TEXT NOT NULL,
+            run TEXT NOT NULL,
+            PRIMARY KEY(scope, request, run)
+        );
+        """
+    )
 
 
 @dataclass(frozen=True)
@@ -244,9 +240,10 @@ def _offer(data, key, step, grant, permit, now, *, allow_handoffs):
 def materialize_permits(host, mandates, *, permits=None):
     """Match roadmap-ready tasks against active human-approved Mandates.
 
-    Projects fully received open tasks to done, writes missing grants atomically,
-    and returns (generated_permits, mandated_ops). Fails closed on any ambiguity,
-    revocation, expiration, forbidden step, cap exhaustion, or lineage violation.
+    Projects fully received open tasks to done and stores generated grants in SQLite
+    without ever modifying the control JSON file. Returns (generated_permits, mandated_ops).
+    Fails closed on any ambiguity, revocation, expiration, forbidden step, cap exhaustion,
+    or lineage violation.
     """
     if not mandates:
         return {}, {}
@@ -256,10 +253,11 @@ def materialize_permits(host, mandates, *, permits=None):
     data = dev.snapshot(host)
     now = host.clock()
     active = _valid_mandates(mandates, now)
-    dev_path = host.development_path()
-    before_bytes = dev_path.read_bytes()
-    raw = dev.read(dev_path)
-    changed = False
+    raw = dev.read(host.development_path())
+    jobs = data.get("_jobs", ())
+    pending_done = []
+    pending_grants = []
+    done_keys = set()
 
     raw_tasks = raw.get("board", {}).get("tasks")
     if isinstance(raw_tasks, list):
@@ -269,24 +267,47 @@ def materialize_permits(host, mandates, *, permits=None):
             key = raw_task.get("id")
             if key not in data["orders"] or key not in data["live"]:
                 continue
+            live = data["live"][key]
+            snap = live.get("snapshot")
+            if not isinstance(snap, dict) or not dev.text(snap.get("run")):
+                continue
+            has_active_job = any(
+                j.get("phase") in dev.ACTIVE
+                and j.get("brief", {}).get("request") == key
+                and j.get("brief", {}).get("scope") == snap["run"]
+                for j in jobs
+            )
+            if has_active_job:
+                continue
             try:
-                result, dirty = dev.inspect(raw_task, data["orders"][key], data["live"][key], now)
+                result, dirty = dev.inspect(raw_task, data["orders"][key], live, now)
             except dev.INVALID:
                 continue
             steps = result.get("steps", {})
             if (not dirty and not result.get("questions") and steps
                     and all(info.get("state") == "received" for info in steps.values())):
-                raw_task["state"] = "done"
-                changed = True
+                done_keys.add(key)
+                pending_done.append((key, snap["run"]))
 
-    board = raw["board"] if changed else data["board"]
+    if done_keys and isinstance(data["board"].get("tasks"), list):
+        board = dict(
+            data["board"],
+            tasks=[
+                dict(t, state="done")
+                if isinstance(t, dict) and t.get("id") in done_keys and t.get("state") == "open"
+                else t
+                for t in data["board"]["tasks"]
+            ],
+        )
+    else:
+        board = data["board"]
     generated = {}
     mandated_ops = {}
 
     if active:
         # Collect previously used operation IDs per mandate for restart-safe cap enforcement.
         used_ops = {m.id: set() for m in active}
-        all_ops = [job.get("operation") for job in data.get("_jobs", ())]
+        all_ops = [job.get("operation") for job in jobs]
         all_ops.extend(grant.get("operation") for _, _, grant in dev.granted(data))
         for op in all_ops:
             if not dev.text(op):
@@ -352,11 +373,20 @@ def materialize_permits(host, mandates, *, permits=None):
 
                 if operation in permits:
                     continue
-                existing = raw_live["grants"].get(step)
-                if existing is not None:
-                    if not isinstance(existing, dict) or existing.get("operation") != operation:
-                        continue
-                    if existing.get("question") != m.question or not isinstance(existing.get("workers"), list):
+                # Human-explicit control JSON grant always takes precedence.
+                raw_existing = raw_live["grants"].get(step)
+                if raw_existing:
+                    continue
+                existing = live["grants"].get(step)
+                has_active_step = any(
+                    j.get("phase") in dev.ACTIVE
+                    and j.get("brief", {}).get("request") == key
+                    and j.get("brief", {}).get("scope") == snap["run"]
+                    and j.get("process_step") == step
+                    for j in jobs
+                )
+                if existing and (not isinstance(existing, dict) or existing.get("operation") != operation):
+                    if has_active_step:
                         continue
 
                 known_ops = used_ops[m.id]
@@ -416,13 +446,15 @@ def materialize_permits(host, mandates, *, permits=None):
                 if not route_pairs:
                     continue
 
-                if existing is None:
-                    raw_live["grants"][step] = {
-                        "operation": operation,
-                        "question": m.question,
-                        "workers": workers,
-                    }
-                    changed = True
+                grant = {
+                    "operation": operation,
+                    "question": m.question,
+                    "workers": workers,
+                }
+                if existing != grant and not has_active_step:
+                    pending_grants.append(
+                        (key, step, snap["run"], json.dumps(grant, sort_keys=True, separators=(",", ":")))
+                    )
 
                 used_ops[m.id].add(operation)
                 permit = Permit(
@@ -436,13 +468,22 @@ def materialize_permits(host, mandates, *, permits=None):
                 generated[operation] = permit
                 mandated_ops[operation] = m
 
-    if changed:
+    if pending_done or pending_grants:
         from runtime import transaction
-        with transaction(host.path):
-            if dev_path.read_bytes() != before_bytes:
-                return {}, {}
-            if not _atomic_write_json(dev_path, raw, expected_bytes=before_bytes):
-                return {}, {}
+        with transaction(host.path) as db:
+            _ensure_mandate_tables(db)
+            if pending_done:
+                db.executemany(
+                    "INSERT OR IGNORE INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                    [(host.scope, key, run) for key, run in pending_done],
+                )
+            if pending_grants:
+                db.executemany(
+                    "INSERT INTO gui_mandate_grants(scope, request, step, run, grant_json) "
+                    "VALUES(?, ?, ?, ?, ?) "
+                    "ON CONFLICT(scope, request, step, run) DO UPDATE SET grant_json=excluded.grant_json",
+                    [(host.scope, key, step, run, grant_json) for key, step, run, grant_json in pending_grants],
+                )
     return generated, mandated_ops
 
 
@@ -529,9 +570,12 @@ def serve(host, source, permits, stop, *, interval, mandates=()):
     for result in dev.serve(scheduler, source, supply, stop, interval=interval):
         # A new projection after bookings. Roadmap proposals can never populate permits.
         try:
+            from runtime import transaction
             control = dev.read(host.development_path())
+            with transaction(host.path) as db:
+                board = dev.mandate_done_overlay(host, db, control)
             free = [actor for actor in control["free"] if actor not in result.get("assigned", {})]
-            projection = plan(control["board"], free)
+            projection = plan(board, free)
         except dev.INVALID:
             projection = {"outcome": "unavailable"}
         yield dict(result, roadmap=projection)

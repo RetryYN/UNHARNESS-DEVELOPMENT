@@ -2,8 +2,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 from check_d4 import unique_object
 from product_identity import NAME, PROFILE_KEY, SLUG, TARGET, TRIAL_PATTERN, settings
@@ -25,14 +27,20 @@ FOLLOWUPS = [
 
 # Only forms known to resolve through a registry or remote host. Anything else, such as file:,
 # link:, workspace: or a bare path, may lead outside the trial tree, so it is held unopened.
+# npm names are at most 214 characters. The text and nesting limits leave room for real lock files.
+MAX_NAME, MAX_TEXT, MAX_DEPTH = 214, 4096, 32
+NAME_PART = r"(?!node_modules(?![\w.~-]))[a-z0-9~-](?:[\w.~-]*[\w~-])?"
+PACKAGE_NAME = r"(?:@" + NAME_PART + "/)?" + NAME_PART
+RANGE = r"[\w.+~^<>=|*!'(), -]*"
+TARBALL = r"(?!.*\.(?:tgz|tar|tar\.gz)[ .]*$)"
 REMOTE = r"(?:(?:git\+)?(?:https?|ssh)|git)://[^\s/\\]+/\S+"
-ORDINARY = re.compile(
-    r"(?!\s*\.)(?!.*\.(?:tgz|tar|tar\.gz)\s*$)[^/\\:]*"  # version, range or tag
-    r"|npm:(?:@[^\s/\\:@]+/)?[^\s/\\:@.][^\s/\\:@]*(?:@[^/\\:]*)?"  # registry alias
-    r"|(?:github|gitlab|bitbucket|gist):[^\s/\\:.~#][^\s\\:#]*(?:#.*)?"
+ORDINARY = (
+    r"(?! *\.)(?! +$)" + TARBALL + RANGE  # version, range or tag
+    + r"|npm:" + PACKAGE_NAME + "(?:@" + RANGE + ")?"  # registry alias
+    + r"|(?:github|gitlab|bitbucket|gist):[^\s/\\:.~#][^\s\\:#]*(?:#.*)?"
     r"|git[@](?:github\.com|gitlab\.com|bitbucket\.org):[^\s/\\:.~#][^\s\\:#]*(?:#.*)?"
-    r"|(?!.*\.(?:tgz|tar|tar\.gz)\s*$)[^\s/\\:@.~#][^\s/\\:@#]*/(?!\.{1,2}(?:#|$))[^\s/\\:@#]+(?:#.*)?"  # owner/repo
-    r"|" + REMOTE, re.I | re.S)
+    r"|" + TARBALL + r"[^\s/\\:@.~#][^\s/\\:@#]*/(?!\.{1,2}(?:#|$))[^\s/\\:@#]+(?:#.*)?"  # owner/repo
+    r"|" + REMOTE)
 
 
 class Hold(ValueError):
@@ -63,31 +71,53 @@ def linked(path):
     return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
 
 
-def contained(path):
-    return not re.search(r"[\\:]", path) and not {"", ".", ".."}.intersection(path.split("/"))
+def matches(pattern, value, limit=MAX_TEXT):
+    return (isinstance(value, str) and len(value) <= limit and value.isprintable()
+            and re.fullmatch(pattern, value, re.I | re.A) is not None)
 
 
 def ordinary(dependencies):
     return isinstance(dependencies, dict) and all(
-        contained(name) and isinstance(spec, str) and ORDINARY.fullmatch(spec)
-        for name, spec in dependencies.items())
+        matches(PACKAGE_NAME, name, MAX_NAME) and matches(ORDINARY, spec) for name, spec in dependencies.items())
 
 
 def ordinary_entry(path, entry):
-    resolved = entry.get("resolved")
-    return (contained(path) and entry.get("link", False) is False
-            and (resolved is None or isinstance(resolved, str) and re.fullmatch(REMOTE, resolved, re.I))
+    if len(path) > MAX_TEXT:
+        return False
+    names = path.removeprefix("node_modules/").split("/node_modules/")
+    return (len(names) <= MAX_DEPTH and all(matches(PACKAGE_NAME, name, MAX_NAME) for name in names)
+            and entry.get("link", False) is False
+            and ("resolved" not in entry or matches(REMOTE, entry["resolved"]))
+            and ("version" not in entry or matches(r"\d[\w.+-]*", entry["version"]))
             and all(ordinary(entry.get(k, {})) for k in
                     ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")))
 
 
 def check_installed(root, package, lock):
-    """Inspect only link metadata of declared install paths. Stop at a link and never follow it."""
-    paths = {p for p in lock["packages"] if p}
-    paths.update("node_modules/" + name for k in ("dependencies", "devDependencies") for name in package[k])
-    prefixes = {"/".join(parts[:n]) for parts in (p.split("/") for p in paths) for n in range(1, len(parts) + 1)}
-    for path in sorted(prefixes, key=lambda p: (p.count("/"), p)):
-        check(not linked(root / path), "link-or-local-dependency:node_modules")
+    """Inspect only the metadata of declared install paths. Never open them or go past a link or a missing parent."""
+    reason = "link-or-local-dependency:node_modules"
+    tree = {}  # Shared parents appear once, so the size follows the input, not every prefix of every path.
+    for path in (*(p for p in lock["packages"] if p),
+                 *("node_modules/" + name for k in ("dependencies", "devDependencies") for name in package[k])):
+        node = tree
+        for part in path.split("/"):
+            node = node.setdefault(part, {})
+    pending = [(root, tree)]
+    while pending:
+        parent, children = pending.pop()
+        for name, below in children.items():
+            path = parent / name
+            try:
+                status = os.lstat(path)
+            except FileNotFoundError:
+                # Windows may also report an existing path beyond MAX_PATH as missing.
+                check(os.name != "nt" or len(os.path.abspath(path)) < 260, reason)
+                continue
+            except OSError:
+                raise Hold(reason) from None
+            check(stat.S_ISDIR(status.st_mode) and not getattr(status, "st_file_attributes", 0)
+                  & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400), reason)
+            pending.append((path, below))
 
 
 def invalid_number(_):

@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch as mock
 
 from identity_plan import CONSTANTS, GENERATOR, IDENTITY, LOCK, PACKAGE, PRODUCT, PROJECT, SOURCE, plan
 
@@ -171,7 +172,8 @@ class ManifestPreview(unittest.TestCase):
                      "npm:other" + AT + "^1", "npm:" + AT + "scope/other" + AT + "1.x", "owner/repo",
                      "owner/.github#v1", "github:owner/repo#semver:^1", "gitlab:group/sub/repo",
                      "git" + AT + "github.com:owner/repo.git", "git+ssh://git" + AT + "example.invalid/a/b.git#main",
-                     "https://example.invalid/a/-/a-1.0.0.tgz", "git://example.invalid/a.git"):
+                     "https://example.invalid/a/-/a-1.0.0.tgz", "git://example.invalid/a.git",
+                     ">=1.0, <2", "1.0.0-rc.1+build", "=1.0.0", "v1", "next-14"):
             with self.subTest(spec=spec):
                 self.dependencies(spec)
                 self.assertEqual(plan(self.root)["state"], "preview")
@@ -182,8 +184,17 @@ class ManifestPreview(unittest.TestCase):
                 with self.subTest(path=path, row=row):
                     self.dependencies("1", row, path)
                     self.assertEqual(plan(self.root)["state"], "preview")
+        for name in ("JSONStream", "a.b", "a_b", "x" * 214, AT + "types/node"):
+            with self.subTest(name=name):
+                self.dependencies("1", {"version": "1.0.0", "dependencies": {name: ""}}, "node_modules/" + name, name)
+                self.assertEqual(plan(self.root)["state"], "preview")
         (self.root / "node_modules/fake").mkdir(parents=True)
+        self.dependencies("1", entry)
         self.assertEqual(plan(self.root)["state"], "preview")
+
+    BAD_NAMES = ("../SECRET", "..", "", ".a", "a.", "a ", " a", "a\n", "a\0", "a/b", "a//b", "a/../b", "a\uff41",
+                 "x" * 215, "Node_Modules", AT + "s", AT + "s/", AT + "/a", AT + "s./a", AT + "s/a/b",
+                 AT + "s/node_modules")
 
     def test_local_dependency_specs_are_held_unopened(self):
         outside = self.outside()
@@ -193,12 +204,15 @@ class ManifestPreview(unittest.TestCase):
                      "..\\SECRET", "Z:SECRET", "Z:/SECRET", "\\\\host\\SECRET", "a/b/SECRET", "a/..",
                      "SECRET.tgz", "vendor/SECRET.tar.gz", "git+file:///SECRET", "git+file://host/SECRET",
                      "file://host/SECRET", "npm:file:../SECRET",
-                     "npm:other" + AT + "../SECRET", "https:/SECRET", "1\n../SECRET", str(outside)):
+                     "npm:other" + AT + "../SECRET", "https:/SECRET", "1\n../SECRET", str(outside),
+                     " ", "1\t", "1\0", "https://example.invalid/a\0b", "SECRET.tgz.", "x" * 4097):
             with self.subTest(spec=spec):
                 self.dependencies(spec)
                 self.held_unopened("link-or-local-dependency:" + PACKAGE, outside)
-        self.dependencies("1", name="../SECRET")
-        self.held_unopened("link-or-local-dependency:" + PACKAGE, outside)
+        for name in self.BAD_NAMES:
+            with self.subTest(name=name):
+                self.dependencies("1", name=name)
+                self.held_unopened("link-or-local-dependency:" + PACKAGE, outside)
 
     def test_lock_links_are_held_unopened(self):
         outside = self.outside()
@@ -207,14 +221,67 @@ class ManifestPreview(unittest.TestCase):
                     {"resolved": outside.as_uri()}, {"resolved": ["../SECRET"]},
                     *({k: {"other": "file:../SECRET"}} for k in
                       ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")),
-                    {"dependencies": {"other": None}}, {"dependencies": ["../SECRET"]}):
+                    {"dependencies": {"other": None}}, {"dependencies": ["../SECRET"]}, {"resolved": None},
+                    {"version": "file:../SECRET"}, {"version": "../SECRET"}, {"version": None},
+                    {"dependencies": {"../SECRET": "1"}}, {"dependencies": {"other": " "}}):
             with self.subTest(row=row):
                 self.dependencies("1", {"version": "1.0.0", **row})
                 self.held_unopened("link-or-local-dependency:" + LOCK, outside)
-        for path in ("node_modules/../../SECRET", "node_modules/..\\..\\SECRET", "node_modules/Z:/SECRET"):
+        for path in ("node_modules/../../SECRET", "node_modules/..\\..\\SECRET", "node_modules/Z:/SECRET",
+                     "node_modules/a/SECRET", "node_modules/a/node_modules", "node_modules/a/node_modules/",
+                     "node_modules/node_modules/a", *("node_modules/" + name for name in self.BAD_NAMES)):
             with self.subTest(path=path):
                 self.dependencies("1", {"version": "1.0.0"}, path)
                 self.held_unopened("link-or-local-dependency:" + LOCK, outside)
+
+    def test_nesting_is_bounded_and_stops_at_a_missing_parent(self):
+        def visited():
+            seen, original = [], os.lstat
+
+            def lstat(path, **options):
+                if "node_modules" in str(path):
+                    seen.append(Path(path).relative_to(self.root).as_posix())
+                return original(path, **options)
+
+            with mock("os.lstat", lstat):
+                return plan(self.root), seen
+
+        for depth, state in ((32, "preview"), (33, "hold")):
+            with self.subTest(depth=depth):
+                self.dependencies("1", {"version": "1.0.0"}, "/".join(["node_modules/a"] * depth))
+                self.assertEqual(plan(self.root)["state"], state)
+        self.dependencies("1", {"version": "1.0.0"}, "/".join(["node_modules/" + "x" * 200] * 20))
+        self.assertEqual(plan(self.root)["state"], "hold")  # Allowed names and depth, but too long in total.
+        self.dependencies("1", {"version": "1.0.0"}, "/".join(["node_modules/a"] * 32))
+        result, seen = visited()
+        self.assertEqual((result["state"], seen), ("preview", ["node_modules"]))
+        (self.root / "node_modules/a").mkdir(parents=True)
+        result, seen = visited()
+        self.assertEqual(result["state"], "preview")
+        self.assertCountEqual(seen, ["node_modules", "node_modules/a", "node_modules/fake", "node_modules/a/node_modules"])
+
+    def test_unverifiable_install_path_is_held(self):
+        reason, original = "link-or-local-dependency:node_modules", os.lstat
+
+        def denied(path, **options):
+            if "node_modules" in str(path):
+                raise PermissionError("SECRET")
+            return original(path, **options)
+
+        with mock("os.lstat", denied):
+            self.assertEqual(plan(self.root)["blockers"], [reason])
+        (self.root / "node_modules").write_bytes(b"not a directory")
+        self.assertEqual(plan(self.root)["blockers"], [reason])
+
+    def test_link_beyond_the_windows_path_limit_is_held(self):
+        key = "node_modules/" + "x" * 200 + "/node_modules/" + "y" * 200
+        self.dependencies("1", {"version": "1.0.0"}, key)
+        prefix = "\\\\?\\" if os.name == "nt" else ""
+        path = Path(prefix + str(self.root / key))
+        with self.link(path, self.outside()):
+            self.held_unopened("link-or-local-dependency:node_modules", self.outside())
+        # Without the link, Windows cannot distinguish a missing path from one that is too long.
+        self.assertEqual(plan(self.root)["state"], "hold" if os.name == "nt" else "preview")
 
     @contextmanager
     def link(self, path, target):

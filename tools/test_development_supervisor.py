@@ -793,6 +793,56 @@ class HostLoop(unittest.TestCase):
         self.assertEqual(self.new(result), {})
         self.assertFalse(self.g.source.active())
 
+    def test_explicit_grant_same_operation_narrowing_workers_blocks_mandate_booking(self):
+        # Codex boundary: an explicit grant with the same operation ID but narrower workers
+        # atomically replaces control JSON right after host.verify(job) returns True.
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(
+            id="narrow-explicit",
+            features=("F-009", "F-019"),
+            steps=("scope",),
+            max_operations=1,
+        )
+        host = self.g.reopen()
+        original_verify = host.verify
+        injected = False
+
+        def wrap_verify(job):
+            nonlocal injected
+            ok = original_verify(job)
+            if ok and not injected:
+                injected = True
+                dev_path = host.development_path()
+                raw = json.loads(dev_path.read_text(encoding="utf-8"))
+                raw["live"]["A"]["grants"]["scope"] = {
+                    "operation": job["operation"],
+                    "question": "q1",
+                    "workers": ["claude"],
+                }
+                tmp = dev_path.with_name(dev_path.name + ".tmp-narrow")
+                tmp.write_text(json.dumps(raw, sort_keys=True), encoding="utf-8")
+                os.replace(tmp, dev_path)
+            return ok
+
+        with patch.object(host, "verify", side_effect=wrap_verify):
+            result = next(supervisor.serve(host, self.g.source.peer, self.permits, self.stop,
+                                           interval=1, mandates=(mandate,)))
+        self.assertTrue(injected)
+        self.assertEqual(self.new(result), {})
+        self.assertFalse(self.g.source.active())
+        with fixture.gui.transaction(self.g.path) as db:
+            rows = db.execute("SELECT COUNT(*) FROM gui_jobs WHERE scope=?", (self.g.host.scope,)).fetchone()[0]
+        self.assertEqual(rows, 0)
+
+        # offers() also refuses the mandate offer when an explicit grant is present on disk.
+        auto, mandated = supervisor.materialize_permits(self.g.host, (mandate,))
+        self.assertEqual(auto, {})
+        # Even if a stale auto Permit is supplied to offers(), explicit grant supersedes it.
+        op_a = fixture.dev.granted(fixture.dev.snapshot(self.g.host))[0][2]["operation"]
+        stale_permit = supervisor.Permit("A", self.case.data["live"]["A"]["snapshot"]["run"], "scope", "q1", 400, ())
+        offered = supervisor.offers(self.g.host, {op_a: stale_permit}, _mandated_ops={op_a: mandate})
+        self.assertEqual(offered[op_a], "explicit grant supersedes mandate")
+
 
 if __name__ == "__main__":
     unittest.main()

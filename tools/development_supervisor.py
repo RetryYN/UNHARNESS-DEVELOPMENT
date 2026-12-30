@@ -588,7 +588,14 @@ def offers(host, permits, *, allow_handoffs=False, mandates=(), _mandated_ops=No
     data, now = dev.snapshot(host), host.clock()
     granted_rows = list(dev.granted(data))
     used_ops_by_mandate = {}
+    raw_live_map = {}
     if mandated_ops:
+        try:
+            raw_control = dev.read(host.development_path())
+            if isinstance(raw_control, dict) and isinstance(raw_control.get("live"), dict):
+                raw_live_map = raw_control["live"]
+        except dev.INVALID:
+            raw_live_map = None
         all_ops = [job.get("operation") for job in data.get("_jobs", ())]
         all_ops.extend(grant.get("operation") for _, _, grant in granted_rows)
         for m in mandated_ops.values():
@@ -609,6 +616,12 @@ def offers(host, permits, *, allow_handoffs=False, mandates=(), _mandated_ops=No
             m = mandated_ops[operation]
             if len(used_ops_by_mandate.get(m.id, ())) > m.max_operations:
                 result[operation] = "mandate operation limit exceeded"
+                continue
+            raw_live = raw_live_map.get(key) if isinstance(raw_live_map, dict) else None
+            if (raw_live_map is None or not isinstance(raw_live, dict)
+                    or not isinstance(raw_live.get("grants"), dict)
+                    or raw_live["grants"].get(step)):
+                result[operation] = "explicit grant supersedes mandate"
                 continue
         try:
             result[operation] = _offer(data, key, step, grant, merged[operation], now,
@@ -688,7 +701,7 @@ def serve(host, source, permits, stop, *, interval, mandates=()):
             if not isinstance(fresh_grants, dict):
                 return False
             fresh_grant = fresh_grants.get(permit.step)
-            if fresh_grant and (not isinstance(fresh_grant, dict) or fresh_grant.get("operation") != op):
+            if fresh_grant:
                 return False
             prefix = f"mandate:{m.id}:"
             fresh_ops = set(supply_used_ops.get(m.id, ()))

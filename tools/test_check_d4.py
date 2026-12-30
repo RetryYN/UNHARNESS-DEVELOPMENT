@@ -82,6 +82,24 @@ class CheckD4(unittest.TestCase):
             with self.assertRaises(ValueError):
                 inspect_record(data, SHA)
 
+    def test_successful_step_cannot_report_abnormal_exit_or_error(self):
+        for legacy in (False, True):
+            for origin in (0, 1):
+                for conflict in ({"exit": 1}, {"exit": -1}, {"exit": False},
+                                 {"error": "step failed"}, {"exit": 0, "error": "step failed"}):
+                    with self.subTest(legacy=legacy, origin=origin, conflict=conflict):
+                        data = fixture()
+                        if legacy:
+                            data["precondition"] = {"ok": True, "present": True, "remainingFrom": [],
+                                                    "tables": ["issue1-move-table-production.json"]}
+                            del data["frozenMoveTable"]
+                        step = data["results"][origin]["steps"][1]
+                        step["exit"] = 0
+                        self.assertEqual(inspect_record(data, SHA, legacy=legacy), SHA)
+                        step.update(conflict)
+                        with self.assertRaisesRegex(ValueError, step["id"]):
+                            inspect_record(data, SHA, legacy=legacy)
+
     def test_origin_and_retention_evidence(self):
         for mutate in (
             lambda r: r.pop("pin"), lambda r: r.update(pin=origin_pin("canary15")),

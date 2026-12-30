@@ -34,8 +34,9 @@ def unique_object(pairs):
     return result
 
 
-def successful(row):
-    return type(row.get("exit")) is int and row["exit"] == 0 and "error" not in row
+def successful(row, *, exit_required=True):
+    code = row.get("exit", None if exit_required else 0)
+    return type(code) is int and code == 0 and "error" not in row
 
 
 def full_sha(value):
@@ -115,7 +116,8 @@ def inspect_record(data, expected_sha, *, legacy=False):
             verify_origin(name, row)
         steps = by_name(row.get("steps"), "id", STEPS)
         for step, result in steps.items():
-            require(result.get("ok") is True, name + " の " + step + " が未達です")
+            require(result.get("ok") is True and successful(result, exit_required=False),
+                    name + " の " + step + " が未達または実行結果が不正です")
         smoke = row.get("smoke")
         require(isinstance(smoke, dict), name + " の動作確認がありません")
         for phase in ("origin", "post"):

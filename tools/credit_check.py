@@ -158,11 +158,15 @@ PRESENTATION = re.compile(
 # Never skip a visibility-changing delimiter based on inferred code context.
 # Comparisons, shell redirections and nested generic types are ordinary code.
 # Look for potential hiding constructs even when fence alignment is ambiguous.
+# Treat attributes, malformed separators and incomplete tags as ambiguous.
+# Bare tags are also unsafe when they switch rendering or parsing context.
 HIDDEN_MARKUP = re.compile(
     r"<(?:[!?]|/?(?:dialog|details|template|script|style|title|textarea|iframe|"
-    r"noembed|noframes|object|select|noscript|xmp|plaintext)\b|/?[a-z][\w:-]*\s+"
-    r"(?:[^<>\n]*=|(?:[\w:-]+\s+)*(?:hidden|style|aria-hidden|class|id)\b))",
-    re.I | re.ASCII,
+    r"noembed|noframes|object|select|noscript|xmp|plaintext|video|audio|canvas|"
+    r"svg|math|datalist|picture|head|frameset|applet|desc|rp|rt)\b|"
+    r"(?!(?<=<<)[a-z_]\w*$)/?[a-z][\w:-]*(?![\w:-]|>|,|<|"
+    r"[ \t]+extends[ \t]+[a-z]>))",
+    re.I | re.ASCII | re.M,
 )
 NESTED_FENCE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}|\$\$)", re.M)
 EXAMPLE_TAG = re.compile(r"</?[a-z][\w-]*>", re.I | re.ASCII)
@@ -185,6 +189,12 @@ def inside_raw_block(prefix):
                 if not end:
                     return True
                 body = prefix[marker.end():end.start()]
+                indent = marker.start(1) - start
+                # Crossing a list boundary can turn a closer into an opener.
+                if (len(end[0]) - len(end[0].lstrip(" ")) != indent
+                        or any(line.strip() and not line.startswith(" " * indent)
+                               for line in body.splitlines())):
+                    return True
                 # Only a document-initial fence has no earlier list or raw
                 # block capable of changing which delimiter opens the example.
                 if ((prefix[:start].strip() or not end[0].startswith(fence))

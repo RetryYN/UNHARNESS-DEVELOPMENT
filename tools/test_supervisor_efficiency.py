@@ -161,6 +161,25 @@ class Efficiency(unittest.TestCase):
         self.assertIsNone(report["usage"])
         self.assertEqual(report["waits"]["A"]["review_ms"], [2])
 
+    def test_whitespace_in_settlement_ref_or_unit_only_invalidates_usage(self):
+        plan, log = observed()
+        baseline = efficiency.measure(plan, log)
+        self.assertEqual(baseline["accepted"], 3)
+        self.assertEqual(baseline["waits"]["A"]["merge_ms"], 2)
+        self.assertEqual(baseline["usage"], {
+            "runner-ms": dict(total=18, per_accepted=6),
+            "model-input-tokens": dict(total=90, per_accepted=30)})
+        for field in ("ref", "unit"):
+            for left, right in ((" ", ""), ("", "\t")):
+                with self.subTest(field=field, left=left, right=right):
+                    altered = deepcopy(log)
+                    postings = altered["changes"]["A"]["usage"]
+                    posting = postings[0]
+                    extra = posting | {"ref": "additional-runner"}
+                    extra[field] = left + posting[field] + right
+                    postings.append(extra)
+                    self.assertEqual(efficiency.measure(plan, altered), baseline | {"usage": None})
+
     def test_reusing_a_settlement_on_another_request_is_ambiguous(self):
         plan, log = observed()
         log["changes"]["B"]["usage"].append(log["changes"]["A"]["usage"][0])

@@ -52,7 +52,7 @@ def capacity(windows, begin, end):
                 possible_ms=possible, parallel_ms=parallel, parallel_rate=parallel / possible if possible else None)
 
 
-def trace(plan, item, run, end, seen, claims):
+def trace(plan, item, run, end, seen, claims, timeline=None):
     """Keep validated output identities even if a later event invalidates the receipt."""
     require(all(run[k] == plan[k] for k in ("config", "mode"))
             and all(run[k] == item[k] for k in ("request", "target")), "changed-trial")
@@ -62,6 +62,8 @@ def trace(plan, item, run, end, seen, claims):
     phase, previous, retired, observed = None, set(), set(), set()
 
     delayed = {}
+    withdrawn = None
+    disputed = set()
     # Index explicit provenance across the whole trace, even if a result arrived
     # after completion. This only tightens attribution, never grants approval.
     bound = {}
@@ -83,15 +85,25 @@ def trace(plan, item, run, end, seen, claims):
         # While CI and review disagree, an old counterpart arriving late cannot
         # make an earlier artifact current. Both signals must agree for delivery.
         waiting = (checked, reviewed and reviewed[0])
-        return next((v for v in reversed(first_evidence) if v in waiting), None)
+        return next((v for v in reversed(first_evidence) if v in waiting), withdrawn)
 
     def fail(event, version):
-        nonlocal failed, checked, reviewed
+        nonlocal failed, checked, reviewed, withdrawn
         require(completed is None, "failed-after-completion")
+        # Clearing the approvals must not hide other jobs for this output.
+        if timeline is not None:
+            active = candidate()
+            # A failure is not evidence that another output superseded this one.
+            # Only new approvals or a repair can replace the disputed outputs.
+            if active:
+                disputed.clear()
+                disputed.add(active)
+            if version and not overlaps(version, disputed):
+                disputed.add(version)
         if failed is None:
             failed = event["at"]
             phases.append((phase_start, min(failed, cutoff(version, failed))))
-        checked = reviewed = None
+        checked = reviewed = withdrawn = None
         if event["kind"] == "failed":
             claims.pop(item["id"], None)
 
@@ -138,8 +150,13 @@ def trace(plan, item, run, end, seen, claims):
                 elif (source != phase or legacy or overlaps(version, first_evidence)) and (
                         not active or not overlaps(version, [active])):
                     # A later check may identify this objection as relevant again.
-                    delayed.setdefault(version, event)
+                    # A previous attempt can still object to the same commit or tree.
+                    if not active and overlaps(version, disputed):
+                        timeline.add(ref)
+                    delayed.setdefault(version, []).append(event)
                     continue
+        if timeline is not None:
+            timeline.add(ref)
         if kind == "intervention":
             interventions += 1
         elif kind in ("decision", "reserved"):
@@ -151,6 +168,12 @@ def trace(plan, item, run, end, seen, claims):
         elif start is None:
             raise ValueError("not-started")
         elif kind in ("failed", "rejected"):
+            # A current negative result identifies the output for timing too.
+            # Preserve the scorer's own repair clock and pending objections.
+            if timeline is not None and version:
+                for prior, objections in delayed.items():
+                    if overlaps(version, [prior]):
+                        timeline.update(e["ref"] for e in objections)
             fail(event, version)
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")
@@ -159,12 +182,17 @@ def trace(plan, item, run, end, seen, claims):
             previous.add(phase)
             phase, phase_start = ref, when
             delayed.clear()
+            disputed.clear()
+            withdrawn = None
             retired.update(observed)
             observed.clear()
             checked = reviewed = None  # A late result cannot validate a repair that has yet to start.
             first_evidence.clear()
             failed = None
         elif kind == "revoked":
+            # Withdrawal removes approval, not the identity of the output.
+            # A remaining check takes precedence over the withdrawn review.
+            withdrawn = candidate()
             reviewed = None
         elif kind in ("checked", "reviewed", "completed", "received"):
             require(completed is None or completed[0] == version, "recheck")
@@ -197,11 +225,15 @@ def trace(plan, item, run, end, seen, claims):
                 received = when
         else:
             raise ValueError("unknown-event")
-        if kind in ("checked", "reviewed") and delayed:
+        if kind in ("checked", "reviewed", "revoked") and delayed:
             active = candidate()
-            for prior, objection in list(delayed.items()):
+            for prior, objections in list(delayed.items()):
                 if active and overlaps(active, [prior]):
-                    fail(objection, active)
+                    if timeline is not None:
+                        # Time every distinct job and verdict. Only the first
+                        # objection sets the scorer's original repair clock.
+                        timeline.update(e["ref"] for e in objections)
+                    fail(objections[0], active)
                     del delayed[prior]
     state = ("unobserved" if run["complete"] is not True else "not-started" if start is None
              else "repair" if failed is not None else "check" if not checked
@@ -240,7 +272,7 @@ def reconcile_activity(results, completions, claims, windows):
                     results[key]["state"] = "duplicate-result"
 
 
-def measure(plan, observations):
+def measure(plan, observations, *, timelines=None):
     begin, end = stamp(plan["fixed_ms"]), stamp(observations["through_ms"])
     changes = plan["changes"]
     require(begin < end and plan["mode"] in ("trial", "live") and text(plan["config"])
@@ -256,7 +288,13 @@ def measure(plan, observations):
     for item in changes:
         key = item["id"]
         try:
-            results[key], completed = trace(plan, item, runs[key], end, seen, claims)
+            timeline = set()
+            results[key], completed = trace(plan, item, runs[key], end, seen, claims,
+                                            timeline if timelines is not None else None)
+            if timelines is not None:
+                # A later check can make a deferred objection relevant. Use
+                # its original position, before any subsequent revocation.
+                timelines[key] = [e for ref, (owner, e) in seen.items() if owner == key and ref in timeline]
             if completed is not None:
                 completions[key] = completed
         except (KeyError, TypeError):

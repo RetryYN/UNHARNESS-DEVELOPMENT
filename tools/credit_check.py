@@ -25,6 +25,7 @@ MARKERS = {
     "# Modified by UNHARNESS": {".sh", ".bash", ".ps1", ".py", ".yaml", ".yml", ".toml"},
     "<!-- Modified by UNHARNESS -->": {".md", ".html"},
 }
+SUPPORTED_SUFFIXES = frozenset().union(*MARKERS.values())
 
 
 def linked(path):
@@ -104,6 +105,7 @@ def compare(source, pack, changed):
         suffix = Path(new).suffix.lower()
         if has_shebang and not suffix:
             suffix = ".sh"
+        require(suffix in SUPPORTED_SUFFIXES, "unsupported-format")
         require(suffix in MARKERS.get(line, ()) and body.strip(), "missing-change-notice-or-body")
     digest = hashlib.sha256()
     for old, new in [(p, p) for p in ROOT_FILES] + sorted(pairs):

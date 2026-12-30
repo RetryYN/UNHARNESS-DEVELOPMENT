@@ -487,6 +487,42 @@ class HostLoop(unittest.TestCase):
         granted_keys = [k for k in ("A", "C") if disk["live"][k]["grants"]]
         self.assertEqual(len(granted_keys), 1)
 
+    def test_materialize_aborts_on_concurrent_control_json_update(self):
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(id="race1", features=("F-009",), steps=("scope",), max_operations=1)
+        original_write = supervisor._atomic_write_json
+
+        def concurrent_write(path, payload, **kwargs):
+            external = json.loads(path.read_text(encoding="utf-8"))
+            external["free"] = []
+            path.write_text(json.dumps(external, ensure_ascii=False, indent=2), encoding="utf-8")
+            return original_write(path, payload, **kwargs)
+
+        with patch.object(supervisor, "_atomic_write_json", side_effect=concurrent_write) as hooked:
+            result = next(self.loop(mandates=[mandate]))
+        self.assertTrue(hooked.called)
+        self.assertEqual(self.new(result), {})
+        self.assertFalse(self.g.source.active())
+        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+        self.assertEqual(disk["free"], [])
+
+    def test_verify_rejects_when_mandate_removed_from_catalog_before_commit(self):
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(id="revoke-cat", features=("F-009",), steps=("scope",), max_operations=1)
+        mandates = [mandate]
+        host = self.g.reopen()
+
+        def withdraw_from_catalog(job):
+            mandates.clear()
+            return True
+
+        with patch.object(host, "verify", side_effect=withdraw_from_catalog) as verified:
+            result = next(supervisor.serve(host, self.g.source.peer, self.permits, self.stop,
+                                           interval=1, mandates=mandates))
+        self.assertTrue(verified.called)
+        self.assertEqual(self.new(result), {})
+        self.assertFalse(self.g.source.active())
+
 
 if __name__ == "__main__":
     unittest.main()

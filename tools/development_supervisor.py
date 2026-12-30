@@ -97,14 +97,21 @@ def _valid_mandates(mandates, now):
     return [m for m in mandates if _mandate_active(m, now) and counts.get(m.id) == 1]
 
 
-def _atomic_write_json(path, payload):
+def _atomic_write_json(path, payload, *, expected_bytes=None):
     fd, tmp_path = tempfile.mkstemp(dir=path.parent, prefix=".dev_sup_", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
+        if expected_bytes is not None and path.read_bytes() != expected_bytes:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            return False
         os.replace(tmp_path, path)
+        return True
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -250,6 +257,7 @@ def materialize_permits(host, mandates, *, permits=None):
     now = host.clock()
     active = _valid_mandates(mandates, now)
     dev_path = host.development_path()
+    before_bytes = dev_path.read_bytes()
     raw = dev.read(dev_path)
     changed = False
 
@@ -429,7 +437,12 @@ def materialize_permits(host, mandates, *, permits=None):
                 mandated_ops[operation] = m
 
     if changed:
-        _atomic_write_json(dev_path, raw)
+        from runtime import transaction
+        with transaction(host.path):
+            if dev_path.read_bytes() != before_bytes:
+                return {}, {}
+            if not _atomic_write_json(dev_path, raw, expected_bytes=before_bytes):
+                return {}, {}
     return generated, mandated_ops
 
 
@@ -487,9 +500,10 @@ def serve(host, source, permits, stop, *, interval, mandates=()):
                 return False
         else:
             m = mandated_ops.get(op)
-            if (m is None or type(m.revoked) is not bool or m.revoked
-                    or (m.is_revoked is not None and not (callable(m.is_revoked) and _not_revoked(m.is_revoked)))
-                    or not (dev.whole(m.expires) and host.clock() < m.expires)):
+            if m is None:
+                return False
+            active = {item.id: item for item in _valid_mandates(mandates, host.clock())}
+            if active.get(m.id) is not m:
                 return False
         handoff = permit.handoff
         actor_epoch = job["actor"], job["epoch"]

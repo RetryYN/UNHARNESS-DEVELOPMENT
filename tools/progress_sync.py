@@ -87,6 +87,12 @@ def main_ci_action(repo, merge, get):
             continue
         require(status == "completed", "unknown main run status")
         jobs = rows(f"runs/{run}/attempts/{attempt}/jobs?per_page=100", "jobs")
+        if not jobs:
+            # A complete empty list can explain a run-level incident, never a job result.
+            require(outcome in ("failure", "cancelled", "timed_out", "action_required", "startup_failure",
+                                "stale", "skipped", "neutral"), "missing main job")
+            failed = True
+            continue
         job, = [row for row in jobs if row["name"] == name]
         require(type(job["run_id"]) is int and job["run_id"] == run and job["head_sha"] == merge
                 and type(job["run_attempt"]) is int and job["run_attempt"] == attempt

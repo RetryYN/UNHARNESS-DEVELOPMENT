@@ -63,6 +63,58 @@ class Inventory(unittest.TestCase):
         reviews = {r["category"] for r in result["findings"] if r["action"] == "review"}
         self.assertEqual(reviews, {"issue-reference", "unclassified", "distribution"})
 
+    def test_credit_covers_its_whole_physical_line(self):
+        def found():
+            return [(r["line"], r["column"], r["category"], r["action"]) for r in scan(self.root)["findings"]]
+
+        for sep in ("\u2028", "\u2029", "\x85", "\v", "\f", "\x1c", "\x1d", "\x1e"):
+            with self.subTest(sep=hex(ord(sep))):
+                self.put("about.txt", f"x\n// Copyright{sep}demo-agent{sep}DEFAULT_PACK_REPO\ndemo-agent")
+                self.assertEqual(found(), [(2, 14, "identity", "preserve"), (2, 25, "distribution", "review"),
+                                           (3, 1, "identity", "convert")])
+                self.put("about.txt", f"demo-agent{sep}// Copyright")
+                self.assertEqual(found(), [(1, 1, "identity", "preserve")])
+                self.put("about.txt", f"x{sep}demo-agent")
+                self.assertEqual(found(), [(1, 3, "identity", "convert")])
+
+    def test_script_terminators_keep_physical_coordinates_without_inheriting_credit(self):
+        for ext in ("js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"):
+            for sep in ("\u2028", "\u2029"):
+                for left, right in (("// Copyright", 'const cli = "demo-agent";'),
+                                    ('const cli = "demo-agent";', "// Copyright")):
+                    with self.subTest(ext=ext, sep=ord(sep), left=left):
+                        data = left + sep + right
+                        path = self.put("src/a." + ext, data)
+                        rows = scan(self.root)["findings"]
+                        path.unlink()
+                        row, = rows
+                        self.assertEqual((row["line"], row["column"], row["action"]),
+                                         (1, data.index("demo-agent") + 1, "review"))
+        self.put("src/a.ts", "// Copyright demo-agent\u2028demoAgentRoot\u2029demo-agent-harness")
+        self.assertEqual([r["action"] for r in scan(self.root)["findings"]],
+                         ["preserve", "review", "review"])
+
+    def test_issue_references_survive_separate_credit_fragments(self):
+        for name in ("docs/guide.md", "AGENTS.md", "template.txt"):
+            for sep in ("\u2028", "\u2029", "\x85", "\v", "\f", "\x1c", "\x1d", "\x1e"):
+                with self.subTest(name=name, sep=ord(sep)):
+                    data = "See #111" + sep + "Copyright #333" + sep + "See #222"
+                    path = self.put(name, data)
+                    rows = scan(self.root)["findings"]
+                    path.unlink()
+                    self.assertEqual([(r["number"], r["line"], r["column"]) for r in rows],
+                                     [(n, 1, data.index("#" + n) + 1) for n in ("111", "222")])
+
+    def test_line_endings_separate_credit_from_other_items(self):
+        for end in ("\n", "\r\n", "\r"):
+            with self.subTest(end=end):
+                self.put("about.ts", end.join(("demo-agent", "// Copyright Example-Source | DEFAULT_PACK_REPO", "",
+                                               "demo-agent", "")))
+                self.assertEqual([(r["line"], r["column"], r["category"], r["action"])
+                                  for r in scan(self.root)["findings"]],
+                                 [(1, 1, "identity", "convert"), (2, 14, "organization", "preserve"),
+                                  (2, 31, "distribution", "review"), (4, 1, "identity", "convert")])
+
     def test_unsupported_inputs(self):
         self.put("app.zip", b"PK\x03\x04")
         self.put("binary", b"\0demo-agent")

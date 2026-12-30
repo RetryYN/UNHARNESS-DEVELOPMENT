@@ -35,8 +35,49 @@ class HostLoop(unittest.TestCase):
         self.permits[op] = supervisor.Permit(key, run, step, "q1", 400, routes)
         return task
 
-    def loop(self):
-        return supervisor.serve(self.g.reopen(), self.g.source.peer, self.permits, self.stop, interval=1)
+    def loop(self, mandates=()):
+        return supervisor.serve(self.g.reopen(), self.g.source.peer, self.permits, self.stop,
+                                interval=1, mandates=mandates)
+
+    def make_route_grant(self, actor, *, stage="research", approved_until=400, independent=None, min_correct=1):
+        gui = fixture.gui
+        dummy = gui.task_for("dummy", stage=stage, target=self.case.repo.base)
+        cand = gui.candidate(actor, dummy)
+        return supervisor.RouteGrant(
+            peer=self.g.ui[actor].peer,
+            route=cand.route,
+            proof=cand.proof,
+            needs=cand.needs,
+            approved_until=approved_until,
+            suite=dummy.suite,
+            min_correct=min_correct,
+            independent=independent,
+        )
+
+    def make_mandate(self, *, id="m1", features=("F-009",), steps=("scope",), workers=("ag", "claude"),
+                     routes=None, question="q1", expires=400, max_operations=3, revoked=False,
+                     is_revoked=None, contributors=None, targets=None, stage="research"):
+        if targets is None:
+            targets = (self.case.repo.base,)
+        if routes is None:
+            routes = tuple(self.make_route_grant(a, stage=stage) for a in workers)
+        return supervisor.Mandate(
+            id=id,
+            features=frozenset(features),
+            targets=frozenset(targets),
+            steps=frozenset(steps),
+            workers=frozenset(workers),
+            routes=routes,
+            question=question,
+            expires=expires,
+            max_operations=max_operations,
+            revoked=revoked,
+            is_revoked=is_revoked,
+            contributors=contributors,
+        )
+
+    def _task_for_op(self, op, *, stage="research"):
+        return fixture.gui.task_for(op, stage=stage, target=self.case.repo.base)
 
     @staticmethod
     def new(result):
@@ -270,6 +311,181 @@ class HostLoop(unittest.TestCase):
             tick = next(self.loop())
             self.assertEqual(set(self.new(tick)), {"A-scope"})
             self.assertIn("F-017", tick["roadmap"]["unplanned"])
+
+    def _setup_roadmap_five_tasks(self):
+        self.queue("ABCDE")
+        features = {"A": "F-009", "B": "F-017", "C": "F-019", "D": "F-038", "E": "F-008"}
+        needs = {"D": ["A", "C"], "E": ["A"]}
+        for task in self.case.data["board"]["tasks"]:
+            key = task["id"]
+            task["feature"] = features[key]
+            if key in needs:
+                task["needs"] = needs[key]
+            order = self.case.data["orders"][key]
+            live = self.case.data["live"][key]
+            live["snapshot"]["run"] = fixture.dev.identity(task, order)["run"]
+            live["grants"] = {}
+        self.case.save()
+
+    def test_mandate_e2e_parallel_receipt_advances_and_restart_idempotent(self):
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(
+            id="core01",
+            features=("F-009", "F-019", "F-038"),
+            steps=("scope",),
+            max_operations=3,
+        )
+
+        # Tick 1: A and C advance in parallel; B (unauthorized), D (unmet needs), E (unmandated) stay held.
+        tick1 = next(self.loop(mandates=(mandate,)))
+        first = self.new(tick1)
+        self.assertEqual(len(first), 2)
+        self.assertEqual(set(first.values()), {"ag", "claude"})
+        op_by_key = {op.split(":")[2]: op for op in first}
+        self.assertEqual(set(op_by_key), {"A", "C"})
+
+        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+        self.assertEqual(disk["live"]["B"]["grants"], {})
+        self.assertEqual(disk["live"]["D"]["grants"], {})
+        self.assertEqual(disk["live"]["E"]["grants"], {})
+
+        # Supervisor restart while A and C are in flight: zero duplicate issuance.
+        tick_restart = next(self.loop(mandates=(mandate,)))
+        self.assertEqual(self.new(tick_restart), {})
+
+        # Complete A and C scope receipts and remaining steps so A and C project to done.
+        for key in ("A", "C"):
+            op = op_by_key[key]
+            actor = first[op]
+            self.g.complete(actor, self._task_for_op(op), "done")
+            fixture.cases.receipts(
+                self.case.data, "spec", "red", "build", "test", "observe", "judge", "feedback", key=key
+            )
+        self.case.save()
+
+        # Tick 2: A and C projected to done, D automatically materialized and reserved; B and E still held.
+        tick2 = next(self.loop(mandates=(mandate,)))
+        second = self.new(tick2)
+        self.assertEqual(len(second), 1)
+        op_d, actor_d = next(iter(second.items()))
+        self.assertEqual(op_d.split(":")[2], "D")
+
+        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+        state_by_id = {t["id"]: t["state"] for t in disk["board"]["tasks"]}
+        self.assertEqual(state_by_id["A"], "done")
+        self.assertEqual(state_by_id["C"], "done")
+        self.assertEqual(state_by_id["D"], "open")
+        self.assertEqual(disk["live"]["B"]["grants"], {})
+        self.assertEqual(disk["live"]["E"]["grants"], {})
+
+        # Restart with D in flight: no duplicate issuance.
+        tick_restart2 = next(self.loop(mandates=(mandate,)))
+        self.assertEqual(self.new(tick_restart2), {})
+
+        # Complete D: no further ops issued and A, C, D are all received.
+        self.g.complete(actor_d, self._task_for_op(op_d), "done")
+        tick_done = next(self.loop(mandates=(mandate,)))
+        self.assertEqual(self.new(tick_done), {})
+        for op in (op_by_key["A"], op_by_key["C"], op_d):
+            self.assertEqual(self.g.host.status(op)["phase"], "received")
+
+    def test_mandate_counterexamples_fail_closed(self):
+        # (a) Unauthorized feature (F-017) & (b) Unmet needs (D needs A, C).
+        self._setup_roadmap_five_tasks()
+        m_unauth = self.make_mandate(id="unauth", features=("F-038",), steps=("scope",), max_operations=2)
+        auto, _ = supervisor.materialize_permits(self.g.host, (m_unauth,))
+        self.assertEqual(auto, {})
+        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+        self.assertEqual(disk["live"]["B"]["grants"], {})
+        self.assertEqual(disk["live"]["D"]["grants"], {})
+
+        # (c) Expired and revoked mandates (including callback returning True and raising).
+        def boom():
+            raise RuntimeError("revocation store down")
+
+        for label, kw in (
+            ("expired", dict(expires=self.g.now)),
+            ("revoked_flag", dict(revoked=True)),
+            ("revoked_cb_true", dict(is_revoked=lambda: True)),
+            ("revoked_cb_error", dict(is_revoked=boom)),
+        ):
+            with self.subTest(case=label):
+                m_bad = self.make_mandate(id=label, features=("F-009",), steps=("scope",), **kw)
+                self.assertEqual(self.new(next(self.loop(mandates=(m_bad,)))), {})
+                disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+                self.assertEqual(disk["live"]["A"]["grants"], {})
+
+        # (d) Forbidden steps rejected outright.
+        for bad_step in ("release", "monitor", "merge", "deploy"):
+            with self.subTest(forbidden_step=bad_step):
+                m_forb = self.make_mandate(id=f"forb-{bad_step}", features=("F-009",), steps=(bad_step,))
+                auto, _ = supervisor.materialize_permits(self.g.host, (m_forb,))
+                self.assertEqual(auto, {})
+                disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+                self.assertEqual(disk["live"]["A"]["grants"], {})
+
+        # (e) Self-review (INDEPENDENT step="judge"):
+        # - Missing contributors or "unknown" contributor -> held.
+        # - Only involved family route -> held.
+        # - With an uninvolved family independent=True route -> only that route selected.
+        self.case.data["board"]["tasks"] = []
+        self.case.add_task("A", self.case.repo.base)
+        task_a = self.case.data["board"]["tasks"][0]
+        task_a["feature"] = "F-009"
+        order_a = self.case.data["orders"]["A"]
+        live_a = self.case.data["live"]["A"]
+        live_a["snapshot"]["run"] = fixture.dev.identity(task_a, order_a)["run"]
+        live_a["snapshot"].update(origin_ms=0, as_of=0)
+        live_a["grants"] = {}
+        fixture.cases.receipts(self.case.data, "scope", "spec", "red", "build", "test", "observe", key="A")
+        self.case.save()
+
+        ag_rg = self.make_route_grant("ag", stage="review", independent=True)
+        cl_rg = self.make_route_grant("claude", stage="review", independent=True)
+        for label, contributors, routes in (
+            ("missing_contributors", None, (ag_rg, cl_rg)),
+            ("unknown_contributor", (("ag", "unavailable"),), (cl_rg,)),
+            ("only_involved_family", (("ag", "gemini"),), (ag_rg,)),
+        ):
+            with self.subTest(lineage=label):
+                m_lin = self.make_mandate(
+                    id=f"lin-{label}",
+                    features=("F-009",),
+                    steps=("judge",),
+                    workers=("ag", "claude"),
+                    routes=routes,
+                    contributors=contributors,
+                )
+                auto, _ = supervisor.materialize_permits(self.g.host, (m_lin,))
+                self.assertEqual(auto, {})
+                disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+                self.assertEqual(disk["live"]["A"]["grants"], {})
+
+        m_indep = self.make_mandate(
+            id="lin-valid",
+            features=("F-009",),
+            steps=("judge",),
+            workers=("ag", "claude"),
+            routes=(ag_rg, cl_rg),
+            contributors=(("ag", "gemini"),),
+        )
+        auto, _ = supervisor.materialize_permits(self.g.host, (m_indep,))
+        self.assertEqual(len(auto), 1)
+        permit = next(iter(auto.values()))
+        self.assertEqual([peer.actor for peer, _ in permit.routes], ["claude"])
+
+        # (f) max_operations cap across restart (separate fixture to avoid double use_development).
+    def test_mandate_max_operations_cap_across_restart(self):
+        self._setup_roadmap_five_tasks()
+        m_cap = self.make_mandate(id="cap1", features=("F-009", "F-019"), steps=("scope",), max_operations=1)
+        tick_cap1 = next(self.loop(mandates=(m_cap,)))
+        first_cap = self.new(tick_cap1)
+        self.assertEqual(len(first_cap), 1)
+        tick_cap2 = next(self.loop(mandates=(m_cap,)))
+        self.assertEqual(self.new(tick_cap2), {})
+        disk = json.loads(self.case.path.read_text(encoding="utf-8"))
+        granted_keys = [k for k in ("A", "C") if disk["live"][k]["grants"]]
+        self.assertEqual(len(granted_keys), 1)
 
 
 if __name__ == "__main__":

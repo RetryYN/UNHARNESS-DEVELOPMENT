@@ -127,11 +127,16 @@ def _windows(db, booking, at):
     return rooms
 
 
-def _load(db, scope, operation, generation=None):
-    row = db.execute("""SELECT data FROM gui_jobs WHERE scope=? AND operation=?
+def _load(db, scope, operation, generation=None, *, optional=False):
+    row = db.execute("""SELECT data,generation FROM gui_jobs WHERE scope=? AND operation=?
         ORDER BY generation DESC LIMIT 1""", (scope, ref(operation))).fetchone()
+    if optional and not row:
+        return None
     _expect(row, "unknown operation")
     job = json.loads(row[0])
+    if not (isinstance(job, dict) and job.get("operation") == operation and type(job.get("generation")) is int
+            and job["generation"] == row[1] > 0):
+        raise _Unavailable("inconsistent assignment")
     if generation is not None and (type(generation) is not int or job["generation"] != generation):
         raise _Unavailable("superseded assignment")
     return job
@@ -150,6 +155,33 @@ def _subject(target, purpose, stage, authority, remaining):
 def _released(job):
     """Stopped because its result could not count. Only partial work leaves a remainder, a check does not."""
     return job["phase"] == "stopped" and (job["purpose"] == "review" or "withdrawn" in job)
+
+
+def _handoff_reference(db, scope, parent, remainder):
+    """Follow only stopped work. Older supervisors allowed a different reference on each handoff."""
+    seen = set()
+    while True:
+        _expect(not _released(parent), "released operation has no remainder")
+        brief, stop = parent["brief"], parent["stop"]
+        _expect(remainder == (stop["checkpoint"], parent["purpose"], parent["stage"],
+                              brief["scope"], stop["remaining"]), "expected only the preserved remainder")
+        previous = brief.get("previous")
+        fixed = json.loads(parent["fixed"])[1]
+        _expect(all(brief.get(k) == fixed.get(k) for k in ("previous", "request", "reference")),
+                "changed handoff request")
+        if previous is None:
+            return brief["reference"]
+        seen.add(parent["operation"])
+        _expect(previous not in seen, "cyclic handoff")
+        older = _load(db, scope, previous)
+        _expect(older["brief"]["request"] == brief["request"], "changed handoff request")
+        if older["phase"] == "received":
+            _expect(not older.get("successor") and "stop" not in older, "stale successor")
+            return brief["reference"]
+        _expect(older["phase"] == "stopped" and older.get("successor") == parent["operation"],
+                "stale successor")
+        remainder = (parent["target"], parent["purpose"], parent["stage"], brief["scope"], brief["remaining"])
+        parent = older
 
 
 def _resume(job, now):
@@ -594,9 +626,7 @@ class Supervisor:
         with transaction(self.path) as db:
             at = self.clock()
             _expect(_current(db, self.scope, source, at)["channel"] == "gui", "expected GUI sender")
-            old = db.execute("""SELECT data FROM gui_jobs WHERE scope=? AND operation=?
-                ORDER BY generation DESC LIMIT 1""", (self.scope, task.operation)).fetchone()
-            job = json.loads(old[0]) if old else None
+            job = _load(db, self.scope, task.operation, optional=True)
             if job:
                 _expect(job["fixed"] == fixed, "changed request")
                 _expect(renewal is None or renewal == job.get("renewal"), "changed renewal")
@@ -619,13 +649,11 @@ class Supervisor:
                 if parent["purpose"] == "work":
                     prior_writers.add((parent["actor"], parent["family"]))
                 if parent["phase"] == "stopped":
-                    _expect(not _released(parent), "released operation has no remainder")
-                    _expect(brief.reference == parent["brief"]["reference"], "changed handoff reference")
+                    remainder = (task.target, task.purpose, task.suite.stage, brief.scope, brief.remaining)
+                    reference = _handoff_reference(db, self.scope, parent, remainder)
+                    _expect(brief.reference == reference, "changed handoff reference")
                     stop = parent["stop"]
-                    _expect((task.target, task.purpose, task.suite.stage, brief.scope, brief.remaining) ==
-                            (stop["checkpoint"], parent["purpose"], parent["stage"], parent["brief"]["scope"],
-                             stop["remaining"]) and remaining == stop["remaining"],
-                            "expected only the preserved remainder")
+                    _expect(remaining == stop["remaining"], "expected only the preserved remainder")
                     expired = parent.get("expired_successors", [])
                     prior_writers.update(tuple(p) for p in stop["contributors"])
                     carry["evidence"] = list(dict.fromkeys((*parent["brief"]["evidence"],

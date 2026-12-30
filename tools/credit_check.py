@@ -9,6 +9,7 @@ only the supplied pairs and root credits, never completeness or release status.
 """
 import argparse
 import hashlib
+from html import unescape
 import json
 from pathlib import Path
 import re
@@ -99,10 +100,10 @@ def unformat(text):
     parts = []
     opened = {}
     pos = 0
-    for mark in re.finditer(r"\*+|_+|~+|\||\n(?=[ \t>]*(?:[-+*]|\d+[.)])[ \t])", text):
+    for mark in re.finditer(r"\*+|_+|~+|\||\n", text):
         tag = mark[0]
         if tag in ("|", "\n"):
-            opened.clear()  # Cells and list items have independent inline markup.
+            opened.clear()  # Only pair emphasis within one cell and physical line.
             continue
         if tag not in ("*", "**", "***", "_", "__", "~~"):
             continue
@@ -155,8 +156,8 @@ PRESENTATION = re.compile(
     re.I | re.ASCII,
 )
 # Never skip a visibility-changing delimiter based on inferred code context.
-EXAMPLE_TAG = re.compile(r"</?(?!(?:details|template|script|style|title|textarea|iframe|noembed|noframes)\b)[a-z][\w-]*(?:, [a-z][\w-]*)*>", re.I | re.ASCII)
-EXAMPLE = re.compile(r"(?:[^<>`\n]|" + EXAMPLE_TAG.pattern + ")*", re.I | re.ASCII)
+EXAMPLE_TAG = re.compile(r"</?(?!(?:dialog|details|template|script|style|title|textarea|iframe|noembed|noframes)\b)[a-z][\w-]*(?:, [a-z][\w-]*)*>", re.I | re.ASCII)
+EXAMPLE = re.compile(r"(?:[^<`\n]|<<(?!dialog\b|details\b|template\b|script\b|style\b|title\b|textarea\b|iframe\b|noembed\b|noframes\b)[A-Z_][A-Z_0-9]*(?=\s|$)|" + EXAMPLE_TAG.pattern + ")*", re.I | re.ASCII)
 MAIL = re.compile(r"<[\w.+-]+@[\w.-]+>", re.ASCII)
 COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--|<!--)[^\n])*-->")
 
@@ -238,14 +239,15 @@ def inside_raw_block(prefix):
 
 
 def visible_label(label):
-    return any(c.isalnum() for c in label[0][1:-1])
+    text = unescape(BREAK.sub(" ", label[0][1:-1]))
+    return any(c.isalnum() and c not in "\u115f\u1160\u3164\uffa0" for c in text)
 
 
 def credit_refs(block, *documents):
     """Recognize simple attribution prose, code and inline link destinations."""
     # Fence info strings, hidden columns and commented-out credits cannot
     # establish that readers can see the required references.
-    if "~~~" in block or "```" in block or hidden_cells(block):
+    if "$$" in block or "~~~" in block or "```" in block or hidden_cells(block):
         return set()
     for doc in documents:
         # Match the same complete lines used by compare, never an alias prefix.
@@ -267,7 +269,7 @@ def credit_refs(block, *documents):
     plain, i = [], 0
     while i < len(block):
         if block[i] == "`":
-            code = CODE.match(block, i)
+            code = re.compile(r"``([^`\r\n]+)``").match(block, i) or CODE.match(block, i)
             if not code or block.startswith("`", code.end()):
                 return set()
             target = code[1].strip()
@@ -327,7 +329,8 @@ def credit_refs(block, *documents):
         # text inside an unrelated link or code span as a reference.
         plain.append(target if target in CREDIT_TARGETS else "\x01")
     found = set()
-    for token in TOKEN_SPLIT.split(unformat("".join(plain))):
+    prose = unformat("".join(plain)).translate(str.maketrans("“”‘’", "\"\"''"))
+    for token in TOKEN_SPLIT.split(prose):
         match = PLAIN_REF.fullmatch(token)
         if match:
             found.add(match[1].strip("<>"))

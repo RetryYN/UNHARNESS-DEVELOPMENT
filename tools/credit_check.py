@@ -156,8 +156,14 @@ PRESENTATION = re.compile(
     re.I | re.ASCII,
 )
 # Never skip a visibility-changing delimiter based on inferred code context.
-EXAMPLE_TAG = re.compile(r"</?(?!(?:dialog|details|template|script|style|title|textarea|iframe|noembed|noframes)\b)[a-z][\w-]*(?:, [a-z][\w-]*)*>", re.I | re.ASCII)
-EXAMPLE = re.compile(r"(?:[^<`\n]|<<(?!dialog\b|details\b|template\b|script\b|style\b|title\b|textarea\b|iframe\b|noembed\b|noframes\b)[A-Z_][A-Z_0-9]*(?=\s|$)|" + EXAMPLE_TAG.pattern + ")*", re.I | re.ASCII)
+# Comparisons, shell redirections and nested generic types are ordinary code.
+# Look for potential hiding constructs even when fence alignment is ambiguous.
+HIDDEN_MARKUP = re.compile(
+    r"<(?:[!?]|/?(?:dialog|details|template|script|style|title|textarea|iframe|"
+    r"noembed|noframes|object|select|noscript|xmp|plaintext)\b|/?[a-z][\w:-]*\s+(?:[^<>\n]*\s)?"
+    r"(?:hidden|style|aria-hidden|class|id)\b)", re.I | re.ASCII,
+)
+EXAMPLE_TAG = re.compile(r"</?[a-z][\w-]*>", re.I | re.ASCII)
 MAIL = re.compile(r"<[\w.+-]+@[\w.-]+>", re.ASCII)
 COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--|<!--)[^\n])*-->")
 
@@ -177,24 +183,22 @@ def inside_raw_block(prefix):
                 if not end:
                     return True
                 body = prefix[marker.end():end.start()]
-                # Lists and HTML blocks can change Markdown fence boundaries.
-                # Only standalone examples can contain raw markup.
-                if (not all(EXAMPLE.fullmatch(line) for line in body.splitlines())
-                        and (prefix[start] == " " or (start > 1 and not prefix.endswith("\n\n", 0, start))
-                             or not end[0].startswith(fence))):
+                # Only a document-initial fence has no earlier list or raw
+                # block capable of changing which delimiter opens the example.
+                if HIDDEN_MARKUP.search(body) and (prefix[:start].strip() or not end[0].startswith(fence)):
                     return True
                 pos = end.end()
                 continue
             if marker[0].startswith("`"):
                 code = CODE.match(prefix, start)
-                if code and EXAMPLE.fullmatch(code[1]):
+                if code and not HIDDEN_MARKUP.search(code[1]):
                     pos = code.end()
                 else:
                     pos = marker.end()
                 continue
             if prefix.startswith("    ", prefix.rfind("\n", 0, start) + 1):
                 example = EXAMPLE_TAG.match(prefix, start)
-                if example:
+                if example and not HIDDEN_MARKUP.match(example[0]):
                     pos = example.end()
                     continue
             inline = (BREAK.match(prefix, start) or AUTOLINK.match(prefix, start)
@@ -247,7 +251,7 @@ def credit_refs(block, *documents):
     """Recognize simple attribution prose, code and inline link destinations."""
     # Fence info strings, hidden columns and commented-out credits cannot
     # establish that readers can see the required references.
-    if "$$" in block or "~~~" in block or "```" in block or hidden_cells(block):
+    if "$" in block or "~~~" in block or "```" in block or hidden_cells(block):
         return set()
     for doc in documents:
         # Match the same complete lines used by compare, never an alias prefix.

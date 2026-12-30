@@ -370,6 +370,84 @@ class RuntimeLocks(unittest.TestCase):
                 spawn.assert_called_once()
                 child.kill.assert_called_once()
 
+    def test_busy_monitor_settles_only_after_confirmed_stop(self):
+        for block_settlement in (False, True):
+            case = self.ledger_case()
+            children = []
+            wait = case.rec._wait
+            with self.subTest(block_settlement=block_settlement), closing(
+                    self.open(case.path, isolation_level=None)) as holder:
+                def block_read(child, ticket):
+                    # Start blocking after the launch has committed.
+                    children.append(child)
+                    holder.execute("BEGIN EXCLUSIVE")
+                    result = wait(child, ticket)
+                    if not block_settlement:
+                        holder.rollback()
+                    return result
+
+                with (patch.dict(rt.COMMANDS, test=("-c", "import time; time.sleep(15)")),
+                      patch.object(case.rec, "_wait", side_effect=block_read),
+                      patch.object(rt.subprocess, "Popen", wraps=rt.subprocess.Popen) as spawn):
+                    result = case.rec.dispatch("op")
+                    self.assertIs(type(children[0].returncode), int)
+                    if block_settlement:
+                        self.assertEqual(result, {"state": "reconcile"})
+                        holder.rollback()
+                        self.assertEqual(case.rec.status("op")["state"], "running")
+                        case.ctrl.revoke(case.t)
+                        result = case.rec.dispatch("op")
+                    self.assertEqual(result["state"], "stopped")
+                    self.assertEqual(result["code"], children[0].returncode)
+                    self.assertEqual(case.rec.dispatch("op"), result)
+                    self.assertEqual(case.launches(), [("op", "stopped", result["code"])])
+                    spawn.assert_called_once()
+
+    def test_busy_monitor_requires_matching_watch_records(self):
+        from supervised import Watch
+
+        for conflict in (False, True):
+            case = self.ledger_case()
+            watch = Watch(case.path, "owner", rt.os.getpid())
+            receiver = rt.Receiver(case.path, *case.ids, witness=watch)
+            wait = receiver._wait
+            children = []
+
+            def block_read(child, ticket):
+                children.append(child)
+                with closing(self.open(case.path, isolation_level=None)) as db:
+                    db.execute("BEGIN EXCLUSIVE")
+                    result = wait(child, ticket)
+                    db.rollback()
+                if conflict:
+                    with rt.transaction(case.path) as db:
+                        db.execute("UPDATE observer.watch_record SET child=child+1")
+                return result
+
+            with (self.subTest(conflict=conflict),
+                  patch.dict(rt.COMMANDS, test=("-c", "import time; time.sleep(15)")),
+                  patch.object(receiver, "_wait", side_effect=block_read),
+                  patch.object(rt.subprocess, "Popen", wraps=rt.subprocess.Popen) as spawn):
+                result = receiver.dispatch("op")
+                child, = children
+                self.assertIs(type(child.returncode), int)
+                if conflict:
+                    self.assertEqual(result, {"state": "reconcile"})
+                    self.assertEqual(receiver.dispatch("op")["state"], "running")
+                    self.assertEqual(case.launches(), [("op", "running", None)])
+                    with rt.transaction(case.path) as db:
+                        with self.assertRaises(ValueError):
+                            watch.record(db, case.t)
+                else:
+                    self.assertEqual(result["state"], "stopped")
+                    self.assertEqual(receiver.dispatch("op"), result)
+                    with rt.transaction(case.path) as db:
+                        proof = watch.record(db, case.t, "exited")
+                        self.assertEqual((proof["child"], proof["outcome"], proof["code"]),
+                                         (child.pid, "stopped", child.returncode))
+                        self.assertEqual(result["code"], proof["code"])
+                spawn.assert_called_once()
+
     def test_busy_at_child_deadline_stops_and_settles_once(self):
         for short, wait in ((False, 60), (True, 60), (True, 59.998)):
             case = self.ledger_case()
@@ -440,14 +518,16 @@ class RuntimeLocks(unittest.TestCase):
                   patch.object(rt.sqlite3, "connect", partial(self.probe, before=hold)),
                   patch.object(rt, "lock_step", partial(rt.lock_step, short=expected != "outside")),
                   patch.object(rt, "Thread", return_value=waiter)):
-                if expected in ("finished", "timeout"):
+                if expected in ("budget", "outside"):
+                    self.assertEqual(receiver._wait(child, Mock()), (-9, "stopped"))
+                elif expected in ("finished", "timeout"):
                     self.assertEqual(receiver._wait(child, Mock()), (0 if expected == "finished" else -9, expected))
                 else:
                     error = rt.subprocess.SubprocessError if expected == "unknown" else sqlite3.OperationalError
                     with self.assertRaises(error):
                         receiver._wait(child, Mock())
                 self.assertEqual(waits, [0.1] if expected in ("budget", "outside") else [0.1, 60 - failed])
-                self.assertEqual(child.kill.call_count, int(expected == "timeout"))
+                self.assertEqual(child.kill.call_count, int(expected in ("timeout", "budget", "outside")))
 
     def test_exited_child_during_busy_read_still_needs_final_authority_check(self):
         case = self.ledger_case()

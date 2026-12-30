@@ -148,6 +148,53 @@ class Credits(unittest.TestCase):
         code, result = run()
         self.assertEqual((code, result["state"], result["reason"]), (1, "review", "incomplete-attribution"))
 
+    def test_unsupported_format_rejected_separately(self):
+        for name in ("data.json", "style.css", "notes.txt", "Makefile"):
+            with self.subTest(name=name):
+                self.put(self.source, name, "old\n")
+                self.put(self.pack, name, "# Modified by UNHARNESS\nnew\n")
+                with self.assertRaisesRegex(ValueError, "^unsupported-format$"):
+                    credit_check.compare(self.source, self.pack, [name])
+
+        args = ["credit_check.py", "--source", str(self.source), "--pack", str(self.pack), "--changed", "data.json"]
+        out = io.StringIO()
+        with patch.object(sys, "argv", args), redirect_stdout(out):
+            code = credit_check.main()
+        result = json.loads(out.getvalue())
+        self.assertEqual((code, result["state"], result["reason"]), (1, "review", "unsupported-format"))
+
+    def test_shebang_extensionless_file_supported(self):
+        self.put(self.source, "run", "#!/bin/sh\necho old\n")
+        self.put(self.pack, "run", "#!/bin/sh\n# Modified by UNHARNESS\necho ok\n")
+        self.assertEqual(credit_check.compare(self.source, self.pack, ["run"])["modified_pairs"], 1)
+
+        self.put(self.pack, "run", "#!/bin/sh\necho unmarked\n")
+        with self.assertRaisesRegex(ValueError, "^missing-change-notice-or-body$"):
+            credit_check.compare(self.source, self.pack, ["run"])
+
+    def test_extension_case_rename_and_shebang_unsupported(self):
+        self.put(self.source, "SCRIPT.PY", "x = 1\n")
+        self.put(self.pack, "SCRIPT.PY", "# Modified by UNHARNESS\nx = 2\n")
+        self.assertEqual(credit_check.compare(self.source, self.pack, ["SCRIPT.PY"])["modified_pairs"], 1)
+        self.put(self.pack, "SCRIPT.PY", "x = 2\n")
+        with self.assertRaisesRegex(ValueError, "^missing-change-notice-or-body$"):
+            credit_check.compare(self.source, self.pack, ["SCRIPT.PY"])
+
+        self.put(self.source, "DATA.JSON", '{"a": 1}\n')
+        self.put(self.pack, "DATA.JSON", '// Modified by UNHARNESS\n{"a": 2}\n')
+        with self.assertRaisesRegex(ValueError, "^unsupported-format$"):
+            credit_check.compare(self.source, self.pack, ["DATA.JSON"])
+
+        self.put(self.source, "src/mod.py", "x = 1\n")
+        self.put(self.pack, "out/mod.json", '// Modified by UNHARNESS\n{"a": 2}\n')
+        with self.assertRaisesRegex(ValueError, "^unsupported-format$"):
+            credit_check.compare(self.source, self.pack, ["src/mod.py=out/mod.json"])
+
+        self.put(self.source, "cfg.json", '{"a": 1}\n')
+        self.put(self.pack, "cfg.json", '#!/usr/bin/env node\n// Modified by UNHARNESS\n{"a": 2}\n')
+        with self.assertRaisesRegex(ValueError, "^unsupported-format$"):
+            credit_check.compare(self.source, self.pack, ["cfg.json"])
+
     def test_invalid_layout(self):
         (self.pack / ".git").mkdir()
         with self.assertRaises(ValueError):

@@ -42,6 +42,31 @@ class Placement(unittest.TestCase):
     def book(self, task, *options, at=10, pin=None):
         return place(self.db, task, options, at, reserve=True, pin=pin)
 
+    def test_missing_after_denial_keeps_blocked_reading_for_older_clients(self):
+        self.db.observe(WEEK, Reading(10, 50, None, blocked=True))
+        self.db.observe(WEEK, Reading(15, 50, None))
+        with transaction(self.path) as db:
+            blocked, = db.execute("SELECT json_extract(reading, '$[3]') FROM allowance WHERE k=?",
+                                  (WEEK.key(),)).fetchone()
+        self.assertEqual(blocked, 1)
+
+    def test_repeated_allow_keeps_first_clearance_time(self):
+        for start, first, second, at in ((0, 20, 30, 25), (700, 705, 800, 750)):
+            with self.subTest(start=start):
+                w = replace(WEEK, pool=str(start))
+                target = replace(w, start=start, end=start + 700)
+                for window in (w, target):
+                    self.db.configure(window, Policy())
+                self.db.observe(w, Reading(10, 50, None, blocked=True))
+                self.db.observe(target, Reading(first, target.end, 30))
+                self.db.observe(target, Reading(second, target.end, 25))
+                ledger = Ledger(self.path)
+                self.assertTrue(ledger.balance(target, first - 1).refused)
+                for now in (first, at, second - 1):
+                    self.assertFalse(ledger.balance(target, now).refused)
+                task = replace(TASK, operation=str(start))
+                self.assertEqual(self.book(task, option(target, task=task), at=at)["state"], "reserved")
+
     def test_legacy_write_preserves_last_decision_across_rotation(self):
         next_week = replace(WEEK, start=700, end=1400)
         for window in (WEEK, next_week):

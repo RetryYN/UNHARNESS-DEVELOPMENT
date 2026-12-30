@@ -81,9 +81,9 @@ PARTICLES = "はがをにへとやのもか"
 TOKEN_SPLIT = re.compile(
     r"(?:[ \t\r\n|　：、。（）「」『』【】]+"
     rf"|(?<=[^\x00-\x7f])[{PARTICLES}](?=\./)"
-    r"|(?:(?<=\./LICENSE)|(?<=\./NOTICE))および(?=\./)"
-    rf"|(?<=\./LICENSE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$)"
-    rf"|(?<=\./NOTICE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$))"
+    r"|(?:(?<=\./LICENSE)|(?<=\./NOTICE))"
+    r"(?:(?:および|及び|または)(?=\./)|です(?=[。！？\s]|$)"
+    rf"|[{PARTICLES}](?=[^\x00-\x7f]|\./|$)))"
 )
 # Keep punctuation bounded and require the complete token, so even a
 # formatted prefix of a longer file name cannot establish a reference.
@@ -107,17 +107,40 @@ def unformat(text):
         right = text[mark.end()] if mark.end() < len(text) else " "
         parts.append(text[pos:mark.start()])
         pos = mark.end()
-        if tag in opened and not left.isspace() and not right.isalnum():
+        if tag in opened and not left.isspace() and not (right.isascii() and right.isalnum()):
             parts[opened.pop(tag)] = ""
         else:
-            if not left.isalnum() and not right.isspace():
+            if not (left.isascii() and left.isalnum()) and not right.isspace():
                 opened[tag] = len(parts)
             parts.append(tag)
     return "".join(parts) + text[pos:]
 
 
+def hidden_cells(block):
+    """GFM discards table cells past the width of the delimiter row."""
+    width = None
+    for line in block.split("\n"):
+        row = line.lstrip(" \t>").rstrip(" \t")
+        if "|" not in row:
+            continue
+        cells = row.removeprefix("|").removesuffix("|").split("|")
+        if width is not None and len(cells) > width:
+            return True
+        if all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
+            width = len(cells)
+    return False
+
+
 def credit_refs(block, *documents):
     """Recognize simple attribution prose, code and inline link destinations."""
+    # Fence info strings, hidden columns and commented-out credits cannot
+    # establish that readers can see the required references.
+    if "~~~" in block or "```" in block or hidden_cells(block):
+        return set()
+    for doc in documents:
+        before = doc.partition(block)[0]
+        if before.rfind("<!--") > before.rfind("-->"):
+            return set()
     # Inspect the full paragraph before skipping labels, titles or images.
     # Only simple breaks and automatic URLs may occur inside angle brackets.
     if HTML_TAG.search(AUTOLINK.sub(" ", BREAK.sub(" ", block))):

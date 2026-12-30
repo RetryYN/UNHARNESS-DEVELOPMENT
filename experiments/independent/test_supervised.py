@@ -78,7 +78,7 @@ def instrument():
                 with rt.transaction(path) as db:
                     end = host.grant_end(db, current["t"])
                 time.sleep(max(0, end - rt.now_ms() + 2) / 1000)
-            if stage in ("exit", "tamper", "hidden", "expired", "revoked"):
+            if stage in ("exit", "stopped", "timeout", "tamper", "hidden", "expired", "revoked"):
                 stop()
 
     mon = sys.monitoring
@@ -90,6 +90,13 @@ def instrument():
         mon.set_local_events(3, fn.__code__, mon.events.PY_RETURN)
     for fn in (host.Watch.permit, rt.Receiver._wait):
         mon.set_local_events(3, fn.__code__, mon.events.PY_RETURN | mon.events.PY_START)
+    if stage in ("stopped", "timeout"):
+        # Inject a forced stop at the wait boundary, using the real child exit.
+        def stop_child(self, child, ticket):
+            child.kill()
+            return child.wait(), stage
+
+        rt.Receiver._wait = stop_child
     host.receive(owner)
 
 
@@ -178,6 +185,19 @@ class Supervised(unittest.TestCase):
                 self.new(stage)
                 self.fault()
                 self.verify(state, starts)
+
+    def test_recover_recorded_stop_or_timeout(self):
+        for state in ("stopped", "timeout"):
+            with self.subTest(state=state):
+                self.new(state)
+                self.fault()
+                self.verify(state, 1)
+                receipt = self.call("status", "job")
+                self.assertEqual(receipt["code"], -signal.SIGKILL)
+                with rt.transaction(self.path) as db:
+                    proof = db.execute("SELECT phase,outcome,ended,code,reaped FROM watch_record").fetchone()
+                    self.assertEqual(tuple(proof), ("exited", state, receipt["finished"],
+                                                   -signal.SIGKILL, -signal.SIGKILL))
 
     def test_missing_authority_or_disagreeing_pid_never_promotes(self):
         for stage in ("tamper", "hidden", "expired", "revoked"):

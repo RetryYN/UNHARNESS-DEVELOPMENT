@@ -238,6 +238,27 @@ class Credits(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.compare()
 
+    def test_hidden_html_cannot_supply_an_attribution_paragraph(self):
+        aliases = "./LICENSE.old and ./NOTICE.bak\n\n"
+        for start, end in (
+            ("<?test", "?>"), ("<![CDATA[", "]]>"), ("<!X", ">"),
+            ("<ScRiPt type='text/plain'>", "</SCRIPT>"), ("<style>", "</style>"),
+            ("<template>", "</template>"), ("<textarea>", "</textarea>"),
+            ("<template><template></template>", "</template>"),
+            ("<!--", "-->"),
+        ):
+            hidden = aliases + start + "\n" + README + end + "\n"
+            for both in (True, False):
+                with self.subTest(start=start, both=both):
+                    self.put(self.source, "README.md", hidden if both else README)
+                    self.put(self.pack, "README.md", hidden)
+                    with self.assertRaisesRegex(ValueError, "incomplete-attribution"):
+                        self.compare()
+            with self.subTest(closed=start):
+                for root in (self.source, self.pack):
+                    self.put(root, "README.md", start + "\n" + end + "\n\n" + README)
+                self.assertEqual(self.compare()["modified_pairs"], 2)
+
     def test_unmarked_or_empty_template_and_misplaced_marker(self):
         for value in ["", "different", "# Revised\n<!-- Modified by UNHARNESS -->",
                       "<!-- Modified by UNHARNESS -->\n", "// Modified by UNHARNESS\n# Title",

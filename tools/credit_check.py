@@ -136,6 +136,38 @@ def hidden_cells(block):
     return False
 
 
+# Raw Markdown blocks can span blank lines. Track their boundaries before
+# the credit paragraph in each document, even when only the Pack was edited.
+RAW_START = re.compile(
+    r"(?P<end></template\s*>)|<!--|<\?|<!\[CDATA\[|<![A-Za-z]|<(?P<tag>script|style|textarea|pre|template|title)(?=[\s/>]|$)",
+    re.IGNORECASE | re.ASCII,
+)
+RAW_END = {"<!--": "-->", "<?": "?>", "<![CDATA[": "]]>"}
+
+
+def inside_raw_block(prefix):
+    pos = depth = 0
+    while opening := RAW_START.search(prefix, pos):
+        pos = opening.end()
+        if opening["end"]:
+            depth = max(0, depth - 1)
+        elif tag := opening["tag"]:
+            if tag.lower() == "template":
+                depth += 1
+                continue
+            closing = re.compile(r"</" + tag + r"\s*>", re.IGNORECASE | re.ASCII).search(prefix, pos)
+            if not closing:
+                return True
+            pos = closing.end()
+        else:
+            marker = RAW_END.get(opening[0].upper(), ">")
+            end = prefix.find(marker, pos)
+            if end < 0:
+                return True
+            pos = end + len(marker)
+    return depth > 0
+
+
 def credit_refs(block, *documents):
     """Recognize simple attribution prose, code and inline link destinations."""
     # Fence info strings, hidden columns and commented-out credits cannot
@@ -145,7 +177,7 @@ def credit_refs(block, *documents):
     for doc in documents:
         # Match the same complete lines used by compare, never an alias prefix.
         before, matched, _ = ("\n" + doc + "\n").partition("\n" + block + "\n")
-        if not matched or before.rfind("<!--") > before.rfind("-->"):
+        if not matched or inside_raw_block(before):
             return set()
     # Inspect the full paragraph before skipping labels, titles or images.
     # Only simple breaks and automatic URLs may occur inside angle brackets.

@@ -59,7 +59,7 @@ class Change:
         # A GitHub time is a range on the local axis: the measured offset plus the dropped fraction.
         # Its earliest end stands for it, which is safe only because decisive() rejects overlaps.
         self.shift, self.width = offset[1], SECOND - 1 + offset[1] - offset[0]
-        self.reasons, self.events, self.spans, self.waits, self.ids = set(), [], [], [], []
+        self.reasons, self.events, self.spans, self.waits = set(), [], [], []
         self.worker = self.booked = self.done = None
         self.trees, self.reviewers = {}, {}
         self.checks, self.verdicts = [], []
@@ -80,10 +80,6 @@ class Change:
                 self.reasons.add(str(exc))
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
                 self.reasons.add("invalid-record")
-
-    def use(self, kind, value):
-        self.ids.append((kind, ident(value)))
-        return ident(value)
 
     def inside(self, first, last):
         # The scorer works in milliseconds and excludes the one that fixed the plan.
@@ -119,8 +115,21 @@ class Change:
         self.events.append((event, at if origin is None else origin))
 
 
+def used(source):
+    """Every source identifier, also in a record that is held for another reason."""
+    if not isinstance(source, dict):
+        return
+    for field, kind, name in (("runs", "run", "run"), ("inputs", "input", "ref"), ("reviews", "review", "ref"),
+                              ("checks", "job", "job"), ("main_checks", "job", "job"), ("booking", "booking", "ref"),
+                              ("merge", "merge", "ref"), ("receipt", "receipt", "ref")):
+        rows = source.get(field)
+        for row in rows if isinstance(rows, list) else [rows]:
+            if isinstance(row, dict) and isinstance(row.get(name), (str, int)):
+                yield kind, str(row[name])
+
+
 def booking(change, row):
-    at, ref = change.clock(row["at"]), change.use("booking", row["ref"])
+    at, ref = change.clock(row["at"]), ident(row["ref"])
     change.worker, change.booked = ident(row["worker"]), at
     change.emit("reserved", at, ref)
 
@@ -128,7 +137,7 @@ def booking(change, row):
 def run(change, row, attempts):
     role, purpose = row["role"], row["purpose"]
     check(role in ("author", "reviewer", "recipient") and purpose in ("start", "repair"), "invalid-record")
-    ref = change.use("run", row["run"])
+    ref = ident(row["run"])
     ident(row["thread"])
     worker = ident(row["worker"])
     check(row.get("started") is not None, "missing-start-record")
@@ -151,7 +160,7 @@ def run(change, row, attempts):
 
 
 def human_input(change, row):
-    ref, origin = change.use("input", row["ref"]), row["origin"]
+    ref, origin = ident(row["ref"]), row["origin"]
     at = micros(row["at"])
     check(origin in ("assignment", "system", "human"), "unknown-input")
     if origin == "human":
@@ -171,7 +180,7 @@ def jobs(change, rows, intervals):
     parsed = []
 
     def handle(row):
-        name, job = row["name"], change.use("job", row["job"])
+        name, job = row["name"], ident(row["job"])
         check(name in WORKFLOWS, "unknown-check")
         version = change.version(row)
         started = change.remote(row["started"])
@@ -197,7 +206,7 @@ def passed(results):
 
 
 def review(change, row):
-    ref, result = change.use("review", row["ref"]), row["result"]
+    ref, result = ident(row["ref"]), row["result"]
     requested, at = change.clock(row["requested"]), change.clock(row["at"])
     check(requested <= at, "reversed-time")
     check(text(row["family"]) and result in ("pass", "reject", "withdrawn"), "invalid-record")
@@ -242,7 +251,7 @@ def delivery(change, source):
     merge, main = source.get("merge"), []
     if merge is not None:
         def merged(row):
-            main.append((change.remote(row["at"]), change.use("merge", row["ref"]), change.version(row)))
+            main.append((change.remote(row["at"]), ident(row["ref"]), change.version(row)))
 
         change.each([merge], merged)
     rows = source["main_checks"]
@@ -255,22 +264,22 @@ def delivery(change, source):
         failures = False
         # Main checks run on the merge commit, so they are bound to the merged tree.
         for completed, job, _, started, conclusion, tested, results in jobs(change, rows, change.main_intervals):
-            if tested["tree"] != version["tree"] or started < at:
-                change.reasons.add("main-check-mismatch")
-                results.clear()
-            elif conclusion != "success":
+            if conclusion != "success":
                 failures = True
                 change.emit("failed", completed, job, started, **version)
             elif passed(results) and change.done is None:
                 # A later success cannot move the completion. A later failure still reaches the scorer.
                 change.done = completed
+        # Two times in the same GitHub second have no order. This covers unfinished jobs as well.
+        if any(tree != version["tree"] or started <= at for tree, started, _ in change.main_intervals):
+            change.reasons.add("main-check-mismatch")
         if change.done is not None:
             change.emit("completed", change.done, ref, **version, merged_ms=at)
         elif not failures:
             change.reasons.add("missing-main-checks")
     if source.get("receipt") is not None:
         def received(row):
-            at, ref = change.clock(row["at"]), change.use("receipt", row["ref"])
+            at, ref = change.clock(row["at"]), ident(row["ref"])
             change.decisions.append(at)
             check(row["recipient"] == change.item["recipient"], "recipient-mismatch")
             if change.done is not None and change.done > at:
@@ -415,9 +424,14 @@ def build(plan, sources):
                 change.reasons.add("invalid-record")
     # A reused source identifier cannot be attributed, so every user of it is held.
     users = {}
+    for key in changes:
+        for identity in used(sources["changes"].get(key)):
+            users.setdefault(identity, []).append(key)
+    # The scorer requires the planned order of starts, but sees only milliseconds.
     for key, change in changes.items():
-        for used in change.ids:
-            users.setdefault(used, []).append(key)
+        for event, _ in change.events:
+            if event["kind"] == "started":
+                users.setdefault(("start", event["at"] // 1000), []).append(key)
     for (kind, _), keys in users.items():
         if len(keys) > 1:
             for key in keys:

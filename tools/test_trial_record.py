@@ -119,7 +119,7 @@ class TrialRecord(unittest.TestCase):
         self.held("reversed-time", lambda r: r["A"]["runs"][0].update(requested=late(2)))
         self.held("reversed-time", lambda r: r["A"]["booking"].update(at=late(2)))
         self.held("merged-before-approval", lambda r: r["A"]["checks"][0].update(completed=late(17)))
-        self.held("main-check-mismatch", lambda r: r["A"]["merge"].update(at=late(18)))
+        self.held("main-check-mismatch", lambda r: r["A"]["merge"].update(at=iso(18)))
         self.held("reversed-time", lambda r: r["A"]["main_checks"][0].update(completed=late(24)))
         self.held("review-run-mismatch", lambda r: r["A"]["runs"][1].update(
             started=late(15), completed=iso(16), observed=iso(16)))
@@ -537,6 +537,67 @@ class TrialRecord(unittest.TestCase):
         observed, report = self.score(plan, sources)
         self.assertEqual([e["kind"] for e in observed["changes"]["A"]["events"]].count("repair_started"), 1)
         self.assertTrue(report["live_confirmed"], report)
+
+    def test_unfinished_main_checks_must_match_the_merge(self):
+        def add(**values):
+            return lambda rows: rows["A"]["main_checks"].append(
+                rows["A"]["main_checks"][0] | dict(job="extra", completed=None, conclusion=None) | values)
+
+        self.held("main-check-mismatch", add(started=iso(25), head="f" * 40, tree="f" * 40))
+        for second in (16, 17):
+            def edit(rows):
+                add(started=iso(second))(rows)
+                rows["A"]["receipt"] = None
+            self.held("main-check-mismatch", edit)
+
+    def test_starts_within_one_millisecond_are_held(self):
+        def start(rows, key, fraction):
+            rows[key]["booking"]["at"] = iso(1)
+            rows[key]["runs"][0].update(requested=iso(2), started=iso(2).replace("Z", fraction), observed=iso(3))
+
+        def reverse(rows):
+            start(rows, "A", ".000900Z")
+            start(rows, "B", ".000100Z")
+
+        self.held("duplicate-start", reverse, "AB")
+
+    def test_reused_identifiers_are_seen_in_broken_records(self):
+        def unmerged(rows):
+            rows["A"].update(merge=None)
+            rows["A"]["main_checks"][0]["job"] = rows["B"]["main_checks"][0]["job"]
+
+        self.held("duplicate-job", unmerged, "AB")
+        for name in ("booking", "merge", "receipt"):
+            self.held("duplicate-" + name, lambda rows: rows["A"][name].update(ref=rows["B"][name]["ref"], at="bad"), "AB")
+
+    def test_malformed_values_are_held(self):
+        def put(path, name, value):
+            def edit(rows):
+                row = rows["A"]
+                for step in path:
+                    row = row[step]
+                row[name] = value
+            return edit
+
+        for path, name, value in (
+            (("receipt",), "head", "A" * 40), (("receipt",), "tree", "a" * 39), (("runs", 0), "role", "observer"),
+            (("runs", 0), "purpose", "retry"), (("checks", 0), "conclusion", "maybe"), (("reviews", 0), "family", ""),
+            (("reviews", 0), "result", "maybe"), ((), "inputs", {}), (("runs", 0), "thread", True),
+        ):
+            self.held("invalid-record", put(path, name, value))
+        self.held("target-mismatch", put(("receipt",), "target", "base-B"))
+        self.held("invalid-time", put(("inputs", 0), "at", "soon"))
+        # The last GitHub second reaches past the end of the record.
+        self.held("invalid-clock", lambda rows: rows["A"]["checks"].append(
+            job("A", "design", "f" * 40, 98, 100)))
+        plan, sources = example()
+        sources["changes"]["A"]["checks"][0]["job"] = 123
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+        for edit in (lambda p, s: p.update(fixed_ms=True), lambda p, s: s["changes"].update(D={})):
+            plan, sources = example()
+            edit(plan, sources)
+            with self.assertRaises(ValueError):
+                record.build(plan, sources)
 
     def test_remaining_hold_rules(self):
         self.held("duplicate-start", lambda rows: rows["A"]["runs"].append(author("A", "private-worker-A", 11, 12)))

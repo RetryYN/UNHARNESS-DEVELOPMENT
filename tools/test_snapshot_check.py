@@ -1,15 +1,26 @@
-"""Damage exported files deliberately. The check must not rely on the exporter's own report."""
+"""Damage exported files, reports and the source deliberately. Each fault must reach the verdict."""
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-from unittest import main
+from unittest import main, skipUnless
 from unittest.mock import patch
 
 import snapshot_check
 from snapshot import git_options, snapshot
 from test_snapshot import Snapshot as Fixture
+
+
+def link(path, target):
+    """A directory junction needs no privilege on Windows."""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(path))
+    else:
+        path.symlink_to(target, target_is_directory=True)
 
 
 class SnapshotCheck(Fixture):
@@ -18,56 +29,125 @@ class SnapshotCheck(Fixture):
         locals()[_name] = None
     del _name
 
-    def inspect(self):
-        git, options = git_options(self.repo)
-        return snapshot_check.inspect(self.out, snapshot_check.listing(git, options, self.sha))
+    def files(self):
+        return snapshot_check.listing(*git_options(self.repo), self.sha)
 
-    def damaged(self, change):
-        def export(repo, sha, out):
-            report = snapshot(repo, sha, out)
+    def verdict(self, change=lambda out: None, report=lambda claim: claim, repo=None):
+        """Run the command with a faulty exporter. Return its exit code and problems."""
+        def export(source, sha, out):
+            claim = snapshot(source, sha, out)
             change(out)
-            return report
-        work = self.root / "work"
-        work.mkdir()
-        with patch.object(snapshot_check, "snapshot", export):
-            return snapshot_check.check(self.repo, self.sha, work)["problems"]
+            return report(claim)
+        output = StringIO()
+        with patch.object(snapshot_check, "snapshot", export), redirect_stdout(output):
+            code = snapshot_check.main(["--repo", str(repo or self.repo), "--sha", self.sha])
+        return code, json.loads(output.getvalue())["problems"]
 
-    def test_match_and_unverified_modes(self):
-        report = snapshot(self.repo, self.sha, self.out)
-        problems, unverified = self.inspect()
+    def test_clean_export_measures_the_same_facts(self):
+        self.assertEqual(self.verdict(), (0, []))
+        claim = snapshot(self.repo, self.sha, self.out)
+        problems, facts = snapshot_check.inspect(self.out, self.files())
         self.assertEqual(problems, [])
-        self.assertEqual(unverified, 0 if os.name == "posix" else report["tracked_files"])
+        self.assertEqual(facts, {key: claim[key] for key in facts})
 
-    def test_detects_damage(self):
+    def test_bare_repository(self):
+        bare = self.root / "mirror.git"
+        self.git("clone", "-q", "--bare", "--template=", str(self.repo), str(bare))
+        self.assertEqual(self.verdict(repo=bare), (0, []))
+
+    def test_damage_in_either_export(self):
         def flip(out):
-            path = out / "dir/a.bin"
-            data = path.read_bytes()
-            path.write_bytes(b"\xff" + data[1:])  # Same length.
-        cases = {"content": flip,
-                 "missing": lambda out: (out / "空.txt").unlink(),
-                 "extra": lambda out: (out / "dir/new").write_bytes(b"")}
-        for expected, change in cases.items():
-            with self.subTest(expected=expected):
-                snapshot(self.repo, self.sha, self.out)
-                change(self.out)
-                self.assertEqual(self.inspect()[0], [expected])
-                self.out = self.out.with_name(self.out.name + "x")
+            data = (out / "dir/a.bin").read_bytes()
+            (out / "dir/a.bin").write_bytes(b"\xff" + data[1:])  # Same length.
 
-    def test_detects_wrong_mode(self):
+        def replace(out):
+            (out / "go").unlink()
+            (out / "go").mkdir()
+
+        def relink(out):
+            (out / "go").unlink()
+            link(out / "go", self.repo)
+        cases = [("content", flip, ["content", "not-reproducible", "report"]),
+                 ("missing", lambda out: (out / "空.txt").unlink(), ["missing", "not-reproducible", "report"]),
+                 ("file", lambda out: (out / "dir/new").write_bytes(b""), ["extra"]),
+                 ("folder", lambda out: (out / "dir/empty").mkdir(), ["extra"]),
+                 ("type", replace, ["extra", "missing", "not-reproducible", "report"]),
+                 ("relink", relink, ["missing", "not-reproducible", "report", "type"]),
+                 ("link", lambda out: link(out / "linked", self.repo), ["extra"])]
+        for name, change, expected in cases:
+            for target in ("first", "second"):
+                with self.subTest(name=name, target=target):
+                    self.assertEqual(self.verdict(lambda out: change(out) if out.name == target else None),
+                                     (1, expected))
+
+    def test_linked_directory_with_the_right_files(self):
         snapshot(self.repo, self.sha, self.out)
-        git, options = git_options(self.repo)
-        files = snapshot_check.listing(git, options, self.sha)
-        mode = (self.out / "go").stat().st_mode & 0o777
-        files = {"go": ("100644" if mode & 0o100 else "100755", files["go"][1])}
+        (self.out / "dir").rename(self.root / "moved")
+        link(self.out / "dir", self.root / "moved")
+        self.assertEqual(sorted(snapshot_check.inspect(self.out, self.files())[0]), ["extra", "missing"])
+
+    def test_reports_are_compared_with_the_disk(self):
+        for key, value in (("manifest_sha256", "0" * 64), ("tree_sha", "f" * 40), ("source_sha", "f" * 40),
+                           ("bytes", 0), ("tracked_files", 999), ("executable_files", 0)):
+            with self.subTest(key=key):
+                self.assertEqual(self.verdict(report=lambda claim: {**claim, key: value}), (1, ["report"] * 2))
+
+    def test_modes(self):
+        snapshot(self.repo, self.sha, self.out)
+        path = self.out / "go"
+        actual = path.stat().st_mode & 0o777
+        oid = self.files()["go"][1]
         for rel in set(self.contents) - {"go"}:
             (self.out / rel).unlink()
-        self.assertEqual(snapshot_check.inspect(self.out, files, posix=True)[0], ["mode"])
+        (self.out / "dir").rmdir()
+        for mode, problems in ((actual, []), (actual ^ 0o100, ["mode"]), (actual ^ 0o001, ["mode"])):
+            files = {"go": (f"100{mode:o}", oid)}
+            with self.subTest(mode=mode):
+                self.assertEqual(snapshot_check.inspect(self.out, files, posix=True)[0], problems)
+                self.assertEqual(snapshot_check.inspect(self.out, files, posix=False)[0], [])
+        for name, unverified in (("posix", 0), ("nt", len(self.contents))):
+            work = self.root / name
+            work.mkdir()
+            with patch.object(snapshot_check, "os", type("Named", (), {"name": name, "fsdecode": os.fsdecode})):
+                self.assertEqual(snapshot_check.check(self.repo, self.sha, work)["modes_unverified"], unverified)
 
-    def test_damage_reaches_the_verdict(self):
-        self.assertEqual(self.damaged(lambda out: (out / "go").unlink()), ["missing", "missing"])
+    def test_unsupported_mode_stops(self):
+        oid = self.git("hash-object", "-w", "--stdin", data=b"target")
+        self.sha = self.stage("120000", oid, "link")
+        with self.assertRaises(ValueError):
+            self.files()
 
-    def test_source_change_is_reported(self):
-        self.assertEqual(self.damaged(lambda out: (self.repo / "stray").write_bytes(b"")), ["source-changed"])
+    @skipUnless(hasattr(os, "geteuid") and os.geteuid(), "an unprivileged POSIX user is required")
+    def test_unreadable_directory_stops(self):
+        snapshot(self.repo, self.sha, self.out)
+        closed = self.out / "dir/closed"
+        closed.mkdir(mode=0)
+        self.addCleanup(closed.chmod, 0o700)
+        with self.assertRaises(PermissionError):
+            snapshot_check.inspect(self.out, self.files())
+
+    def test_source_changes(self):
+        (self.repo / ".git/info").mkdir(exist_ok=True)
+        (self.repo / ".git/info/exclude").write_text("*.ignored\n")
+        (self.repo / "notes").write_bytes(b"mine")
+        (self.repo / "go").write_bytes(b"edited")
+        cases = {"untracked": lambda: (self.repo / "notes").write_bytes(b"lost"),
+                 "edited": lambda: (self.repo / "go").write_bytes(b"broken"),
+                 "ignored": lambda: (self.repo / "new.ignored").write_bytes(b""),
+                 "tag": lambda: self.git("tag", "new"),
+                 "config": lambda: self.git("config", "core.autocrlf", "true"),
+                 "index": lambda: self.git("add", "go")}
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.verdict(), (0, []))
+                self.assertEqual(self.verdict(lambda out: change() if out.name == "first" else None),
+                                 (1, ["source-changed"]))
+
+    def test_linked_worktree_watches_the_shared_storage(self):
+        linked = self.root / "worktree"
+        self.git("worktree", "add", "-q", "--detach", str(linked), self.sha)
+        self.assertEqual(self.verdict(repo=linked), (0, []))
+        self.assertEqual(self.verdict(lambda out: self.git("tag", "-f", "new"), repo=linked), (1, ["source-changed"]))
 
     def test_command_compares_platforms(self):
         command = [sys.executable, "-B", str(Path(__file__).with_name("snapshot_check.py")),
@@ -75,11 +155,11 @@ class SnapshotCheck(Fixture):
         first = subprocess.run(command, capture_output=True)
         self.assertEqual(first.returncode, 0)
         digest = json.loads(first.stdout)["manifest_sha256"]
-        self.assertEqual(subprocess.run([*command, "--expect", digest], capture_output=True).returncode, 0)
-        other = subprocess.run([*command, "--expect", "0" * 64], capture_output=True)
-        self.assertEqual((other.returncode, json.loads(other.stdout)["problems"]), (1, ["platforms-differ"]))
-        empty = subprocess.run([*command, "--expect", ""], capture_output=True)
-        self.assertEqual(empty.returncode, 1)
+        for expected, code, problems in ((digest, 0, []), ("0" * 64, 1, ["platforms-differ"]),
+                                         ("", 1, ["platforms-differ"])):
+            with self.subTest(expected=expected):
+                run = subprocess.run([*command, "--expect", expected], capture_output=True)
+                self.assertEqual((run.returncode, json.loads(run.stdout)["problems"]), (code, problems))
 
 
 del Fixture

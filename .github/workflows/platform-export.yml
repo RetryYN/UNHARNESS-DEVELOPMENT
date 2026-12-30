@@ -27,6 +27,8 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      COMPARE: 'false'
     outputs:
       manifest: ${{ steps.export.outputs.manifest }}
     steps: &steps
@@ -40,16 +42,17 @@ jobs:
         run: python -X utf8 -B -m unittest discover -s tools -p 'test_snapshot*.py'
       - name: Export twice and read the files back
         id: export
-        env:
-          EXPECTED: ${{ needs.linux.outputs.manifest }}
-          COMPARE: ${{ github.job == 'windows' }}
         run: |
+          # Keep the output outside the inspected repository.
           expect=()
           if [ "$COMPARE" = true ]; then expect=(--expect "$EXPECTED"); fi
-          python -X utf8 -B tools/snapshot_check.py --repo . --sha "$SHA" "${expect[@]}" | tee result.json
-          python -c "import json; print('manifest=' + json.load(open('result.json'))['manifest_sha256'])" >> "$GITHUB_OUTPUT"
+          python -X utf8 -B tools/snapshot_check.py --repo . --sha "$SHA" "${expect[@]}" | tee "$RUNNER_TEMP/result.json"
+          python -c "import json, os; print('manifest=' + json.load(open(os.environ['RUNNER_TEMP'] + '/result.json'))['manifest_sha256'])" >> "$GITHUB_OUTPUT"
   windows:
     needs: linux
     runs-on: windows-2025
     timeout-minutes: 10
+    env:
+      COMPARE: 'true'
+      EXPECTED: ${{ needs.linux.outputs.manifest }}
     steps: *steps

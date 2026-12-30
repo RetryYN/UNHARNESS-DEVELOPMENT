@@ -80,6 +80,33 @@ class Credits(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown-license"):
             self.compare()
 
+    def test_alias_credit_references_rejected_and_exact_forms_preserved(self):
+        base = f"Apache License, Version 2.0.\n\n{OWNER}\n\n"
+        for line in [
+            "Licensed under ./LICENSE.old with ./NOTICE.bak\n",
+            "Licensed under ./LICENSE.old with ./NOTICE\n",
+            "Licensed under ./LICENSE with ./NOTICE.bak\n",
+            "Licensed under ../LICENSE with ./NOTICE\n",
+            "Licensed under sub/./LICENSE with ./NOTICE\n",
+            "Licensed under ./LICENSE-old with ./NOTICE\n",
+            "Licensed under ./LICENSE/other with ./NOTICE\n",
+            "See [LICENSE](./LICENSE.) and [NOTICE](./NOTICE).\n",
+        ]:
+            with self.subTest(rejected=line):
+                for root in (self.source, self.pack):
+                    self.put(root, "README.md", "# Intro\n\n" + base + line + "\n## More\n")
+                with self.assertRaisesRegex(ValueError, "incomplete-attribution"):
+                    self.compare()
+        for line in [
+            "See [LICENSE](./LICENSE) and [NOTICE](./NOTICE).\n",
+            "See ./LICENSE. Also see ./NOTICE.\n",
+            "Files: `./LICENSE`, `./NOTICE`.\n",
+        ]:
+            with self.subTest(accepted=line):
+                for root in (self.source, self.pack):
+                    self.put(root, "README.md", "# Intro\n\n" + base + line + "\n## More\n")
+                self.assertEqual(self.compare()["modified_pairs"], 2)
+
     def test_unmarked_or_empty_template_and_misplaced_marker(self):
         for value in ["", "different", "# Revised\n<!-- Modified by UNHARNESS -->",
                       "<!-- Modified by UNHARNESS -->\n", "// Modified by UNHARNESS\n# Title",

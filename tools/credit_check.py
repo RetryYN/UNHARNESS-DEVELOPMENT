@@ -89,7 +89,7 @@ def compare(source, pack, changed):
     start = "Apache License, Version 2.0.\n\n" + owner.group() + "\n\n"
     require(readme.count(start) == 1, "unknown-readme")
     block = start + readme.split(start)[1].split("\n\n", 1)[0].rstrip("\n")
-    require("./LICENSE" in block and "./NOTICE" in block, "incomplete-attribution")
+    require(block == start + "Licensed under ./LICENSE with ./NOTICE", "incomplete-attribution")
     license_out, notice_out, readme_out = [text(after, name) for name in ROOT_FILES]
     require(license_out == source_license, "license-changed")
     for fragment, output in ((notice, notice_out), (block, readme_out)):

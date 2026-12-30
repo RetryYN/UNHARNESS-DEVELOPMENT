@@ -1,11 +1,13 @@
 """Local, synthetic, deliberately incomplete Pack examples for #7."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import credit_check
@@ -96,6 +98,55 @@ class Credits(unittest.TestCase):
                 credit_check.compare(self.source, self.pack, names)
         with self.assertRaisesRegex(ValueError, "overlapping"):
             credit_check.compare(self.source, self.source, self.expected)
+
+    def readme(self, body):
+        return "Apache License, Version 2.0.\n\n" + OWNER + "\n\n" + body
+
+    def test_source_and_pack_reference_line(self):
+        variants = [
+            "Licensed under ./LICENSE.old with ./NOTICE\n",
+            "Licensed under ./LICENSE with ./NOTICE/other\n",
+            "Licensed under ./NOTICE with ./LICENSE\n",
+            "Licensed under https://example.test/./LICENSE with ./NOTICE\n",
+            "Licensed under [./LICENSE](./LICENSE) with ./NOTICE\n",
+            "Licensed under ./LICENSE with ./NOTICE \n",
+            "Licensed under ./LICENSE with ./NOTICE\nLicensed under ./LICENSE with ./NOTICE\n",
+            "Licensed under ./LICENSE with ./NOTICE\n## More\n",
+        ]
+        for body in variants:
+            with self.subTest(body=body):
+                for root in (self.source, self.pack):
+                    self.put(root, "README.md", self.readme(body))
+                with self.assertRaisesRegex(ValueError, "incomplete-attribution"):
+                    self.compare()
+
+    def test_reference_line_endings(self):
+        known = "Licensed under ./LICENSE with ./NOTICE"
+        for ending in ("\n", "\r\n", ""):
+            with self.subTest(ending=ending):
+                for root in (self.source, self.pack):
+                    self.put(root, "README.md", self.readme(known + ending))
+                self.assertEqual(self.compare()["modified_pairs"], 2)
+
+    def test_reason_values(self):
+        args = ["--source", str(self.source), "--pack", str(self.pack),
+                "--changed", "src/cli.ts", "--changed", "templates/doc.md=product/parts/doc.md"]
+
+        def run():
+            out = io.StringIO()
+            with patch.object(sys, "argv", ["credit_check.py", *args]), redirect_stdout(out):
+                code = credit_check.main()
+            return code, json.loads(out.getvalue())
+
+        code, result = run()
+        self.assertEqual((code, result["state"]), (0, "credits-match"))
+        self.put(self.pack, "README.md", "# Intro\n")
+        code, result = run()
+        self.assertEqual((code, result["state"], result["reason"]), (1, "review", "credit-changed"))
+        self.put(self.source, "README.md", self.readme("Licensed under ./LICENSE with ./NOTICE.\n"))
+        self.put(self.pack, "README.md", self.readme("Licensed under ./LICENSE with ./NOTICE.\n"))
+        code, result = run()
+        self.assertEqual((code, result["state"], result["reason"]), (1, "review", "incomplete-attribution"))
 
     def test_invalid_layout(self):
         (self.pack / ".git").mkdir()

@@ -7,6 +7,7 @@ import argparse
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -106,14 +107,20 @@ def record(directory, verdict):
                     families=sorted({series(n) for n in writers}), complete=verdict["writers_complete"],
                     verified=verdict["verified"], at=verdict["at"], source=verdict["source"])
     current = records.version(verdict["base"], verdict["head"], verdict["tree"])
-    rows = [declared, review]
-    # A bad or conflicting line would make the whole journal unreadable: check before appending.
+    rows = [records.encode(row) for row in (declared, review)]
+
+    def settled(lines):
+        return records.reconcile(lines, pr, current, set(), as_of=datetime.now(timezone.utc))[2]
+
+    settled(rows)  # Opening the journal creates it, so refuse a bad verdict first.
+    # One lock covers the check and both lines. A bad line would make the whole journal unreadable.
     with records.journal(directory, pr) as stream:
         lines = stream.readlines()
-    new = [line for line in map(records.encode, rows) if line not in lines]
-    records.reconcile(lines + new, pr, current, set(), as_of=datetime.now(timezone.utc))
-    for row in rows:
-        records.append(directory, pr, row)
+        new = [line for line in rows if line not in lines]
+        require(settled(lines + new) or not settled(lines), "verdict would unsettle the recorded writers")
+        stream.write(b"".join(new))
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def receipt(step, link, given):
@@ -132,9 +139,31 @@ def receipt(step, link, given):
 
 
 def pages(path, paginate):
-    options = ["--paginate", "--slurp"] if paginate else []
-    return json.loads(subprocess.check_output(["gh", "api", "--hostname", "github.com", *options, path],
-                                              timeout=120))
+    if not paginate:
+        return gate.github(path)
+    data = subprocess.check_output(["gh", "api", "--hostname", "github.com", "--paginate", "--slurp", path],
+                                   stderr=subprocess.PIPE, timeout=120)
+    return json.loads(data, object_pairs_hook=records.unique)
+
+
+def receive(host, links, task, given, previous=None):
+    """Record a receipt only while progress_sync itself reports the task as waiting for one."""
+    link = links[task]
+    require(isinstance(link, dict), "no PR is bound to this task")
+
+    def refreshed(rows, expected):
+        report = sync.refresh(host, link["repo"], rows, pages, previous=previous)
+        found = report["states"].get(task)
+        require(found == expected, f"task state is {found}, not {expected}")
+        return report
+
+    # A receipt can hide a changed run or replace a rejection, so look before adding it.
+    refreshed(links, "receive")
+    # That state also proves the link has the order's base. The journal is not read after a merge.
+    step = next_step(link["repo"], link["number"], host["orders"][task]["base"], link["head"], None,
+                     lambda path: pages(path, False))
+    links = dict(links, **{task: receipt(step, link, given)})
+    return dict(links=links, refresh=refreshed(links, "received"))
 
 
 def main():
@@ -165,16 +194,8 @@ def main():
                 record(args.directory, given)
                 result = dict(recorded=given["id"])
             else:
-                host, links = read(args.host), read(args.links)
-                link = links[args.task]
-                base = link.get("base") or host["orders"][args.task]["base"]
-                # The journal is only read before a merge, so none is given here.
-                step = next_step(link["repo"], link["number"], base, link["head"], None,
-                                 lambda path: pages(path, False))
-                links[args.task] = receipt(step, link, given)
                 previous = read(args.previous) if args.previous else None
-                report = sync.refresh(host, link["repo"], links, pages, previous=previous)
-                result = dict(links=links, refresh=report)
+                result = receive(read(args.host), read(args.links), args.task, given, previous)
     except UNREADABLE as error:
         print("hold:", reason(error), file=sys.stderr)
         return 1

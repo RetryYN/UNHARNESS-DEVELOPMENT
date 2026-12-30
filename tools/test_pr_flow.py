@@ -109,12 +109,22 @@ class Flow(unittest.TestCase):
         for verdict in bad:
             with self.subTest(verdict=verdict), self.assertRaises((ValueError, KeyError, TypeError)):
                 flow.record(self.directory, verdict)
-        self.assertEqual(self.journal(), b"")
+        self.assertEqual(list(self.directory.iterdir()), [])  # An empty journal would turn next into a hold.
         flow.record(self.directory, self.verdict())
         before = self.journal()
-        with self.assertRaisesRegex(ValueError, "conflicting id"):
-            flow.record(self.directory, self.verdict(result="reject"))
-        self.assertEqual(self.journal(), before)
+        for why, changes in (("conflicting id", dict(result="reject")),
+                             ("unsettle", dict(id="2", writers=["gpt", "claude"])),
+                             ("unsettle", dict(id="2", writers_complete=False)),
+                             ("unsettle", dict(id="2", verified=False))):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, why):
+                flow.record(self.directory, self.verdict(**changes))
+            self.assertEqual(self.journal(), before)
+        self.assertEqual(self.step()["action"], "merge_evidence")
+
+    def test_the_check_and_both_lines_share_one_lock(self):
+        with patch.object(flow.records, "journal", wraps=flow.records.journal) as opened:
+            flow.record(self.directory, self.verdict())
+        self.assertEqual((opened.call_count, self.journal().count(b"\n")), (1, 2))
 
     def test_failures_name_the_exact_attempt_for_investigation(self):
         self.ci("completed", "failure")
@@ -174,32 +184,87 @@ class Flow(unittest.TestCase):
                 (done, dict(link, head=BASE), given), (done, dict(link, number=2), given),
                 (done, link, dict(given, recipient="other")), (done, link, dict(given, verified=False)),
                 (done, link, dict(given, ref=" ")), (done, link, dict(ref="x", recipient="owner")),
-                (done, link, dict(given, revoked=True))):
+                (done, link, dict(given, revoked=True)), (done, link, dict(given, note="extra"))):
             with self.subTest(step=step["action"], value=value), self.assertRaises(ValueError):
                 flow.receipt(step, row, value)
         archived = flow.receipt(done, dict(link, request="original", base=BASE), given)
         self.assertEqual(archived["decision"]["request"], "original")
 
-    def test_commands_keep_the_journal_outside_and_pass_the_receipt_to_refresh(self):
-        def run(argv, value):
-            out = StringIO()
-            with patch("sys.argv", ["pr_flow.py", *argv]), patch("sys.stdout", out), patch("sys.stderr", out), \
-                    patch("sys.stdin", SimpleNamespace(buffer=BytesIO(json.dumps(value).encode()))):
-                return flow.main(), out.getvalue()
+    def command(self, argv, value):
+        out = StringIO()
+        with patch("sys.argv", ["pr_flow.py", *map(str, argv)]), patch("sys.stdout", out), \
+                patch("sys.stderr", out), patch.object(flow, "pages", self.host.reader()), \
+                patch("sys.stdin", SimpleNamespace(buffer=BytesIO(json.dumps(value).encode()))):
+            return flow.main(), out.getvalue()
 
-        self.assertEqual(run(["record", str(flow.ROOT / "journal")], self.verdict())[0], 1)
-        self.assertFalse((flow.ROOT / "journal").exists())
-        self.assertEqual(run(["record", str(self.directory)], self.verdict())[0], 0)
-        host, links = self.directory / "host.json", self.directory / "links.json"
-        host.write_text(json.dumps(self.host.host), encoding="utf-8")
-        links.write_text(json.dumps(self.host.links), encoding="utf-8")
-        self.merge()
-        with patch.object(flow, "pages", lambda path, _: self.host.read(path)), \
-                patch.object(flow.sync, "refresh", return_value={"states": {}}) as refresh:
-            code, out = run(["receive", str(host), str(links), "A"],
+    def receive(self, *, previous=None):
+        paths = [self.directory / f"{name}.json" for name in ("host", "links", "previous")]
+        for path, value in zip(paths, (self.host.host, self.host.links, previous)):
+            path.write_text(json.dumps(value), encoding="utf-8")
+        extra = ["--previous", paths[2]] if previous else []
+        return self.command(["receive", *paths[:2], "A", *extra],
                             dict(ref="example/receipt/1", recipient="owner", verified=True))
-        self.assertEqual(code, 0, out)
-        self.assertEqual(refresh.call_args.args[2]["A"]["decision"]["commit"], MERGE)
+
+    def test_commands_keep_the_journal_outside_the_checkout(self):
+        inside = flow.ROOT / "journal"
+        for argv in (["record", inside], ["next", REPO, 11, BASE, HEAD, inside]):
+            code, out = self.command(argv, self.verdict())
+            self.assertEqual(code, 1)
+            self.assertIn("separate review directory", out)
+        self.assertFalse(inside.exists())
+        self.assertEqual(self.command(["record", self.directory], self.verdict())[0], 0)
+        with patch.object(flow, "next_step", return_value=dict(action="wait_ci")) as asked:
+            code, out = self.command(["next", REPO, 11, BASE, HEAD, self.directory], None)
+        self.assertEqual((code, json.loads(out)), (0, dict(action="wait_ci")))
+        asked.assert_called_once_with(REPO, 11, BASE, HEAD, self.directory)
+
+    def test_receive_adds_the_receipt_and_recomputes_the_remaining_work(self):
+        self.merge()
+        for archived in ({}, dict(request=self.host.host["orders"]["A"]["run"], base=BASE)):
+            with self.subTest(archived=archived), patch.dict(self.host.link, archived):
+                code, out = self.receive(previous=dict(repo=REPO, pending=[11]))
+                self.assertEqual(code, 0, out)
+                result = json.loads(out)
+                self.assertEqual(result["links"]["A"]["decision"]["commit"], MERGE)
+                self.assertEqual(result["refresh"]["states"], {"A": "received"})
+                self.assertEqual(result["refresh"]["remaining"], ["B", "C"])
+        self.assertEqual(self.receive(previous=dict(repo="other/owner", pending=[]))[0], 1)
+
+    def test_receive_never_hides_a_changed_run_or_an_earlier_decision(self):
+        self.merge()
+        archived = dict(request=self.host.host["orders"]["A"]["run"], base=BASE)
+        link = dict(self.host.link, **archived)
+
+        def held(why, links=None):
+            with patch.dict(self.host.links, links or {"A": link}):
+                code, out = self.receive()
+            self.assertEqual(code, 1, out)
+            self.assertIn(why, out)
+
+        with patch.dict(self.host.host["live"]["A"], invalid_reason="withdrawn"):
+            held("state is refresh")
+        held("state is refresh", {"A": dict(link, run="other")})
+        held("state is refresh", {"A": dict(link, base=TREE)})
+        held("state is unavailable", {"A": link, "B": link})  # One PR cannot settle two tasks.
+        held("no PR is bound", {"A": None})
+        for kind in ("rejected", "received"):
+            self.host.decide(kind)
+            decision = dict(self.host.link.pop("decision"), request=link["request"])
+            held(f"state is {kind}", {"A": dict(link, decision=decision)})
+        with patch.object(flow.sync, "refresh", side_effect=[
+                {"states": {"A": "receive"}}, {"states": {"A": "refresh"}}]):
+            held("not received")
+
+    def test_reads_use_the_existing_reader_and_every_page(self):
+        with patch.object(flow.gate, "github", return_value=1) as single:
+            self.assertEqual(flow.pages("x", False), 1)
+        single.assert_called_once_with("x")
+        with patch.object(flow.subprocess, "check_output", return_value=b"[[1], [2]]") as call:
+            self.assertEqual(flow.pages("x", True), [[1], [2]])
+        self.assertEqual(call.call_args.args[0][-3:], ["--paginate", "--slurp", "x"])
+        with patch.object(flow.subprocess, "check_output", return_value=b'[{"a": 1, "a": 2}]'), \
+                self.assertRaisesRegex(ValueError, "duplicate"):
+            flow.pages("x", True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Synthetic copies, and replays of three real returns by their recorded times. No worker or network is involved."""
 from copy import deepcopy
+from datetime import timedelta
 from itertools import product
 import json
 from pathlib import Path
@@ -219,6 +220,22 @@ class Sequences(unittest.TestCase):
 
 class Workers(unittest.TestCase):
     done = dict(receipts=[receipt(1, 40)])
+
+    def test_freshness_boundary_preserves_only_fresh_assignment_candidates(self):
+        now = moment(at(60))
+        book = dict(since=at(0), receipts=[receipt(1, 40, who=name) for name in ("a", "b")])
+        task = {"id": "T-1", "title": "作業", "state": "open", "priority": 1, "registered": at(0),
+                "owners": ["a", "b"]}
+        board = {"workers": ["a", "b"], "tasks": [task], "observed": {}}
+        for elapsed in (timedelta(seconds=601), timedelta(seconds=600, microseconds=1)):
+            with self.subTest(elapsed=elapsed):
+                workers = {
+                    "a": dict(worker(run(1, 40)), taken=(now - elapsed).isoformat()),
+                    "b": dict(worker(run(1, 40)), taken=(now - timedelta(seconds=600)).isoformat()),
+                }
+                result = watch({"workers": workers}, book, now=now)
+                self.assertEqual((names(result["free"]), names(result["unknown"])), (["b"], ["a"]))
+                self.assertEqual(candidates(result, board)["assigned"], {"b": "T-1"})
 
     def test_unread_old_or_partial_copies_are_unknown_and_never_free(self):
         for one in (None, worker(), worker(run(1, 40), taken=49), worker(run(1, 40), taken=61),

@@ -20,6 +20,18 @@ class Incident:
 
 
 @dataclass(frozen=True)
+class RunIncident:
+    """A failed workflow attempt without a job. Never interpret a run ID as a job ID."""
+    repository: str
+    number: int
+    base: str
+    head: str
+    workflow: str
+    run: int
+    attempt: int
+
+
+@dataclass(frozen=True)
 class Handoff:
     """Host approval and attestation of unused work for this exact assignment."""
     operation: str
@@ -48,7 +60,7 @@ class Permit:
     contributors: tuple | None = None
     review_plan: object = None
     required_by_route: dict | None = None
-    incident: Incident | None = None
+    incident: Incident | RunIncident | None = None
     handoff: Handoff | None = None
 
 
@@ -82,11 +94,20 @@ def _offer(data, key, step, grant, permit, now, *, allow_handoffs):
         dev.require(permit.contributors, "unknown contributors")
     incident = permit.incident
     if incident is not None:
-        dev.require(step == "scope" and task.target == incident.head and type(incident.job) is int,
-                    "CI can only request investigation of this head")
+        dev.require(step == "scope" and isinstance(incident, (Incident, RunIncident))
+                    and task.target == incident.head, "CI can only request investigation of this head")
         signal = ci_route(incident.repository, incident.number, incident.base, incident.head)
-        dev.require(signal["action"] == "investigate" and signal["jobs"].get(incident.workflow) == incident.job,
-                    "missing or changed failure")
+        dev.require(signal["action"] == "investigate", "missing or changed failure")
+        if isinstance(incident, RunIncident):
+            actual = signal.get("runs", {}).get(incident.workflow)
+            expected = {"id": incident.run, "attempt": incident.attempt}
+            dev.require(isinstance(actual, dict) and actual == expected
+                        and all(type(v) is int and v > 0 for v in (*expected.values(), *actual.values()))
+                        and incident.workflow not in signal["jobs"], "missing or changed run failure")
+        else:
+            dev.require(type(incident.job) is int and incident.job > 0
+                        and signal["jobs"].get(incident.workflow) == incident.job
+                        and incident.workflow not in signal.get("runs", {}), "missing or changed failure")
     candidates = []
     for peer, candidate in permit.routes:
         dev.require(candidate.task == task and dev.whole(peer.epoch), "mixed tasks or invalid connection")

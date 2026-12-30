@@ -22,12 +22,20 @@ class Gate(unittest.TestCase):
         self.api = {"pulls/1": self.pr, f"compare/{BASE}...{HEAD}": {"behind_by": 0},
                     f"commits/{MERGE}": {"parents": [{"sha": BASE}, {"sha": HEAD}], "commit": {"tree": {"sha": TREE}}},
                     f"commits/{HEAD}/check-runs?filter=latest&per_page=100": {"total_count": 2, "check_runs": self.checks}}
+        self.pr["base"]["repo"] = dict(full_name=REPO)
+        self.runs = []
+        self.api[f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100"] = dict(
+            total_count=2, workflow_runs=self.runs)
         for i, (name, path) in enumerate(gate.WORKFLOWS.items(), 1):
             result = dict(status="completed", conclusion="success", head_sha=HEAD)
             self.checks.append(dict(result, name=name, app={"id": 15368}, id=i, check_suite={"id": i},
                                     details_url=f"https://github.com/{REPO}/actions/runs/{i}/job/{i}"))
-            self.api[f"actions/runs/{i}"] = dict(result, path=path, event="pull_request",
-                                                check_suite_id=i, pull_requests=[self.pr])
+            run = dict(result, id=i, path=path, event="pull_request", repository=dict(full_name=REPO),
+                       run_attempt=1, check_suite_id=i, pull_requests=[self.pr])
+            self.runs.append(run)
+            self.api[f"actions/runs/{i}"] = run
+            self.api[f"actions/runs/{i}/attempts/1/jobs?per_page=100"] = dict(
+                total_count=1, jobs=[dict(result, id=i, name=name, run_id=i, run_attempt=1)])
         self.approval = dict(repository=REPO, pr=1, id="case", source="record", kind="external", result="pass",
                              independent=True, family="Claude", verified=True, at="2025-01-01T00:00:01Z",
                              base=BASE, head=HEAD, tree=TREE, mission="red-team", revoked=False,

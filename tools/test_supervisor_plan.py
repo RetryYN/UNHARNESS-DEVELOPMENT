@@ -1,5 +1,6 @@
 """Plan and route without contacting GitHub or starting work."""
 import unittest
+from unittest.mock import patch
 
 import supervisor_plan as supervisor
 from test_merge_evidence import BASE, HEAD, REPO
@@ -39,6 +40,7 @@ class Planning(unittest.TestCase):
 
         self.assertEqual(route()["action"], "check_independent_review")
         check = fixture.checks[1]
+        fixture.api["actions/runs/2/attempts/1/jobs?per_page=100"]["jobs"][0]["conclusion"] = "failure"
         check["conclusion"] = "failure"
         self.assertEqual(route()["action"], "check_ci")
         fixture.api["actions/runs/2"]["conclusion"] = "failure"
@@ -62,16 +64,18 @@ class Planning(unittest.TestCase):
             return result["action"], result["jobs"]
 
         job, run = fixture.checks[1], fixture.api["actions/runs/2"]
+        actual = fixture.api["actions/runs/2/attempts/1/jobs?per_page=100"]["jobs"][0]
         for outcome in ("cancelled", "timed_out", "failure", "action_required",
                         "startup_failure", "stale", "skipped", "neutral"):
             with self.subTest(outcome=outcome):
-                job["conclusion"] = run["conclusion"] = outcome
+                actual["conclusion"] = job["conclusion"] = run["conclusion"] = outcome
                 self.assertEqual(route(), ("investigate", {"regression": 2}))
                 with self.assertRaises(ValueError):
                     fixture.check(fixture.writers, fixture.approval)
         for job["conclusion"], run["conclusion"] in (("timed_out", "failure"), ("skipped", "success")):
+            actual["conclusion"] = job["conclusion"]
             self.assertEqual(route(), ("investigate", {"regression": 2}))
-        job["conclusion"] = run["conclusion"] = "cancelled"
+        actual["conclusion"] = job["conclusion"] = run["conclusion"] = "cancelled"
         for state in ("queued", "in_progress"):
             run["status"] = state
             self.assertEqual(route(), ("check_ci", {}))
@@ -116,6 +120,85 @@ class Planning(unittest.TestCase):
 
         result = supervisor.ci_route(REPO, 1, BASE, HEAD, read)
         self.assertEqual((result["action"], result["jobs"]), ("refresh", {}))
+
+
+class Jobless(unittest.TestCase):
+    def setUp(self):
+        self.gate = api.Gate()
+        self.gate.setUp()
+        self.addCleanup(self.gate.doCleanups)
+        self.api = self.gate.api
+        self.run = self.gate.runs[1]
+        self.run.update(run_attempt=2, conclusion="startup_failure")
+        self.empty = dict(total_count=0, jobs=[])
+        self.path = "actions/runs/2/attempts/2/jobs?per_page=100"
+        self.api[self.path] = self.empty
+
+    def route(self, after=None):
+        def read(url):
+            entry = self.api[url.removeprefix(f"repos/{REPO}/")]
+            if after and url.endswith(self.path):
+                after()
+            return entry
+
+        return supervisor.ci_route(REPO, 1, BASE, HEAD, read)
+
+    def test_no_job_never_lends_an_old_check_to_merge(self):
+        for outcome in ("startup_failure", "failure", "cancelled", "timed_out", "action_required",
+                        "stale", "skipped", "neutral"):
+            with self.subTest(outcome=outcome):
+                self.run["conclusion"] = outcome
+                signal = self.route()
+                self.assertEqual((signal["action"], signal["jobs"], signal["runs"]),
+                                 ("investigate", {}, {"regression": {"id": 2, "attempt": 2}}))
+                with self.assertRaises(ValueError):
+                    self.gate.check(self.gate.writers, self.gate.approval)
+        self.run.update(conclusion="success")
+        self.assertEqual(self.route()["action"], "unavailable")
+        with self.assertRaises(ValueError):
+            self.gate.check(self.gate.writers, self.gate.approval)
+
+    def test_first_attempt_without_check_and_running_contrast(self):
+        self.gate.checks.pop()
+        self.api[f"commits/{HEAD}/check-runs?filter=latest&per_page=100"]["total_count"] = 1
+        self.api["actions/runs/2/attempts/1/jobs?per_page=100"] = self.empty
+        self.run.update(run_attempt=1)
+        self.assertEqual(self.route()["runs"], {"regression": {"id": 2, "attempt": 1}})
+        self.run.update(status="queued", conclusion=None)
+        self.assertEqual(self.route()["action"], "check_ci")
+
+    def test_keep_job_and_run_incidents_distinct(self):
+        self.gate.pr["draft"] = True
+        self.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]["conclusion"] = "failure"
+        self.gate.checks[0]["conclusion"] = self.gate.runs[0]["conclusion"] = "failure"
+        signal = self.route()
+        self.assertEqual(signal["jobs"], {"design": 1})
+        self.assertEqual(signal["runs"], {"regression": {"id": 2, "attempt": 2}})
+
+    def test_second_run_without_job_cannot_borrow_green_checks(self):
+        self.run.update(run_attempt=1, conclusion="success")
+        self.gate.runs.append(dict(self.run, id=3, conclusion="startup_failure"))
+        self.api[f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100"]["total_count"] = 3
+        self.assertEqual(self.route()["action"], "unavailable")
+        with self.assertRaises(ValueError):
+            self.gate.check(self.gate.writers, self.gate.approval)
+
+    def test_incomplete_ambiguous_or_moved_attempt_is_not_an_incident(self):
+        runs = self.api[f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100"]
+        previous = self.api["actions/runs/2/attempts/1/jobs?per_page=100"]["jobs"][0]
+        for obj, change in (
+                (self.empty, dict(total_count=1)), (self.empty, dict(total_count=False)),
+                (self.empty, dict(jobs=None)), (runs, dict(total_count=3)),
+                (runs, dict(total_count=3, workflow_runs=self.gate.runs + [dict(self.run, id=7)])),
+                (self.run, dict(repository=dict(full_name="other/repo"))),
+                (self.run, dict(run_attempt=True)), (self.run, dict(pull_requests=[])),
+                (previous, dict(run_attempt=2)), (previous, dict(run_id=7)),
+                (previous, dict(conclusion="failure")), (previous, dict(id=8))):
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertEqual(self.route()["action"], "unavailable")
+        self.assertEqual(self.route(lambda: self.run.update(run_attempt=3))["action"], "unavailable")
+        self.run.update(run_attempt=2)
+        self.assertEqual(self.route(lambda: self.gate.pr["head"].update(sha="f"*40))["action"], "refresh")
 
 
 if __name__ == "__main__":

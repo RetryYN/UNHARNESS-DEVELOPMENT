@@ -30,36 +30,89 @@ def github(path):
     return json.loads(data, object_pairs_hook=records.unique)
 
 
-def observe_actions(get, number, base, head):
-    """Bind check runs to their workflow and actual PR revision, not just job names."""
-    response = get(f"commits/{head}/check-runs?filter=latest&per_page=100")
-    checks = response["check_runs"]
-    require(len(checks) == response["total_count"], "incomplete check list")
+ABNORMAL = ("failure", "cancelled", "timed_out", "action_required", "startup_failure",
+            "stale", "skipped", "neutral")
+
+
+def observe_actions(get, number, base, head, repository=None):
+    """A check can outlive its attempt. Bind even green checks to the current PR run."""
+    def positive(value):
+        return type(value) is int and value > 0
+
+    def rows(url, field):
+        response = get(url)
+        items = response[field]
+        require(isinstance(items, list) and type(response["total_count"]) is int
+                and len(items) == response["total_count"], "incomplete Actions list")
+        ids = [item["id"] for item in items]
+        require(all(map(positive, ids)) and len(ids) == len(set(ids)), "invalid Actions IDs")
+        return items
+
+    def identity(run, path):
+        require(run["event"] == "pull_request" and run["repository"]["full_name"] == repository
+                and run["path"] == path and run["head_sha"] == head and positive(run["id"])
+                and positive(run["run_attempt"]) and positive(run["check_suite_id"]),
+                "wrong workflow or revision")
+        pr, = [p for p in run["pull_requests"] if positive(p["number"]) and p["number"] == number]
+        require(pr["base"]["sha"] == base and pr["head"]["sha"] == head, "wrong PR revision")
+        return run["id"], run["run_attempt"], run["check_suite_id"], run["status"], run["conclusion"]
+
+    def attempts():
+        runs = rows(f"actions/runs?event=pull_request&head_sha={head}&per_page=100", "workflow_runs")
+        result = {}
+        for name, path in WORKFLOWS.items():
+            run, = [r for r in runs if r["path"] == path]
+            result[name] = identity(run, path)
+        return result
+
+    if repository is None:
+        repository = get(f"pulls/{number}")["base"]["repo"]["full_name"]
+    before = attempts()
+    checks = rows(f"commits/{head}/check-runs?filter=latest&per_page=100", "check_runs")
     jobs = {}
     for name, path in WORKFLOWS.items():
-        candidates = [c for c in checks if c["name"] == name and c["app"]["id"] == ACTIONS_APP]
-        require(len(candidates) == 1, f"{name}: missing or ambiguous")
-        check = candidates[0]
-        require(check["head_sha"] == head, f"{name}: wrong head")
-        match = re.fullmatch(r"https://github\.com/[^/]+/[^/]+/actions/runs/([0-9]+)/job/([0-9]+)",
-                             check["details_url"])
-        require(match and int(match[2]) == check["id"], f"{name}: unexpected job")
-        run = get(f"actions/runs/{match[1]}")
-        require(run["path"] == path and run["head_sha"] == head and run["event"] == "pull_request"
-                and run["check_suite_id"] == check["check_suite"]["id"]
-                and any(p["number"] == number and p["base"]["sha"] == base and p["head"]["sha"] == head
-                        for p in run["pull_requests"]), f"{name}: wrong workflow or revision")
-        completed = check["status"] == run["status"] == "completed"
-        outcome = check["conclusion"] if completed and check["conclusion"] == run["conclusion"] else None
-        # A timed-out job can belong to a failed run. Preserve the exact agreement
-        # required for merge while exposing both completed results to the planner.
-        jobs[name] = {"id": check["id"], "outcome": outcome,
-                      "conclusions": (check["conclusion"], run["conclusion"]) if completed else None}
+        run, attempt, suite, status, conclusion = before[name]
+        require(identity(get(f"actions/runs/{run}"), path) == before[name], "workflow changed")
+        candidates = [c for c in checks if c["name"] == name]
+        if candidates:
+            check, = candidates
+            require(positive(check["app"]["id"]) and check["app"]["id"] == ACTIONS_APP
+                    and check["head_sha"] == head
+                    and positive(check["check_suite"]["id"]) and check["check_suite"]["id"] == suite
+                    and check["details_url"] == f"https://github.com/{repository}/actions/runs/{run}/job/{check['id']}",
+                    "unbound check")
+
+        def issued(n):
+            return rows(f"actions/runs/{run}/attempts/{n}/jobs?per_page=100", "jobs")
+
+        current = issued(attempt)
+        if current or candidates:
+            # An earlier check may still be the latest visible one when a rerun never issued a job.
+            n = attempt if current else attempt - 1
+            require(candidates and n > 0, "missing job or check")
+            job, = [j for j in (current or issued(n)) if j["name"] == name]
+            require(positive(job["run_id"]) and job["run_id"] == run and job["head_sha"] == head
+                    and positive(job["run_attempt"]) and job["run_attempt"] == n
+                    and all(job[k] == check[k] for k in ("id", "status", "conclusion")), "wrong attempt")
+        if not current:
+            incident = status == "completed" and conclusion in ABNORMAL
+            require(incident or (status in ("queued", "in_progress", "waiting", "requested", "pending")
+                                 and conclusion is None), "unconfirmed job absence")
+            if incident:
+                require(not issued(attempt), "job appeared during observation")
+            jobs[name] = dict(outcome=None, conclusions=None,
+                              incident=dict(id=run, attempt=attempt) if incident else None)
+            continue
+        completed = check["status"] == status == "completed"
+        outcome = check["conclusion"] if completed and check["conclusion"] == conclusion else None
+        jobs[name] = dict(id=check["id"], outcome=outcome,
+                          conclusions=(check["conclusion"], conclusion) if completed else None)
+    require(before == attempts(), "PR CI changed during observation")
     return jobs
 
 
-def check_actions(get, number, base, head):
-    jobs = observe_actions(get, number, base, head)
+def check_actions(get, number, base, head, repository=None):
+    jobs = observe_actions(get, number, base, head, repository)
     for name, job in jobs.items():
         require(job["outcome"] == "success", f"{name}: not successful on this head")
     return {name: job["id"] for name, job in jobs.items()}
@@ -122,7 +175,7 @@ def verify(repo, number, directory, read=github):
     tree = merged["commit"]["tree"]["sha"]
     records.version(base, head, tree)
     require(get(f"compare/{base}...{head}")["behind_by"] == 0, "branch behind main")
-    jobs = check_actions(get, number, base, head)
+    jobs = check_actions(get, number, base, head, repo)
     require(target() == (base, head, merge), "PR moved during verification")
     require((directory / f"{number}.jsonl").is_file(), "no review journal")
     data = records.evidence(directory, number, base, head, tree, as_of=datetime.now(timezone.utc))

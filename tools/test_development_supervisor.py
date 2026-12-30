@@ -233,6 +233,25 @@ class HostLoop(unittest.TestCase):
         self.assertFalse(self.new(next(self.loop())))
         self.assertFalse(self.g.source.active())
 
+    def test_run_without_job_needs_its_own_permit_for_this_attempt(self):
+        self.queue()
+        task = self.allow("A")
+        incident = supervisor.RunIncident("sample/repo", 3, "b"*40, task.target, "design", 7, 2)
+        original = self.permits["A-scope"]
+        self.permits["A-scope"] = replace(original, incident=incident)
+        with patch.object(supervisor, "ci_route") as signal:
+            for run, attempt in ((8, 2), (7, 1), (7, 3), (7, 2.0)):
+                signal.return_value = dict(action="investigate", jobs={}, runs={"design": dict(id=run, attempt=attempt)})
+                self.assertFalse(self.new(next(self.loop())))
+            signal.return_value = dict(action="investigate", jobs={"design": 7})
+            self.assertFalse(self.new(next(self.loop())))
+            signal.return_value = dict(action="investigate", jobs={}, runs={"design": dict(id=7, attempt=2)})
+            job = supervisor.Incident("sample/repo", 3, "b"*40, task.target, "design", 7)
+            self.permits["A-scope"] = replace(original, incident=job)
+            self.assertFalse(self.new(next(self.loop())))
+            self.permits["A-scope"] = replace(original, incident=incident)
+            self.assertEqual(set(self.new(next(self.loop()))), {"A-scope"})
+
     def test_only_investigate_the_preapproved_failed_attempt(self):
         self.queue()
         task = self.allow("A")

@@ -53,8 +53,7 @@ def _incident(row):
     job, run = results
     # Require two terminal signals from the same verified attempt. A skipped
     # required job can leave the overall workflow green.
-    abnormal = ("failure", "cancelled", "timed_out", "action_required", "startup_failure",
-                "stale", "skipped", "neutral")
+    abnormal = evidence.ABNORMAL
     return job in abnormal and (run in abnormal or (job in ("skipped", "neutral") and run == "success"))
 
 
@@ -79,14 +78,20 @@ def ci_route(repository, number, base, head, read_api=evidence.github):
         state = current()
         if not state:
             return dict(version, action="refresh", jobs={})
-        jobs = evidence.observe_actions(get, number, base, head)
+        try:
+            jobs = evidence.observe_actions(get, number, base, head, repository)
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            if current() != state:
+                return dict(version, action="refresh", jobs={})
+            raise
         if current() != state:
             return dict(version, action="refresh", jobs={})
     except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         return dict(version, action="unavailable", jobs={})
     failed = {name: row["id"] for name, row in jobs.items() if _incident(row)}
-    if failed:
-        return dict(version, action="investigate", jobs=failed)
+    runs = {name: row["incident"] for name, row in jobs.items() if row.get("incident")}
+    if failed or runs:
+        return dict(version, action="investigate", jobs=failed, runs=runs)
     if state == "draft":
         return dict(version, action="draft", jobs={})
     if all(row["outcome"] == "success" for row in jobs.values()):

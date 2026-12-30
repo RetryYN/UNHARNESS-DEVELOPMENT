@@ -625,6 +625,69 @@ class TrialRecord(unittest.TestCase):
         self.assertTrue(all("mode-mismatch" in row["reasons"]
                             for row in record.build(plan, sources)["changes"].values()))
 
+    def test_author_thread_separation_and_consistency(self):
+        # All three changes sharing one worker and thread are held.
+        plan, sources = example()
+        for key in "ABC":
+            sources["changes"][key]["booking"]["worker"] = "shared-worker"
+            sources["changes"][key]["runs"][0].update(worker="shared-worker", thread="shared-thread")
+        observed, report = self.score(plan, sources)
+        self.assertFalse(report["live_confirmed"])
+        for key in "ABC":
+            self.assertIn("duplicate-thread", observed["changes"][key]["reasons"])
+            self.assertFalse(observed["changes"][key]["complete"])
+
+        # Only the two changes sharing an author thread are held; C remains autonomous.
+        self.held("duplicate-thread", lambda rows: rows["B"]["runs"][0].update(thread="private-thread-A"), "AB")
+
+        # A broken record (missing start) still participates in duplicate-thread detection.
+        def broken_and_shared(rows):
+            rows["A"]["runs"][0].update(started=None, thread="shared-broken-thread")
+            rows["B"]["runs"][0].update(thread="shared-broken-thread")
+
+        observed, report = self.held("duplicate-thread", broken_and_shared, "AB")
+        self.assertIn("missing-start-record", observed["changes"]["A"]["reasons"])
+
+        # Reviewers sharing a thread across changes are not held.
+        plan, sources = example()
+        for key in "ABC":
+            sources["changes"][key]["runs"][1]["thread"] = "shared-reviewer-thread"
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+
+        # Mismatched author thread within one change is held deterministically regardless of run order.
+        plan, sources = repaired()
+        sources["changes"]["A"]["runs"][1]["thread"] = "other-thread-A"
+        observed, report = self.score(plan, sources)
+        self.assertFalse(report["live_confirmed"])
+        self.assertIn("thread-mismatch", observed["changes"]["A"]["reasons"])
+        sources["changes"]["A"]["runs"].reverse()
+        self.assertEqual(observed, record.build(plan, sources))
+
+    def test_unexpected_repair_runs_are_held(self):
+        # Repair run with no prior failure or rejection.
+        observed, report = self.held(
+            "unexpected-repair",
+            lambda rows: rows["A"]["runs"].append(author("A", "private-worker-A", 11, 12, "repair")),
+        )
+        self.assertFalse(report["live_confirmed"])
+
+        # Repair run before or at the instant of the first failure (t=5).
+        for start in (4.5, 5):
+            with self.subTest(start=start):
+                observed, report = self.held(
+                    "unexpected-repair",
+                    lambda rows, s=start: rows["A"]["runs"].append(
+                        author("A", "private-worker-A", s, s + 0.4, "repair")
+                    ),
+                    factory=repaired,
+                )
+                self.assertFalse(report["live_confirmed"])
+
+        # A second repair run after a legitimate post-failure repair continues that repair.
+        plan, sources = repaired()
+        sources["changes"]["A"]["runs"].append(author("A", "private-worker-A", 11, 12, "repair"))
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+
     def test_command_line(self):
         plan, sources = example()
         tool = Path(__file__).with_name("trial_record.py")

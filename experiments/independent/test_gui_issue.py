@@ -75,6 +75,35 @@ class IssueRecovery(unittest.TestCase):
     def scan(self, *comments, seen=None):
         return pickup(self.url, self.issue, list(comments), seen=seen)
 
+    def test_non_text_body_does_not_match_an_empty_read_checkpoint(self):
+        empty = self.issue | dict(body="")
+        comment = self.comment(1, "")
+        seen = pickup(self.url, empty, [comment])["unread"]
+        before = seen.copy()
+        for body in (False, 0, [], {}, True, 1, ["text"], {"text": "claim: a"}):
+            for key in ("issue", "comment"):
+                with self.subTest(key=key, body=body), self.assertRaises(ValueError):
+                    issue = empty | dict(body=body) if key == "issue" else empty
+                    entry = comment | dict(body=body) if key == "comment" else comment
+                    pickup(self.url, issue, [entry], seen=seen)
+                self.assertEqual(seen, before)
+
+    def test_absent_and_null_bodies_keep_the_empty_text_version(self):
+        empty = self.issue | dict(body="")
+        comment = self.comment(1, "")
+        seen = pickup(self.url, empty, [comment])["unread"]
+        for key in ("issue", "comment"):
+            for absent in (False, True):
+                with self.subTest(key=key, absent=absent):
+                    issue, entry = empty.copy(), comment.copy()
+                    row = issue if key == "issue" else entry
+                    if absent:
+                        del row["body"]
+                    else:
+                        row["body"] = None
+                    self.assertEqual(pickup(self.url, issue, [entry], seen=seen),
+                                     dict(unread={}, claims={}))
+
     def test_missed_while_stopped_appears_on_reopen_even_without_a_marker(self):
         before = self.scan(self.claim)
         self.assertEqual(before["claims"]["ag-001"]["state"], "claimed")

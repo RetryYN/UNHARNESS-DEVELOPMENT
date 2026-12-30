@@ -1,6 +1,6 @@
 """Synthetic source records. All identifiers are invented."""
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -35,7 +35,7 @@ def reviewer(key, start, end):
 
 def example(mode="live"):
     plan = dict(mode=mode, fixed_ms=BASE * 1000, config="host-1", changes=[])
-    sources = dict(config="host-1", mode=mode, through=iso(100), changes={})
+    sources = dict(config="host-1", mode=mode, through=iso(100), github_offset_us=[0, 0], changes={})
     for key, offset, letter in (("A", 0, "a"), ("B", 8, "b"), ("C", 60, "c")):
         item = dict(id=key, request=key + "-v1", target="base-" + key, recipient="owner")
         plan["changes"].append(item)
@@ -111,6 +111,26 @@ class TrialRecord(unittest.TestCase):
         self.assertTrue(report["live_confirmed"], report)
         start = next(e for e in observed["changes"]["A"]["events"] if e["kind"] == "started")
         self.assertEqual((start["at"], start["observed_ms"]), ((BASE + 2) * 1000, (BASE + 62) * 1000))
+
+    def test_source_order_before_millisecond_projection(self):
+        def late(second):
+            return iso(second).replace("Z", ".000900Z")
+
+        self.held("reversed-time", lambda r: r["A"]["runs"][0].update(requested=late(2)))
+        self.held("reversed-time", lambda r: r["A"]["booking"].update(at=late(2)))
+        self.held("merged-before-approval", lambda r: r["A"]["checks"][0].update(completed=late(17)))
+        self.held("main-check-mismatch", lambda r: r["A"]["merge"].update(at=late(18)))
+        self.held("reversed-time", lambda r: r["A"]["main_checks"][0].update(completed=late(24)))
+        self.held("review-run-mismatch", lambda r: r["A"]["runs"][1].update(
+            started=late(15), completed=iso(16), observed=iso(16)))
+        self.held("unsupported-precision", lambda r: r["A"]["runs"][0].update(
+            requested=iso(2).replace("Z", ".0000001Z")))
+        plan, sources = example()
+        normal, _ = self.score(plan, sources)
+        sources["changes"]["A"]["runs"][0].update(requested=iso(2), started=late(2))
+        observed, report = self.score(plan, sources)
+        self.assertTrue(report["live_confirmed"])
+        self.assertEqual(normal, observed)
 
     def test_start_records_and_clock(self):
         def run(**values):
@@ -340,6 +360,99 @@ class TrialRecord(unittest.TestCase):
         a["reviews"][0].update(requested=iso(13), at=iso(13))
         kinds = [e["kind"] for e in record.build(plan, sources)["changes"]["A"]["events"]]
         self.assertEqual(kinds[:5], ["reserved", "started", "intervention", "checked", "reviewed"])
+
+    def test_clocks_are_aligned_or_the_change_is_held(self):
+        remote = ("checks", "main_checks")
+
+        def shift(sources, seconds):
+            def move(value):
+                return (datetime.fromisoformat(value.replace("Z", "+00:00")) + timedelta(seconds=seconds)).isoformat()
+            for change in sources["changes"].values():
+                change["merge"]["at"] = move(change["merge"]["at"])
+                for row in (row for name in remote for row in change[name]):
+                    row.update(started=move(row["started"]), completed=move(row["completed"]))
+
+        plan, expected = example()
+        for seconds in (-3, 3):
+            plan, sources = example()
+            shift(sources, seconds)
+            # Uncorrected, a slow remote clock moves the merge before its approval.
+            self.assertEqual(self.score(plan, sources)[1]["live_confirmed"], seconds > 0)
+            sources["github_offset_us"] = [seconds * 1_000_000] * 2
+            self.assertEqual(record.build(plan, sources), record.build(plan, expected))
+
+        # A: the author starts at 2, CI runs 10-13, the merge is at 17, main CI 18-20 and receipt at 24.
+        def review(second):
+            return lambda r: (r["A"]["runs"][1].update(completed=iso(second), observed=iso(second)),
+                              r["A"]["reviews"][0].update(at=iso(second)))
+
+        def expiry(second):
+            return lambda r: r["A"]["reviews"][0].update(expires=iso(second))
+
+        def receipt(second):
+            return lambda r: r["A"]["receipt"].update(at=iso(second))
+
+        def start(second):
+            return lambda r: r["A"]["runs"][0].update(requested=iso(2), started=iso(second), observed=iso(12))
+
+        for edit, inside, outside in ((review, 16.6, 16.5), (expiry, 18.4, 18.5), (receipt, 21.4, 21.5),
+                                      (start, 9.6, 9.5)):
+            for second, held in ((inside, True), (outside, False)):
+                with self.subTest(edit=edit.__name__, second=second):
+                    plan, sources = example()
+                    sources["github_offset_us"] = [-500_000, 500_000]
+                    edit(second)(sources["changes"])
+                    observed, report = self.score(plan, sources)
+                    self.assertEqual("unordered-clocks" in observed["changes"]["A"]["reasons"], held)
+                    # The scorer also needs the review to be valid at completion and receipt.
+                    self.assertEqual(report["live_confirmed"], not held and edit is not expiry, report)
+                    self.assertEqual(report["changes"]["B"]["state"], "autonomous")
+        for bad in (None, [0], [1, 0], [0.0, 1], [True, 1]):
+            plan, sources = example()
+            sources["github_offset_us"] = bad
+            with self.assertRaises((ValueError, KeyError, TypeError)):
+                record.build(plan, sources)
+
+    def test_repeated_checks_at_merge_and_receipt(self):
+        def rerun(stream, start, end, tree=None):
+            def edit(rows):
+                checks = rows["A"][stream]
+                extra = dict(checks[0], job="rerun", started=iso(start),
+                             completed=None if end is None else iso(end),
+                             conclusion=None if end is None else "success")
+                if tree:
+                    extra.update(head=tree, tree=tree)
+                checks.insert(0, extra)
+            return edit
+
+        for stream, cutoff, reason in (("checks", 17, "merged-before-approval"),
+                                       ("main_checks", 24, "received-before-main-checks")):
+            for end in (None, cutoff + 1):
+                self.held(reason, rerun(stream, cutoff - 1, end))
+            self.held(reason, rerun(stream, cutoff, None))
+            for start, end in ((cutoff - 1, cutoff), (cutoff + 1, None), (cutoff + 1, cutoff + 2)):
+                plan, sources = example()
+                rerun(stream, start, end)(sources["changes"])
+                _, report = self.score(plan, sources)
+                self.assertTrue(report["live_confirmed"], report)
+        plan, sources = example()
+        rerun("checks", 16, None, "9" * 40)(sources["changes"])
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+
+    def test_later_success_cannot_rewrite_or_supply_receipt_evidence(self):
+        for prior in (True, False):
+            plan, sources = example()
+            a = sources["changes"]["A"]
+            late = dict(a["main_checks"][0], job="late", started=iso(25), completed=iso(26))
+            if not prior:
+                a["main_checks"].pop(0)
+            a["main_checks"].insert(0, late)
+            observed, report = self.score(plan, sources)
+            self.assertEqual(report["live_confirmed"], prior)
+            if prior:
+                self.assertEqual(report["changes"]["A"]["receipt_ms"], 4000)
+            for key in ("B", "C"):
+                self.assertEqual(report["changes"][key]["state"], "autonomous")
 
     def test_command_line(self):
         plan, sources = example()

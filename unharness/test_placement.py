@@ -6,10 +6,11 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 
-from allowance import Ledger, Policy, Reading, Window
+from allowance import Ledger, Policy, Reading, Window, launch_in
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from placement import Candidate, Need, ReviewPlan, Task, place
+from runtime import transaction
 from t3_limits import read_limits, window_reading
 
 
@@ -267,6 +268,264 @@ class Placement(unittest.TestCase):
             self.db.configure(replace(WEEK, end=701), Policy())
         with self.assertRaises(ValueError):
             self.db.observe(following, Reading(100, 900, 99))
+
+    def cross(self, *, purpose="work", used=None, at=705, launched=True, policy=Policy(protect=True), **changes):
+        """Book 3 in WEEK, optionally start and settle it, then open the next period with 30 left."""
+        job = replace(TASK, purpose=purpose, suite=REVIEW.suite if purpose == "review" else SUITE)
+        self.assertEqual(self.book(job, option(task=job))["state"], "reserved")
+        if launched:
+            with transaction(self.path) as db:
+                launch_in(db, job.key(), 20)
+        if used is not None:
+            self.db.settle(job.key(), {WEEK: used}, at)
+        following = replace(WEEK, start=700, end=1400, **changes)
+        self.db.configure(following, policy)
+        self.db.observe(following, Reading(702, 1300, 30))
+        return job.key(), following
+
+    def test_run_across_the_boundary_is_held_until_reconciled(self):
+        op, following = self.cross()
+        balance = self.db.balance(following, 703)
+        self.assertEqual((balance.unreflected, balance.unattributed, balance.available), (3, 3, 27))
+        with self.assertRaises(ValueError):
+            self.db.observe(following, Reading(704, 1300, 26), reflected=(op,))
+        # Usage above the estimate stays deducted until an official value covers it.
+        self.db.settle(op, {WEEK: 5}, 705)
+        self.assertEqual(Ledger(self.path).balance(following, 706).available, 25)
+        with self.assertRaises(ValueError):
+            self.db.observe(following, Reading(704, 1300, 26), reflected=(op,))
+        for _ in range(2):
+            self.db.observe(following, Reading(710, 1300, 26), reflected=(op,))
+        balance = self.db.balance(following, 711)
+        self.assertEqual((balance.unreflected, balance.available), (0, 26))
+
+    def test_late_report_leaves_the_new_cap_only_with_proof_of_an_earlier_end(self):
+        op, following = self.cross(used=4, policy=Policy(cap=10, protect=True))
+        def state():
+            b = self.db.balance(following, 720)
+            return b.local_left, b.unattributed
+        self.assertEqual(state(), (6, 4))
+        # The official value alone neither attributes the usage nor refunds the cap.
+        self.db.observe(following, Reading(710, 1300, 30), reflected=(op,))
+        self.assertEqual(state(), (6, 4))
+        for ended, evidence, at in ((699, "", 712), (699, "unknown", 712), (713, "log", 712),
+                                    (19, "log", 712), (706, "log", 712)):
+            with self.subTest(ended=ended, evidence=evidence), self.assertRaises(ValueError):
+                self.db.close_run(op, ended, evidence, at)
+        for _ in range(2):
+            self.db.close_run(op, 699, "log", 712)
+        self.assertEqual(state(), (10, 0))
+        with self.assertRaises(ValueError):
+            self.db.close_run(op, 698, "log", 713)
+
+    def test_usage_at_or_after_the_boundary_stays_in_both_caps(self):
+        op, following = self.cross(used=4, policy=Policy(cap=10))
+        self.db.close_run(op, 700, "log", 712)
+        balance = self.db.balance(following, 720)
+        self.assertEqual((balance.local_left, balance.unattributed), (6, 0))
+        # A later period is unaffected once the settlement and the end precede it.
+        third = replace(following, start=1400, end=2100)
+        self.db.configure(third, Policy(cap=10))
+        self.assertEqual(self.db.balance(third, 1400).local_left, 10)
+
+    def test_unsettled_run_follows_every_period_until_its_end_is_confirmed(self):
+        op, following = self.cross(policy=Policy(cap=10))
+        third = replace(following, start=1400, end=2100)
+        self.db.configure(third, Policy(cap=10))
+        lefts = lambda: [self.db.balance(w, w.start).local_left for w in (following, third)]  # noqa: E731
+        self.assertEqual(lefts(), [7, 7])
+        with self.assertRaises(ValueError):
+            self.db.close_run(op, 1402, "log", 1401)  # not over yet when confirmed
+        self.db.close_run(op, 800, "log", 1401)
+        self.assertEqual(lefts(), [7, 10])
+        self.assertEqual(self.db.balance(WEEK, 1401).unreflected, 3)  # usage itself is still unconfirmed
+
+    def test_only_a_started_run_without_an_earlier_settlement_is_held(self):
+        for label, options in (("unstarted", dict(launched=False)), ("start unknown", dict(launched=False, used=3)),
+                               ("settled before", dict(used=3, at=600)), ("no usage", dict(used=0)),
+                               ("other pool", dict(pool="else"))):
+            with self.subTest(label):
+                self.setUp()
+                op, following = self.cross(**options)
+                self.assertEqual(self.db.balance(following, 703).available, 30)
+                if not options.get("launched", True):
+                    with self.assertRaises(ValueError):
+                        self.db.close_run(op, 690, "log", 712)
+        with transaction(self.path) as db, self.assertRaises(ValueError):
+            launch_in(db, "unbooked", 20)
+
+    def test_carried_review_does_not_release_the_new_review_share(self):
+        _, following = self.cross(purpose="review", policy=Policy(protect=True, review=10))
+        self.assertEqual(self.db.balance(following, 703).available, 17)
+        self.assertEqual(self.db.balance(following, 703, "review").available, 27)
+
+    def test_changed_unit_holds_new_bookings_until_attributed(self):
+        for cap, after_official in ((None, "reserved"), (10, "waiting")):
+            with self.subTest(cap=cap):
+                self.setUp()
+                op, following = self.cross(unit="calls", policy=Policy(cap=cap, protect=True))
+                self.db.settle(op, {WEEK: 3}, 705)
+                def attempt(name, at):
+                    job = replace(TASK, operation=name)
+                    return self.book(job, option(following, task=job), at=at)["state"]
+                self.assertEqual(attempt("one", 706), "waiting")
+                self.db.observe(following, Reading(710, 1300, 26), reflected=(op,))
+                self.assertEqual(attempt("two", 711), after_official)
+                self.db.close_run(op, 699, "log", 712)
+                self.assertEqual(attempt("three", 713), "reserved")
+
+    def test_end_and_settlement_keep_their_order_in_any_arrival(self):
+        def launch(op, at):
+            with transaction(self.path) as db:
+                launch_in(db, op, at)
+        for settled, accepted in ((20, False), (650, False), (698, False), (699, True), (705, True)):
+            for first in ("close", "settle"):
+                with self.subTest(settled=settled, first=first):
+                    self.setUp()
+                    self.book(TASK, option())
+                    op = TASK.key()
+                    launch(op, 20)
+                    close = lambda: self.db.close_run(op, 699, "log", 705)  # noqa: E731
+                    settle = lambda: self.db.settle(op, {WEEK: 3}, settled)  # noqa: E731
+                    calls = [close, settle] if first == "close" else [settle, close]
+                    if accepted:
+                        for call in calls * 2:
+                            call()
+                    else:  # The first record stands and its replay is harmless. The other one is refused.
+                        for _ in range(2):
+                            calls[0]()
+                            with self.assertRaises(ValueError):
+                                calls[1]()
+                    # Refusing a settlement leaves the reservation, never a free share.
+                    self.assertEqual(self.db.balance(WEEK, 60).unreflected, 3)
+                    with self.assertRaises(ValueError):
+                        launch(op, 21)
+                    launch(op, 20)
+
+    def test_settlement_stamped_before_the_start_cannot_place_the_usage(self):
+        def run(settled, policy=Policy(cap=10, protect=True)):
+            self.setUp()
+            self.book(TASK, option())
+            with transaction(self.path) as db:
+                launch_in(db, TASK.key(), 690)
+            for _ in range(2):
+                self.db.settle(TASK.key(), {WEEK: 3}, settled)
+            later = [replace(WEEK, start=700 * n, end=700 * (n + 1)) for n in (1, 2)]
+            for w in later:
+                self.db.configure(w, policy)
+                self.db.observe(w, Reading(w.start + 1, w.end, 30))
+            return TASK.key(), *later
+        def rooms(*windows):
+            return [(b.local_left, b.available, b.unattributed)
+                    for b in (self.db.balance(w, w.start + 10) for w in windows)]
+        held, free = (7, 7, 3), (10, 10, 0)
+
+        op, second, third = run(690)  # ordinary clock: settled in the old period
+        self.assertEqual(rooms(second, third), [free, free])
+        op, second, third = run(680)
+        self.assertEqual(rooms(second, third), [held, held])
+        for ended, at in ((689, 712), (713, 712)):
+            with self.subTest(ended=ended), self.assertRaises(ValueError):
+                self.db.close_run(op, ended, "log", at)
+        for _ in range(2):
+            self.db.close_run(op, 690, "log", 712)
+        self.assertEqual(rooms(second, third), [free, free])
+        self.db.settle(op, {WEEK: 3}, 680)  # a replay after the recovery is still harmless
+        with self.assertRaises(ValueError):
+            self.db.settle(op, {WEEK: 4}, 680)
+
+        op, second, third = run(680)  # confirmed to reach the next period
+        self.db.close_run(op, 701, "log", 712)
+        self.assertEqual(rooms(second, third), [(7, 7, 0), free])
+
+        op, second, third = run(680)  # an official value bounds the usage for later periods only
+        self.db.observe(second, Reading(720, 1400, 27), reflected=(op,))
+        self.assertEqual(rooms(second, third), [held, free])
+
+    def test_start_cannot_follow_its_settlement(self):
+        self.book(TASK, option())
+        self.db.settle(TASK.key(), {WEEK: 0}, 15)  # proved not started
+        with transaction(self.path) as db, self.assertRaises(ValueError):
+            launch_in(db, TASK.key(), 16)
+
+    def test_racing_end_and_earlier_settlement_accept_exactly_one(self):
+        for _ in range(8):
+            self.setUp()
+            self.book(TASK, option())
+            op, gate = TASK.key(), Barrier(2)
+            with transaction(self.path) as db:
+                launch_in(db, op, 20)
+            def attempt(call):
+                gate.wait()
+                try:
+                    call()
+                    return True
+                except ValueError:
+                    return False
+            with ThreadPoolExecutor(2) as pool:
+                done = list(pool.map(attempt, (lambda: self.db.close_run(op, 699, "log", 705),
+                                               lambda: self.db.settle(op, {WEEK: 3}, 650))))
+            self.assertEqual(sum(done), 1)
+
+    def test_confirmed_usage_in_another_unit_waits_for_a_later_period(self):
+        op, following = self.cross(unit="calls", used=3, policy=Policy(cap=10, protect=True))
+        self.db.close_run(op, 700, "log", 712)  # also spent in this period
+        def attempt(name, w, at):
+            job = replace(TASK, operation=name)
+            item = option(w, task=job)
+            item = replace(item, approved_until=2000, proof=replace(item.proof, expires_at=2000))
+            got = self.book(job, item, at=at)
+            return got["state"], *got.get("reasons", {}).values()
+        self.assertEqual(attempt("one", following, 713), ("waiting", "carried-unit"))
+        self.db.observe(following, Reading(720, 1300, 26), reflected=(op,))
+        balance = self.db.balance(following, 721)
+        self.assertEqual((balance.blocked, balance.unmatched, balance.local_left), (True, True, 10))
+        self.assertEqual(attempt("two", following, 721), ("waiting", "carried-unit"))
+        with self.assertRaises(ValueError):  # Evidence cannot be rewritten to end the wait.
+            self.db.close_run(op, 699, "log", 722)
+        # A higher cap is not a conversion. Only the period after both times is free.
+        self.db.configure(following, Policy(cap=1000, protect=True))
+        self.assertEqual(attempt("three", following, 723), ("waiting", "carried-unit"))
+        third = replace(following, start=1400, end=2100)
+        self.db.configure(third, Policy(cap=10, protect=True))
+        self.db.observe(third, Reading(1400, 2000, 26))
+        with self.subTest("provider denial keeps its own reason"):
+            self.db.observe(third, Reading(1401, 2000, 26, blocked=True))
+            self.assertEqual(attempt("four", third, 1402), ("waiting", "provider"))
+            self.db.observe(third, Reading(1403, 2000, 26))
+        self.assertEqual(attempt("five", third, 1404)[0], "reserved")
+
+    def test_wait_reason_names_the_condition_that_binds_first(self):
+        def wait(policy, *readings, at=720):
+            self.setUp()
+            _, following = self.cross(unit="calls", used=3, policy=policy)
+            with transaction(self.path) as db:
+                db.execute("UPDATE allowance SET reading=NULL WHERE k=?", (following.key(),))
+            for reading in readings:
+                self.db.observe(following, reading)
+            job = replace(TASK, operation="next")
+            got = self.book(job, option(following, task=job), at=at)
+            self.assertTrue(self.db.balance(following, at).unmatched)
+            return list(got["reasons"].values())
+        cap, protected = Policy(cap=10), Policy(cap=10, protect=True)
+        denial = Reading(710, 1300, 30, blocked=True)
+        for label, policy, readings, expected in (
+                ("no value needed", cap, (), "carried-unit"),
+                ("expired value not needed", cap, (Reading(710, 715, 30),), "carried-unit"),
+                ("fresh value", protected, (Reading(710, 1300, 30),), "carried-unit"),
+                ("value required", protected, (), "missing"),
+                ("expired value required", protected, (Reading(710, 715, 30),), "stale"),
+                ("denied", cap, (denial,), "provider"),
+                ("denied and protected", protected, (denial,), "provider"),
+                # As without a carried unit: a failed probe keeps the denial and reports the missing value.
+                ("denied, then unreadable", cap, (denial, Reading(711, 1300, None)), "missing")):
+            with self.subTest(label):
+                self.assertEqual(wait(policy, *readings), [expected])
+
+    def test_confirmed_zero_usage_needs_no_attribution_in_another_unit(self):
+        _, following = self.cross(used=0, unit="calls")
+        job = replace(TASK, operation="next")
+        self.assertEqual(self.book(job, option(following, task=job), at=706)["state"], "reserved")
 
     def test_parent_child_and_shared_budget_all_or_nothing(self):
         parent = replace(WEEK, source="harness", pool="parent", unit="calls")

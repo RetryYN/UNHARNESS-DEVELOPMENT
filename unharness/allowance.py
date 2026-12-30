@@ -62,6 +62,9 @@ class Balance:
     available: int | None
     binding_limit: int | None
     blocked: bool
+    unattributed: int = 0  # held from earlier periods until the host confirms when the usage ended
+    unmatched: bool = False  # earlier usage in another unit may bind here
+    refused: bool = False  # blocked by the period, an explicit denial or an unreadable protected value
 
     def pace(self, planned):
         """Ratio of remaining workload to allowance before reset. Forecast only."""
@@ -81,6 +84,8 @@ _TABLES = (
          k TEXT, op TEXT, purpose TEXT NOT NULL, estimate INTEGER NOT NULL,
          actual INTEGER, settled INTEGER, reflected INTEGER, PRIMARY KEY(k,op))""",
     "CREATE INDEX IF NOT EXISTS portions_by_op ON portions(op)",
+    """CREATE TABLE IF NOT EXISTS quota_runs (
+         op TEXT PRIMARY KEY, started INTEGER, ended INTEGER, evidence TEXT)""",
 )
 
 
@@ -89,6 +94,49 @@ def _row(db, k):
     if not row:
         raise ValueError("unregistered window")
     return Policy(*json.loads(row["policy"])), Reading(*json.loads(row["reading"])) if row["reading"] else None
+
+
+def launch_in(db, op, at):
+    """Record a start made outside the GUI relay, in its own transaction. Relay starts are read from its jobs."""
+    if not count(at) or not db.execute("SELECT 1 FROM placements WHERE op=? AND booked<=?", (op, at)).fetchone():
+        raise ValueError("unbooked start")
+    rows = _runs(db, "p.op=?", op).fetchall()
+    old = _started(rows[0]) if rows else None
+    if old == at:
+        return
+    if old is not None or any(r["settled"] is not None and r["settled"] < at for r in rows):
+        raise ValueError("conflicting start")
+    db.execute("INSERT INTO quota_runs(op,started) VALUES(?,?)", (op, at))
+
+
+def _started(row):
+    # Read relay jobs directly: a copy would miss starts by an older release or before migration.
+    job = json.loads(row["job"]) if row["job"] else {}
+    return job.get("started", job["issued"]) if "run" in job else row["started"]
+
+
+def _runs(db, where, *values):
+    gui = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gui_jobs'").fetchone()
+    return db.execute(f"""SELECT p.k,p.op,coalesce(p.actual,p.estimate) AS amount,p.settled,p.reflected,
+                          r.started,r.ended,r.evidence,{'g.data' if gui else 'NULL'} AS job
+                          FROM portions p LEFT JOIN quota_runs r ON r.op=p.op
+                          {'LEFT JOIN gui_jobs g ON g.booking=p.op' if gui else ''} WHERE {where}""", values)
+
+
+def _carried(db, w):
+    """Started runs of an earlier period in this pool, unless their usage is confirmed to end before this one."""
+    # A settlement stamped before its start proves a clock fault, so it cannot place the usage in a period.
+    # Older relay writers stored the start only in gui_jobs. Consult that same source before
+    # using a settlement timestamp to exclude a completed job from the next period.
+    for row in _runs(db, "p.settled IS NULL OR p.settled>=? OR p.settled<r.started OR job IS NOT NULL", w.start):
+        start, settled, reflected = _started(row), row["settled"], row["reflected"]
+        if start is None or (settled is not None and settled < w.start and
+                             (start <= settled or (reflected is not None and reflected < w.start))):
+            continue
+        old = Window(*json.loads(row["k"]))
+        if (astuple(old)[:5] == astuple(w)[:5] and old.end <= w.start and row["amount"]
+                and (row["ended"] is None or row["ended"] >= w.start)):
+            yield row, old.unit == w.unit
 
 
 class Ledger:
@@ -137,11 +185,12 @@ class Ledger:
             if old and reading.checked == old.checked and reading != old:
                 raise ValueError("conflicting observation")
             for op in reflected:
-                row = db.execute("SELECT settled FROM portions WHERE k=? AND op=?", (k, op)).fetchone()
+                row = (db.execute("SELECT k,settled FROM portions WHERE k=? AND op=?", (k, op)).fetchone()
+                       or next((r for r, _ in _carried(db, w) if r["op"] == op), None))
                 if not row or row["settled"] is None or row["settled"] > reading.checked:
                     raise ValueError("unconfirmed or later settlement")
                 db.execute("UPDATE portions SET reflected=coalesce(reflected,?) WHERE k=? AND op=?",
-                           (reading.checked, k, op))
+                           (reading.checked, row["k"], op))
             db.execute("UPDATE allowance SET reading=? WHERE k=?", (json.dumps(astuple(reading)), k))
             return True
 
@@ -149,6 +198,22 @@ class Ledger:
         """Host-confirmed final consumption, including failures. A lost receipt stays reserved."""
         with transaction(self.path) as db:
             settle_in(db, op, actuals, at)
+
+    def close_run(self, op, ended, evidence, at):
+        """Host-confirmed time of the last usage, children included. A report or settlement time is not proof."""
+        if not count(ended) or not count(at) or ended > at or not tag(evidence):
+            raise ValueError("unconfirmed end")
+        with transaction(self.path) as db:
+            rows = _runs(db, "p.op=?", op).fetchall()
+            begin = _started(rows[0]) if rows else None
+            if begin is None or ended < begin or any(
+                    r["settled"] is not None and begin <= r["settled"] < ended for r in rows):
+                raise ValueError("unknown start or inconsistent end")
+            if rows[0]["ended"] is not None and (rows[0]["ended"], rows[0]["evidence"]) != (ended, evidence):
+                raise ValueError("conflicting end")
+            db.execute("""INSERT INTO quota_runs VALUES(?,?,?,?) ON CONFLICT(op)
+                          DO UPDATE SET ended=excluded.ended,evidence=excluded.evidence""",
+                       (op, begin, ended, evidence))
 
     def balance(self, w, now, purpose="work"):
         with transaction(self.path) as db:
@@ -180,6 +245,13 @@ def settle_in(db, op, actuals, at):
     amounts = {w.key(): n for w, n in actuals.items()}
     if set(amounts) != {r["k"] for r in rows}:
         raise ValueError("different scopes")
+    run = _runs(db, "p.op=?", op).fetchone()
+    if run["settled"] is None:  # a replay changes nothing
+        if run["ended"] is not None and at < run["ended"]:  # keep the reservation until resolved
+            raise ValueError("inconsistent settlement")
+        begin = _started(run)
+        if begin is not None and at < begin:  # accepted, but keep the start so that the fault stays visible
+            db.execute("INSERT OR IGNORE INTO quota_runs(op,started) VALUES(?,?)", (op, begin))
     for r in rows:
         n = amounts[r["k"]]
         if at < r["booked"] or (r["actual"] is not None and r["actual"] != n):
@@ -205,15 +277,24 @@ def inspect(db, w, now, purpose):
                        FROM portions WHERE k=? GROUP BY purpose""", (k,)):
         used[row["purpose"]] = row["amount"]
         pending += row["pending"]
+    # Usage in this period is possible but its share is unknown: hold it all, outside the protected shares.
+    carried, unattributed, unmatched = 0, 0, False
+    for row, same_unit in _carried(db, w):
+        if same_unit:
+            carried += row["amount"]
+            unattributed += row["amount"] if row["ended"] is None else 0
+            pending += row["amount"] if row["reflected"] is None else 0
+        else:  # An official value cannot show how much of a local cap in another unit was used.
+            unmatched |= row["reflected"] is None or policy.cap is not None
     # A charge draws down its own protected share, never another purpose’s share.
     keep = sum(max(0, getattr(policy, p) - used.get(p, 0))
                for p in ("review", "emergency", "benchmark") if p != purpose)
-    left = None if policy.cap is None else policy.cap - sum(used.values())
+    left = None if policy.cap is None else policy.cap - sum(used.values()) - carried
     provider = None if remaining is None else remaining - pending
     def room(*amounts):
         values = [v for v in amounts if v is not None]
         return min(values) - keep if values else None
     hard = room(left, provider if policy.protect else None)
-    blocked = not current or bool(r and r.blocked) or (policy.protect and remaining is None)
+    refused = not current or bool(r and r.blocked) or (policy.protect and remaining is None)
     return Balance(state, r.checked if r else None, w.end, remaining, pending, left, keep,
-                   room(left, provider), hard, blocked)
+                   room(left, provider), hard, refused or unmatched, unattributed, unmatched, refused)

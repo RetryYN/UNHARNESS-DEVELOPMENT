@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from allowance import Ledger, Policy, Reading
 from gui_relay import Brief, Peer, Renewal, Session, Supervisor, Transfer
-from placement import ReviewPlan
+from placement import ReviewPlan, place
 from runtime import transaction
 from test_placement import option, TASK, WEEK
 
@@ -360,6 +360,77 @@ class Relay(unittest.TestCase):
             self.assertEqual(self.host.holds(), [dict(operation="one", generation=1, reason="expired-unsettled")])
         self.complete("ag", task_for("two", target="tree2"), "done")
         self.assertNotIn("run", self.host.status("one"))
+
+    def cross_week(self):
+        """Connections and the brief outlive WEEK, which ends at 700."""
+        for actor, (_, family) in ACTORS.items():
+            self.ui[actor] = self.host.bind(Peer(actor, 2), candidate(actor, TASK).route, family, 890)
+        self.source = self.ui["codex"]
+        self.host.ledger.observe(replace(WEEK, source="ag"), Reading(2, 700, 60))
+        self.now = 690
+        self.offer(brief=replace(BRIEF, deadline=780))
+        ag = self.ui["ag"]
+        ag.ack(ag.listen()[0]["seq"])
+        return ag, replace(WEEK, source="ag", start=700, end=1400)
+
+    def test_running_job_in_an_older_ledger_is_held_before_the_supervisor_opens(self):
+        ag, following = self.cross_week()
+        run = ag.start("one", 1, "tree1", "q1")["run"]
+        with transaction(self.path) as db:
+            db.execute("DROP TABLE quota_runs")
+        ledger = Ledger(self.path)  # First use by the new release, without a Supervisor.
+        ledger.configure(following, Policy(protect=True))
+        ledger.observe(following, Reading(705, 1300, 4))
+        self.assertEqual(ledger.balance(following, 705).available, 1)
+        two = task_for("two", target="tree2")
+        item = option(following, name="ag-model", provider="gemini", task=two)
+        self.assertEqual(place(ledger, two, [item], 705, reserve=True)["state"], "waiting")
+        self.now = 706
+        self.host = self.reopen()
+        self.assertEqual(self.host.ledger.balance(following, 706).available, 1)
+        ag.report("one", 1, run, "done", "proof")
+        self.host.confirm("one", 1, target="tree1", run=run, evidence="proof", decision="done",
+                          actuals={replace(WEEK, source="ag"): 1}, observed=("ag", "gemini"))
+        booking = self.host.status("one")["booking"]
+        with self.assertRaises(ValueError):
+            ledger.close_run(booking, 689, "log", 707)  # before the recorded start
+        ledger.close_run(booking, 699, "log", 707)
+        self.assertEqual(ledger.balance(following, 707).available, 4)
+        self.assertEqual(place(ledger, two, [item], 707, reserve=True)["state"], "reserved")
+
+    def test_clock_fault_at_receipt_is_held_until_the_host_confirms_the_end(self):
+        ag, following = self.cross_week()
+        self.now = 695  # booked at 690
+        run = ag.start("one", 1, "tree1", "q1")["run"]
+        ag.report("one", 1, run, "done", "proof")
+        final = dict(target="tree1", run=run, evidence="proof", decision="done",
+                     actuals={replace(WEEK, source="ag"): 2}, observed=("ag", "gemini"))
+        self.now = 692
+        self.assertEqual(self.host.confirm("one", 1, **final), "confirmed")
+        self.assertEqual(self.host.confirm("one", 1, **final), "confirmed")
+        booking, ledger = self.host.status("one")["booking"], self.host.ledger
+        ledger.configure(following, Policy(cap=10))
+        self.now = 705
+        self.assertEqual(ledger.balance(following, 705).unattributed, 2)
+        # The old GUI could settle without creating quota_runs, even alongside a newer host.
+        with transaction(self.path) as db:
+            db.execute("DELETE FROM quota_runs WHERE op=?", (booking,))
+        reopened = Ledger(self.path)
+        balance = reopened.balance(following, 705)
+        self.assertEqual((balance.local_left, balance.unreflected, balance.unattributed), (8, 2, 2))
+        reopened.close_run(booking, 697, "log", 705)
+        self.assertEqual(self.host.confirm("one", 1, **final), "confirmed")
+        self.assertEqual(ledger.balance(following, 705).local_left, 10)
+
+    def test_unstarted_booking_of_the_old_week_cannot_start(self):
+        ag, following = self.cross_week()
+        self.host.ledger.configure(following, Policy(protect=True))
+        self.now = 705
+        self.host.ledger.observe(following, Reading(705, 1300, 60))
+        with self.assertRaises(ValueError):
+            ag.start("one", 1, "tree1", "q1")
+        self.assertNotIn("run", self.host.status("one"))
+        self.assertEqual(self.host.ledger.balance(following, 705).available, 60)
 
     def test_replay_after_commit_before_ack_preserves_one_charge_and_one_receipt(self):
         self.offer(brief=replace(BRIEF, deadline=20))

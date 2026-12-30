@@ -85,6 +85,8 @@ def _evaluate(db, task, option, now, pinned, pending_work=None):
             room = inspect(db, w, now, task.purpose)
         except ValueError:
             return "scope", None
+        if room.unmatched and not room.refused:
+            return "carried-unit", None
         if room.blocked:
             return ("provider" if room.state == "fresh" else room.state), None
         pending = pending_work.get(w, 0) if pending_work else 0

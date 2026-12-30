@@ -9,9 +9,9 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import time
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import handoff_trial as tr
 from handoff_trial import rt
@@ -74,10 +74,6 @@ def instrument():
                 rt.Control(path).set_history(current["t"], readable=False)
             if stage == "revoked":
                 rt.Control(path).revoke(current["t"])
-            if stage == "expired":
-                with rt.transaction(path) as db:
-                    end = host.grant_end(db, current["t"])
-                time.sleep(max(0, end - rt.now_ms() + 2) / 1000)
             if stage in ("exit", "stopped", "timeout", "tamper", "hidden", "expired", "revoked"):
                 stop()
 
@@ -108,8 +104,6 @@ class Supervised(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.root / (stage + ".db")
         self.ticket = tr.issue(self.path, "job")
-        if stage == "expired":
-            rt.Control(self.path).grant(self.ticket, enabled=True, expires=rt.now_ms()+2500)
         self.args = [str(self.path), *tr.IDENTITY]
         self.cli = [sys.executable, "-B", host.__file__, *self.args]
 
@@ -283,12 +277,31 @@ class Supervised(unittest.TestCase):
                     self.verify(state, starts)
 
 
+def observe(args):
+    # Run the same supervisor with a test-only receiver bootstrap.
+    host.__file__ = __file__
+    path = Path(args[0])
+    if path.stem != "expired":
+        return host.supervise(args)
+
+    recover = host.Watch.recover
+
+    def recover_after_expiry(watch, process, orphans):
+        # Move only the supervisor's clock after the receiver has died.
+        # Startup and child-exit recording retain the ordinary grant lifetime.
+        with rt.transaction(path) as db:
+            expiry, = db.execute("SELECT expires FROM watch_record").fetchone()
+        with patch.object(rt, "now_ms", return_value=expiry):
+            return recover(watch, process, orphans)
+
+    with patch.object(host.Watch, "recover", recover_after_expiry):
+        return host.supervise(args)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--receiver"]:
         instrument()
     elif sys.argv[1:2] == ["--observe"]:
-        # Run the same host with a test-only receiver bootstrap.
-        host.__file__ = __file__
-        sys.exit(host.supervise(sys.argv[2:]))
+        sys.exit(observe(sys.argv[2:]))
     else:
         unittest.main()

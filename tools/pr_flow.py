@@ -24,6 +24,8 @@ UNREADABLE = (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessErr
 VERDICT = {"repository", "pr", "id", "kind", "source", "at", "verified", "independent", "mission", "result",
            "family", "base", "head", "tree", "writers", "writers_complete", "component", "composition",
            "expires", "findings"}
+OBJECTION = {"repository", "pr", "id", "kind", "source", "at", "verified", "independent", "result",
+             "family", "base", "head", "tree"}  # Enough to record a rejection or a serious finding.
 
 
 def series(name):
@@ -90,50 +92,57 @@ def next_step(repo, number, base, head, directory, get=gate.github):
 
 
 def record(directory, verdict):
-    """Append the writers and one reviewer verdict. Findings and severities are copied unchanged."""
-    require(isinstance(verdict, dict) and set(verdict) == VERDICT,
-            "missing or unknown fields: " + ", ".join(sorted(VERDICT ^ set(verdict))))
-    # The dry run below refuses other results: the exact fields leave no room for resolve or withdraw.
-    require(verdict["kind"] in ("github", "external"), "only a reviewer verdict")
-    require(all(isinstance(verdict[k], str) and verdict[k].strip()
-                for k in ("repository", "mission", "component", "composition", "expires")), "empty evidence")
-    require(datetime.fromisoformat(verdict["expires"]).tzinfo is not None, "expiry needs a time zone")
-    writers = verdict["writers"]
-    require(isinstance(writers, list) and writers, "writers are required")
-    pr = verdict["pr"]
-    review = {k: v for k, v in verdict.items() if k not in ("writers", "writers_complete")}
-    review.update(family=series(verdict["family"]), revoked=False)
-    declared = dict(pr=pr, id=f"{verdict['id']}:writers", kind="writers", head=verdict["head"],
-                    families=sorted({series(n) for n in writers}), complete=verdict["writers_complete"],
-                    verified=verdict["verified"], at=verdict["at"], source=verdict["source"])
+    """Append one reviewer verdict, and its writers once confirmed. Everything given is copied unchanged."""
+    require(isinstance(verdict, dict) and OBJECTION <= set(verdict) <= VERDICT,
+            "missing or unknown fields: " + ", ".join(sorted(OBJECTION - set(verdict) | set(verdict) - VERDICT)))
+    require(verdict["kind"] in ("github", "external") and verdict["result"] in ("pass", "reject"),
+            "only a reviewer's pass or reject: use review_records.py for the rest")
+    require(isinstance(verdict["repository"], str) and verdict["repository"].strip(), "empty repository")
+    pr, writers = verdict["pr"], verdict.get("writers")
     current = records.version(verdict["base"], verdict["head"], verdict["tree"])
-    rows = [records.encode(row) for row in (declared, review)]
+    rows = [records.encode(dict(verdict, family=series(verdict["family"]), revoked=False))]
 
     def settled(lines):
         return records.reconcile(lines, pr, current, set(), as_of=datetime.now(timezone.utc))[2]
 
-    settled(rows)  # Opening the journal creates it, so refuse a bad verdict first.
+    settled(rows)  # Opening the journal creates it, so refuse a malformed verdict first.
+    confirmed = (verdict["verified"] is True and verdict.get("writers_complete") is True
+                 and records.named(writers) is not None)
+    # The gate holds on these even when unverified. Never lose one over what only an approval needs.
+    objection = verdict["result"] == "reject" or any(
+        f.get("state") != "resolved" and f["severity"].strip().lower() != "low" for f in verdict.get("findings", []))
+    if not objection:
+        require(set(verdict) == VERDICT, "missing fields: " + ", ".join(sorted(VERDICT - set(verdict))))
+        require(confirmed, "confirm the original and every writer before recording a pass")
+        require(all(isinstance(verdict[k], str) and verdict[k].strip()
+                    for k in ("mission", "component", "composition", "expires")), "empty evidence")
+        require(datetime.fromisoformat(verdict["expires"]).tzinfo is not None, "expiry needs a time zone")
+    if confirmed:  # An unconfirmed list would unsettle every other declaration for this head.
+        rows.insert(0, records.encode(dict(
+            pr=pr, id=f"{verdict['id']}:writers", kind="writers", head=verdict["head"], complete=True, verified=True,
+            families=sorted({series(n) for n in writers}), at=verdict["at"], source=verdict["source"])))
     # One lock covers the check and both lines. A bad line would make the whole journal unreadable.
     with records.journal(directory, pr) as stream:
         lines = stream.readlines()
         new = [line for line in rows if line not in lines]
-        require(settled(lines + new) or not settled(lines), "verdict would unsettle the recorded writers")
+        require(settled(lines + new) or objection or not settled(lines), "verdict would unsettle the recorded writers")
         stream.write(b"".join(new))
         stream.flush()
         os.fsync(stream.fileno())
 
 
-def receipt(step, link, given):
-    """The link with a receipt that progress_sync accepts. `given` is what the receiver confirmed."""
+def receipt(step, link, given, request):
+    """The link with a receipt that progress_sync accepts. `given` is what the receiver confirmed.
+
+    The original request and base go with it, so later policy or source revisions keep the receipt.
+    """
     require(step["action"] == "receive", f"not ready for receipt: {step.get('reason', step['action'])}")
     require(isinstance(given, dict) and set(given) == {"ref", "recipient", "verified"}, "incomplete receipt")
     require((link["repo"], link["number"], link["head"]) == (step["repository"], step["pr"], step["head"]),
             "link does not match the observed PR")
     decision = dict({k: link[k] for k in ("repo", "number", "head", "run")}, **given,
-                    base=step["base"], commit=step["merge"], kind="received", valid=True)
-    if "request" in link:
-        decision["request"] = link["request"]
-    result = dict(link, decision=decision)
+                    request=request, base=step["base"], commit=step["merge"], kind="received", valid=True)
+    result = dict(link, request=request, base=step["base"], decision=decision)
     sync.require_receipt(sync.checked_decision(result, step["base"]), result, step["base"], step["merge"])
     return result
 
@@ -160,9 +169,10 @@ def receive(host, links, task, given, previous=None):
     # A receipt can hide a changed run or replace a rejection, so look before adding it.
     refreshed(links, "receive")
     # That state also proves the link has the order's base. The journal is not read after a merge.
-    step = next_step(link["repo"], link["number"], host["orders"][task]["base"], link["head"], None,
+    order = host["orders"][task]
+    step = next_step(link["repo"], link["number"], order["base"], link["head"], None,
                      lambda path: pages(path, False))
-    links = dict(links, **{task: receipt(step, link, given)})
+    links = dict(links, **{task: receipt(step, link, given, order["run"])})
     return dict(links=links, refresh=refreshed(links, "received"))
 
 
@@ -195,6 +205,7 @@ def main():
                 result = dict(recorded=given["id"])
             else:
                 previous = read(args.previous) if args.previous else None
+                require(args.previous is None or previous is not None, "invalid previous checkpoint")
                 result = receive(read(args.host), read(args.links), args.task, given, previous)
     except UNREADABLE as error:
         print("hold:", reason(error), file=sys.stderr)

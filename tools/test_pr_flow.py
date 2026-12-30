@@ -66,7 +66,7 @@ class Flow(unittest.TestCase):
         done = self.step()
         self.assertEqual((done["action"], done["merge"]), ("receive", MERGE))
         given = dict(ref="example/receipt/1", recipient="owner", verified=True)
-        self.host.links["A"] = flow.receipt(done, self.host.link, given)
+        self.host.links["A"] = flow.receipt(done, self.host.link, given, self.host.host["orders"]["A"]["run"])
         report = self.host.refresh()
         self.assertEqual(report["states"], {"A": "received"})
         self.assertEqual(report["roadmap"]["assigned"], {"ag": "B"})
@@ -79,12 +79,10 @@ class Flow(unittest.TestCase):
                 (dict(family="gpt"), "independent_review", "no current"),
                 (dict(family="unheard"), "independent_review", "no current"),
                 (dict(writers=["unheard"]), "hold", "incomplete writer"),
-                (dict(writers_complete=False), "hold", "incomplete writer"),
                 (dict(tree="e"*40), "independent_review", "no current"),
                 (dict(head="e"*40), "hold", "incomplete writer"),
                 (dict(base="e"*40), "independent_review", "no current"),
                 (dict(expires="2025-01-02T00:00:00Z"), "independent_review", "no current"),
-                (dict(verified=False), "hold", "incomplete writer"),
                 (dict(findings=[finding]), "hold", "unresolved"),
                 (dict(result="reject"), "hold", "unresolved")):
             with self.subTest(changes=changes), TemporaryDirectory() as tmp:
@@ -98,6 +96,34 @@ class Flow(unittest.TestCase):
         flow.record(self.directory, self.verdict(findings=findings))
         self.assertEqual(json.loads(self.journal().splitlines()[1])["findings"], findings)
 
+    def test_an_objection_is_recorded_whatever_else_is_missing(self):
+        serious = dict(findings=[dict(severity="High", title="synthetic")])
+        short = {k: v for k, v in self.verdict().items() if k in flow.OBJECTION}
+        objections = [short | dict(result="reject")]
+        for base in (dict(result="reject"), serious):
+            objections += [self.verdict(**base, **changes) for changes in (
+                {}, dict(verified=False), dict(writers_complete=False), dict(writers=["gpt", "gemini"]),
+                dict(writers=[]), dict(component=" ", composition=None, expires="", mission=""))]
+        for number, objection in enumerate(objections):
+            for passed_first in (True, False):
+                with self.subTest(number=number, passed_first=passed_first), TemporaryDirectory() as tmp:
+                    if passed_first:
+                        flow.record(Path(tmp), self.verdict())
+                        self.assertEqual(self.step(directory=Path(tmp))["action"], "merge_evidence")
+                    flow.record(Path(tmp), objection | dict(id="objection", family="claude"))
+                    self.assertEqual(self.step(directory=Path(tmp))["action"], "hold")
+                    row = json.loads((Path(tmp) / "11.jsonl").read_bytes().splitlines()[-1])
+                    self.assertEqual({k: row[k] for k in objection if k not in ("id", "family")},
+                                     {k: v for k, v in objection.items() if k not in ("id", "family")})
+
+    def test_an_unconfirmed_objection_does_not_block_a_later_pass_of_the_same_family(self):
+        for changes in (dict(verified=False), dict(writers_complete=False)):
+            with self.subTest(changes=changes), TemporaryDirectory() as tmp:
+                flow.record(Path(tmp), self.verdict(result="reject", **changes))
+                self.assertEqual(self.step(directory=Path(tmp))["action"], "hold")
+                flow.record(Path(tmp), self.verdict(id="review-2", at="2025-01-01T00:00:02Z"))
+                self.assertEqual(self.step(directory=Path(tmp))["action"], "merge_evidence")
+
     def test_incomplete_or_conflicting_verdicts_leave_the_journal_alone(self):
         bad = [{k: v for k, v in self.verdict().items() if k != key} for key in flow.VERDICT]
         bad += [self.verdict(**changes) for changes in (
@@ -105,17 +131,25 @@ class Flow(unittest.TestCase):
             dict(component=" "), dict(composition=None), dict(expires="2100-01-01T00:00:00"),
             dict(mission=""), dict(repository=""), dict(findings={}), dict(findings=[{}]),
             dict(findings=[dict(severity=" ")]), dict(at="2100-01-01T00:00:00Z"), dict(tree=None),
-            dict(source=""), dict(independent="yes"))]
+            dict(source=""), dict(independent="yes"), dict(verified=False), dict(writers_complete=False),
+            dict(findings=["text"]), dict(verified=False, findings=[dict(severity=" low ", title="a")]),
+            dict(verified=False, findings=[dict(severity="High", title="a", state="resolved")]))]
+        bad += [{k: v for k, v in self.verdict(result="reject").items() if k != key} for key in flow.OBJECTION]
+        bad.append(self.verdict(result="reject", note="extra"))
         for verdict in bad:
             with self.subTest(verdict=verdict), self.assertRaises((ValueError, KeyError, TypeError)):
                 flow.record(self.directory, verdict)
         self.assertEqual(list(self.directory.iterdir()), [])  # An empty journal would turn next into a hold.
+        for why, verdict in (("unknown fields: tree", {k: v for k, v in self.verdict().items() if k != "tree"}),
+                             ("review_records.py", self.verdict(result="resolved"))):
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                flow.record(self.directory, verdict)
         flow.record(self.directory, self.verdict())
         before = self.journal()
         for why, changes in (("conflicting id", dict(result="reject")),
                              ("unsettle", dict(id="2", writers=["gpt", "claude"])),
-                             ("unsettle", dict(id="2", writers_complete=False)),
-                             ("unsettle", dict(id="2", verified=False))):
+                             ("confirm the original", dict(id="2", writers_complete=False)),
+                             ("confirm the original", dict(id="2", verified=False))):
             with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, why):
                 flow.record(self.directory, self.verdict(**changes))
             self.assertEqual(self.journal(), before)
@@ -152,8 +186,9 @@ class Flow(unittest.TestCase):
             self.assertIn("differs", self.step()["reason"])
         self.host.pr.update(state="open", merged=False)
         # The head can move and return between reads, so the compared version must be the requested one.
-        with patch.object(flow.gate, "verify", return_value=dict(base=BASE, head=TREE)):
-            self.assertIn("differs", self.step()["reason"])
+        for version in (dict(base=BASE, head=TREE), dict(base=TREE, head=HEAD)):
+            with patch.object(flow.gate, "verify", return_value=version):
+                self.assertIn("differs", self.step()["reason"])
         del self.api["actions/runs/1"]
         self.assertEqual(self.step()["reason"], "cannot confirm required CI")
 
@@ -171,6 +206,13 @@ class Flow(unittest.TestCase):
             # The last observation before the final reread is the review comparison.
             held = self.step(moving(f"compare/{BASE}...{HEAD}", head=dict(sha=TREE)))
             self.assertEqual(held["action"], "hold")
+        for changes in (dict(state="closed"), dict(draft=True), dict(merged=True), dict(merge_commit_sha=TREE)):
+            def verified(*_):
+                self.host.pr.update(changes)  # After the last read of the review comparison.
+                return dict(base=BASE, head=HEAD)
+            with self.subTest(changes=changes), patch.dict(self.host.pr), \
+                    patch.object(flow.gate, "verify", side_effect=verified):
+                self.assertEqual(self.step()["reason"], "PR changed during observation")
         self.merge()
         held = self.step(moving(self.host.main_query, merge_commit_sha=TREE))
         self.assertEqual((held["action"], held["reason"]), ("hold", "PR changed during observation"))
@@ -182,28 +224,47 @@ class Flow(unittest.TestCase):
         for step, row, value in (
                 (dict(done, action="wait_main_ci"), link, given),
                 (done, dict(link, head=BASE), given), (done, dict(link, number=2), given),
+                (done, dict(link, repo="other/owner"), given),
                 (done, link, dict(given, recipient="other")), (done, link, dict(given, verified=False)),
                 (done, link, dict(given, ref=" ")), (done, link, dict(ref="x", recipient="owner")),
                 (done, link, dict(given, revoked=True)), (done, link, dict(given, note="extra"))):
             with self.subTest(step=step["action"], value=value), self.assertRaises(ValueError):
-                flow.receipt(step, row, value)
-        archived = flow.receipt(done, dict(link, request="original", base=BASE), given)
-        self.assertEqual(archived["decision"]["request"], "original")
+                flow.receipt(step, row, value, "original")
+        archived = flow.receipt(done, link, given, "original")
+        self.assertEqual((archived["request"], archived["base"], archived["decision"]["request"]),
+                         ("original", BASE, "original"))
 
-    def command(self, argv, value):
+    def command(self, argv, value, raw=None):
         out = StringIO()
         with patch("sys.argv", ["pr_flow.py", *map(str, argv)]), patch("sys.stdout", out), \
                 patch("sys.stderr", out), patch.object(flow, "pages", self.host.reader()), \
-                patch("sys.stdin", SimpleNamespace(buffer=BytesIO(json.dumps(value).encode()))):
+                patch("sys.stdin", SimpleNamespace(buffer=BytesIO(raw or json.dumps(value).encode()))):
             return flow.main(), out.getvalue()
 
     def receive(self, *, previous=None):
         paths = [self.directory / f"{name}.json" for name in ("host", "links", "previous")]
         for path, value in zip(paths, (self.host.host, self.host.links, previous)):
             path.write_text(json.dumps(value), encoding="utf-8")
-        extra = ["--previous", paths[2]] if previous else []
+        extra = [] if previous is None else ["--previous", paths[2]]
         return self.command(["receive", *paths[:2], "A", *extra],
                             dict(ref="example/receipt/1", recipient="owner", verified=True))
+
+    def test_commands_refuse_ambiguous_input_and_hide_raw_errors(self):
+        self.merge()
+        self.assertEqual(self.receive()[0], 0)
+        paths = [self.directory / f"{name}.json" for name in ("host", "links")]
+        given = b'{"ref": "a", "ref": "b", "recipient": "owner", "verified": true}'
+        double = json.dumps(self.verdict()).encode().replace(b'"id":', b'"id": "first", "id":')
+        for argv, raw in ((["receive", *paths, "A"], given), (["record", self.directory], double)):
+            code, out = self.command(argv, None, raw)
+            self.assertEqual(code, 1)
+            self.assertIn("duplicate", out)
+        self.assertEqual(self.journal(), b"")
+        good = dict(ref="a", recipient="owner", verified=True)
+        for argv, raw in ((["receive", *paths, "secret-task"], None), (["receive", *paths, "A"], b"secret-text"),
+                          (["receive", self.directory / "secret-file", paths[1], "A"], None)):
+            code, out = self.command(argv, good, raw)
+            self.assertEqual((code, out), (1, "hold: missing or unreadable evidence\n"))
 
     def test_commands_keep_the_journal_outside_the_checkout(self):
         inside = flow.ROOT / "journal"
@@ -229,6 +290,23 @@ class Flow(unittest.TestCase):
                 self.assertEqual(result["refresh"]["states"], {"A": "received"})
                 self.assertEqual(result["refresh"]["remaining"], ["B", "C"])
         self.assertEqual(self.receive(previous=dict(repo="other/owner", pending=[]))[0], 1)
+        paths = [self.directory / f"{name}.json" for name in ("host", "links", "previous")]
+        paths[2].write_text("null", encoding="utf-8")  # Not the same as an omitted option.
+        code, out = self.command(["receive", *paths[:2], "A", "--previous", paths[2]],
+                                 dict(ref="example/receipt/1", recipient="owner", verified=True))
+        self.assertEqual(code, 1)
+        self.assertIn("previous checkpoint", out)
+
+    def test_the_receipt_survives_later_policy_and_source_revisions(self):
+        self.merge()
+        self.host.links = json.loads(self.receive()[1])["links"]
+        self.host.host["board"]["observed"]["issue-1"]["version"] = "v2"
+        for policy in ({}, dict(return_value="revised")):
+            with patch.object(flow.sync.dev, "binding", **policy) if policy else patch.dict({}):
+                report = self.host.refresh()
+                self.assertEqual((report["states"], report["remaining"], report["roadmap"]["assigned"]),
+                                 ({"A": "received"}, ["B", "C"], {"ag": "B"}))
+                self.assertIsNotNone(report["preview"])
 
     def test_receive_never_hides_a_changed_run_or_an_earlier_decision(self):
         self.merge()
@@ -261,7 +339,8 @@ class Flow(unittest.TestCase):
         single.assert_called_once_with("x")
         with patch.object(flow.subprocess, "check_output", return_value=b"[[1], [2]]") as call:
             self.assertEqual(flow.pages("x", True), [[1], [2]])
-        self.assertEqual(call.call_args.args[0][-3:], ["--paginate", "--slurp", "x"])
+        call.assert_called_once_with(["gh", "api", "--hostname", "github.com", "--paginate", "--slurp", "x"],
+                                     stderr=flow.subprocess.PIPE, timeout=120)
         with patch.object(flow.subprocess, "check_output", return_value=b'[{"a": 1, "a": 2}]'), \
                 self.assertRaisesRegex(ValueError, "duplicate"):
             flow.pages("x", True)

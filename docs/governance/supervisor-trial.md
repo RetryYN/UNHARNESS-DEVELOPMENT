@@ -27,6 +27,14 @@ for tick in serve(host, source, permits, stop, interval=30):
 
 CI 失敗の調査には `scope` の許可に `Incident(repository, number, base, head, workflow, job)` を結び付けます。必須ジョブを発行できずに終了した場合は、`runs` に記録した実行 ID と試行番号を `RunIncident(repository, number, base, head, workflow, run, attempt)` に結び付けます。以前のチェックが残るときは、ジョブを発行した直近の試行までさかのぼって照合します。以前のジョブを今回の調査や合流の根拠には使いません。照合に失敗したら該当する調査だけ保留します。原因が判明したら既存の差戻し手順で修正と再検査を選び、新版について独立判定をやり直します。失敗を根拠に書き込み権限を増やしません。
 
+### 実装1件を担当へ渡す
+
+[worker_dispatch.py](../../tools/worker_dispatch.py) は、手書きの許可に基づく実装（`build`）1件を予約し、担当の返信を台帳へ戻します。`python3 -B tools/worker_dispatch.py HOST.json status` で次の操作を確認し、`reserve`、`letter`、`sending`、`sent`、`start`、`result` の順に進めます。依頼文は進行役が既存の手段で送ります。設定と台帳は作業木の外に置き、担当には専用のクローンを用意します。リンクした作業木は使えません。設定の形は[合成例](../../tools/test_worker_dispatch.py)を参照してください。
+
+- 送信の直前に `sending`、送信を確認したら `sent` を記録します。結果が不明なら相手のスレッドを確認し、未着と確かめた場合だけ `sending --undelivered` に確認内容を添えて再送します。
+- `result` は Git で対象版からの続き、変更範囲、未コミットの有無を確かめます。検査結果とモデル名は再確認しないので、進行役が原本と照合してから渡します。成果の版は制御ファイルの `build_output` に書き込みます。
+- `seats` の `proof` には、進行役が確認した配置の審査結果を記録します。差戻し、交代、期限切れ、停止はこのコマンドで扱いません。元のホストの手順を使います。
+
 ## 受領・差戻し・合流・計画改訂と進捗の同期
 
 進行役はこれらのイベントを受け取った時と交代・再接続時に、[進捗の再計算](../../tools/progress_sync.py)の `refresh(host, repo, links, get, previous=checkpoint)` を呼びます。通知の欠落を補う巡回も同じ処理を使います。`host` は最新の作業計画・依頼・実行状態を読んだもの、`repo` は対象リポジトリ、`get` は [Issue 収集](../../tools/issue_intake.py)と同じページ取得に加え、PR 詳細、コミット比較、必須 CI を読み取る関数です。初回は `previous` を省略し、以降は取得が完了した直近の `checkpoint` を同じリポジトリの照合に渡します。

@@ -143,3 +143,18 @@ class Destinations(unittest.TestCase):
                 serialized = json.dumps(report)
                 for hidden in ("secret_sep_777", "example-source", "demo_agent-harness", "demoapp-migration"):
                     self.assertNotIn(hidden, serialized)
+
+    def test_unclosed_escaped_quotes_and_trailing_backslash_scan_linearly(self):
+        self.put("package.json", '{"name":"new"}')
+        escaped_quotes = r'\"' * 20000
+        self.put("product/parts/templates/gen.js",
+                 f"const a = '{escaped_quotes}';\n"
+                 f"const b = '\"{escaped_quotes}\\\\\n"
+                 'const c = "unclosed\\\\";\n'
+                 'const d = "https:\\/\\/github.com\\/\\u0065xample-source\\/new";\n')
+        report = scan(self.root)
+        self.assertEqual(report["state"], "blocked")
+        self.assertEqual(report["findings"], [
+            {"path": "product/parts/templates/gen.js", "line": 4, "role": "generator", "category": "owner"},
+        ])
+        self.assertNotIn("example-source", json.dumps(report))

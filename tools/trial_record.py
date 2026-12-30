@@ -64,7 +64,7 @@ class Change:
         # Its earliest end stands for it, which is safe only because decisive() rejects overlaps.
         self.shift, self.width = offset[1], SECOND - 1 + offset[1] - offset[0]
         self.reasons, self.events, self.spans, self.waits = set(), [], [], []
-        self.worker = self.booked = self.done = None
+        self.worker = self.booked = self.done = self.thread = None
         self.trees, self.reviewers = {}, {}
         self.checks, self.verdicts = [], []
         self.pr_intervals, self.main_intervals = [], []
@@ -130,6 +130,15 @@ def used(source):
         for row in rows if isinstance(rows, list) else [rows]:
             if isinstance(row, dict) and identifier(row.get(name)):
                 yield kind, str(row[name])
+    rows = source.get("runs")
+    if isinstance(rows, list):
+        seen = set()
+        for row in rows:
+            if isinstance(row, dict) and row.get("role") == "author" and identifier(row.get("thread")):
+                thread = str(row["thread"])
+                if thread not in seen:
+                    seen.add(thread)
+                    yield "thread", thread
 
 
 def booking(change, row):
@@ -142,7 +151,7 @@ def run(change, row, attempts):
     role, purpose = row["role"], row["purpose"]
     check(role in ("author", "reviewer", "recipient") and purpose in ("start", "repair"), "invalid-record")
     ref = ident(row["run"])
-    ident(row["thread"])
+    thread = ident(row["thread"])
     worker = ident(row["worker"])
     check(row.get("started") is not None, "missing-start-record")
     started = change.clock(row["started"])
@@ -155,6 +164,10 @@ def run(change, row, attempts):
         change.reasons.add("run-not-completed")
     if role == "author":
         check(worker == change.worker, "worker-mismatch")
+        if change.thread is None:
+            change.thread = thread
+        elif thread != change.thread:
+            change.reasons.add("thread-mismatch")
         change.spans.append((started, change.end if completed is None else completed))
         attempts.append((started, ref, purpose, observed))
         change.decisions.append(started)
@@ -331,10 +344,12 @@ def phases(change, attempts):
         change.reasons.add("unordered-records")
     failures = [(origin, e["at"]) for e, origin in change.events if e["kind"] in ("failed", "rejected")]
     starts, due = [], change.booked
-    for at, ref, _, observed in attempts:
+    for at, ref, purpose, observed in attempts:
         if starts:
             due = min((failed for origin, failed in failures if origin >= starts[-1][0]), default=None)
             if due is None or due >= at:
+                if purpose == "repair" and len(starts) == 1:
+                    change.reasons.add("unexpected-repair")
                 continue
         change.emit("repair_started" if starts else "started", at, ref, observed_ms=observed)
         starts.append((at, change.events[-1][0]["ref"]))

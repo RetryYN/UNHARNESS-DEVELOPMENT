@@ -620,6 +620,7 @@ class Supervisor:
                     prior_writers.add((parent["actor"], parent["family"]))
                 if parent["phase"] == "stopped":
                     _expect(not _released(parent), "released operation has no remainder")
+                    _expect(brief.reference == parent["brief"]["reference"], "changed handoff reference")
                     stop = parent["stop"]
                     _expect((task.target, task.purpose, task.suite.stage, brief.scope, brief.remaining) ==
                             (stop["checkpoint"], parent["purpose"], parent["stage"], parent["brief"]["scope"],

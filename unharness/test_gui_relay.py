@@ -228,6 +228,21 @@ class Relay(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.host.record_stop("one", 1, **receipt)
 
+    def test_stopped_handoff_preserves_original_acceptance_reference(self):
+        stop = self.partial()
+        self.host.record_stop("one", 1, **stop)
+        self.host = self.reopen()
+        task = task_for("next", target=stop["checkpoint"])
+        brief = replace(BRIEF, previous="one", remaining=stop["remaining"])
+        with self.assertRaisesRegex(ValueError, "changed handoff reference"):
+            self.offer(task, "claude", replace(brief, reference="issue-8"))
+        self.assertIsNone(self.source.view("one", 1)["successor"])
+        self.assertFalse(self.ui["claude"].listen())
+        self.assertEqual(self.offer(task, "claude", brief)["state"], "reserved")
+        notice, = self.ui["claude"].listen()
+        self.assertEqual(notice["item"], BRIEF.reference)
+        self.assertEqual(self.ui["claude"].view("next", 1)["brief"]["reference"], BRIEF.reference)
+
     def test_sealed_run_preserves_evidence_and_only_remaining_work_survives(self):
         receipt = self.partial()
         worker = self.ui["ag"]

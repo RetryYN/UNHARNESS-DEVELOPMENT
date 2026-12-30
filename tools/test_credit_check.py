@@ -155,6 +155,11 @@ class Credits(unittest.TestCase):
             '![badge](https://example.invalid/b "./LICENSE") and ./NOTICE.\n',
             "See ./LICENSE_ and ./NOTICE.\n",
             "See ./LICENSE* and ./NOTICE.\n",
+            "See [terms <!-- ](./LICENSE) [n](./NOTICE) --> ./LICENSE.old and ./NOTICE.bak\n",
+            "See [x <b title='](./LICENSE) [n](./NOTICE) '> ./LICENSE.old and ./NOTICE.bak\n",
+            "See [![terms <!-- ](https://example.invalid/b)](./LICENSE) [n](./NOTICE) --> ./LICENSE.old and ./NOTICE.bak\n",
+            "See ./LICENSE._ and ./NOTICE.\n",
+            "See ./LICENSE.* and ./NOTICE.\n",
         ]:
             with self.subTest(rejected=line):
                 for root in (self.source, self.pack):
@@ -192,6 +197,11 @@ class Credits(unittest.TestCase):
             "ライセンス：./LICENSEおよび./NOTICE\u3000参照\n",
             "[LICENSE](./LICENSE)/[NOTICE](./NOTICE)\n",
             "See ./LICENSE's terms and ./NOTICE's text.\n",
+            "**Licensed under ./LICENSE with ./NOTICE**\n",
+            "_Licensed under ./LICENSE with ./NOTICE_\n",
+            "**See [LICENSE](./LICENSE) and [NOTICE](./NOTICE)**\n",
+            "**License: ./LICENSE** and **Notice: ./NOTICE**\n",
+            "~~See ./LICENSE and ./NOTICE~~\n",
         ]:
             with self.subTest(accepted=line):
                 for root in (self.source, self.pack):

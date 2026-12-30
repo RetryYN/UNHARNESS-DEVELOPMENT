@@ -74,9 +74,9 @@ LINK = re.compile(
 CODE = re.compile(r"`([^`\r\n]+)`")
 # Image text and automatic URLs are never file references.
 IMAGE = re.compile("!" + LABEL.pattern + LINK.pattern)
-AUTOLINK = re.compile(r"<https?://[^<>\s]+>", re.IGNORECASE)
+AUTOLINK = re.compile(r"<https?://[^<>\s\[\]\x60]+>", re.IGNORECASE)
 BREAK = re.compile(r"<br[ \t]*/?>", re.IGNORECASE)
-HTML_TAG = re.compile(r"<!--|<[A-Za-z/!?]")
+HTML_TAG = re.compile(r"<[A-Za-z/!?]")
 PARTICLES = "はがをにへとやのもか"
 TOKEN_SPLIT = re.compile(
     r"(?:[ \t\r\n|　：、。（）「」『』【】]+"
@@ -88,14 +88,40 @@ TOKEN_SPLIT = re.compile(
 # Keep punctuation bounded and require the complete token, so even a
 # formatted prefix of a longer file name cannot establish a reference.
 PLAIN_REF = re.compile(
-    r"""(?:(?i:see):)?[(\["'*_~]{0,8}(<\./(?:LICENSE|NOTICE)>|\./(?:LICENSE|NOTICE))"""
-    r"""(?:(?:\.{1,3}|[!?,;:]{1,2}|'s)|(?:\*{1,3}|_{1,2}|~~|["')\]])){0,4}""",
+    r"""(?:(?i:see):)?[(\["']{0,8}(<\./(?:LICENSE|NOTICE)>|\./(?:LICENSE|NOTICE))"""
+    r"""(?:(?:\.{1,3}|[!?,;:]{1,2}|'s)|["')\]]){0,4}""",
     re.ASCII,
 )
 
 
+def unformat(text):
+    """Strip only paired emphasis, including pairs spanning several words."""
+    parts = []
+    opened = {}
+    pos = 0
+    for mark in re.finditer(r"\*+|_+|~+", text):
+        tag = mark[0]
+        if tag not in ("*", "**", "***", "_", "__", "~~"):
+            continue
+        left = text[mark.start() - 1] if mark.start() else " "
+        right = text[mark.end()] if mark.end() < len(text) else " "
+        parts.append(text[pos:mark.start()])
+        pos = mark.end()
+        if tag in opened and not left.isspace() and not right.isalnum():
+            parts[opened.pop(tag)] = ""
+        else:
+            if not left.isalnum() and not right.isspace():
+                opened[tag] = len(parts)
+            parts.append(tag)
+    return "".join(parts) + text[pos:]
+
+
 def credit_refs(block, *documents):
     """Recognize simple attribution prose, code and inline link destinations."""
+    # Inspect the full paragraph before skipping labels, titles or images.
+    # Only simple breaks and automatic URLs may occur inside angle brackets.
+    if HTML_TAG.search(AUTOLINK.sub(" ", BREAK.sub(" ", block))):
+        return set()
     if "\\" in block or "]:" in block or any(
         unicodedata.category(c) == "Cf" or (unicodedata.category(c) == "Cc" and c not in "\n\r\t")
         for c in block
@@ -163,13 +189,9 @@ def credit_refs(block, *documents):
         # text inside an unrelated link or code span as a reference.
         plain.append(target if target in CREDIT_TARGETS else "\x01")
     found = set()
-    for token in TOKEN_SPLIT.split("".join(plain)):
+    for token in TOKEN_SPLIT.split(unformat("".join(plain))):
         match = PLAIN_REF.fullmatch(token)
         if match:
-            # Bare trailing emphasis markers can be literal filename suffixes.
-            prefix, suffix = token[:match.start(1)], token[match.end(1):]
-            if not suffix.startswith(".") and any(suffix.count(c) > prefix.count(c) for c in "*_~"):
-                continue
             found.add(match[1].strip("<>"))
     return found
 

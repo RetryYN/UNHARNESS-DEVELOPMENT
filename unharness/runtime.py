@@ -447,6 +447,11 @@ class Receiver:
                         if exited():
                             return finish("finished")
                         if left > (_BUSY_SLICE_MS + 1) / 1000 or deadline > read_start + 1:
+                            # The monitor cannot confirm continued authority. Stop here
+                            # so the confirmed exit reaches the normal settlement path
+                            # instead of being discarded by dispatch's cleanup.
+                            if self.witness is None and waiter.is_alive():
+                                return finish("stopped")
                             raise
                         waiter.join(left)
                         if not waiter.is_alive():

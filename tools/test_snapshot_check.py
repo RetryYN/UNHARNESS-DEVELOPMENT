@@ -1,5 +1,5 @@
 """Damage exported files, reports and the source deliberately. Each fault must reach the verdict."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -46,7 +46,7 @@ class SnapshotCheck(Fixture):
     def test_clean_export_measures_the_same_facts(self):
         self.assertEqual(self.verdict(), (0, []))
         claim = snapshot(self.repo, self.sha, self.out)
-        problems, facts = snapshot_check.inspect(self.out, self.files())
+        problems, facts = snapshot_check.inspect(self.out, self.files(), os.name == "posix")
         self.assertEqual(problems, [])
         self.assertEqual(facts, {key: claim[key] for key in facts})
 
@@ -84,11 +84,12 @@ class SnapshotCheck(Fixture):
         snapshot(self.repo, self.sha, self.out)
         (self.out / "dir").rename(self.root / "moved")
         link(self.out / "dir", self.root / "moved")
-        self.assertEqual(sorted(snapshot_check.inspect(self.out, self.files())[0]), ["extra", "missing"])
+        self.assertEqual(sorted(snapshot_check.inspect(self.out, self.files(), posix=False)[0]), ["extra", "missing"])
 
     def test_reports_are_compared_with_the_disk(self):
         for key, value in (("manifest_sha256", "0" * 64), ("tree_sha", "f" * 40), ("source_sha", "f" * 40),
-                           ("bytes", 0), ("tracked_files", 999), ("executable_files", 0)):
+                           ("bytes", 0), ("tracked_files", 999), ("executable_files", 0),
+                           ("schema", "snapshot/v0")):
             with self.subTest(key=key):
                 self.assertEqual(self.verdict(report=lambda claim: {**claim, key: value}), (1, ["report"] * 2))
 
@@ -110,12 +111,19 @@ class SnapshotCheck(Fixture):
             work.mkdir()
             with patch.object(snapshot_check, "os", type("Named", (), {"name": name, "fsdecode": os.fsdecode})):
                 self.assertEqual(snapshot_check.check(self.repo, self.sha, work)["modes_unverified"], unverified)
+                # The command checks modes only where the platform holds them. Windows keeps 0o666.
+                code, problems = self.verdict(lambda out: (out / "go").chmod(0o744))
+            self.assertEqual((code, "mode" in problems), (1, True) if name == "posix" else (0, False))
 
     def test_unsupported_mode_stops(self):
         oid = self.git("hash-object", "-w", "--stdin", data=b"target")
         self.sha = self.stage("120000", oid, "link")
         with self.assertRaises(ValueError):
             self.files()
+        for sha in (self.sha, "0" * 40):
+            with self.subTest(sha=sha), redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
+                self.assertEqual(snapshot_check.main(["--repo", str(self.repo), "--sha", sha]), 1)
+                self.assertEqual(output.getvalue(), "")
 
     @skipUnless(hasattr(os, "geteuid") and os.geteuid(), "an unprivileged POSIX user is required")
     def test_unreadable_directory_stops(self):
@@ -124,7 +132,7 @@ class SnapshotCheck(Fixture):
         closed.mkdir(mode=0)
         self.addCleanup(closed.chmod, 0o700)
         with self.assertRaises(PermissionError):
-            snapshot_check.inspect(self.out, self.files())
+            snapshot_check.inspect(self.out, self.files(), posix=True)
 
     def test_source_changes(self):
         (self.repo / ".git/info").mkdir(exist_ok=True)

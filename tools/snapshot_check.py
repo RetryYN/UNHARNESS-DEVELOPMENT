@@ -54,7 +54,7 @@ def source_state(git, options):
             for root in roots for path, info in walk(root)}
 
 
-def inspect(root, expected, posix=os.name == "posix"):
+def inspect(root, expected, posix):
     """Measure the files on disk. A mode that the platform cannot hold is unverified, not correct."""
     folders = {parent.as_posix() for rel in expected for parent in Path(rel).parents}
     problems, records, size = [], {}, 0
@@ -82,6 +82,7 @@ def inspect(root, expected, posix=os.name == "posix"):
 
 def check(repo, sha, work):
     git, options = git_options(repo)
+    posix = os.name == "posix"
     before = source_state(git, options)
     expected = listing(git, options, sha)
     tree = subprocess.check_output(git + ["rev-parse", "--verify", sha + "^{tree}"], **options).decode().strip()
@@ -89,7 +90,7 @@ def check(repo, sha, work):
     for name in ("first", "second"):
         out = Path(work) / name
         claim = snapshot(repo, sha, out)
-        found, facts = inspect(out, expected)
+        found, facts = inspect(out, expected, posix)
         facts.update(source_sha=sha, tree_sha=tree)
         problems += found
         if claim != {"schema": "snapshot/v1", **facts}:
@@ -100,7 +101,7 @@ def check(repo, sha, work):
     if source_state(git, options) != before:
         problems.append("source-changed")
     return dict(measured[0], schema="snapshot-check/v1", problems=sorted(problems),
-                modes_unverified=0 if os.name == "posix" else measured[0]["tracked_files"])
+                modes_unverified=0 if posix else measured[0]["tracked_files"])
 
 
 def main(argv=None):

@@ -61,6 +61,23 @@ class Limits(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_codex(dict(rateLimits=dict(limitId="codex", primary=W1 | bad)), "codex", 10)
 
+    def test_denial_with_unconfirmed_period_or_malformed_window(self):
+        for window in (dict(W1, resetsAt=1), dict(W1, windowDurationMins=300), []):
+            for fields in ({"ordinaryUsageAllowed": False}, {"ordinaryUsageAllowed": True}):
+                with self.subTest(window=window, fields=fields), TemporaryDirectory() as folder:
+                    bucket = dict(limitId="codex", primary=window)
+                    if fields["ordinaryUsageAllowed"]:
+                        bucket["rateLimitReachedType"] = "usageLimit"
+                    snap = read_codex(dict(fields, rateLimits=bucket), "codex", 1)
+                    value = reading(snap, "primary", WEEK, 100)
+                    self.assertIsNone(value.remaining)
+                    ledger = Ledger(Path(folder) / "local")
+                    ledger.configure(WEEK, Policy())
+                    ledger.observe(WEEK, value)
+                    self.assertTrue(ledger.balance(WEEK, 2).refused)
+                    with self.assertRaises(ValueError):
+                        reading(snap, "primary", WEEK, WEEK.end + 1)
+
     def test_malformed_bucket_keeps_explicit_account_denial(self):
         for payload in (dict(rateLimitsByLimitId=[]),
                         dict(rateLimits=dict(limitId="codex", rateLimitReachedType=1)),

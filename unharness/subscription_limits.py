@@ -49,6 +49,16 @@ def _codex_bucket(result, limit, checked, allowed):
     reached = item.get("rateLimitReachedType")
     if reached is not None and not _name(reached):
         raise ValueError("invalid availability")
+    try:
+        rows = _codex_windows(item)
+    except ValueError:
+        if reached is None:
+            raise
+        return _snapshot(checked, [], blocked=True)
+    return _snapshot(checked, rows, allowed is False or reached is not None)
+
+
+def _codex_windows(item):
     rows = []
     for label in ("primary", "secondary"):
         window = item.get(label)
@@ -61,7 +71,7 @@ def _codex_bucket(result, limit, checked, allowed):
             raise ValueError("invalid reset")
         rows.append(_row(label, window.get("windowDurationMins"), _remaining(window.get("usedPercent")),
                          None if end is None else end * 1000))
-    return _snapshot(checked, rows, allowed is False or reached is not None)
+    return rows
 
 
 def read_ag(result, group, checked):
@@ -95,6 +105,12 @@ def read_ag(result, group, checked):
 
 def reading(snapshot, label, window, fresh_until):
     """The trusted caller binds the account, group, projects, interval and permitted freshness."""
+    if snapshot["blocked"] is True:
+        for row in snapshot["windows"]:
+            if row["id"] == label and (row["kind"], row["reset_ms"], row["duration_ms"]) != (
+                    window.kind, window.end, window.end - window.start):
+                snapshot = _snapshot(snapshot["checked_ms"], [], blocked=True)
+                break
     value = window_reading(snapshot, label, window, fresh_until)
     if value.remaining is not None:
         row, = [r for r in snapshot["windows"] if r["id"] == label]

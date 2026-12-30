@@ -228,6 +228,119 @@ class Relay(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.host.record_stop("one", 1, **receipt)
 
+    def test_stopped_handoff_preserves_original_acceptance_reference(self):
+        stop = self.partial()
+        self.host.record_stop("one", 1, **stop)
+        self.host = self.reopen()
+        task = task_for("next", target=stop["checkpoint"])
+        brief = replace(BRIEF, previous="one", remaining=stop["remaining"])
+        with self.assertRaisesRegex(ValueError, "changed handoff reference"):
+            self.offer(task, "claude", replace(brief, reference="issue-8"))
+        self.assertIsNone(self.source.view("one", 1)["successor"])
+        self.assertFalse(self.ui["claude"].listen())
+        self.assertEqual(self.offer(task, "claude", brief)["state"], "reserved")
+        notice, = self.ui["claude"].listen()
+        self.assertEqual(notice["item"], BRIEF.reference)
+        self.assertEqual(self.ui["claude"].view("next", 1)["brief"]["reference"], BRIEF.reference)
+
+    def legacy_successor(self):
+        from dataclasses import asdict
+        from gui_relay import _encode, _load, _save
+        stop = self.partial()
+        self.host.record_stop("one", 1, **stop)
+        task = task_for("next", target=stop["checkpoint"])
+        brief = replace(BRIEF, previous="one", remaining=stop["remaining"], deadline=20)
+        self.offer(task, "claude", brief, defer=True)
+        # 旧版が通知前に保存できた、親と参照の異なる予約を再現する。
+        legacy = replace(brief, reference="issue-8")
+        with transaction(self.path) as db:
+            child = _load(db, self.host.scope, task.operation)
+            child["brief"]["reference"] = legacy.reference
+            child["fixed"] = _encode([self.source.peer.actor, asdict(legacy), asdict(task)])
+            _save(db, self.host.scope, child)
+        self.host = self.reopen()
+        self.source.send(task.operation, 1)
+        return task, legacy
+
+    def test_legacy_successor_cannot_switch_but_can_expire_and_recover(self):
+        task, legacy = self.legacy_successor()
+        with self.assertRaisesRegex(ValueError, "changed handoff reference"):
+            self.offer(task, "ag", legacy, switch=Transfer(1, "limit", "unused", legacy.remaining))
+        self.assertFalse(self.ui["ag"].listen())
+        self.assertIsNone(self.host.status("next")["windows"][0]["actual"])
+        self.now = 20
+        self.host.expire("next", 1, unused_proof="unused")
+        fresh = replace(task, operation="fresh")
+        brief = replace(legacy, reference=BRIEF.reference, deadline=BRIEF.deadline)
+        self.assertEqual(self.offer(fresh, "ag", brief)["state"], "reserved")
+        self.assertEqual(self.offer(fresh, "ag", brief)["state"], "existing")
+        self.assertEqual(self.ui["ag"].listen()[0]["item"], BRIEF.reference)
+        self.complete("ag", fresh, "done")
+        with transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*),sum(actual) FROM portions").fetchone()[:], (3, 3))
+
+    def stop_claude(self, task, checkpoint, remaining, generation=1):
+        run = self.take("claude", task, generation)
+        self.host.record_stop(task.operation, generation, run=run, target=task.target, observed=("claude", "claude"),
+                              evidence="stop-" + task.operation, checkpoint=checkpoint, remaining=remaining,
+                              reason="limit", contributors=(), actuals={replace(WEEK, source="claude"): 1},
+                              terminated=True, children_terminated=True, edits_saved=True)
+
+    def stopped_legacy_successor(self):
+        task, legacy = self.legacy_successor()
+        self.stop_claude(task, "partial-v3", "last")
+        return task_for("last", target="partial-v3"), replace(legacy, previous="next", remaining="last")
+
+    def test_second_stop_of_legacy_successor_recovers_original_reference(self):
+        tail, legacy = self.stopped_legacy_successor()
+        with self.assertRaisesRegex(ValueError, "changed handoff reference"):
+            self.offer(tail, "ag", legacy)
+        brief = replace(legacy, reference=BRIEF.reference)
+        self.assertEqual(self.offer(tail, "ag", brief)["state"], "reserved")
+        self.assertEqual(self.ui["ag"].listen()[0]["item"], BRIEF.reference)
+        with self.assertRaises(ValueError):
+            self.offer(replace(tail, operation="duplicate"), "claude", brief)
+        move = Transfer(1, "limit", "unused", brief.remaining)
+        self.assertEqual(self.offer(tail, "claude", brief, switch=move)["generation"], 2)
+        self.stop_claude(tail, "partial-v4", "final", generation=2)
+        end = task_for("end", target="partial-v4")
+        self.assertEqual(self.offer(end, "ag", replace(brief, previous="last", remaining="final"))["state"],
+                         "reserved")
+        self.complete("ag", end, "done")
+
+    def test_received_result_starts_a_new_reference_chain(self):
+        self.offer()
+        self.complete("ag", self.job, "done")
+        task = task_for("new", target="tree2")
+        brief = replace(BRIEF, previous="one", reference="issue-8")
+        self.offer(task, "claude", brief)
+        self.stop_claude(task, "tree3", "rest")
+        tail = task_for("again", target="tree3")
+        remaining = replace(brief, previous="new", remaining="rest")
+        with self.assertRaisesRegex(ValueError, "changed handoff reference"):
+            self.offer(tail, "ag", replace(remaining, reference=BRIEF.reference))
+        self.assertEqual(self.offer(tail, "ag", remaining)["state"], "reserved")
+        notice, = (m for m in self.ui["ag"].listen() if m["operation"] == tail.operation)
+        self.assertEqual(notice["item"], brief.reference)
+
+    def test_inconsistent_stopped_ancestry_never_reassigns(self):
+        for op, field, value in (("one", "brief.previous", "next"), ("one", "successor", "other"),
+                                 ("one", "generation", 2), ("one", "operation", "other"),
+                                 ("one", "stop.checkpoint", "other"), ("one", "brief.request", "other"),
+                                 ("one", "brief.reference", "issue-8"), ("next", "brief.previous", None),
+                                 ("one", "phase", "received")):
+            with self.subTest(op, field=field):
+                self.setUp()
+                tail, brief = self.stopped_legacy_successor()
+                with transaction(self.path) as db:
+                    db.execute("UPDATE gui_jobs SET data=json_set(data, ?, ?) WHERE operation=?",
+                               ("$." + field, value, op))
+                for ref in (BRIEF.reference, brief.reference):
+                    with self.assertRaises(ValueError):
+                        self.offer(tail, "ag", replace(brief, reference=ref))
+                self.assertIsNone(self.source.view("next", 1)["successor"])
+                self.assertFalse(self.ui["ag"].listen())
+
     def test_sealed_run_preserves_evidence_and_only_remaining_work_survives(self):
         receipt = self.partial()
         worker = self.ui["ag"]

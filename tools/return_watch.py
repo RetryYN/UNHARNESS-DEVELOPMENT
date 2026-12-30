@@ -226,8 +226,9 @@ def remember(worker, old, left):
 def doubts(worker, old, now, stale):
     """Why this copy, though true, cannot show that the worker is free."""
     out = []
-    if minutes(worker["taken"], now) > stale:
-        out.append(f"写しが古い（{minutes(worker['taken'], now)}分前）")
+    age_minutes = (now - moment(worker["taken"])).total_seconds() / 60
+    if age_minutes > stale:
+        out.append(f"写しが古い（{round(age_minutes, 1)}分前）")
     if not worker["runs"]:
         out.append("実行の記録がない")
     elif missing := holes(worker, old):

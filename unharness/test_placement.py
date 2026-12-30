@@ -42,6 +42,35 @@ class Placement(unittest.TestCase):
     def book(self, task, *options, at=10, pin=None):
         return place(self.db, task, options, at, reserve=True, pin=pin)
 
+    def test_provider_denial_survives_rotation_and_only_new_evidence_clears_it(self):
+        first = replace(WEEK, pool="provider")
+        next_week = replace(first, start=700, end=1400, unit="bp")
+        later = replace(next_week, start=1400, end=2100)
+        other = replace(next_week, source="other")
+        other_kind = replace(next_week, kind="session")
+        for window in (first, next_week, later, other, other_kind):
+            self.db.configure(window, Policy())
+        self.db.observe(first, Reading(695, 699, None, blocked=True))
+        with transaction(self.path) as db:
+            db.execute("DELETE FROM quota_access")  # Before upgrading, only the reading existed.
+        self.db = Ledger(self.path)
+        self.assertTrue(self.db.balance(first, 699).blocked)
+        self.assertTrue(self.db.balance(next_week, 700).blocked)
+        self.assertNotEqual(self.book(TASK, option(next_week), at=700)["state"], "reserved")
+        self.assertFalse(self.db.balance(other, 700).blocked)
+        self.assertFalse(self.db.balance(other_kind, 700).blocked)
+
+        self.db.observe(next_week, Reading(701, 710, None))
+        self.assertTrue(self.db.balance(next_week, 701).blocked)
+        self.db.observe(next_week, Reading(705, 710, 20))
+        self.assertTrue(self.db.balance(next_week, 704).blocked)
+        self.assertFalse(self.db.balance(next_week, 705).blocked)
+        self.db.observe(next_week, Reading(706, 710, None))
+        self.db.observe(first, Reading(696, 699, None, blocked=True))
+        self.db = Ledger(self.path)
+        self.assertFalse(self.db.balance(next_week, 710).blocked)
+        self.assertFalse(self.db.balance(later, 1400).blocked)
+
     def test_codex_blocked_claude_works_ag_can_review(self):
         limited = replace(WEEK, source="codex")
         self.db.configure(limited, Policy(protect=True))

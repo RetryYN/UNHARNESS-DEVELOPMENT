@@ -1,0 +1,317 @@
+"""Standalone bundle tests for Layer C decoupling (#10 / #100 / #96 Phase 1.5)."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+import development as dev
+from process_plan import compile_plan
+from process_route import revision, route
+import supervisor_plan as sp
+
+ROOT = Path(__file__).resolve().parents[1]
+
+STANDALONE_SCRIPT = r"""
+import json
+from pathlib import Path
+import sys
+
+bundle = Path(sys.argv[1]).resolve()
+fixtures = Path(sys.argv[2]).resolve()
+sys.path[:0] = [str(bundle / "unharness"), str(bundle / "tools")]
+repo_root = Path(sys.argv[3]).resolve()
+assert all(repo_root not in Path(p).resolve().parents and Path(p).resolve() != repo_root for p in sys.path if p)
+
+import runtime
+import development
+import supervisor_plan
+from process_plan import compile_plan
+from process_route import revision
+
+# Ensure repo files are absent from the standalone bundle.
+for absent in ("experiments", "docs", "HARNESS-POLICY.md", "ROADMAP.md"):
+    assert not (bundle / absent).exists(), f"unexpected {absent}"
+
+catalog = json.loads((fixtures / "process.json").read_text(encoding="utf-8"))
+policy_path = fixtures / "HARNESS-POLICY.md"
+roadmap_path = fixtures / "ROADMAP.md"
+design_dir = fixtures / "design"
+
+# 1. unharness/runtime.py standalone execution
+work = fixtures / "work"
+work.mkdir()
+(work / "a.txt").write_text("hello", encoding="utf-8")
+paths = [p.relative_to(work).as_posix() for p in runtime.input_paths(root=work, patterns=("*.txt",))]
+assert paths == ["a.txt"], paths
+base = runtime.baseline(root=work, patterns=("*.txt",))
+assert len(base) == 64
+
+plan = compile_plan(dict(project="standalone", reason="check", profile="Micro", risks=[]), catalog=catalog)
+db_path = fixtures / "ledger.db"
+ctrl = runtime.Control(db_path)
+ticket = runtime.Ticket(
+    "tenant", "contract", "standalone", "worker", "op-1", "run-1",
+    revision(plan), base, "test", "v1", "res-1", "pool-1",
+)
+rows = [
+    dict(id="1", run=ticket.run, plan=ticket.plan, step=s, start=3 * i, delivered=3 * i + 1, received=3 * i + 2)
+    for i, s in enumerate(("scope", "spec", "red", "build"))
+]
+snap = dict(run=ticket.run, plan=ticket.plan, target="test", as_of=20, covered=list(plan["steps"]), attempts=rows)
+ctrl.register(ticket)
+ctrl.publish(ticket, plan, snap)
+ctrl.limit(ticket, 1)
+ctrl.grant(ticket, enabled=True, expires=runtime.now_ms() + 60_000)
+
+marker = fixtures / "ran.txt"
+cmd = ("-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('ok', encoding='utf-8')")
+recv = runtime.Receiver(
+    db_path, "tenant", "contract", "standalone", "worker",
+    verify=lambda: runtime.baseline(root=work, patterns=("*.txt",)),
+    commands={"test": cmd},
+    cwd=work,
+    catalog=catalog,
+)
+out = recv.dispatch("op-1")
+assert out["state"] == "finished" and out["code"] == 0, out
+assert marker.read_text(encoding="utf-8") == "ok"
+
+# 2. tools/development.py standalone binding / identity / inspect
+task = dict(
+    id="T-1", title="Check", state="open", priority=1,
+    registered="2026-01-01T00:00:00+00:00", owners=["alice"],
+    sources={"REQ": "v1"},
+)
+order = dict(
+    run="r1", reference="REQ", root=str(work), base="0" * 40, head="0" * 40,
+    paths=["a.txt"], target="test",
+    config=dict(project="standalone", reason="check", profile="Micro", risks=[]),
+)
+# Inspect needs a real git repo for inspect_worktree; initialize a minimal one in fixtures/repo.
+import subprocess
+repo = fixtures / "repo"
+repo.mkdir()
+(repo / "a.txt").write_bytes(b"v1\n")
+subprocess.check_call(["git", "init", "-q"], cwd=repo)
+subprocess.check_call(["git", "config", "core.autocrlf", "false"], cwd=repo)
+subprocess.check_call(["git", "config", "user.name", "UNHARNESS"], cwd=repo)
+subprocess.check_call(["git", "config", "user.email", ""], cwd=repo)
+subprocess.check_call(["git", "add", "a.txt"], cwd=repo)
+subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo)
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+order.update(root=str(repo), base=head, head=head)
+
+ident = development.identity(task, order, policy_path=policy_path, catalog=catalog)
+expected_bind = development.binding(task, order, plan, policy_path=policy_path)
+assert ident["run"] == expected_bind
+assert ident["plan"] == revision(plan)
+live = dict(
+    enabled=True,
+    expires=10**13,
+    snapshot=dict(
+        plan=ident["plan"], run=ident["run"], target="test", as_of=0,
+        attempts=[], covered=ident["steps"],
+    ),
+    grants={},
+)
+result, dirty = development.inspect(task, order, live, 1, policy_path=policy_path, catalog=catalog)
+assert not dirty and result["steps"]["scope"]["state"] == "unstarted", (dirty, result["steps"]["scope"])
+
+# 3. tools/supervisor_plan.py standalone plan with feature depends_on resolution
+board = dict(
+    workers=["alice", "bob"],
+    observed={},
+    tasks=[
+        dict(id="T-F1", title="Base", state="open", priority=1,
+             registered="2026-01-01T00:00:00+00:00", owners=["alice"], feature="F-001"),
+        dict(id="T-F2", title="Dependent", state="open", priority=0,
+             registered="2026-01-01T00:00:00+00:00", owners=["bob"], feature="F-002"),
+    ],
+)
+planned = supervisor_plan.plan(board, ["alice", "bob"], phase=1, roadmap_path=roadmap_path, design_dir=design_dir)
+assert planned["assigned"] == {"alice": "T-F1"}, planned
+assert any(r["reason"] == "dependency" and r["detail"] == "T-F1" for r in planned["excluded"]["T-F2"]), planned
+assert planned["unplanned"] == [], planned
+
+print("STANDALONE_OK")
+"""
+
+
+def _write_minimal_design(dest: Path) -> tuple[Path, Path]:
+    design = dest / "design"
+    features = design / "features"
+    features.mkdir(parents=True)
+    # Copy schema template and acceptance-stages from repo so minimal fixtures match exact schema.
+    shutil.copyfile(ROOT / "docs/design/change.template.json", design / "change.template.json")
+    shutil.copyfile(ROOT / "docs/design/acceptance-stages.json", design / "acceptance-stages.json")
+    stages = json.loads((design / "acceptance-stages.json").read_text(encoding="utf-8"))
+    area = next(iter(stages))
+    stage = stages[area]["stage"]
+
+    def make_feature(fid, num, deps):
+        return {
+            "id": fid,
+            "source": f"UH-{num:02d}",
+            "area": area,
+            "title": f"Feature {num}",
+            "need": f"R-{num:03d}",
+            "actor": "利用者",
+            "requirement": "要件",
+            "challenge": "確認",
+            "design": "設計",
+            "check": "試験",
+            "signal": "停止",
+            "respond": "復旧",
+            "depends_on": deps,
+            "links": {
+                "findings": [f"FND-{num:03d}"],
+                "interfaces": [f"IF-{num:03d}"],
+                "screens": [],
+                "verification": {"method": "試験", "level": "受入", "technique": "同値"},
+                "crud": {"C": [], "R": [], "U": [], "D": []},
+            },
+            "cases": [{
+                "id": f"AT-{num:02d}",
+                "title": f"Case {num}",
+                "stage": stage,
+                "action": "実行する",
+                "expect": "完了",
+                "observe": "観測",
+                "diagnose": "診断",
+                "system": [f"ST-{num:03d}"],
+                "operations": [f"OT-{num:03d}"],
+                "quality": ["NF-001"] if num == 1 else [],
+            }],
+        }
+
+    (features / "F-001.json").write_text(json.dumps(make_feature("F-001", 1, []), ensure_ascii=False), encoding="utf-8")
+    (features / "F-002.json").write_text(json.dumps(make_feature("F-002", 2, ["F-001"]), ensure_ascii=False), encoding="utf-8")
+    (design / "quality.json").write_text(json.dumps([{
+        "id": "NF-001", "title": "Q1", "intent": "意図", "criterion": "基準",
+        "origin": "NR-001・P1", "design": "設計",
+        "verification": {"method": "試験", "level": "受入", "technique": "同値"},
+    }], ensure_ascii=False), encoding="utf-8")
+    roadmap = dest / "ROADMAP.md"
+    roadmap.write_text(
+        "\n".join([
+            "# Roadmap",
+            "",
+            "<!-- requirement-order:start -->",
+            "| 機能 | 定義 | 実装 | 判断期限 | 実装・確認先 | 決めること | 遅らせた場合の損失 | 判断に使う証拠 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| F-001 | P1 | P1 | 期限 | 先 | 問 | 損 | 証 |",
+            "| F-002 | P1 | P1 | 期限 | 先 | 問 | 損 | 証 |",
+            "<!-- requirement-order:end -->",
+            "",
+            "## 再編した機能を試す順序",
+            "",
+            "| 段階 | 確かめること | 機能 |",
+            "| --- | --- | --- |",
+            "| 1 | 基礎 | F-001・F-002 |",
+            "| 2 | 確認2 | - |",
+            "| 3 | 確認3 | - |",
+            "| 4 | 確認4 | - |",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    # Note: phase_members splits cells[2] on "・" and requires valid feature IDs, so place F-001..F-002 properly
+    # and include F-003/F-004 across phases 1..4 to satisfy all 4 phases cleanly.
+    (features / "F-003.json").write_text(json.dumps(make_feature("F-003", 3, []), ensure_ascii=False), encoding="utf-8")
+    (features / "F-004.json").write_text(json.dumps(make_feature("F-004", 4, []), ensure_ascii=False), encoding="utf-8")
+    (features / "F-005.json").write_text(json.dumps(make_feature("F-005", 5, []), ensure_ascii=False), encoding="utf-8")
+    roadmap.write_text(
+        "\n".join([
+            "# Roadmap",
+            "",
+            "<!-- requirement-order:start -->",
+            "| 機能 | 定義 | 実装 | 判断期限 | 実装・確認先 | 決めること | 遅らせた場合の損失 | 判断に使う証拠 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| F-001 | P1 | P1 | 期限 | 先 | 問 | 損 | 証 |",
+            "| F-002 | P1 | P1 | 期限 | 先 | 問 | 損 | 証 |",
+            "| F-003 | P2 | P2 | 期限 | 先 | 問 | 損 | 証 |",
+            "| F-004 | P3 | P3 | 期限 | 先 | 問 | 損 | 証 |",
+            "| F-005 | P4 | P4 | 期限 | 先 | 問 | 損 | 証 |",
+            "<!-- requirement-order:end -->",
+            "",
+            "## 再編した機能を試す順序",
+            "",
+            "| 段階 | 確かめること | 機能 |",
+            "| --- | --- | --- |",
+            "| 1 | 基礎 | F-001・F-002 |",
+            "| 2 | 確認2 | F-003 |",
+            "| 3 | 確認3 | F-004 |",
+            "| 4 | 確認4 | F-005 |",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+    return roadmap, design
+
+
+class Core03DecoupleTests(unittest.TestCase):
+    def test_standalone_bundle_without_repo_files(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            for name in ("tools", "unharness"):
+                shutil.copytree(ROOT / name, bundle / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+            shutil.copyfile(ROOT / "docs/design/process.json", fixtures / "process.json")
+            shutil.copyfile(ROOT / "HARNESS-POLICY.md", fixtures / "HARNESS-POLICY.md")
+            _write_minimal_design(fixtures)
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", "-c", STANDALONE_SCRIPT, str(bundle), str(fixtures), str(ROOT)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("STANDALONE_OK", proc.stdout)
+
+    def test_default_binding_hash_unchanged(self):
+        task = dict(
+            id="T-1", title="Compat", state="open", priority=1,
+            registered="2026-01-01T00:00:00+00:00", owners=["b", "a"],
+            sources={"REQ": "v1"},
+        )
+        order = dict(
+            run="r1", reference="REQ", root=str(ROOT), base="0" * 40, head="0" * 40,
+            paths=["tools/development.py"], target="tgt",
+            config=dict(project="compat", reason="check", profile="Micro", risks=[]),
+        )
+        plan = compile_plan(order["config"])
+        fixed = {k: v for k, v in task.items() if k not in ("state", "priority")}
+        fixed["owners"] = sorted(task["owners"])
+        policy = hashlib.sha256((ROOT / "HARNESS-POLICY.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        expected = "process:" + revision([fixed, order, revision(plan), policy])
+        self.assertEqual(dev.binding(task, order, plan), expected)
+        self.assertEqual(dev.binding(task, order, plan, policy_path=None), expected)
+        self.assertEqual(dev.identity(task, order)["run"], expected)
+        with TemporaryDirectory() as tmp:
+            alt = Path(tmp) / "POLICY.md"
+            alt.write_bytes(b"different policy\n")
+            order_with_policy = dict(order, policy_path=str(alt))
+            self.assertNotEqual(dev.binding(task, order_with_policy, plan), expected)
+            self.assertEqual(
+                dev.binding(task, order_with_policy, plan),
+                dev.binding(task, order_with_policy, plan, policy_path=alt),
+            )
+
+    def test_route_missing_catalog_raises_without_fallback(self):
+        plan = compile_plan(dict(project="x", reason="y", profile="Micro", risks=[]))
+        snap = dict(plan=revision(plan), run="r", target="test", as_of=0, covered=list(plan["steps"]), attempts=[])
+        with TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.json"
+            with self.assertRaises(FileNotFoundError):
+                route(plan, snap, catalog=missing)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,8 +13,12 @@ import time
 from threading import Thread
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "experiments/process_review"))
-from route import revision, route
+if (ROOT / "experiments/process_review").is_dir():
+    sys.path.insert(0, str(ROOT / "experiments/process_review"))
+    from route import revision, route
+else:
+    sys.path.insert(0, str(ROOT / "tools"))
+    from process_route import revision, route
 
 # Only these trusted, read-only, single-process jobs are supported here.
 COMMANDS = {
@@ -60,19 +64,22 @@ INPUT_PATTERNS = (
 )
 
 
-def input_paths():
+def input_paths(root=None, patterns=None):
     """Ordered names shared by the original digest and opt-in host comparators."""
-    for pattern in INPUT_PATTERNS:
+    base = ROOT if root is None else Path(root)
+    selected = INPUT_PATTERNS if patterns is None else patterns
+    for pattern in selected:
         # The same names and order on every OS. Windows paths ignore case when compared.
-        yield from sorted(ROOT.glob(pattern), key=lambda path: path.relative_to(ROOT).parts)
+        yield from sorted(base.glob(pattern), key=lambda path: path.relative_to(base).parts)
 
 
-def baseline():
+def baseline(root=None, patterns=None):
     """Identify trusted checkout inputs. The host mounts them read-only during a job."""
+    base = ROOT if root is None else Path(root)
     h = hashlib.sha256()
-    for path in input_paths():
+    for path in input_paths(root=base, patterns=patterns):
         if path.is_file():
-            h.update(path.relative_to(ROOT).as_posix().encode() + b"\0")
+            h.update(path.relative_to(base).as_posix().encode() + b"\0")
             h.update(hashlib.sha256(path.read_bytes()).digest())
     return h.hexdigest()
 
@@ -318,7 +325,7 @@ def executable_step(rec, step):
              and rec["questions"] == ["scope_check"]))
 
 
-def plan_gap(db, t):
+def plan_gap(db, t, *, catalog=None):
     ctx = db.execute("SELECT contract,snap FROM plans WHERE ns=? AND run=?",
                      (t.namespace, t.run)).fetchone()
     if not ctx:
@@ -328,7 +335,7 @@ def plan_gap(db, t):
         return "plan_changed"
     if t.target.startswith("scope-v1:") and type(snap.get("origin_ms")) is not int:
         return "missing_clock"
-    rec = route(plan, snap)["steps"].get(t.step)
+    rec = (route(plan, snap) if catalog is None else route(plan, snap, catalog=catalog))["steps"].get(t.step)
     if not executable_step(rec, t.step):
         return rec["action"] if rec else "outside_target"
     return None
@@ -344,14 +351,14 @@ def current_target(db, t, verify=None):
     return binding(db, t, base)[0]
 
 
-def reason(db, t, owned=False, verify=None):
+def reason(db, t, owned=False, verify=None, *, catalog=None):
     live = db.execute("SELECT * FROM live WHERE ns=? AND run=? AND step=?",
                       (t.namespace, t.run, t.step)).fetchone()
     if not live or not live["enabled"]:
         return "authority"
     if live["binding"] != t.encode():
         return "binding"
-    gap = plan_gap(db, t)
+    gap = plan_gap(db, t) if catalog is None else plan_gap(db, t, catalog=catalog)
     if gap:
         return gap
     budget = db.execute("SELECT unit,capacity FROM budgets WHERE ns=? AND pool=?",
@@ -385,11 +392,15 @@ def _consume_start(db, t, stamp):
 
 
 class Receiver:
-    def __init__(self, path, tenant, contract, project, actor, *, verify=None, witness=None):
+    def __init__(self, path, tenant, contract, project, actor, *, verify=None, witness=None,
+                 commands=None, cwd=None, catalog=None):
         # Installed by the trusted host, never taken from a request.
         self.path = path
         self.verify = verify
         self.witness = witness
+        self._commands = commands
+        self._cwd = cwd
+        self._catalog = catalog
         self.identity = (json.dumps([tenant, contract, project]), actor)
         # Only this receiver witnessed which side of the OS call failed.
         self._deferred = {}
@@ -408,7 +419,7 @@ class Receiver:
             return {"state": "reconcile"}
 
     def _command(self, t):
-        return COMMANDS[t.step]
+        return (COMMANDS if self._commands is None else self._commands)[t.step]
 
     def _wait(self, child, t):
         deadline = time.monotonic() + 60
@@ -478,7 +489,8 @@ class Receiver:
                 historical = (not live or not live["enabled"] or live["expires"] <= now_ms()
                               or live["binding"] != t.encode()
                               or disposition(t.target, current_target(db, t, self.verify)) != "current"
-                              or plan_gap(db, t) is not None)
+                              or (plan_gap(db, t) if self._catalog is None
+                                  else plan_gap(db, t, catalog=self._catalog)) is not None)
                 if historical and state == "finished":
                     state = "historical"
                 written = db.execute("""UPDATE launches SET state=?,finished=?,code=?
@@ -548,7 +560,7 @@ class Receiver:
                 t = Ticket(**json.loads(task["ticket"]))
                 if (t.namespace, t.actor, t.operation) != key:
                     return {"state": "held", "reason": "scope"}
-                gap = reason(db, t)
+                gap = reason(db, t) if self._catalog is None else reason(db, t, catalog=self._catalog)
                 if gap:
                     return {"state": "held", "reason": gap}
                 # A durable claim is mandatory before the OS boundary. Never relaunch
@@ -576,7 +588,8 @@ class Receiver:
                 if stamp is not None:
                     _consume_start(db, t, stamp)
                 visible = available_task(db, key, expected=t)
-                gap = reason(db, t, owned=True, verify=self.verify) if visible else None
+                gap = (reason(db, t, owned=True, verify=self.verify) if self._catalog is None
+                       else reason(db, t, owned=True, verify=self.verify, catalog=self._catalog)) if visible else None
                 if not visible or gap:
                     # No OS call was made. Roll back this reservation only.
                     if self.witness:
@@ -586,7 +599,8 @@ class Receiver:
                 if self.witness:
                     self.witness.require_permit(db, t)
                 child = subprocess.Popen([sys.executable, "-E", "-s", "-B", *self._command(t)],
-                                         cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         cwd=ROOT if self._cwd is None else self._cwd,
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                          stderr=subprocess.DEVNULL, env=child_environment(), close_fds=True)
                 started = now_ms()
                 db.execute("UPDATE launches SET state='running',started=? WHERE ns=? AND actor=? AND op=?",

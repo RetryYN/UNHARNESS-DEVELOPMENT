@@ -16,9 +16,8 @@ from process_plan import compile_plan, identifiers, text
 from work_scope import inspect_worktree
 from snapshot import OutputOverlap, git_options
 
-sys.path.insert(0, str(ROOT / "experiments/process_review"))
-from route import revision, route
-from review import reconcile, receipt_matches, scope
+from process_review import reconcile, receipt_matches, scope
+from process_route import revision, route
 
 INDEPENDENT = {"judge", "audit", "observe"}
 BUILD_RECOVERY = ("commit the implementation, register operation and head in build_output, "
@@ -79,33 +78,47 @@ def stage(step):
     return step
 
 
-def binding(task, order, plan):
+def _compile(config, catalog=None):
+    return compile_plan(config) if catalog is None else compile_plan(config, catalog=catalog)
+
+
+def _route(plan, snap, *, strict_reset=False, catalog=None):
+    if catalog is None:
+        return route(plan, snap, strict_reset=strict_reset)
+    return route(plan, snap, strict_reset=strict_reset, catalog=catalog)
+
+
+def binding(task, order, plan, *, policy_path=None):
     """A version change invalidates the receipts even if the visible task name is unchanged."""
     fixed = {k: v for k, v in task.items() if k not in ("state", "priority")}
     fixed["owners"] = sorted(task["owners"])  # Their order decides nothing.
-    policy = sha256((ROOT / "HARNESS-POLICY.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    selected = order.get("policy_path") if policy_path is None else policy_path
+    path = ROOT / "HARNESS-POLICY.md" if selected is None else Path(selected)
+    policy = sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     return "process:" + revision([fixed, order, revision(plan), policy])
 
 
-def identity(task, order):
-    plan = compile_plan(order["config"])
-    return dict(plan=revision(plan), run=binding(task, order, plan), steps=list(plan["steps"]))
+def identity(task, order, *, policy_path=None, catalog=None):
+    plan = _compile(order["config"], catalog)
+    return dict(plan=revision(plan), run=binding(task, order, plan, policy_path=policy_path),
+                steps=list(plan["steps"]))
 
 
 def target(order, live):
     return live.get("accepted_head", order["head"])
 
 
-def inspect(task, order, live, now, *, finishing=None):
+def inspect(task, order, live, now, *, finishing=None, policy_path=None, catalog=None):
     if live.get("invalid_reason"):
         raise LineageHold(live["invalid_reason"])
-    plan = compile_plan(order["config"])
+    plan = _compile(order["config"], catalog)
     snap = live["snapshot"]
     require("origin_ms" not in snap or whole(snap["origin_ms"]), "invalid run clock")
     require(live["enabled"] is True and type(live["expires"]) is int and now < live["expires"],
             "stopped or expired")
     require(text(order["run"]) and order["reference"] in task["sources"]
-            and snap["run"] == binding(task, order, plan) and snap["target"] == order["target"],
+            and snap["run"] == binding(task, order, plan, policy_path=policy_path)
+            and snap["target"] == order["target"],
             "reconcile original instruction, target, policy or run")
     for row in snap["attempts"]:
         require((row["plan"], row["run"]) == (snap["plan"], snap["run"]), "old attempt")
@@ -136,7 +149,7 @@ def inspect(task, order, live, now, *, finishing=None):
         changed, _ = inspect_worktree(order["root"], target(order, live), head, order["paths"],
                                       require_ancestor=True)
         require(not changed and not dirty, "unverified build output")
-    result = route(plan, snap, strict_reset=True)
+    result = _route(plan, snap, strict_reset=True, catalog=catalog)
     # A received return invalidates *completed* descendants, not pending deliveries.
     # Keep their history, but reopen them once all fresh inputs have arrived.
     for step, state in result["steps"].items():
@@ -150,8 +163,8 @@ def inspect(task, order, live, now, *, finishing=None):
     return result, dirty
 
 
-def options(task, order, live, now, *, reserved_step=None, blocked=()):
-    result, dirty = inspect(task, order, live, now)
+def options(task, order, live, now, *, reserved_step=None, blocked=(), policy_path=None, catalog=None):
+    result, dirty = inspect(task, order, live, now, policy_path=policy_path, catalog=catalog)
     available = {}
     for step, state in result["steps"].items():
         if reserved_step is not None and step != reserved_step:
@@ -254,7 +267,7 @@ def correct(data, assigned):
             if proposed != chosen.get(worker)}
 
 
-def choose(data, now, *, offers=None, source=None):
+def choose(data, now, *, offers=None, source=None, policy_path=None, catalog=None):
     """Filter only affected assignments, then reuse the normal priority/ownership matcher.
 
     A string in place of an offer is the reason why dispatch cannot send that operation.
@@ -269,7 +282,8 @@ def choose(data, now, *, offers=None, source=None):
         try:
             require(key not in data.get("_unavailable", ()), UNAVAILABLE)
             require(key in data["live"], "missing live")
-            available, result = options(tasks[key], data["orders"][key], data["live"][key], now, blocked=blocked)
+            available, result = options(tasks[key], data["orders"][key], data["live"][key], now,
+                                        blocked=blocked, policy_path=policy_path, catalog=catalog)
             available, repo = available_routes(data, key, available, now, offers, source)
             if repo and any(a in free and item["step"] not in INDEPENDENT for a, item in available.items()):
                 clones.setdefault(repo, []).append(key)
@@ -477,7 +491,7 @@ def snapshot(host):
     return data
 
 
-def verdict(data, job, now):
+def verdict(data, job, now, *, policy_path=None, catalog=None):
     """What may happen to a started operation. Progress and release both rely on this alone.
 
     usable  it can go on, so its worker cannot be released
@@ -503,9 +517,10 @@ def verdict(data, job, now):
         return "dead", "request expired"
     try:
         order = data["orders"][key]
-        plan = compile_plan(order["config"])
+        plan = _compile(order["config"], catalog)
         require(step is None or step in plan["steps"], f"unknown step {step} in the ledger")
-        known = dict(identity(validate(data["board"])[key], order), target=order["target"])
+        known = dict(identity(validate(data["board"])[key], order,
+                              policy_path=policy_path, catalog=catalog), target=order["target"])
         for name in ("plan", "run", "target"):
             require(snap[name] == known[name], f"snapshot.{name} is not {known[name]}")
         places = [(k, s) for k, r in data["live"].items() if isinstance(r.get("grants"), dict)
@@ -514,7 +529,7 @@ def verdict(data, job, now):
             return "dead", "grant removed or replaced"
         if target(order, live) != job["target"]:
             return "dead", "superseded by a newer build"
-        returns = route(plan, snap, strict_reset=True)["returns"]
+        returns = _route(plan, snap, strict_reset=True, catalog=catalog)["returns"]
         if step and "origin_ms" in snap:
             start, inputs = elapsed(job, "started", snap["origin_ms"]), scope(plan, step)
             if any(r["to"] in inputs and start <= r["at_s"] for r in returns):
@@ -720,12 +735,12 @@ def granted(data):
             for step, grant in live["grants"].items() if isinstance(grant, dict)]
 
 
-def prepare(host, operation, now, *, starting, offers=None, source=None):
+def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None):
     """Perform slow Git observations before the GUI transaction. Verify the input again inside."""
     data = snapshot(host)
     active = next((j for j in data["_jobs"] if j["operation"] == operation and j["phase"] in ACTIVE), None)
     if not starting and active and "started" in active:
-        state, why = verdict(data, active, now)
+        state, why = verdict(data, active, now, policy_path=policy_path, catalog=catalog)
         if state == "dead":
             why += ": confirm that the worker ended, then close it with record_stop"
         if state != "usable":
@@ -750,7 +765,8 @@ def prepare(host, operation, now, *, starting, offers=None, source=None):
         # A booked step is already chosen among those of its request, which may not have been sendable.
         others = {g["operation"]: "another step was sent" for k, s, g in granted(data)
                   if active and k == key and s != step and text(g.get("operation"))}
-        selected = choose(data, now, offers=(offers or {}) | others or None, source=source)["assigned"]
+        selected = choose(data, now, offers=(offers or {}) | others or None, source=source,
+                          policy_path=policy_path, catalog=catalog)["assigned"]
         actors = {actor for actor, job in selected.items()
                   if (job["task"], job["step"]) == (key, step)}
         require(actors, "redirect to current assignment")
@@ -761,13 +777,15 @@ def prepare(host, operation, now, *, starting, offers=None, source=None):
         rows = [dict(row, state="open") if row["id"] == key and row["state"] == "reserved"
                 else row for row in board["tasks"]]
         if reserved:
-            ready, _ = options(task, order, live, now, reserved_step=step)
+            ready, _ = options(task, order, live, now, reserved_step=step,
+                               policy_path=policy_path, catalog=catalog)
             worker = live["reserved"]["worker"]
             require(worker in ready and ready[worker]["step"] == step, "reservation no longer ready")
         else:
             try:
                 result, dirty = inspect(task, order, live, now,
-                                        finishing=operation if step == "build" else None)
+                                        finishing=operation if step == "build" else None,
+                                        policy_path=policy_path, catalog=catalog)
             except ValueError as exc:
                 if step == "build" and str(exc) in ("HEAD changed", "unverified build output",
                                                     "unverified build checkpoint"):

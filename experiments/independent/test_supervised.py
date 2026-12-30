@@ -208,6 +208,7 @@ class Supervised(unittest.TestCase):
                     self.assertEqual(main["phase"], "started" if stage == "settlement-unrecorded" else "exited")
                     self.assertEqual(main["reaped"], host._RECOVER_EXITED if expected == "finished" else None)
 
+    @unittest.skipUnless(find_spec("mcp"), "optional MCP")
     def test_stdio_mixed_success_and_pending_exit(self):
         entries = [("stdio", sys.executable)]
         if os.environ.get("MCP_V2_PYTHON"):

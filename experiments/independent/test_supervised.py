@@ -93,6 +93,25 @@ def instrument():
             return child.wait(), stage
 
         rt.Receiver._wait = stop_child
+    if stage in ("settlement-busy", "settlement-unrecorded", "settlement-mismatch"):
+        original_exit = rt.Receiver._record_exit
+
+        def busy(receiver, ticket, started, code, state):
+            if ticket.operation != "job":
+                return original_exit(receiver, ticket, started, code, state)
+            if stage == "settlement-mismatch":
+                with sqlite3.connect(str(path) + ".watch") as db:
+                    db.execute("UPDATE watch_record SET child=child+1")
+            with sqlite3.connect(path, isolation_level=None) as holder:
+                holder.execute("BEGIN EXCLUSIVE")
+                try:
+                    return original_exit(receiver, ticket, started, code, state)
+                finally:
+                    holder.rollback()
+
+        rt.Receiver._record_exit = busy
+        if stage == "settlement-unrecorded":
+            host.Watch.exited = lambda *args: None
     host.receive(owner)
 
 
@@ -170,6 +189,61 @@ class Supervised(unittest.TestCase):
             self.assertEqual(tuple(row), (launch["pid"], -signal.SIGKILL, -signal.SIGKILL))
         with self.assertRaises(ProcessLookupError):
             os.kill(launch["pid"], 0)
+
+    def test_clean_exit_after_busy_settlement(self):
+        for stage in ("settlement-busy", "settlement-unrecorded", "settlement-mismatch"):
+            with self.subTest(stage=stage):
+                self.new(stage)
+                self.receiver_python = sys.executable
+                reply = subprocess.run([sys.executable, "-B", __file__, "--observe", *self.args,
+                                        "dispatch", "job"], capture_output=True, timeout=30)
+                self.assertEqual(reply.returncode, 0, reply.stderr)
+                self.assertEqual(json.loads(reply.stdout), {"state": "reconcile"})
+                expected = "finished" if stage == "settlement-busy" else "running"
+                self.verify(expected, 1)
+                with rt.transaction(self.path) as db:
+                    row=db.execute("SELECT pool,state FROM launches").fetchone()
+                    self.assertEqual(tuple(row), (self.ticket.pool, expected))
+                    main=db.execute("SELECT phase,reaped FROM watch_record").fetchone()
+                    self.assertEqual(main["phase"], "started" if stage == "settlement-unrecorded" else "exited")
+                    self.assertEqual(main["reaped"], host._RECOVER_EXITED if expected == "finished" else None)
+
+    def test_stdio_mixed_success_and_pending_exit(self):
+        entries = [("stdio", sys.executable)]
+        if os.environ.get("MCP_V2_PYTHON"):
+            entries.append(("stdio-v2", os.environ["MCP_V2_PYTHON"]))
+        for entry, python in entries:
+            with self.subTest(entry=entry):
+                self.new("settlement-busy")
+                other = tr.issue(self.path, "other")
+                cmd = [python, "-B", __file__, "--observe", *self.args, entry]
+                process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                try:
+                    wire = Wire(process)
+                    extras = {"_meta": META} if entry == "stdio-v2" else {}
+                    if entry == "stdio":
+                        self.assertEqual(wire.hello(), LEGACY)
+                    self.assertEqual(wire.call("job", **extras), {"state": "reconcile"})
+                    self.assertEqual(wire.call("other", **extras)["state"], "finished")
+                    self.assertEqual(wire.call("job", **extras)["state"], "running")
+                    process.stdin.close()
+                    self.assertEqual(process.wait(timeout=30), 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    process.stdout.close()
+                for op,pool,reaped in (("job",self.ticket.pool,host._RECOVER_EXITED),("other",other.pool,None)):
+                    receipt = self.call("status",op)
+                    self.assertEqual(receipt["state"], "finished")
+                    self.assertEqual(self.call("dispatch",op), receipt)
+                    with rt.transaction(self.path) as db:
+                        self.assertEqual(tuple(db.execute("SELECT pool,state,code FROM launches WHERE op=?", (op,)).fetchone()),
+                                         (pool, "finished", 0))
+                        proof=db.execute("SELECT phase,reaped FROM watch_record WHERE op=?", (op,)).fetchone()
+                        self.assertEqual(tuple(proof), ("exited",reaped))
+                events = [json.loads(line) for line in (self.root / "job.jsonl").read_text().splitlines()]
+                self.assertEqual(sum("argv" in event for event in events), 2)
 
     def test_cli_boundaries(self):
         for stage, state, starts in (("before", "unused", 0), ("permitted", "claimed", 0),

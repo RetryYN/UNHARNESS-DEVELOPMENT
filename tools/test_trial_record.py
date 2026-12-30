@@ -1,0 +1,644 @@
+"""Synthetic source records. All identifiers are invented."""
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+import supervisor_metrics as metrics
+import trial_record as record
+
+BASE = 1_800_000_000
+
+
+def iso(second):
+    return datetime.fromtimestamp(BASE + second, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def job(key, name, head, start, end, conclusion="success", tree=None):
+    return dict(name=name, head=head, tree=tree or head, started=iso(start), completed=iso(end),
+                conclusion=conclusion, job=f"{key}-{name}-{head[:2]}-{start}")
+
+
+def author(key, worker, start, end, purpose="start"):
+    return dict(role="author", purpose=purpose, worker=worker, thread=f"private-thread-{key}",
+                run=f"{key}-run-{start}", requested=iso(start - 1), started=iso(start),
+                completed=iso(end), status="completed", observed=iso(start + 1))
+
+
+def reviewer(key, start, end):
+    return author(key, "private-reviewer", start, end) | dict(role="reviewer", run=f"{key}-review-run")
+
+
+def example(mode="live"):
+    plan = dict(mode=mode, fixed_ms=BASE * 1000, config="host-1", changes=[])
+    sources = dict(config="host-1", mode=mode, through=iso(100), github_offset_us=[0, 0], changes={})
+    for key, offset, letter in (("A", 0, "a"), ("B", 8, "b"), ("C", 60, "c")):
+        item = dict(id=key, request=key + "-v1", target="base-" + key, recipient="owner")
+        plan["changes"].append(item)
+        head, at = letter * 40, lambda second: offset + second
+        sources["changes"][key] = dict(
+            request=item["request"], target=item["target"], sources_complete=True,
+            booking=dict(at=iso(at(1)), ref=key + "-book", worker="private-worker-" + key),
+            runs=[author(key, "private-worker-" + key, at(2), at(10)), reviewer(key, at(13), at(15))],
+            inputs=[dict(at=iso(at(2)), ref=key + "-input", origin="assignment", body="secret text")],
+            checks=[job(key, "design", head, at(10), at(12)), job(key, "regression", head, at(10), at(13))],
+            reviews=[dict(ref=key + "-review", at=iso(at(15)), requested=iso(at(13)), head=head, tree=head,
+                          run=key + "-review-run", result="pass", family="other", independent=True, expires=iso(at(40)))],
+            merge=dict(at=iso(at(17)), head=head, tree=head, ref=key + "-merge"),
+            main_checks=[job(key + "-main", n, "d" * 39 + letter, at(18), at(20), tree=head)
+                         for n in ("design", "regression")],
+            receipt=dict(at=iso(at(24)), ref=key + "-receipt", head=head, tree=head, recipient="owner"))
+    return plan, sources
+
+
+def repaired():
+    """A fails CI, is repaired, checked again and independently reviewed again."""
+    plan, sources = example()
+    a = sources["changes"]["A"]
+    old, new = "a" * 40, "e" * 40
+    a["runs"] = [author("A", "private-worker-A", 2, 4), author("A", "private-worker-A", 7, 10, "repair"),
+                 reviewer("A", 13, 15)]
+    a["checks"] = [job("A", "design", old, 4, 5, "failure"), job("A", "regression", old, 4, 6)]
+    a["checks"] += [job("A", n, new, 10, 12) for n in ("design", "regression")]
+    for row in (a["reviews"][0], a["merge"], a["receipt"]):
+        row.update(head=new, tree=new)
+    for row in a["main_checks"]:
+        row["tree"] = new
+    return plan, sources
+
+
+class TrialRecord(unittest.TestCase):
+    def score(self, plan, sources):
+        observed = record.build(plan, sources)
+        return observed, metrics.measure(plan, observed)
+
+    def held(self, code, edit, keys="A", factory=example):
+        plan, sources = factory()
+        edit(sources["changes"])
+        observed, report = self.score(plan, sources)
+        for key, row in observed["changes"].items():
+            with self.subTest(code=code, change=key):
+                self.assertEqual(code in row["reasons"], key in keys, row["reasons"])
+                self.assertEqual(row["complete"], key not in keys)
+                if key in keys:
+                    self.assertNotIn(report["changes"][key]["state"], ("autonomous", "assisted"))
+                else:
+                    self.assertEqual(report["changes"][key]["state"], "autonomous")
+        return observed, report
+
+    def test_three_normal_changes_are_confirmed(self):
+        plan, sources = example()
+        before = deepcopy(sources)
+        observed, report = self.score(plan, sources)
+        self.assertTrue(report["live_confirmed"], report)
+        self.assertEqual(sources, before)
+        self.assertEqual(report["capacity"]["unknown_ms"], 0)
+        self.assertEqual(report["changes"]["A"]["receipt_ms"], 4000)
+        done = observed["changes"]["A"]["events"][-2]
+        self.assertEqual((done["at"], done["merged_ms"]), ((BASE + 20) * 1000, (BASE + 17) * 1000))
+        for private in ("private-", "secret", "A-run", "A-input"):
+            self.assertNotIn(private, json.dumps(observed))
+
+    def test_late_observation_and_offsets_do_not_hold(self):
+        plan, sources = example()
+        row = sources["changes"]["A"]["runs"][0]
+        row.update(observed=iso(62), started="2027-01-15T17:00:02.000+09:00")
+        observed, report = self.score(plan, sources)
+        self.assertTrue(report["live_confirmed"], report)
+        start = next(e for e in observed["changes"]["A"]["events"] if e["kind"] == "started")
+        self.assertEqual((start["at"], start["observed_ms"]), ((BASE + 2) * 1000, (BASE + 62) * 1000))
+
+    def test_source_order_before_millisecond_projection(self):
+        def late(second):
+            return iso(second).replace("Z", ".000900Z")
+
+        self.held("reversed-time", lambda r: r["A"]["runs"][0].update(requested=late(2)))
+        self.held("reversed-time", lambda r: r["A"]["booking"].update(at=late(2)))
+        self.held("merged-before-approval", lambda r: r["A"]["checks"][0].update(completed=late(17)))
+        self.held("main-check-mismatch", lambda r: r["A"]["merge"].update(at=iso(18)))
+        self.held("reversed-time", lambda r: r["A"]["main_checks"][0].update(completed=late(24)))
+        self.held("review-run-mismatch", lambda r: r["A"]["runs"][1].update(
+            started=late(15), completed=iso(16), observed=iso(16)))
+        self.held("unsupported-precision", lambda r: r["A"]["runs"][0].update(
+            requested=iso(2).replace("Z", ".0000001Z")))
+        plan, sources = example()
+        normal, _ = self.score(plan, sources)
+        sources["changes"]["A"]["runs"][0].update(requested=iso(2), started=late(2))
+        observed, report = self.score(plan, sources)
+        self.assertTrue(report["live_confirmed"])
+        self.assertEqual(normal, observed)
+
+    def test_start_records_and_clock(self):
+        def run(**values):
+            return lambda rows: rows["A"]["runs"][0].update(values)
+
+        self.held("missing-start-record", lambda rows: rows["A"].update(runs=[]))
+        self.held("missing-start-record", run(started=None))
+        # A failed launch stays visible even when a later launch succeeds.
+        self.held("missing-start-record", lambda rows: rows["A"]["runs"].append(
+            author("A", "private-worker-A", 3, 4) | dict(started=None, status="failed")))
+        for values in (dict(completed=iso(1.5)), dict(requested=iso(3)), dict(observed=iso(1))):
+            self.held("reversed-time", run(**values))
+        self.held("invalid-time", run(started="2027-01-15T08:00:02"))
+        self.held("invalid-time", run(started="soon"))
+        self.held("invalid-clock", run(completed=iso(101)))
+        self.held("reversed-time", lambda rows: rows["A"]["checks"][0].update(started=iso(14)))
+        self.held("reversed-time", lambda rows: rows["A"]["reviews"][0].update(requested=iso(16)))
+
+    def test_identity_mismatch_and_mixed_records(self):
+        self.held("request-mismatch", lambda rows: rows["A"].update(request="B-v1"))
+        self.held("target-mismatch", lambda rows: rows["A"].update(target="base-B"))
+        self.held("request-mismatch", lambda rows: rows["A"]["reviews"][0].update(request="B-v1"))
+        self.held("worker-mismatch", lambda rows: rows["A"]["runs"][0].update(worker="private-worker-B"))
+        self.held("worker-mismatch", lambda rows: rows["A"]["runs"].append(
+            author("A", "private-worker-A", 11, 12) | dict(role="reviewer")))
+        self.held("recipient-mismatch", lambda rows: rows["A"]["receipt"].update(recipient="other"))
+        self.held("duplicate-run", lambda rows: rows["B"]["runs"][0].update(run="A-run-2"), "AB")
+        plan, sources = example()
+        sources["config"] = "host-2"
+        self.assertTrue(all("config-mismatch" in row["reasons"]
+                            for row in record.build(plan, sources)["changes"].values()))
+
+    def test_reused_references(self):
+        for kind, edit in (
+            ("input", lambda rows: rows["B"]["inputs"][0].update(ref="A-input")),
+            ("review", lambda rows: rows["B"]["reviews"][0].update(ref="A-review")),
+            ("job", lambda rows: rows["B"]["checks"][0].update(job=rows["A"]["checks"][0]["job"])),
+        ):
+            self.held("duplicate-" + kind, edit, "AB")
+        self.held("duplicate-input", lambda rows: rows["A"]["inputs"].append(rows["A"]["inputs"][0]))
+
+    def test_human_and_unknown_inputs(self):
+        def add(origin):
+            return lambda rows: rows["A"]["inputs"].append(dict(at=iso(5), ref="extra", origin=origin))
+
+        plan, sources = example()
+        add("human")(sources["changes"])
+        observed, report = self.score(plan, sources)
+        self.assertEqual(report["changes"]["A"]["state"], "assisted")
+        self.assertEqual(report["autonomous"], 2)
+        for origin in ("unknown", "webhook", None):
+            self.held("unknown-input", add(origin))
+        self.held("invalid-record", lambda rows: rows["A"].pop("inputs"))
+
+    def test_failure_repair_and_fresh_review(self):
+        plan, sources = repaired()
+        observed, report = self.score(plan, sources)
+        self.assertTrue(report["live_confirmed"], report)
+        self.assertEqual(report["changes"]["A"]["repair_ms"], [2000])
+        # A second repair run without a new failure continues the same repair.
+        sources["changes"]["A"]["runs"].append(author("A", "private-worker-A", 11, 12, "repair"))
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+
+        stale = dict(head="a" * 40, tree="a" * 40)
+        for requested, at, state in ((13, 15, "premature-completion"), (5, 15, "premature-completion")):
+            plan, sources = repaired()
+            sources["changes"]["A"]["reviews"][0].update(stale, requested=iso(requested), at=iso(at))
+            self.assertEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], state)
+        # A late verdict on the earlier attempt does not replace the current approval.
+        plan, sources = repaired()
+        sources["changes"]["A"]["runs"][-1]["completed"] = iso(16)
+        reviews = sources["changes"]["A"]["reviews"]
+        reviews.append(reviews[0] | stale | dict(ref="late", requested=iso(5), at=iso(16)))
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+
+    def test_review_rejection_withdrawal_and_dependence(self):
+        for result, state in (("reject", "repair"), ("withdrawn", "premature-completion")):
+            plan, sources = example()
+            sources["changes"]["A"]["runs"][1]["completed"] = iso(16)
+            reviews = sources["changes"]["A"]["reviews"]
+            reviews.append(reviews[0] | dict(ref="second", result=result, at=iso(16)))
+            report = self.score(plan, sources)[1]
+            self.assertNotIn(report["changes"]["A"]["state"], ("autonomous", "assisted"), state)
+        plan, sources = example()
+        sources["changes"]["A"]["reviews"][0]["independent"] = "yes"
+        self.assertEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], "self-review")
+
+    def test_checks_need_both_jobs_on_one_version(self):
+        plan, sources = example()
+        del sources["changes"]["A"]["checks"][1]
+        observed, report = self.score(plan, sources)
+        self.assertNotIn("checked", [e["kind"] for e in observed["changes"]["A"]["events"]])
+        self.assertEqual(report["autonomous"], 2)
+        self.held("version-mismatch", lambda rows: rows["A"]["checks"][1].update(tree="f" * 40))
+        self.held("unknown-check", lambda rows: rows["A"]["checks"].append(
+            job("A", "lint", "a" * 40, 10, 11)))
+
+    def test_one_missing_record_keeps_the_other_two(self):
+        observed, report = self.held("sources-incomplete",
+                                     lambda rows: rows["B"].update(sources_complete=False), "B")
+        self.assertEqual((report["autonomous"], report["consecutive"]), (2, False))
+        self.held("missing-record", lambda rows: rows.pop("B"), "B")
+        self.held("invalid-record", lambda rows: rows["B"].pop("booking"), "B")
+
+    def test_main_checks_are_required_for_completion(self):
+        for edit in (lambda rows: rows["A"].update(main_checks=[]),
+                     lambda rows: rows["A"]["main_checks"].pop()):
+            observed, _ = self.held("missing-main-checks", edit)
+            self.assertNotIn("completed", [e["kind"] for e in observed["changes"]["A"]["events"]])
+        self.held("main-check-mismatch", lambda rows: rows["A"]["main_checks"][0].update(tree="f" * 40))
+        self.held("main-check-mismatch", lambda rows: rows["A"]["main_checks"][0].update(started=iso(16)))
+        plan, sources = example()
+        sources["changes"]["A"]["main_checks"][0]["conclusion"] = "failure"
+        del sources["changes"]["A"]["receipt"]
+        self.assertEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], "repair")
+
+    def reasons(self, edit):
+        plan, sources = example()
+        edit(sources["changes"]["A"])
+        return record.build(plan, sources)["changes"]["A"]["reasons"]
+
+    def test_merge_needs_checks_and_approval_already_in_place(self):
+        def verdict(second, result, family="other"):
+            def edit(a):
+                a["runs"][1]["completed"] = iso(19)
+                a["reviews"].append(a["reviews"][0] | dict(
+                    ref=f"extra-{second}-{result}", at=iso(second), result=result, family=family))
+            return edit
+
+        def approval(second, **values):
+            def edit(a):
+                a["runs"][1]["completed"] = iso(19)
+                a["reviews"][0].update(at=iso(second), **values)
+            return edit
+
+        def check_end(second):
+            return lambda a: a["checks"][1].update(completed=iso(second))
+
+        def both(*edits):
+            return lambda a: [edit(a) for edit in edits]
+
+        allowed = (
+            check_end(16), approval(17), approval(15, expires=iso(17.002)),
+            lambda a: a["checks"][1].update(head="9" * 40),  # Same tree, other commit.
+            verdict(18, "reject"), verdict(18, "withdrawn"),
+            both(verdict(14, "reject"), verdict(16, "pass")),
+            verdict(16, "withdrawn", "third"),
+        )
+        refused = (
+            check_end(17), check_end(17.002), approval(17.002), approval(15, expires=iso(17)),
+            approval(15, independent=False),
+            approval(15, head="9" * 40, tree="9" * 40),  # Approves another tree.
+            lambda a: a["checks"][1].update(tree="9" * 40, head="9" * 40),
+            lambda a: a["checks"].append(job("A", "design", "a" * 40, 13, 16, "failure")),
+            lambda a: a.update(reviews=[]),
+            verdict(16, "reject"), verdict(17, "reject"), verdict(15, "reject"),
+            verdict(17, "withdrawn"), verdict(16, "reject", "third"),
+        )
+        for expected, edits in ((False, allowed), (True, refused)):
+            for index, edit in enumerate(edits):
+                with self.subTest(expected=expected, index=index):
+                    self.assertEqual("merged-before-approval" in self.reasons(edit), expected)
+
+    def test_review_belongs_to_a_reviewer_run(self):
+        def review(**values):
+            return lambda a: a["reviews"][0].update(values)
+
+        def running(a):
+            a["runs"][1].update(completed=None, status="running")
+
+        for edit in (review(at=iso(15)), review(at=iso(13)), running):
+            self.assertNotIn("review-run-mismatch", self.reasons(edit))
+        for edit in (review(run="unknown"), review(run="A-run-2"), review(at=iso(15.002)),
+                     review(at=iso(12), requested=iso(12)), lambda a: a["runs"].pop()):
+            self.assertIn("review-run-mismatch", self.reasons(edit))
+        self.assertIn("invalid-record", self.reasons(lambda a: a["reviews"][0].pop("run")))
+        self.held("review-run-mismatch",
+                  lambda rows: rows["A"]["reviews"][0].update(run="B-review-run"))
+
+    def test_only_completed_or_still_running_runs_pass(self):
+        def run(index, status, **values):
+            return lambda a: a["runs"][index].update(values, status=status)
+
+        for status in ("running", "in_progress"):
+            self.assertEqual(self.reasons(run(1, status, completed=None)), [])
+            self.assertIn("run-not-completed", self.reasons(run(0, status)))
+        for index in (0, 1):
+            for status in ("interrupted", "cancelled", "failed", "done", None):
+                self.assertIn("run-not-completed", self.reasons(run(index, status)))
+                self.assertIn("run-not-completed", self.reasons(run(index, status, completed=None)))
+            self.assertIn("run-not-completed", self.reasons(run(index, "completed", completed=None)))
+        self.held("run-not-completed", lambda rows: rows["A"]["runs"][0].update(status="interrupted"))
+
+    def test_windows_split_overlaps_without_filling(self):
+        plan, sources = example()
+        sources["changes"]["A"]["runs"][0]["completed"] = iso(14)  # Overlaps B from 10.
+        observed, _ = self.score(plan, sources)
+        rows = observed["windows"]
+        self.assertEqual([r["end"] for r in rows[:-1]], [r["begin"] for r in rows[1:]])
+        self.assertIn(["A", "B"], [r["running"] for r in rows])
+        sources["changes"]["A"]["sources_complete"] = False
+        for row in record.build(plan, sources)["windows"]:
+            self.assertEqual("A" in row["eligible"], "A" in row["running"])
+        # One worker takes one change at a time in the matching.
+        plan, sources = example()
+        for key in "AB":
+            sources["changes"][key]["booking"]["worker"] = "shared"
+            sources["changes"][key]["runs"][0]["worker"] = "shared"
+        observed, report = self.score(plan, sources)
+        for row in observed["windows"]:
+            self.assertEqual(len(row["eligible"]), len(set(row["eligible"].values())))
+
+    def test_waiting_for_ci_or_review_is_not_waiting_for_assignment(self):
+        def waits(plan, sources):
+            return self.score(plan, sources)[1]["capacity"]["dispatch_wait_ms"]
+
+        self.assertEqual(waits(*example()), {"A": 1000, "B": 1000, "C": 1000})
+        # A waits from the first failure at 5 until its repair starts at 7.
+        plan, sources = repaired()
+        self.assertEqual(waits(plan, sources)["A"], 3000)
+        # Without a repair, that wait lasts until the end of the record.
+        a = sources["changes"]["A"]
+        a["runs"] = a["runs"][:1]
+        a.update(checks=a["checks"][:2], reviews=[], merge=None, main_checks=[], receipt=None)
+        self.assertEqual(waits(plan, sources)["A"], 96000)
+
+    def test_events_are_ordered_and_output_is_deterministic(self):
+        plan, sources = repaired()
+        first = record.build(plan, sources)
+        for row in sources["changes"].values():
+            for name in ("runs", "inputs", "checks", "reviews", "main_checks"):
+                row[name].reverse()
+        self.assertEqual(first, record.build(plan, sources))
+        for row in first["changes"].values():
+            keys = [(e["at"], record.ORDER.index(e["kind"])) for e in row["events"]]
+            self.assertEqual(keys, sorted(keys))
+        plan, sources = example()
+        a = sources["changes"]["A"]
+        a["booking"]["at"] = iso(2)
+        a["inputs"].append(dict(at=iso(2), ref="same-time", origin="human"))
+        a["reviews"][0].update(requested=iso(13), at=iso(13))
+        kinds = [e["kind"] for e in record.build(plan, sources)["changes"]["A"]["events"]]
+        self.assertEqual(kinds[:5], ["reserved", "started", "intervention", "checked", "reviewed"])
+
+    def test_clocks_are_aligned_or_the_change_is_held(self):
+        remote = ("checks", "main_checks")
+
+        def shift(sources, seconds):
+            def move(value):
+                return (datetime.fromisoformat(value.replace("Z", "+00:00")) + timedelta(seconds=seconds)).isoformat()
+            for change in sources["changes"].values():
+                change["merge"]["at"] = move(change["merge"]["at"])
+                for row in (row for name in remote for row in change[name]):
+                    row.update(started=move(row["started"]), completed=move(row["completed"]))
+
+        plan, expected = example()
+        for seconds in (-3, 3):
+            plan, sources = example()
+            shift(sources, seconds)
+            # Uncorrected, the remote times no longer fit around the local ones.
+            self.assertFalse(self.score(plan, sources)[1]["live_confirmed"])
+            sources["github_offset_us"] = [seconds * 1_000_000] * 2
+            self.assertEqual(record.build(plan, sources), record.build(plan, expected))
+
+        # A: the author starts at 2, CI runs 10-13, the merge is at 17, main CI 18-20 and receipt at 24.
+        def review(second):
+            return lambda r: (r["A"]["runs"][1].update(completed=iso(second), observed=iso(second)),
+                              r["A"]["reviews"][0].update(at=iso(second)))
+
+        def expiry(second):
+            return lambda r: r["A"]["reviews"][0].update(expires=iso(second))
+
+        def receipt(second):
+            return lambda r: r["A"]["receipt"].update(at=iso(second))
+
+        def start(second):
+            return lambda r: r["A"]["runs"][0].update(requested=iso(2), started=iso(second), observed=iso(12))
+
+        for edit, inside, outside in ((review, 16.5, 16.499999), (expiry, 21.499999, 21.5), (receipt, 21.499999, 21.5),
+                                      (start, 9.5, 9.499999)):
+            for second, held in ((inside, True), (outside, False)):
+                with self.subTest(edit=edit.__name__, second=second):
+                    plan, sources = example()
+                    sources["github_offset_us"] = [-500_000, 500_000]
+                    edit(second)(sources["changes"])
+                    observed, report = self.score(plan, sources)
+                    self.assertEqual("unordered-clocks" in observed["changes"]["A"]["reasons"], held)
+                    # The scorer also needs the review to be valid at completion and receipt.
+                    self.assertEqual(report["live_confirmed"], not held and edit is not expiry, report)
+                    self.assertEqual(report["changes"]["B"]["state"], "autonomous")
+        for bad in (None, [0], [1, 0], [0.0, 1], [True, 1]):
+            plan, sources = example()
+            sources["github_offset_us"] = bad
+            with self.assertRaises((ValueError, KeyError, TypeError)):
+                record.build(plan, sources)
+
+    def test_repeated_checks_at_merge_and_receipt(self):
+        def rerun(stream, start, end, tree=None):
+            def edit(rows):
+                checks = rows["A"][stream]
+                extra = dict(checks[0], job="rerun", started=iso(start),
+                             completed=None if end is None else iso(end),
+                             conclusion=None if end is None else "success")
+                if tree:
+                    extra.update(head=tree, tree=tree)
+                checks.insert(0, extra)
+            return edit
+
+        for stream, cutoff, reason in (("checks", 17, "merged-before-approval"),
+                                       ("main_checks", 24, "received-before-main-checks")):
+            for end in (None, cutoff + 1):
+                self.held(reason, rerun(stream, cutoff - 1, end))
+            self.held(reason, rerun(stream, cutoff, None))
+            for start, end in ((cutoff - 3, cutoff - 1), (cutoff + 1, None), (cutoff + 1, cutoff + 2)):
+                plan, sources = example()
+                rerun(stream, start, end)(sources["changes"])
+                _, report = self.score(plan, sources)
+                self.assertTrue(report["live_confirmed"], report)
+        plan, sources = example()
+        rerun("checks", 16, None, "9" * 40)(sources["changes"])
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+
+    def test_later_success_cannot_rewrite_or_supply_receipt_evidence(self):
+        for prior in (True, False):
+            plan, sources = example()
+            a = sources["changes"]["A"]
+            late = dict(a["main_checks"][0], job="late", started=iso(25), completed=iso(26))
+            if not prior:
+                a["main_checks"].pop(0)
+            a["main_checks"].insert(0, late)
+            observed, report = self.score(plan, sources)
+            self.assertEqual(report["live_confirmed"], prior)
+            if prior:
+                self.assertEqual(report["changes"]["A"]["receipt_ms"], 4000)
+            for key in ("B", "C"):
+                self.assertEqual(report["changes"][key]["state"], "autonomous")
+
+    def test_a_shared_github_second_is_never_ordered(self):
+        """Each local decision, moved to either end of a remote second, is held. Just outside, it is not."""
+        def receipt(rows, second):
+            rows["A"]["receipt"].update(at=iso(second))
+
+        def approval(rows, second):
+            rows["A"]["runs"][1].update(completed=iso(16.9))
+            rows["A"]["reviews"][0].update(at=iso(second))
+
+        def repair(rows, second):
+            rows["A"]["runs"][1].update(requested=iso(4), started=iso(second), observed=iso(8))
+
+        # Main CI ends within second 20, PR CI within 13 and the failed job within 6.
+        for edit, second, factory in ((receipt, 20, example), (approval, 13, example), (repair, 6, repaired)):
+            for at, held in ((second, True), (second + 0.999999, True), (second + 1, False)):
+                with self.subTest(edit=edit.__name__, at=at):
+                    plan, sources = factory()
+                    edit(sources["changes"], at)
+                    observed, report = self.score(plan, sources)
+                    self.assertEqual("unordered-clocks" in observed["changes"]["A"]["reasons"], held)
+                    self.assertEqual(report["live_confirmed"], not held, observed["changes"]["A"]["reasons"])
+
+    def test_evidence_from_before_the_work_is_held(self):
+        def early_review(rows):
+            a = rows["A"]
+            a["runs"][0].update(requested=iso(2), started=iso(3))
+            a["runs"][-1].update(requested=iso(0), started=iso(1), observed=iso(2))
+            a["reviews"][0].update(requested=iso(1))
+
+        def early_jobs(count):
+            def edit(rows):
+                for row in rows["A"]["checks"][-count:]:
+                    row.update(started=iso(0.5))
+            return edit
+
+        # CI began 1.5 seconds before the author.
+        self.held("evidence-before-work", lambda rows: rows["A"]["runs"][0].update(
+            requested=iso(11.5), started=iso(11.5), completed=iso(12), observed=iso(12)))
+        for factory in (example, repaired):
+            for edit in (early_review, early_jobs(1), early_jobs(2)):
+                self.held("evidence-before-work", edit, factory=factory)
+
+    def test_evidence_split_between_attempts_is_not_current(self):
+        plan, sources = repaired()
+        # One job for the new version began before the repair did.
+        sources["changes"]["A"]["checks"][2]["started"] = iso(4)
+        self.assertNotEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], "autonomous")
+
+    def test_simultaneous_decisions_are_held(self):
+        def withdrawn(rows):
+            a = rows["A"]
+            a["runs"][1]["completed"] = iso(19.5)
+            a["reviews"][0]["expires"] = iso(18.5)
+            for ref, result in (("second", "pass"), ("third", "withdrawn")):
+                a["reviews"].append(a["reviews"][0] | dict(ref=ref, family="f2", at=iso(19.2), result=result,
+                                                          expires=iso(40)))
+
+        self.held("unordered-records", withdrawn)
+        # A review requested at the instant of the repair belongs to neither attempt.
+        self.held("unordered-records", lambda rows: rows["A"]["reviews"][0].update(requested=iso(7)), factory=repaired)
+
+    def test_late_failure_of_the_old_attempt_is_not_a_new_repair(self):
+        plan, sources = repaired()
+        a = sources["changes"]["A"]
+        a["checks"][1].update(completed=iso(8), conclusion="failure")
+        a["runs"].append(author("A", "private-worker-A", 9, 12, "repair"))
+        observed, report = self.score(plan, sources)
+        self.assertEqual([e["kind"] for e in observed["changes"]["A"]["events"]].count("repair_started"), 1)
+        self.assertTrue(report["live_confirmed"], report)
+
+    def test_unfinished_main_checks_must_match_the_merge(self):
+        def add(**values):
+            return lambda rows: rows["A"]["main_checks"].append(
+                rows["A"]["main_checks"][0] | dict(job="extra", completed=None, conclusion=None) | values)
+
+        self.held("main-check-mismatch", add(started=iso(25), head="f" * 40, tree="f" * 40))
+        for second in (16, 17):
+            def edit(rows):
+                add(started=iso(second))(rows)
+                rows["A"]["receipt"] = None
+            self.held("main-check-mismatch", edit)
+
+    def test_starts_within_one_millisecond_are_held(self):
+        def start(rows, key, fraction):
+            rows[key]["booking"]["at"] = iso(1)
+            rows[key]["runs"][0].update(requested=iso(2), started=iso(2).replace("Z", fraction), observed=iso(3))
+
+        def reverse(rows):
+            start(rows, "A", ".000900Z")
+            start(rows, "B", ".000100Z")
+
+        self.held("duplicate-start", reverse, "AB")
+
+    def test_reused_identifiers_are_seen_in_broken_records(self):
+        def unmerged(rows):
+            rows["A"].update(merge=None)
+            rows["A"]["main_checks"][0]["job"] = rows["B"]["main_checks"][0]["job"]
+
+        self.held("duplicate-job", unmerged, "AB")
+        for name in ("booking", "merge", "receipt"):
+            self.held("duplicate-" + name, lambda rows: rows["A"][name].update(ref=rows["B"][name]["ref"], at="bad"), "AB")
+
+    def test_identifiers_are_compared_by_value(self):
+        def pair(first, second):
+            def edit(rows):
+                rows["A"]["checks"][0]["job"], rows["B"]["checks"][0]["job"] = first, second
+            return edit
+
+        self.held("duplicate-job", pair(123, "123"), "AB")
+        # A malformed value is not an identifier, so it cannot collide with a valid one.
+        self.held("invalid-record", pair(True, "True"))
+
+    def test_malformed_values_are_held(self):
+        def put(path, name, value):
+            def edit(rows):
+                row = rows["A"]
+                for step in path:
+                    row = row[step]
+                row[name] = value
+            return edit
+
+        for path, name, value in (
+            (("receipt",), "head", "A" * 40), (("receipt",), "tree", "a" * 39), (("runs", 0), "role", "observer"),
+            (("runs", 0), "purpose", "retry"), (("checks", 0), "conclusion", "maybe"), (("reviews", 0), "family", ""),
+            (("reviews", 0), "result", "maybe"), ((), "inputs", {}), (("runs", 0), "thread", True),
+        ):
+            self.held("invalid-record", put(path, name, value))
+        self.held("target-mismatch", put(("receipt",), "target", "base-B"))
+        self.held("invalid-time", put(("inputs", 0), "at", "soon"))
+        # The last GitHub second reaches past the end of the record.
+        self.held("invalid-clock", lambda rows: rows["A"]["checks"].append(
+            job("A", "design", "f" * 40, 98, 100)))
+        plan, sources = example()
+        sources["changes"]["A"]["checks"][0]["job"] = 123
+        self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
+        for edit in (lambda p, s: p.update(fixed_ms=True), lambda p, s: s["changes"].update(D={})):
+            plan, sources = example()
+            edit(plan, sources)
+            with self.assertRaises(ValueError):
+                record.build(plan, sources)
+
+    def test_remaining_hold_rules(self):
+        self.held("duplicate-start", lambda rows: rows["A"]["runs"].append(author("A", "private-worker-A", 11, 12)))
+        self.held("missing-start-record", lambda rows: rows["A"]["runs"][0].update(purpose="repair"))
+        for kind, row in (("booking", "booking"), ("merge", "merge"), ("receipt", "receipt")):
+            self.held("duplicate-" + kind, lambda rows: rows["B"][row].update(ref=rows["A"][row]["ref"]), "AB")
+        self.held("unmerged-main-check", lambda rows: rows["A"].update(merge=None))
+        self.held("invalid-clock", lambda rows: rows["A"]["inputs"].append(
+            dict(at=iso(101), ref="late", origin="human")))
+        self.held("invalid-record", lambda rows: rows["A"]["runs"][0].update(thread=None))
+        # The scorer cannot separate the first millisecond from the fixed plan.
+        self.held("invalid-clock", lambda rows: rows["A"]["booking"].update(at=iso(0.0005)))
+        plan, sources = example()
+        sources["mode"] = "trial"
+        self.assertTrue(all("mode-mismatch" in row["reasons"]
+                            for row in record.build(plan, sources)["changes"].values()))
+
+    def test_command_line(self):
+        plan, sources = example()
+        tool = Path(__file__).with_name("trial_record.py")
+        with TemporaryDirectory() as folder:
+            paths = [Path(folder, "plan.json"), Path(folder, "sources.json")]
+            for path, value in zip(paths, (plan, sources)):
+                path.write_text(json.dumps(value), encoding="utf-8")
+            command = [sys.executable, "-B", str(tool), *map(str, paths)]
+            out = subprocess.run(command, capture_output=True, check=True, text=True).stdout
+            self.assertTrue(metrics.measure(plan, json.loads(out))["live_confirmed"])
+            for broken in ('{"changes": []}', "not json", json.dumps(sources | dict(through="now"))):
+                paths[1].write_text(broken, encoding="utf-8")
+                self.assertEqual(subprocess.run(command, capture_output=True).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,9 +9,9 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import time
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import handoff_trial as tr
 from handoff_trial import rt
@@ -74,11 +74,7 @@ def instrument():
                 rt.Control(path).set_history(current["t"], readable=False)
             if stage == "revoked":
                 rt.Control(path).revoke(current["t"])
-            if stage == "expired":
-                with rt.transaction(path) as db:
-                    end = host.grant_end(db, current["t"])
-                time.sleep(max(0, end - rt.now_ms() + 2) / 1000)
-            if stage in ("exit", "tamper", "hidden", "expired", "revoked"):
+            if stage in ("exit", "stopped", "timeout", "tamper", "hidden", "expired", "revoked"):
                 stop()
 
     mon = sys.monitoring
@@ -90,6 +86,13 @@ def instrument():
         mon.set_local_events(3, fn.__code__, mon.events.PY_RETURN)
     for fn in (host.Watch.permit, rt.Receiver._wait):
         mon.set_local_events(3, fn.__code__, mon.events.PY_RETURN | mon.events.PY_START)
+    if stage in ("stopped", "timeout"):
+        # Inject a forced stop at the wait boundary, using the real child exit.
+        def stop_child(self, child, ticket):
+            child.kill()
+            return child.wait(), stage
+
+        rt.Receiver._wait = stop_child
     host.receive(owner)
 
 
@@ -101,8 +104,6 @@ class Supervised(unittest.TestCase):
         self.root = Path(tmp.name)
         self.path = self.root / (stage + ".db")
         self.ticket = tr.issue(self.path, "job")
-        if stage == "expired":
-            rt.Control(self.path).grant(self.ticket, enabled=True, expires=rt.now_ms()+2500)
         self.args = [str(self.path), *tr.IDENTITY]
         self.cli = [sys.executable, "-B", host.__file__, *self.args]
 
@@ -178,6 +179,19 @@ class Supervised(unittest.TestCase):
                 self.new(stage)
                 self.fault()
                 self.verify(state, starts)
+
+    def test_recover_recorded_stop_or_timeout(self):
+        for state in ("stopped", "timeout"):
+            with self.subTest(state=state):
+                self.new(state)
+                self.fault()
+                self.verify(state, 1)
+                receipt = self.call("status", "job")
+                self.assertEqual(receipt["code"], -signal.SIGKILL)
+                with rt.transaction(self.path) as db:
+                    proof = db.execute("SELECT phase,outcome,ended,code,reaped FROM watch_record").fetchone()
+                    self.assertEqual(tuple(proof), ("exited", state, receipt["finished"],
+                                                   -signal.SIGKILL, -signal.SIGKILL))
 
     def test_missing_authority_or_disagreeing_pid_never_promotes(self):
         for stage in ("tamper", "hidden", "expired", "revoked"):
@@ -263,12 +277,31 @@ class Supervised(unittest.TestCase):
                     self.verify(state, starts)
 
 
+def observe(args):
+    # Run the same supervisor with a test-only receiver bootstrap.
+    host.__file__ = __file__
+    path = Path(args[0])
+    if path.stem != "expired":
+        return host.supervise(args)
+
+    recover = host.Watch.recover
+
+    def recover_after_expiry(watch, process, orphans):
+        # Move only the supervisor's clock after the receiver has died.
+        # Startup and child-exit recording retain the ordinary grant lifetime.
+        with rt.transaction(path) as db:
+            expiry, = db.execute("SELECT expires FROM watch_record").fetchone()
+        with patch.object(rt, "now_ms", return_value=expiry):
+            return recover(watch, process, orphans)
+
+    with patch.object(host.Watch, "recover", recover_after_expiry):
+        return host.supervise(args)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--receiver"]:
         instrument()
     elif sys.argv[1:2] == ["--observe"]:
-        # Run the same host with a test-only receiver bootstrap.
-        host.__file__ = __file__
-        sys.exit(host.supervise(sys.argv[2:]))
+        sys.exit(observe(sys.argv[2:]))
     else:
         unittest.main()

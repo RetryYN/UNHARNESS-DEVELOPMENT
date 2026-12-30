@@ -126,6 +126,30 @@ class Destinations(unittest.TestCase):
                 ])
                 self.assertNotIn("example-source", json.dumps(report))
 
+        with self.subTest("escaped_quotes_outside_json_and_tail_plaintext"):
+            with TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                put_at(root, "package.json", '{"name":"new","other":"example-source\\u002dalternative/new"}')
+                put_at(root, "product/parts/templates/emit.js",
+                       'X=\\"pre\\"+"example-source/x"\n'
+                       'Y=\\\\\\"pre\\\\\\"+"example-source/y"\n'
+                       'Z=\\\\"https:\\/\\/github.com\\/\\u0065xample-source\\/z"\n'
+                       'T="unclosed example-source/tail\n')
+                put_at(root, ".demo-agent/cache/order.json",
+                       '{"u":"\\u002565xample-source/order"}')
+                report = scan(root)
+                self.assertEqual(report["state"], "blocked")
+                self.assertEqual(report["findings"], [
+                    {"path": ".demo-agent/cache/order.json", "line": 1, "role": "cache", "category": "owner"},
+                    {"path": "product/parts/templates/emit.js", "line": 1, "role": "generator", "category": "owner"},
+                    {"path": "product/parts/templates/emit.js", "line": 2, "role": "generator", "category": "owner"},
+                    {"path": "product/parts/templates/emit.js", "line": 3, "role": "generator", "category": "owner"},
+                    {"path": "product/parts/templates/emit.js", "line": 4, "role": "generator", "category": "owner"},
+                ])
+                serialized = json.dumps(report)
+                for hidden in ("example-source", "\\u0065", "\\u002565"):
+                    self.assertNotIn(hidden, serialized)
+
     def test_generated_only_temporary_origin(self):
         self.put("package.json", '{"name":"new"}')
         self.put("dist/package.json", '{"name":"new","repository":"example-owner/DEMOAPP-MIGRATION"}')

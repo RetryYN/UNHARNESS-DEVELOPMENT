@@ -84,6 +84,13 @@ def decode_json_strings(line):
             if pos < end:
                 out.append(line[pos:])
             break
+        k = start - 1
+        while k >= pos and line[k] == "\\":
+            k -= 1
+        if (start - 1 - k) & 1:
+            out.append(line[pos:start + 1])
+            pos = start + 1
+            continue
         if start > pos:
             out.append(line[pos:start])
         i, escaped = start + 1, False

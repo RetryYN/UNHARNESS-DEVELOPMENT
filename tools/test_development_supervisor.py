@@ -541,6 +541,135 @@ class HostLoop(unittest.TestCase):
         self.assertEqual(self.new(result), {})
         self.assertFalse(self.g.source.active())
 
+    def test_mandate_table_creation_preserves_transaction_atomicity(self):
+        from runtime import transaction
+
+        with self.assertRaises(RuntimeError):
+            with transaction(self.g.host.path) as db:
+                supervisor._ensure_mandate_tables(db)
+                self.assertTrue(db.in_transaction)
+                db.execute(
+                    "INSERT INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                    (self.g.host.scope, "A", "run-atomic-1"),
+                )
+                raise RuntimeError("force rollback")
+
+        with transaction(self.g.host.path) as db:
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_done'"
+            ).fetchone()
+            count = (
+                db.execute("SELECT COUNT(*) FROM gui_mandate_done WHERE scope=?", (self.g.host.scope,)).fetchone()[0]
+                if has_table else 0
+            )
+            self.assertEqual(count, 0)
+
+    def test_materialize_rechecks_cap_and_active_step_inside_write_transaction(self):
+        from runtime import transaction
+
+        # Case A: another transaction exhausts max_operations=1 in gui_mandate_grants
+        # after dev.snapshot() returns and before materialize_permits() opens its write tx.
+        self._setup_roadmap_five_tasks()
+        mandate_cap = self.make_mandate(id="racecap", features=("F-009",), steps=("scope",), max_operations=1)
+        orig_snapshot = fixture.dev.snapshot
+        injected_cap = False
+
+        def snapshot_then_exhaust_cap(host):
+            nonlocal injected_cap
+            snap = orig_snapshot(host)
+            if not injected_cap:
+                injected_cap = True
+                with transaction(host.path) as db:
+                    supervisor._ensure_mandate_tables(db)
+                    db.execute(
+                        "INSERT INTO gui_mandate_grants(scope, request, step, run, grant_json) "
+                        "VALUES(?, ?, ?, ?, ?)",
+                        (
+                            host.scope,
+                            "OTHER",
+                            "scope",
+                            "other-run",
+                            json.dumps({"operation": "mandate:racecap:OTHER:scope:0123456789abcdef",
+                                        "question": "q1", "workers": ["ag"]}),
+                        ),
+                    )
+            return snap
+
+        with patch.object(fixture.dev, "snapshot", side_effect=snapshot_then_exhaust_cap):
+            auto, mandated = supervisor.materialize_permits(self.g.host, (mandate_cap,))
+        self.assertTrue(injected_cap)
+        self.assertEqual(auto, {})
+        self.assertEqual(mandated, {})
+        with transaction(self.g.host.path) as db:
+            rows = [
+                tuple(r) for r in db.execute(
+                    "SELECT request, step FROM gui_mandate_grants WHERE scope=?", (self.g.host.scope,)
+                ).fetchall()
+            ]
+        self.assertEqual(rows, [("OTHER", "scope")])
+
+        # Case B: another transaction writes an ACTIVE gui_jobs row for (key, run, step)
+        # after dev.snapshot() returns and before materialize_permits() opens its write tx.
+        run_a = self.case.data["live"]["A"]["snapshot"]["run"]
+        mandate_active = self.make_mandate(id="raceact", features=("F-009",), steps=("scope",), max_operations=2)
+        injected_active = False
+
+        def snapshot_then_insert_active_job(host):
+            nonlocal injected_active
+            snap = orig_snapshot(host)
+            if not injected_active:
+                injected_active = True
+                job = {
+                    "operation": "ext-active-op",
+                    "generation": 1,
+                    "phase": "started",
+                    "process_step": "scope",
+                    "brief": {"request": "A", "scope": run_a},
+                }
+                with transaction(host.path) as db:
+                    db.execute(
+                        "INSERT INTO gui_jobs(scope, operation, generation, data) VALUES(?, ?, ?, ?)",
+                        (host.scope, job["operation"], job["generation"], json.dumps(job)),
+                    )
+            return snap
+
+        with patch.object(fixture.dev, "snapshot", side_effect=snapshot_then_insert_active_job):
+            auto2, mandated2 = supervisor.materialize_permits(self.g.host, (mandate_active,))
+        self.assertTrue(injected_active)
+        self.assertEqual(auto2, {})
+        self.assertEqual(mandated2, {})
+        with transaction(self.g.host.path) as db:
+            rows_a = db.execute(
+                "SELECT request, step FROM gui_mandate_grants WHERE scope=? AND request='A'",
+                (self.g.host.scope,),
+            ).fetchall()
+        self.assertEqual(rows_a, [])
+
+    def test_mandate_done_overlay_matches_multiple_runs_for_same_request(self):
+        from runtime import transaction
+
+        self.queue("A")
+        r1, r2, r3 = "run-multi-1", "run-multi-2", "run-multi-3"
+        with transaction(self.g.host.path) as db:
+            supervisor._ensure_mandate_tables(db)
+            db.executemany(
+                "INSERT INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                [(self.g.host.scope, "A", r1), (self.g.host.scope, "A", r2)],
+            )
+
+        for run_val, expected in ((r1, "done"), (r2, "done"), (r3, "open")):
+            with self.subTest(run=run_val):
+                self.case.data["live"]["A"]["snapshot"]["run"] = run_val
+                self.case.save()
+                control = fixture.dev.read(self.g.host.development_path())
+                with transaction(self.g.host.path) as db:
+                    overlaid = fixture.dev.mandate_done_overlay(self.g.host, db, control)
+                    projected = fixture.dev.current(self.g.host, db)
+                overlay_state = next(t["state"] for t in overlaid["tasks"] if t["id"] == "A")
+                current_state = next(t["state"] for t in projected["board"]["tasks"] if t["id"] == "A")
+                self.assertEqual(overlay_state, expected)
+                self.assertEqual(current_state, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

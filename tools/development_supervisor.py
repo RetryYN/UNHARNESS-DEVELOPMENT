@@ -96,7 +96,7 @@ def _valid_mandates(mandates, now):
 
 
 def _ensure_mandate_tables(db):
-    db.executescript(
+    db.execute(
         """
         CREATE TABLE IF NOT EXISTS gui_mandate_grants(
             scope TEXT NOT NULL,
@@ -105,13 +105,17 @@ def _ensure_mandate_tables(db):
             run TEXT NOT NULL,
             grant_json TEXT NOT NULL,
             PRIMARY KEY(scope, request, step, run)
-        );
+        )
+        """
+    )
+    db.execute(
+        """
         CREATE TABLE IF NOT EXISTS gui_mandate_done(
             scope TEXT NOT NULL,
             request TEXT NOT NULL,
             run TEXT NOT NULL,
             PRIMARY KEY(scope, request, run)
-        );
+        )
         """
     )
 
@@ -256,7 +260,7 @@ def materialize_permits(host, mandates, *, permits=None):
     raw = dev.read(host.development_path())
     jobs = data.get("_jobs", ())
     pending_done = []
-    pending_grants = []
+    pending_candidates = []
     done_keys = set()
 
     raw_tasks = raw.get("board", {}).get("tasks")
@@ -451,10 +455,7 @@ def materialize_permits(host, mandates, *, permits=None):
                     "question": m.question,
                     "workers": workers,
                 }
-                if existing != grant and not has_active_step:
-                    pending_grants.append(
-                        (key, step, snap["run"], json.dumps(grant, sort_keys=True, separators=(",", ":")))
-                    )
+                pending_candidates.append((operation, m, key, snap["run"], step, grant))
 
                 used_ops[m.id].add(operation)
                 permit = Permit(
@@ -468,22 +469,93 @@ def materialize_permits(host, mandates, *, permits=None):
                 generated[operation] = permit
                 mandated_ops[operation] = m
 
-    if pending_done or pending_grants:
+    if pending_done or pending_candidates:
         from runtime import transaction
         with transaction(host.path) as db:
-            _ensure_mandate_tables(db)
-            if pending_done:
-                db.executemany(
-                    "INSERT OR IGNORE INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
-                    [(host.scope, key, run) for key, run in pending_done],
-                )
-            if pending_grants:
-                db.executemany(
-                    "INSERT INTO gui_mandate_grants(scope, request, step, run, grant_json) "
-                    "VALUES(?, ?, ?, ?, ?) "
-                    "ON CONFLICT(scope, request, step, run) DO UPDATE SET grant_json=excluded.grant_json",
-                    [(host.scope, key, step, run, grant_json) for key, step, run, grant_json in pending_grants],
-                )
+            has_grants_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+            ).fetchone()
+            live_jobs = [json.loads(r[0]) for r in db.execute(
+                "SELECT data FROM gui_jobs WHERE scope=?", (host.scope,)
+            )]
+            live_active_pairs = {
+                (j.get("brief", {}).get("request"), j.get("brief", {}).get("scope"))
+                for j in live_jobs if j.get("phase") in dev.ACTIVE
+            }
+            live_active_steps = {
+                (j.get("brief", {}).get("request"), j.get("brief", {}).get("scope"), j.get("process_step"))
+                for j in live_jobs if j.get("phase") in dev.ACTIVE
+            }
+            done_to_write = [(k, r) for k, r in pending_done if (k, r) not in live_active_pairs]
+
+            live_grant_rows = (
+                db.execute(
+                    "SELECT request, step, run, grant_json FROM gui_mandate_grants WHERE scope=?",
+                    (host.scope,),
+                ).fetchall()
+                if has_grants_table else ()
+            )
+            live_grants_map = {}
+            live_all_ops = [j.get("operation") for j in live_jobs]
+            for req, step, run, grant_json in live_grant_rows:
+                try:
+                    parsed_grant = json.loads(grant_json)
+                except ValueError:
+                    continue
+                live_grants_map[(req, step, run)] = parsed_grant
+                if isinstance(parsed_grant, dict):
+                    live_all_ops.append(parsed_grant.get("operation"))
+            raw_live_map = raw.get("live", {})
+            if isinstance(raw_live_map, dict):
+                for raw_live_item in raw_live_map.values():
+                    if isinstance(raw_live_item, dict) and isinstance(raw_live_item.get("grants"), dict):
+                        for raw_grant in raw_live_item["grants"].values():
+                            if isinstance(raw_grant, dict):
+                                live_all_ops.append(raw_grant.get("operation"))
+
+            live_used_ops = {m.id: set() for m in active}
+            for op in live_all_ops:
+                if not dev.text(op):
+                    continue
+                for m in active:
+                    if op.startswith(f"mandate:{m.id}:"):
+                        live_used_ops[m.id].add(op)
+
+            grants_to_write = []
+            for op, m, key, run, step, grant in pending_candidates:
+                existing_live = live_grants_map.get((key, step, run))
+                if (key, run, step) in live_active_steps and existing_live != grant:
+                    generated.pop(op, None)
+                    mandated_ops.pop(op, None)
+                    continue
+                known_live = live_used_ops[m.id]
+                if (op not in known_live and len(known_live) >= m.max_operations) or (
+                    op in known_live and len(known_live) > m.max_operations
+                ):
+                    generated.pop(op, None)
+                    mandated_ops.pop(op, None)
+                    continue
+                known_live.add(op)
+                if existing_live != grant:
+                    grants_to_write.append(
+                        (key, step, run, json.dumps(grant, sort_keys=True, separators=(",", ":")))
+                    )
+                    live_grants_map[(key, step, run)] = grant
+
+            if done_to_write or grants_to_write:
+                _ensure_mandate_tables(db)
+                if done_to_write:
+                    db.executemany(
+                        "INSERT OR IGNORE INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                        [(host.scope, key, run) for key, run in done_to_write],
+                    )
+                if grants_to_write:
+                    db.executemany(
+                        "INSERT INTO gui_mandate_grants(scope, request, step, run, grant_json) "
+                        "VALUES(?, ?, ?, ?, ?) "
+                        "ON CONFLICT(scope, request, step, run) DO UPDATE SET grant_json=excluded.grant_json",
+                        [(host.scope, key, step, run, grant_json) for key, step, run, grant_json in grants_to_write],
+                    )
     return generated, mandated_ops
 
 

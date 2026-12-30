@@ -354,10 +354,10 @@ def mandate_done_overlay(host, db, control):
     rows = db.execute(
         "SELECT request, run FROM gui_mandate_done WHERE scope=?", (host.scope,)
     ).fetchall()
-    done_runs = {req: run for req, run in rows}
+    done_pairs = {(req, run) for req, run in rows}
     tasks = board.get("tasks")
     live_map = control.get("live")
-    if not done_runs or not isinstance(tasks, list) or not isinstance(live_map, dict):
+    if not done_pairs or not isinstance(tasks, list) or not isinstance(live_map, dict):
         return board
     new_tasks = []
     changed = False
@@ -365,9 +365,9 @@ def mandate_done_overlay(host, db, control):
         if isinstance(task, dict) and task.get("state") == "open":
             key = task.get("id")
             live = live_map.get(key)
-            if (key in done_runs and isinstance(live, dict) and not live.get("invalid_reason")
+            if (isinstance(live, dict) and not live.get("invalid_reason")
                     and isinstance(live.get("snapshot"), dict)
-                    and live["snapshot"].get("run") == done_runs[key]):
+                    and (key, live["snapshot"].get("run")) in done_pairs):
                 task = dict(task, state="done")
                 changed = True
         new_tasks.append(task)
@@ -490,19 +490,19 @@ def current(host, db):
         except INVALID as exc:
             live["invalid_reason"] = f'{job["operation"]}: {exc}'
     if "gui_mandate_done" in existing:
-        done_runs = {req: run for req, run in db.execute(
+        done_pairs = {(req, run) for req, run in db.execute(
             "SELECT request, run FROM gui_mandate_done WHERE scope=?", (host.scope,)
         )}
         tasks = data["board"].get("tasks")
-        if done_runs and isinstance(tasks, list):
+        if done_pairs and isinstance(tasks, list):
             for task in tasks:
                 if not isinstance(task, dict) or task.get("state") != "open":
                     continue
                 key = task.get("id")
                 live = data["live"].get(key)
-                if (key in done_runs and key not in malformed and isinstance(live, dict)
+                if (key not in malformed and isinstance(live, dict)
                         and not live.get("invalid_reason") and isinstance(live.get("snapshot"), dict)
-                        and live["snapshot"].get("run") == done_runs[key]):
+                        and (key, live["snapshot"].get("run")) in done_pairs):
                     task["state"] = "done"
     return data
 

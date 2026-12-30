@@ -168,6 +168,12 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
         elif start is None:
             raise ValueError("not-started")
         elif kind in ("failed", "rejected"):
+            # A current negative result identifies the output for timing too.
+            # Preserve the scorer's own repair clock and pending objections.
+            if timeline is not None and version:
+                for prior, objections in delayed.items():
+                    if overlaps(version, [prior]):
+                        timeline.update(e["ref"] for e in objections)
             fail(event, version)
         elif kind == "repair_started":
             require(failed is not None, "missing-failure")

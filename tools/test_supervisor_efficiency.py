@@ -282,6 +282,30 @@ class Efficiency(unittest.TestCase):
                                          if kind == "failed" else [])
                         self.assertEqual(waits["review_ms"], ([1] if withdraw else []) + ([1, 1, 1] if kind == "rejected" else []))
 
+    def test_current_failure_identifies_the_output_even_before_approval(self):
+        for old, new in (("failed", "failed"), ("rejected", "failed"),
+                         ("failed", "rejected"), ("rejected", "rejected")):
+            for late in (False, True):
+                with self.subTest(old=old, new=new, late=late):
+                    plan, log = observed()
+                    events = log["changes"]["A"]["events"]
+                    earlier, now = events[1]["ref"], events[3]["ref"]
+                    signals = [(old, earlier), (new, now)]
+                    if late:
+                        signals.reverse()
+                    pair = [dict(kind=kind, ref=f"job-{at}", at=at, phase_ref=phase,
+                                 head=("e" if phase == earlier else "f")*40,
+                                 tree="d"*40, investigation_started_ms=12, requested_ms=7)
+                            for at, (kind, phase) in enumerate(signals, 8)]
+                    events[4:] = pair + [deepcopy(pair[0]), dict(kind="repair_started", ref="fix", at=14)]
+                    waits = efficiency.measure(plan, log)["waits"]["A"]
+                    first = next((e["at"] for e in pair if e["kind"] == "failed"), None)
+                    self.assertEqual(waits["ci"][1:], [] if first is None else
+                                     [dict(investigation_ms=12-first, repair_ms=14-first)])
+                    self.assertEqual(waits["review_ms"], [e["at"]-7 for e in pair if e["kind"] == "rejected"])
+                    row = efficiency.metrics.measure(plan, log)["changes"]["A"]
+                    self.assertEqual(row["repair_ms"], [4, 6 if late else 5])
+
     def test_later_objections_follow_the_disputed_output_across_attempts(self):
         for old_head, old_tree, same in (("a", "e", True), ("e", "a", True), ("e", "f", False)):
             with self.subTest(head=old_head, tree=old_tree):

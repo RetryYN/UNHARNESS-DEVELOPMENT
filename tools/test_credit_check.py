@@ -91,6 +91,8 @@ class Credits(unittest.TestCase):
             "Terms $x% ./LICENSE and ./NOTICE y$ apply.\n",
             "“./LICENSE”.old and ./NOTICE\n",
             "$$\n% ./LICENSE ./NOTICE\n$$\n",
+            "[\U00013441](./LICENSE) and ./NOTICE.\n",
+            "[&#x13442;](./LICENSE) and ./NOTICE.\n",
             "[&nbsp;](./LICENSE) and ./NOTICE.\n",
             "[<br>](./LICENSE) and ./NOTICE.\n",
             "[&#8203;](./LICENSE) and ./NOTICE.\n",
@@ -319,6 +321,10 @@ class Credits(unittest.TestCase):
             "<![CDATA[x]]><https://example.invalid/hidden>",
             "<!-- x\n --> `Map<string, hidden>`",
             "<p>Demo</p>\n```text\n\nexample\n```",
+            "<!x\n```mermaid\n>", "<!doctype html\n~~~\n>",
+            'Intro <a href="./LICENSE.old">docs',
+            "<A HREF='./NOTICE.bak'>docs", '<a href="./LICENSE.old"/>',
+            'Intro <a href="./LICENSE.old">docs\\</a>',
             "- item\n    <select>", "- item\n    <object>",
             "- a\n  ```\n<!--\n```", "1. a\n   ```\n<!--\n```",
             "<p>\n```\n<!--\n```\n</p>", "<p>\n```html\n<details>\n```\n</p>",
@@ -343,6 +349,7 @@ class Credits(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "incomplete-attribution"):
                         self.compare()
         for prefix in ('<p align="center"><img src="badge.png" alt="badge"></p>',
+                       'Intro <a href="./guide">guide</a>',
                        '<a name="intro"></a>', '<details><summary>Intro</summary></details>',
                        '<kbd>Enter</kbd>', '`<div>`', '`ut run <file>`',
                        '```ts\nArray<string>\n```', '~~~html\n<template>\n~~~~',

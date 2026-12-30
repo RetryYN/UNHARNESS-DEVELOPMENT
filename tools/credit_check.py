@@ -140,7 +140,7 @@ def hidden_cells(block):
 # The supported README subset cannot prove visibility across arbitrary HTML.
 # Allow simple closed metadata without embedded markup and explicit block
 # boundaries. Never use a closing tag from an attribute, comment or code span.
-METADATA = re.compile(r"<!--(?!-?>)[^<]*?-->|<\?[^<]*?\?>|<!\[CDATA\[[^<]*?\]\]>|<![A-Za-z][^<>]*>")
+METADATA = re.compile(r"<!--(?!-?>)[^<]*?-->|<\?[^<]*?\?>|<!\[CDATA\[[^<]*?\]\]>|<![A-Z][^<>]*>")
 RAW_LINE = re.compile(
     r"""<(script|style|textarea|pre|template|title)(?:[ \t]+[\w:-]+(?:=(?:"[^"<>]*"|'[^'<>]*'))?)*>""",
     re.IGNORECASE | re.ASCII,
@@ -252,6 +252,11 @@ def inside_raw_block(prefix):
                 tag = inline[0].lower()
                 if tag.startswith("<!--") and HIDDEN_MARKUP.search(tag, 4):
                     return True
+                # An open HTML anchor can carry its destination across a
+                # paragraph break. Only accept simple, locally closed anchors.
+                if re.match(r"<a\b", tag) and re.search(r"\shref=", tag):
+                    if not re.match(r"[^<`\\\n]*</a>", prefix[inline.end():], re.I | re.ASCII):
+                        return True
                 if tag.startswith("<details"):
                     if details or (start and prefix[start - 1] != "\n"):
                         return True
@@ -290,7 +295,7 @@ def inside_raw_block(prefix):
 
 def visible_label(label):
     text = unescape(BREAK.sub(" ", label[0][1:-1]))
-    return any(c.isalnum() and c not in "\u115f\u1160\u3164\uffa0" for c in text)
+    return any(c.isalnum() and c not in "\u115f\u1160\u3164\uffa0\U00013441\U00013442" for c in text)
 
 
 def credit_refs(block, *documents):

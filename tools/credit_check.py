@@ -64,136 +64,78 @@ def text(index, name):
 
 
 CREDIT_TARGETS = {"./LICENSE", "./NOTICE"}
-LINK_TARGET = re.compile(
-    r"""^(?:<([^<>\r\n]+)>|([^\s()<>]+))(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?$"""
+# Accept only the entire supported construct. Never rescan the remainder
+# of a malformed link as prose, including its title or its display label.
+LABEL = re.compile(r"\[[^\[\]`\r\n]*\]")
+LINK = re.compile(
+    r"""\([ \t]*(?:<([^<>\r\n]+)>|([^\s()<>"']+))"""
+    r"""(?:[ \t]+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^()\r\n]*\)))?[ \t]*\)"""
 )
+CODE = re.compile(r"`([^`\r\n]+)`")
 HTML_TAG = re.compile(r"<!--|<[A-Za-z/!?]")
-REF_DEF = re.compile(r"^[ \t]{0,3}\[[^\]\r\n]+\]:")
 PARTICLES = "はがをにへとやのもか"
 TOKEN_SPLIT = re.compile(
-    r"(?:[\s|、。（）「」『』【】]+"
+    r"(?:[ \t\r\n|、。（）「」『』【】]+"
     rf"|(?<=[^\x00-\x7f])[{PARTICLES}](?=\./)"
     rf"|(?<=\./LICENSE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$)"
     rf"|(?<=\./NOTICE)[{PARTICLES}](?=[^\x00-\x7f]|\./|$))"
 )
-# Match the entire visible token, including optional surrounding punctuation.
-# Bound the amount of formatting we interpret; unfamiliar markup needs review.
+# Keep punctuation bounded and require the complete token, so even a
+# formatted prefix of a longer file name cannot establish a reference.
 PLAIN_REF = re.compile(
-    r"""(?:See:)?[(\["'*_~]{0,8}(<\./(?:LICENSE|NOTICE)>|\./(?:LICENSE|NOTICE))"""
+    r"""(?:(?i:see):)?[(\["'*_~]{0,8}(<\./(?:LICENSE|NOTICE)>|\./(?:LICENSE|NOTICE))"""
     r"""(?:(?:\.{1,3}|[!?,;:]{1,2})|(?:\*{1,3}|_{1,2}|~~|["')\]])){0,4}""",
     re.ASCII,
 )
 
 
-def credit_refs(block):
-    """Check the supported README forms without opening the referenced files.
-
-    A recognized code span or link contributes its literal target to the
-    surrounding token. A non-reference contributes a non-printing barrier,
-    never a space that could turn a prefix into a separate file name.
-    """
-    if HTML_TAG.search(block) or any(
+def credit_refs(block, *documents):
+    """Recognize simple attribution prose, code and inline link destinations."""
+    if "\\" in block or "]:" in block or HTML_TAG.search(block) or any(
         unicodedata.category(c) == "Cf" or (unicodedata.category(c) == "Cc" and c not in "\n\r\t")
         for c in block
     ):
         return set()
-    lines = block.splitlines()
-    has_ref_def = any(REF_DEF.match(line) for line in lines)
-    text = "\n".join(line for line in lines if not REF_DEF.match(line))
-    plain, i, end = [], 0, len(text)
-    next_ticks, last_by_len = {}, {}
-    p = 0
-    while p < end:
-        if text[p] == "`":
-            q = p
-            while q < end and text[q] == "`":
-                q += 1
-            n = q - p
-            if n in last_by_len:
-                next_ticks[last_by_len[n]] = p
-            last_by_len[n] = p
-            p = q
+    # Shortcut labels may be resolved by definitions anywhere in either
+    # README. Only treat bare brackets as prose if that is impossible.
+    definitions = any("]:" in doc for doc in documents)
+    plain, i = [], 0
+    while i < len(block):
+        if block[i] == "`":
+            code = CODE.match(block, i)
+            if not code or block.startswith("`", code.end()):
+                return set()
+            target = code[1].strip()
+            i = code.end()
+        elif block[i] == "[":
+            label = LABEL.match(block, i)
+            if not label or (i and block[i - 1] == "!"):
+                return set()
+            i = label.end()
+            if not block.startswith("(", i):
+                if definitions or block.startswith("[", i):
+                    return set()
+                plain.append(label[0])
+                continue
+            link = LINK.match(block, i)
+            if not link:
+                return set()
+            target = link[1] or link[2]
+            i = link.end()
+        elif block[i] == "]":
+            return set()
         else:
-            p += 1
-    while i < end:
-        ch = text[i]
-        if ch == "`":
-            j = i
-            while j < end and text[j] == "`":
-                j += 1
-            close = next_ticks.get(i)
-            if close is not None:
-                span_end = close + (j - i)
-                body = text[j:close].strip()
-                plain.append(body if body in CREDIT_TARGETS else "\x01")
-                i = span_end
-            else:
-                plain.append("\x01")
-                i = j
+            plain.append(block[i])
+            i += 1
             continue
-        if ch == "[":
-            depth, j, multiline = 1, i + 1, False
-            while j < end and depth > 0:
-                if text[j] == "[":
-                    depth += 1
-                elif text[j] == "]":
-                    depth -= 1
-                elif text[j] in "\r\n":
-                    multiline = True
-                j += 1
-            if depth > 0:
-                plain.append("\x01")
-                i = end
-                continue
-            if j < end and text[j] == "(":
-                k, quote = j + 1, None
-                while k < end and text[k] not in "\r\n":
-                    c = text[k]
-                    if quote:
-                        if c == quote:
-                            quote = None
-                        k += 1
-                    elif c in ('"', "'"):
-                        quote = c
-                        k += 1
-                    elif c == "<":
-                        gt = k + 1
-                        while gt < end and text[gt] not in ">\r\n":
-                            gt += 1
-                        k = gt + 1 if gt < end and text[gt] == ">" else gt
-                    elif c == ")":
-                        break
-                    else:
-                        k += 1
-                if k < end and text[k] == ")" and quote is None:
-                    target = None if multiline else LINK_TARGET.fullmatch(text[j + 1:k].strip())
-                    dest = (target.group(1) or target.group(2)) if target else None
-                    plain.append(dest if dest in CREDIT_TARGETS else "\x01")
-                    i = k + 1
-                else:
-                    plain.append("\x01")
-                    i = k
-                continue
-            if j < end and text[j] == "[":
-                k = j + 1
-                while k < end and text[k] not in "]\r\n":
-                    k += 1
-                plain.append("\x01")
-                i = k + 1 if k < end and text[k] == "]" else k
-                continue
-            if not multiline and not has_ref_def and "[" not in text[i + 1:j - 1]:
-                plain.append(text[i:j])
-            else:
-                plain.append("\x01")
-            i = j
-            continue
-        plain.append(ch)
-        i += 1
+        # A barrier keeps surrounding text in one token without counting
+        # text inside an unrelated link or code span as a reference.
+        plain.append(target if target in CREDIT_TARGETS else "\x01")
     found = set()
     for token in TOKEN_SPLIT.split("".join(plain)):
         match = PLAIN_REF.fullmatch(token)
         if match:
-            found.add(match.group(1).strip("<>"))
+            found.add(match[1].strip("<>"))
     return found
 
 
@@ -224,8 +166,8 @@ def compare(source, pack, changed):
     start = "Apache License, Version 2.0.\n\n" + owner.group() + "\n\n"
     require(readme.count(start) == 1, "unknown-readme")
     block = start + readme.split(start)[1].split("\n\n", 1)[0].rstrip("\n")
-    require(credit_refs(block) == CREDIT_TARGETS, "incomplete-attribution")
     license_out, notice_out, readme_out = [text(after, name) for name in ROOT_FILES]
+    require(credit_refs(block, readme, readme_out) == CREDIT_TARGETS, "incomplete-attribution")
     require(license_out == source_license, "license-changed")
     for fragment, output in ((notice, notice_out), (block, readme_out)):
         require("\n" + fragment.rstrip("\n") + "\n" in "\n" + output + "\n", "credit-changed")

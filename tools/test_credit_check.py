@@ -137,6 +137,18 @@ class Credits(unittest.TestCase):
             "See `./LICENSE`*.old and ./NOTICE.\n",
             "See `./LICENSE`..old and ./NOTICE.\n",
             "(" * 4000 + "./LICENSE" + ")" * 4000 + " ./NOTICE\n",
+            "See [./LICENSE] and [./NOTICE].\n\n[./LICENSE]: ./LICENSE.old\n[./NOTICE]: ./NOTICE.bak\n",
+            'See [l](./LICENSE.old\n"./LICENSE") and ./NOTICE.\n',
+            'See [l](./LICENSE(old) "./LICENSE") and ./NOTICE.\n',
+            'See [l](./LICENSE.old "a\\") ./LICENSE ") and ./NOTICE.\n',
+            "See [l](./LICENSE.old (a\\) ./LICENSE b)) and ./NOTICE.\n",
+            "See [a\\](./LICENSE) b](./LICENSE.old) and ./NOTICE.\n",
+            "See [`x](./LICENSE) `](./LICENSE.old) and ./NOTICE.\n",
+            "See [[l](./LICENSE.old)](./LICENSE) and ./NOTICE.\n",
+            "[l]:\n./LICENSE\n[n]:\n./NOTICE\n",
+            '[l]: ./LICENSE.old\n"./LICENSE"\n[n]: ./NOTICE.bak\n"./NOTICE"\n',
+            "> [l]: ./LICENSE\n> [n]: ./NOTICE\n",
+            "- [l]: ./LICENSE\n- [n]: ./NOTICE\n",
         ]:
             with self.subTest(rejected=line):
                 for root in (self.source, self.pack):
@@ -165,11 +177,18 @@ class Credits(unittest.TestCase):
             "[see ./LICENSE and ./NOTICE]\n",
             "./LICENSE|./NOTICE\n",
             "./LICENSE!! ./NOTICE?\n",
+            "See ./LICENSE and ./NOTICE.\n\n[other]: https://example.invalid\n",
         ]:
             with self.subTest(accepted=line):
                 for root in (self.source, self.pack):
                     self.put(root, "README.md", "# Intro\n\n" + base + line + "\n## More\n")
                 self.assertEqual(self.compare()["modified_pairs"], 2)
+        with self.subTest("pack_only_alias_ref_def"):
+            head = "# Intro\n\n" + base + "See [./LICENSE] and [./NOTICE].\n"
+            self.put(self.source, "README.md", head + "\n## More\n")
+            self.put(self.pack, "README.md", head + "\n[./LICENSE]: ./LICENSE.old\n[./NOTICE]: ./NOTICE.bak\n\n## More\n")
+            with self.assertRaises(ValueError):
+                self.compare()
 
     def test_unmarked_or_empty_template_and_misplaced_marker(self):
         for value in ["", "different", "# Revised\n<!-- Modified by UNHARNESS -->",

@@ -1,0 +1,186 @@
+"""Hand one PR from required CI to receipt using the existing checks.
+
+Reads GitHub only. `record` appends to the private journal. Nothing here merges,
+publishes a status or writes to GitHub. Run from a trusted installation.
+"""
+import argparse
+from dataclasses import asdict
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import development_supervisor as supervisor
+import merge_evidence as gate
+import progress_sync as sync
+import review_records as records
+from design_views import ROOT, read, require
+
+# Ledger names for journal families. FAMILIES stays as is, so old verdicts keep their meaning.
+ALIASES = {"gemini": "antigravity", "gpt": "codex"}
+UNREADABLE = (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError)
+VERDICT = {"repository", "pr", "id", "kind", "source", "at", "verified", "independent", "mission", "result",
+           "family", "base", "head", "tree", "writers", "writers_complete", "component", "composition",
+           "expires", "findings"}
+
+
+def series(name):
+    key = records.family(name)
+    return ALIASES.get(key, key)  # An unknown name stays unknown and never approves.
+
+
+def reason(error):
+    return str(error) if type(error) is ValueError else "missing or unreadable evidence"
+
+
+def next_step(repo, number, base, head, directory, get=gate.github):
+    """One next action for this exact version. Anything unconfirmed is a hold with its reason."""
+    version = dict(repository=repo, pr=number, base=base, head=head)
+
+    def step(action, **details):
+        return dict(version, action=action, **details)
+
+    def current():
+        pr = get(f"repos/{repo}/pulls/{number}")
+        require(sync.pull_matches(pr, repo, number) and pr["base"]["sha"] == base
+                and pr["head"]["sha"] == head, "PR version differs from the requested one")
+        return pr, (pr["state"], pr["draft"], pr["merged"], pr["merge_commit_sha"])
+
+    def before_merge():
+        signal = supervisor.ci_route(repo, number, base, head, get)
+        action = signal["action"]
+        if action == "check_ci":
+            return step("wait_ci")
+        if action == "investigate":
+            found = [supervisor.Incident(repo, number, base, head, name, job)
+                     for name, job in signal["jobs"].items()]
+            found += [supervisor.RunIncident(repo, number, base, head, name, run["id"], run["attempt"])
+                      for name, run in signal["runs"].items()]
+            return step("investigate", incidents=[asdict(row) for row in found])
+        if action != "check_independent_review":
+            return step("hold", reason={"draft": "PR is a draft", "refresh": "PR moved or is not open on main",
+                                        "unavailable": "cannot confirm required CI"}[action])
+        try:
+            result = gate.verify(repo, number, directory, get)
+        except ValueError as error:
+            missing = str(error) in ("no review journal", "no current independent integration review")
+            return step("independent_review" if missing else "hold", reason=reason(error))
+        require((result["base"], result["head"]) == (base, head), "PR version differs from the requested one")
+        return step("merge_evidence", evidence=result)
+
+    def after_merge(pr):
+        main = get(f"repos/{repo}/git/ref/heads/main")["object"]["sha"]
+        merge = sync.merged_commit(pr, repo, main, get)
+        if merge is None:
+            return step("hold", reason="PR closed without merge")
+        action = sync.main_ci_action(repo, merge, get)
+        return step({"check_main_ci": "wait_main_ci", "investigate_main_ci": "investigate_main_ci",
+                     "receive": "receive"}[action], merge=merge)
+
+    try:
+        records.version(base, head, head)
+        pr, seen = current()
+        result = before_merge() if pr["state"] == "open" else after_merge(pr)
+        require(current()[1] == seen, "PR changed during observation")
+        return result
+    except UNREADABLE as error:
+        return step("hold", reason=reason(error))
+
+
+def record(directory, verdict):
+    """Append the writers and one reviewer verdict. Findings and severities are copied unchanged."""
+    require(isinstance(verdict, dict) and set(verdict) == VERDICT,
+            "missing or unknown fields: " + ", ".join(sorted(VERDICT ^ set(verdict))))
+    # The dry run below refuses other results: the exact fields leave no room for resolve or withdraw.
+    require(verdict["kind"] in ("github", "external"), "only a reviewer verdict")
+    require(all(isinstance(verdict[k], str) and verdict[k].strip()
+                for k in ("repository", "mission", "component", "composition", "expires")), "empty evidence")
+    require(datetime.fromisoformat(verdict["expires"]).tzinfo is not None, "expiry needs a time zone")
+    writers = verdict["writers"]
+    require(isinstance(writers, list) and writers, "writers are required")
+    pr = verdict["pr"]
+    review = {k: v for k, v in verdict.items() if k not in ("writers", "writers_complete")}
+    review.update(family=series(verdict["family"]), revoked=False)
+    declared = dict(pr=pr, id=f"{verdict['id']}:writers", kind="writers", head=verdict["head"],
+                    families=sorted({series(n) for n in writers}), complete=verdict["writers_complete"],
+                    verified=verdict["verified"], at=verdict["at"], source=verdict["source"])
+    current = records.version(verdict["base"], verdict["head"], verdict["tree"])
+    rows = [declared, review]
+    # A bad or conflicting line would make the whole journal unreadable: check before appending.
+    with records.journal(directory, pr) as stream:
+        lines = stream.readlines()
+    new = [line for line in map(records.encode, rows) if line not in lines]
+    records.reconcile(lines + new, pr, current, set(), as_of=datetime.now(timezone.utc))
+    for row in rows:
+        records.append(directory, pr, row)
+
+
+def receipt(step, link, given):
+    """The link with a receipt that progress_sync accepts. `given` is what the receiver confirmed."""
+    require(step["action"] == "receive", f"not ready for receipt: {step.get('reason', step['action'])}")
+    require(isinstance(given, dict) and set(given) == {"ref", "recipient", "verified"}, "incomplete receipt")
+    require((link["repo"], link["number"], link["head"]) == (step["repository"], step["pr"], step["head"]),
+            "link does not match the observed PR")
+    decision = dict({k: link[k] for k in ("repo", "number", "head", "run")}, **given,
+                    base=step["base"], commit=step["merge"], kind="received", valid=True)
+    if "request" in link:
+        decision["request"] = link["request"]
+    result = dict(link, decision=decision)
+    sync.require_receipt(sync.checked_decision(result, step["base"]), result, step["base"], step["merge"])
+    return result
+
+
+def pages(path, paginate):
+    options = ["--paginate", "--slurp"] if paginate else []
+    return json.loads(subprocess.check_output(["gh", "api", "--hostname", "github.com", *options, path],
+                                              timeout=120))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True, dest="command")
+    ask = commands.add_parser("next", help="show the next action")
+    ask.add_argument("repository")
+    ask.add_argument("pr", type=int)
+    ask.add_argument("base")
+    ask.add_argument("head")
+    ask.add_argument("directory", type=Path, help="private journal outside the checkout")
+    add = commands.add_parser("record", help="append a reviewer verdict read from stdin")
+    add.add_argument("directory", type=Path)
+    got = commands.add_parser("receive", help="read a receipt from stdin and recompute progress")
+    got.add_argument("host", type=Path)
+    got.add_argument("links", type=Path)
+    got.add_argument("task")
+    got.add_argument("--previous", type=Path, help="previous checkpoint")
+    args = parser.parse_args()
+    try:
+        if args.command != "receive":
+            require(not args.directory.resolve().is_relative_to(ROOT), "use a separate review directory")
+        if args.command == "next":
+            result = next_step(args.repository, args.pr, args.base, args.head, args.directory)
+        else:
+            given = json.load(sys.stdin.buffer, object_pairs_hook=records.unique)
+            if args.command == "record":
+                record(args.directory, given)
+                result = dict(recorded=given["id"])
+            else:
+                host, links = read(args.host), read(args.links)
+                link = links[args.task]
+                base = link.get("base") or host["orders"][args.task]["base"]
+                # The journal is only read before a merge, so none is given here.
+                step = next_step(link["repo"], link["number"], base, link["head"], None,
+                                 lambda path: pages(path, False))
+                links[args.task] = receipt(step, link, given)
+                previous = read(args.previous) if args.previous else None
+                report = sync.refresh(host, link["repo"], links, pages, previous=previous)
+                result = dict(links=links, refresh=report)
+    except UNREADABLE as error:
+        print("hold:", reason(error), file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

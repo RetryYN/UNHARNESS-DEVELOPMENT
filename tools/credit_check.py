@@ -155,17 +155,14 @@ PRESENTATION = re.compile(
     r"""(?:[ \t]+(?:align|src|alt|width|height|name|href|id|title)=(?:"[^"<>\n]*"|'[^'<>\n]*'))*[ \t]*/?)>""",
     re.I | re.ASCII,
 )
-# Never skip a visibility-changing delimiter based on inferred code context.
-# Comparisons, shell redirections and nested generic types are ordinary code.
-# Look for potential hiding constructs even when fence alignment is ambiguous.
-# Treat attributes, malformed separators and incomplete tags as ambiguous.
-# Bare tags are also unsafe when they switch rendering or parsing context.
+# Backticks may be literal inside an HTML block. Only skip inert bare
+# examples and type syntax here. Unknown elements require manual review.
+# A heredoc word is not a safe delimiter if a later line can finish a tag.
 HIDDEN_MARKUP = re.compile(
-    r"<(?:[!?]|/?(?:dialog|details|template|script|style|title|textarea|iframe|"
-    r"noembed|noframes|object|select|noscript|xmp|plaintext|video|audio|canvas|"
-    r"svg|math|datalist|picture|head|frameset|applet|desc|rp|rt)\b|"
-    r"(?!(?<=<<)[a-z_]\w*$)/?[a-z][\w:-]*(?![\w:-]|>|,|<|"
-    r"[ \t]+extends[ \t]+[a-z]>))",
+    r"<(?=[a-z/!?])(?!(?:/?(?:div|span|b|i|em|strong|code|file|in|out|"
+    r"string|number|int|float|bool|map|[a-z])>|"
+    r"[a-z]\w*,|[a-z]\w*<|[a-z][ \t]+extends[ \t]+[a-z]>|"
+    r"(?<=<<)[a-z_]\w*$(?![^<>]*>)))",
     re.I | re.ASCII | re.M,
 )
 NESTED_FENCE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}|\$\$)", re.M)

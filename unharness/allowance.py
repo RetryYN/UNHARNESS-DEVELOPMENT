@@ -86,6 +86,12 @@ _TABLES = (
     "CREATE INDEX IF NOT EXISTS portions_by_op ON portions(op)",
     """CREATE TABLE IF NOT EXISTS quota_runs (
          op TEXT PRIMARY KEY, started INTEGER, ended INTEGER, evidence TEXT)""",
+    # Older writers do not consult the host's end record. Enforce its lower bound here too.
+    """CREATE TRIGGER IF NOT EXISTS quota_end_order BEFORE UPDATE OF settled, reflected ON portions
+       WHEN EXISTS (SELECT 1 FROM quota_runs WHERE op=NEW.op AND
+                    ((NEW.settled IS NOT OLD.settled AND ended > NEW.settled)
+                     OR coalesce(ended,started) > NEW.reflected))
+       BEGIN SELECT RAISE(ABORT, 'usage after accounting'); END""",
 )
 
 
@@ -117,10 +123,20 @@ def _started(row):
 
 def _runs(db, where, *values):
     gui = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='gui_jobs'").fetchone()
-    return db.execute(f"""SELECT p.k,p.op,coalesce(p.actual,p.estimate) AS amount,p.settled,p.reflected,
+    return db.execute(f"""SELECT p.k,p.op,p.purpose,coalesce(p.actual,p.estimate) AS amount,p.settled,p.reflected,
                           r.started,r.ended,r.evidence,{'g.data' if gui else 'NULL'} AS job
                           FROM portions p LEFT JOIN quota_runs r ON r.op=p.op
                           {'LEFT JOIN gui_jobs g ON g.booking=p.op' if gui else ''} WHERE {where}""", values)
+
+
+def _covers(row, when):
+    return (when is not None and row["settled"] is not None
+            and when >= max(row["settled"], _started(row) or 0, row["ended"] or 0))
+
+
+def _reconciled(row):
+    """A legacy writer may have acknowledged an observation made before the run."""
+    return row["reflected"] if _covers(row, row["reflected"]) else None
 
 
 def _carried(db, w):
@@ -128,14 +144,17 @@ def _carried(db, w):
     # A settlement stamped before its start proves a clock fault, so it cannot place the usage in a period.
     # Older relay writers stored the start only in gui_jobs. Consult that same source before
     # using a settlement timestamp to exclude a completed job from the next period.
-    for row in _runs(db, "p.settled IS NULL OR p.settled>=? OR p.settled<r.started OR job IS NOT NULL", w.start):
-        start, settled, reflected = _started(row), row["settled"], row["reflected"]
-        if start is None or (settled is not None and settled < w.start and
-                             (start <= settled or (reflected is not None and reflected < w.start))):
+    for row in _runs(db, "r.ended>=? OR p.settled IS NULL OR p.settled>=? OR p.settled<r.started OR job IS NOT NULL",
+                     w.start, w.start):
+        start, settled, bound = _started(row), row["settled"], row["ended"]
+        if start is None or not row["amount"]:
+            continue
+        if bound is None:
+            bound = settled if settled is not None and settled >= start else _reconciled(row)
+        if bound is not None and bound < w.start:
             continue
         old = Window(*json.loads(row["k"]))
-        if (astuple(old)[:5] == astuple(w)[:5] and old.end <= w.start and row["amount"]
-                and (row["ended"] is None or row["ended"] >= w.start)):
+        if old.end <= w.start and astuple(old)[:5] == astuple(w)[:5]:
             yield row, old.unit == w.unit
 
 
@@ -185,12 +204,12 @@ class Ledger:
             if old and reading.checked == old.checked and reading != old:
                 raise ValueError("conflicting observation")
             for op in reflected:
-                row = (db.execute("SELECT k,settled FROM portions WHERE k=? AND op=?", (k, op)).fetchone()
+                row = (_runs(db, "p.k=? AND p.op=?", k, op).fetchone()
                        or next((r for r, _ in _carried(db, w) if r["op"] == op), None))
-                if not row or row["settled"] is None or row["settled"] > reading.checked:
-                    raise ValueError("unconfirmed or later settlement")
-                db.execute("UPDATE portions SET reflected=coalesce(reflected,?) WHERE k=? AND op=?",
-                           (reading.checked, row["k"], op))
+                if not row or not _covers(row, reading.checked):
+                    raise ValueError("unconfirmed or later usage")
+                if _reconciled(row) is None:
+                    db.execute("UPDATE portions SET reflected=? WHERE k=? AND op=?", (reading.checked, row["k"], op))
             db.execute("UPDATE allowance SET reading=? WHERE k=?", (json.dumps(astuple(reading)), k))
             return True
 
@@ -207,7 +226,8 @@ class Ledger:
             rows = _runs(db, "p.op=?", op).fetchall()
             begin = _started(rows[0]) if rows else None
             if begin is None or ended < begin or any(
-                    r["settled"] is not None and begin <= r["settled"] < ended for r in rows):
+                    (r["settled"] is not None and begin <= r["settled"] < ended)
+                    or (r["reflected"] is not None and begin <= r["reflected"] < ended) for r in rows):
                 raise ValueError("unknown start or inconsistent end")
             if rows[0]["ended"] is not None and (rows[0]["ended"], rows[0]["evidence"]) != (ended, evidence):
                 raise ValueError("conflicting end")
@@ -272,20 +292,20 @@ def inspect(db, w, now, purpose):
              else "fresh" if fresh else "stale")
     used = {}
     pending = 0
-    for row in db.execute("""SELECT purpose, sum(coalesce(actual,estimate)) AS amount,
-                       sum(CASE WHEN reflected IS NULL THEN coalesce(actual,estimate) ELSE 0 END) AS pending
-                       FROM portions WHERE k=? GROUP BY purpose""", (k,)):
-        used[row["purpose"]] = row["amount"]
-        pending += row["pending"]
+    for row in _runs(db, "p.k=?", k):
+        used[row["purpose"]] = used.get(row["purpose"], 0) + row["amount"]
+        if _reconciled(row) is None:
+            pending += row["amount"]
     # Usage in this period is possible but its share is unknown: hold it all, outside the protected shares.
     carried, unattributed, unmatched = 0, 0, False
     for row, same_unit in _carried(db, w):
         if same_unit:
             carried += row["amount"]
             unattributed += row["amount"] if row["ended"] is None else 0
-            pending += row["amount"] if row["reflected"] is None else 0
+            pending += row["amount"] if _reconciled(row) is None else 0
         else:  # An official value cannot show how much of a local cap in another unit was used.
-            unmatched |= row["reflected"] is None or policy.cap is not None
+            if policy.cap is not None or (policy.protect and _reconciled(row) is None):
+                unmatched = True
     # A charge draws down its own protected share, never another purpose’s share.
     keep = sum(max(0, getattr(policy, p) - used.get(p, 0))
                for p in ("review", "emergency", "benchmark") if p != purpose)

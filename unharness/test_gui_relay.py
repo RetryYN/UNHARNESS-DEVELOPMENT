@@ -415,10 +415,14 @@ class Relay(unittest.TestCase):
         # The old GUI could settle without creating quota_runs, even alongside a newer host.
         with transaction(self.path) as db:
             db.execute("DELETE FROM quota_runs WHERE op=?", (booking,))
+            db.execute("UPDATE portions SET reflected=693 WHERE op=?", (booking,))  # before actual start
         reopened = Ledger(self.path)
+        self.assertEqual(reopened.balance(replace(WEEK, source="ag"), 699).unreflected, 2)
         balance = reopened.balance(following, 705)
         self.assertEqual((balance.local_left, balance.unreflected, balance.unattributed), (8, 2, 2))
         reopened.close_run(booking, 697, "log", 705)
+        reopened.observe(replace(WEEK, source="ag"), Reading(698, 700, 28), reflected=(booking,))
+        self.assertEqual(reopened.balance(replace(WEEK, source="ag"), 699).unreflected, 0)
         self.assertEqual(self.host.confirm("one", 1, **final), "confirmed")
         self.assertEqual(ledger.balance(following, 705).local_left, 10)
 

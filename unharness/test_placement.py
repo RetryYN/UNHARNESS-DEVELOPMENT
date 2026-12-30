@@ -4,6 +4,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+import sqlite3
 import unittest
 
 from allowance import Ledger, Policy, Reading, Window, launch_in
@@ -441,6 +442,47 @@ class Placement(unittest.TestCase):
         op, second, third = run(680)  # an official value bounds the usage for later periods only
         self.db.observe(second, Reading(720, 1400, 27), reflected=(op,))
         self.assertEqual(rooms(second, third), [held, free])
+
+    def test_reconciliation_cannot_precede_usage_even_after_a_clock_fault(self):
+        for end_first in (True, False):
+            with self.subTest(end_first=end_first):
+                self.setUp()
+                op, following = self.cross(launched=False, policy=Policy(cap=10, protect=True))
+                with transaction(self.path) as db:
+                    launch_in(db, op, 695)
+                self.db.settle(op, {WEEK: 3}, 690)
+                with self.assertRaises(ValueError):
+                    self.db.observe(WEEK, Reading(692, 700, 27), reflected=(op,))
+                def close():
+                    self.db.close_run(op, 750, "log", 760)
+                def reflect(at=720):
+                    self.db.observe(following, Reading(at, 1300, 27), reflected=(op,))
+                first, second = (close, reflect) if end_first else (reflect, close)
+                first()
+                with self.assertRaises(ValueError):
+                    second()
+                before = self.db.balance(following, 761)
+                self.assertEqual((before.local_left, before.unreflected), (7, 3 if end_first else 0))
+                if end_first:
+                    reflect(750)
+                    self.assertEqual(self.db.balance(following, 761).unreflected, 0)
+
+    def test_legacy_writers_cannot_backdate_a_confirmed_run(self):
+        op, following = self.cross(policy=Policy(cap=10, protect=True))
+        self.db.close_run(op, 750, "log", 760)
+        with self.assertRaises(sqlite3.IntegrityError), transaction(self.path) as db:
+            db.execute("UPDATE portions SET actual=1,settled=650 WHERE op=?", (op,))
+        self.assertEqual(self.db.balance(following, 761).local_left, 7)
+        self.db.settle(op, {WEEK: 4}, 750)
+        self.assertEqual(self.db.balance(following, 761).local_left, 6)
+
+    def test_advisory_unit_change_does_not_impose_a_cap(self):
+        _, following = self.cross(unit="calls", policy=Policy())
+        self.db.observe(following, Reading(715, 1300, None))
+        job = replace(TASK, operation="next")
+        self.assertEqual(self.book(job, option(following, task=job), at=720)["state"], "reserved")
+        self.db.observe(following, Reading(725, 1300, 10, blocked=True))
+        self.assertTrue(self.db.balance(following, 730).blocked)
 
     def test_start_cannot_follow_its_settlement(self):
         self.book(TASK, option())

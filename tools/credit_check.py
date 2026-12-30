@@ -160,9 +160,11 @@ PRESENTATION = re.compile(
 # Look for potential hiding constructs even when fence alignment is ambiguous.
 HIDDEN_MARKUP = re.compile(
     r"<(?:[!?]|/?(?:dialog|details|template|script|style|title|textarea|iframe|"
-    r"noembed|noframes|object|select|noscript|xmp|plaintext)\b|/?[a-z][\w:-]*\s+(?:[^<>\n]*\s)?"
-    r"(?:hidden|style|aria-hidden|class|id)\b)", re.I | re.ASCII,
+    r"noembed|noframes|object|select|noscript|xmp|plaintext)\b|/?[a-z][\w:-]*\s+"
+    r"(?:[^<>\n]*=|(?:[\w:-]+\s+)*(?:hidden|style|aria-hidden|class|id)\b))",
+    re.I | re.ASCII,
 )
+NESTED_FENCE = re.compile(r"^[ \t]*(?:`{3,}|~{3,}|\$\$)", re.M)
 EXAMPLE_TAG = re.compile(r"</?[a-z][\w-]*>", re.I | re.ASCII)
 MAIL = re.compile(r"<[\w.+-]+@[\w.-]+>", re.ASCII)
 COMMENT = re.compile(r"<!--(?!-?>)(?:(?!--|<!--)[^\n])*-->")
@@ -185,7 +187,8 @@ def inside_raw_block(prefix):
                 body = prefix[marker.end():end.start()]
                 # Only a document-initial fence has no earlier list or raw
                 # block capable of changing which delimiter opens the example.
-                if HIDDEN_MARKUP.search(body) and (prefix[:start].strip() or not end[0].startswith(fence)):
+                if ((prefix[:start].strip() or not end[0].startswith(fence))
+                        and (HIDDEN_MARKUP.search(body) or NESTED_FENCE.search(body))):
                     return True
                 pos = end.end()
                 continue
@@ -206,6 +209,8 @@ def inside_raw_block(prefix):
                       or MAIL.match(prefix, start))
             if inline:
                 tag = inline[0].lower()
+                if tag.startswith("<!--") and HIDDEN_MARKUP.search(tag, 4):
+                    return True
                 if tag.startswith("<details"):
                     if details or (start and prefix[start - 1] != "\n"):
                         return True

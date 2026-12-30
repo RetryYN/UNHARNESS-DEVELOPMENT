@@ -62,7 +62,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
     phase, previous, retired, observed = None, set(), set(), set()
 
     delayed = {}
-    disputed = set()
+    disputed = None
     # Index explicit provenance across the whole trace, even if a result arrived
     # after completion. This only tightens attribution, never grants approval.
     bound = {}
@@ -87,11 +87,12 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
         return next((v for v in reversed(first_evidence) if v in waiting), None)
 
     def fail(event, version):
-        nonlocal failed, checked, reviewed
+        nonlocal failed, checked, reviewed, disputed
         require(completed is None, "failed-after-completion")
         # Clearing the approvals must not hide other jobs for this output.
         if timeline is not None:
-            disputed.add(version or candidate())
+            active = candidate()
+            disputed = active if active and (not version or overlaps(version, [active])) else version
         if failed is None:
             failed = event["at"]
             phases.append((phase_start, min(failed, cutoff(version, failed))))
@@ -142,7 +143,8 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
                 elif (source != phase or legacy or overlaps(version, first_evidence)) and (
                         not active or not overlaps(version, [active])):
                     # A later check may identify this objection as relevant again.
-                    if timeline is not None and source == phase and not legacy and version in disputed:
+                    # A previous attempt can still object to the same commit or tree.
+                    if not active and disputed and overlaps(version, [disputed]):
                         timeline.add(ref)
                     delayed.setdefault(version, []).append(event)
                     continue
@@ -167,7 +169,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
             previous.add(phase)
             phase, phase_start = ref, when
             delayed.clear()
-            disputed.clear()
+            disputed = None
             retired.update(observed)
             observed.clear()
             checked = reviewed = None  # A late result cannot validate a repair that has yet to start.

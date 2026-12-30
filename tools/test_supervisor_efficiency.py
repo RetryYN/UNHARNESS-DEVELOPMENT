@@ -260,6 +260,23 @@ class Efficiency(unittest.TestCase):
                     result = efficiency.metrics.measure(plan, log)["changes"]["A"]
                     self.assertEqual((result["state"], result["repair_ms"]), ("autonomous", [7]))
 
+    def test_later_objections_follow_the_disputed_output_across_attempts(self):
+        for old_head, old_tree, same in (("a", "e", True), ("e", "a", True), ("e", "f", False)):
+            with self.subTest(head=old_head, tree=old_tree):
+                plan, log = observed()
+                events = log["changes"]["A"]["events"]
+                previous = events[1]["ref"]
+                current = dict(phase_ref=events[3]["ref"], head="a"*40, tree="a"*40)
+                late = dict(phase_ref=previous, head=old_head*40, tree=old_tree*40)
+                events[4:] = [dict(kind="checked", ref="current", at=8, **current),
+                              dict(kind="failed", ref="first", at=9, investigation_started_ms=13, **current),
+                              dict(kind="failed", ref="late", at=10, investigation_started_ms=11, **late),
+                              dict(kind="rejected", ref="late-review", at=12, requested_ms=2, **late),
+                              dict(kind="repair_started", ref="repair", at=14)]
+                waits = efficiency.measure(plan, log)["waits"]["A"]
+                self.assertEqual(waits["ci"][-1], dict(investigation_ms=2 if same else 4, repair_ms=5))
+                self.assertEqual(waits["review_ms"], [None] if same else [])
+
     def test_deferred_verdict_uses_the_request_boundary_at_the_original_time(self):
         plan, log = observed()
         events = log["changes"]["A"]["events"]

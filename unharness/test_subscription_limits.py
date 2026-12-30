@@ -61,6 +61,33 @@ class Limits(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_codex(dict(rateLimits=dict(limitId="codex", primary=W1 | bad)), "codex", 10)
 
+    def test_malformed_bucket_keeps_explicit_account_denial(self):
+        for payload in (dict(rateLimitsByLimitId=[]),
+                        dict(rateLimits=dict(limitId="codex", rateLimitReachedType=1)),
+                        dict(rateLimits=dict(limitId="codex", primary=[])),
+                        dict(rateLimits=dict(limitId="codex", primary=W1, secondary={}))):
+            with self.subTest(payload=payload), TemporaryDirectory() as folder:
+                for flags in ({}, {"ordinaryUsageAllowed": True}, {"ordinaryUsageAllowed": None}):
+                    with self.assertRaises(ValueError):
+                        read_codex(payload | flags, "codex", 1)
+                snapshot = read_codex(dict(payload, ordinaryUsageAllowed=False), "codex", 1)
+                self.assertEqual(snapshot["windows"], [])
+                ledger = Ledger(Path(folder) / "local")
+                ledger.configure(WEEK, Policy())
+                ledger.observe(WEEK, reading(snapshot, "primary", WEEK, 100))
+                self.assertTrue(ledger.balance(WEEK, 2).refused)
+
+    def test_missing_bucket_cannot_clear_an_existing_denial(self):
+        for flags in ({}, {"ordinaryUsageAllowed": None}, {"ordinaryUsageAllowed": True}):
+            with self.subTest(flags=flags), TemporaryDirectory() as folder:
+                ledger = Ledger(Path(folder) / "local")
+                ledger.configure(WEEK, Policy())
+                for t, fields, refused in ((1, flags, False), (2, {"ordinaryUsageAllowed": False}, True),
+                                           (3, flags, True), (4, dict(rateLimits=dict(limitId="codex", primary=W1)), False)):
+                    snapshot = read_codex(fields, "codex", t)
+                    ledger.observe(WEEK, reading(snapshot, "primary", WEEK, 100))
+                    self.assertEqual(ledger.balance(WEEK, t).refused, refused)
+
     def test_denial_without_selected_bucket_prevents_advisory_reservation(self):
         from test_placement import TASK, WEEK as TASK_WEEK, option, place
 

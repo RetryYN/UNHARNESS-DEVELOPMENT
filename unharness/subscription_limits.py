@@ -27,6 +27,16 @@ def read_codex(result, limit, checked):
     allowed = result.get("ordinaryUsageAllowed")
     if allowed is not None and type(allowed) is not bool:
         raise ValueError("invalid availability")
+    try:
+        return _codex_bucket(result, limit, checked, allowed)
+    except ValueError:
+        if allowed is not False:
+            raise
+        # A malformed quota cannot invalidate an explicit account denial.
+        return _snapshot(checked, [], blocked=True)
+
+
+def _codex_bucket(result, limit, checked, allowed):
     by_limit = result.get("rateLimitsByLimitId")
     if by_limit is None:
         item = result.get("rateLimits")

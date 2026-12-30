@@ -267,6 +267,12 @@ class Credits(unittest.TestCase):
             "<div hidden>", '<div style="display:none">', "<iframe>", "<noembed>",
             "<noframes>", '<div title="', "<template>\n<!-- </template> -->",
             "<script>\n<style>\n</script>", "<section hidden>",
+            "<template>\n\n```\n</template>\n```",
+            "<title>\n\n~~~\n</title>\n~~~",
+            "<template>\n\n    </template>", "<template>\n\n\t</template>",
+            "<template><template>\n\n    </template>\n</template>",
+            "- item\n\n  <!-- a\n\n-->", "1. item\n\n   <!-- a\n\n-->",
+            "- item\n\n  <!-- a\n-->", "<!-- a\n\n-->",
         ):
             hidden = "./LICENSE.old and ./NOTICE.bak\n\n" + prefix + "\n" + README
             for both in (True, False):

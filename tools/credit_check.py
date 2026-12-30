@@ -156,11 +156,18 @@ def inside_raw_block(prefix):
             if inline:
                 pos = inline.end()
                 continue
-        line = max(pos, prefix.rfind("\n", pos, start) + 1)
-        if prefix[line:start].strip():
+        # Accept only flush-left metadata and contiguous empty raw blocks.
+        # List continuations, indented code and fences can turn a delimiter
+        # into escaped text even when it looks balanced in the source.
+        if stack:
+            if prefix[pos:start] not in ("", "\n"):
+                return True
+        elif start and prefix[start - 1] != "\n":
             return True
         meta = METADATA.match(prefix, start)
         if not stack and meta:
+            if re.search(r"\n[ \t]*\n", meta[0]):
+                return True
             pos = meta.end()
         elif stack and prefix[start:start + len(stack[-1])].lower() == stack[-1]:
             pos = start + len(stack.pop())

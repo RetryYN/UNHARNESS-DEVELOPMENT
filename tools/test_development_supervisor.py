@@ -879,6 +879,55 @@ class HostLoop(unittest.TestCase):
             }
         self.assertEqual(remaining_runs, {r1})
 
+    def test_take_after_booking_blocks_when_dependency_feedback_removed_without_tick(self):
+        from runtime import transaction
+
+        mandate, _op_by_key, _run_a, _run_c = self._prepare_ac_done_before_return(max_operations=4)
+        # Book D (phase="offered").
+        tick_d = next(self.loop(mandates=(mandate,)))
+        booked = self.new(tick_d)
+        self.assertEqual(len(booked), 1)
+        op_d, actor_d = next(iter(booked.items()))
+        self.assertEqual(op_d.split(":")[2], "D")
+        task_d = self._task_for_op(op_d)
+
+        # Acknowledge the booked offer first so negative and control checks exercise session.start() directly.
+        session = self.g.ui[actor_d]
+        notice, = [n for n in session.listen() if n["operation"] == op_d and n["kind"] == "request"]
+        self.assertEqual(session.ack(notice["seq"]), "acknowledged")
+
+        # Remove A's trailing feedback receipt and save control JSON WITHOUT running another tick.
+        attempts_a = self.case.data["live"]["A"]["snapshot"]["attempts"]
+        self.assertEqual(attempts_a[-1]["step"], "feedback")
+        removed_feedback = attempts_a.pop()
+        self.case.save()
+
+        # Negative case: starting D must be refused and SQLite job must not reach started.
+        with self.assertRaises(ValueError):
+            session.start(op_d, 1, task_d.target, "q1")
+        with transaction(self.g.host.path) as db:
+            raw_job, = db.execute(
+                "SELECT data FROM gui_jobs WHERE scope=? AND operation=? AND generation=1",
+                (self.g.host.scope, op_d),
+            ).fetchone()
+        job_after_reject = json.loads(raw_job)
+        self.assertNotEqual(job_after_reject["phase"], "started")
+        self.assertNotIn("started", job_after_reject)
+
+        # Control case: restoring A's feedback allows D to start cleanly without another tick.
+        attempts_a.append(removed_feedback)
+        self.case.save()
+        started = session.start(op_d, 1, task_d.target, "q1")
+        self.assertTrue(started["start"])
+        with transaction(self.g.host.path) as db:
+            raw_job_ok, = db.execute(
+                "SELECT data FROM gui_jobs WHERE scope=? AND operation=? AND generation=1",
+                (self.g.host.scope, op_d),
+            ).fetchone()
+        job_after_start = json.loads(raw_job_ok)
+        self.assertEqual(job_after_start["phase"], "started")
+        self.assertIn("started", job_after_start)
+
     def _inject_control_json_mandate_grant(self, path, mandate, key, step="scope"):
         external = json.loads(path.read_text(encoding="utf-8"))
         live = external["live"][key]

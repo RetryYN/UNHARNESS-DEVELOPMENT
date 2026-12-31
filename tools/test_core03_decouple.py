@@ -585,8 +585,8 @@ class Core03DecoupleTests(unittest.TestCase):
                     mutated = {"done": False}
                     action = (lambda _p: None) if mutate is None else mutate
 
-                    def hook(operation, *, starting, offers=None, source=None):
-                        verify = real_process(operation, starting=starting, offers=offers, source=source)
+                    def hook(operation, *, starting, **kwargs):
+                        verify = real_process(operation, starting=starting, **kwargs)
 
                         def wrapped(db, job):
                             if starting and not mutated["done"]:

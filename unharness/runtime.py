@@ -613,7 +613,10 @@ class Receiver:
             if self.witness:
                 self.witness.exited(t, child, code, state)
             # Finalization must not require a second launch grant or running budget.
-            return self._record_exit(t, started, code, state)
+            result = self._record_exit(t, started, code, state)
+            if self.witness and result["state"] in ("finished", "historical", "stopped", "timeout"):
+                self.witness.settled(t)
+            return result
         except OperationalError as error:
             if pending is not None and getattr(error, "sqlite_errorcode", None) in _TRANSIENT_BUSY:
                 self._deferred[(os.getpid(), *key)] = (Receiver._record_unused, (t, pending))

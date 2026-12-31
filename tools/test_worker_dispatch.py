@@ -446,6 +446,61 @@ class WorkerDispatch(unittest.TestCase):
             self.refused("not ready", *args)
         self.assertNotIn("run", self.supervisor().status(OP))
 
+    def test_direct_session_checks_expiry_before_dispatch_verification(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        host, _ = dispatch._open()
+        session = dispatch.session(host, "dev")
+        session.ack(session.listen()[0]["seq"])
+        job = host.status(OP)
+        end = job["expires"]
+        for at in (end, end - 1):
+            with patch.object(wd, "now_ms", return_value=at):
+                with self.assertRaisesRegex(ValueError, "not ready"):
+                    session.start(OP, 1, job["target"], job["brief"]["question"])
+        self.assertEqual(host.status(OP)["start_floor"], end)
+
+    def test_expiry_in_second_check_blocks_delivery_and_status(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        job = dispatch.job(OP)
+        cutoff = job["expires"]
+        with patch.object(dispatch, "observe", return_value=lambda db, job: None),                 patch.object(wd, "now_ms", side_effect=[self.now] * 3 + [cutoff]):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                dispatch.ready(job, starting=True)
+        with patch.object(wd, "now_ms", return_value=cutoff - 1):
+            before = self.snapshot_all()
+            self.assertIn("not ready", self.ok("status")[0]["next"])
+            self.refused("not ready", "letter", OP)
+            self.refused("not ready", "sending", OP, "--undelivered", "checked", "--attempt", "1")
+            self.assertEqual(before, self.snapshot_all())
+
+    def test_shortened_live_expiry_survives_rollback_and_allows_equal_floor(self):
+        self.send()
+        end = self.supervisor().status(OP)["expires"] - 10000
+        data = json.loads(self.control.read_bytes())
+        data["live"]["A"]["expires"] = end
+        self.write("control.json", data)
+        args = self.reply("start", self.ack(), "m-start")
+        with patch.object(wd, "now_ms", return_value=end):
+            self.refused("request changed", *args)
+        with patch.object(wd, "now_ms", return_value=end - 1):
+            self.refused("not ready", *args)
+        data["live"]["A"]["expires"] = end + 10000
+        self.write("control.json", data)
+        with patch.object(wd, "now_ms", return_value=end):
+            self.ok(*args)
+
+    def test_expired_connection_cannot_be_revived_by_rollback(self):
+        self.config["window"][1] = self.now + 60000
+        self.write("host.json", self.config)
+        self.send()
+        end = self.config["window"][1]
+        args = self.reply("start", self.ack(), "m-start")
+        for at in (end, end - 1):
+            with patch.object(wd, "now_ms", return_value=at):
+                self.refused("inactive connection", *args)
+
     def test_a_refused_start_does_not_use_up_the_reply(self):
         self.send()
         loose = self.repo.root / "area" / "loose"

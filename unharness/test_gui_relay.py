@@ -553,6 +553,55 @@ class Relay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not ready"):
             Session(self.reopen(), ag.peer).start("one", 1, "tree1", "q1")
 
+    def test_crossing_deadline_discards_provisional_fields(self):
+        self.offer()
+        ag = self.ui["ag"]
+        ag.ack(ag.listen()[0]["seq"])
+        before = self.host.status("one")
+
+        def provisional(db, job):
+            job.update(process_step="build", baseline="provisional")
+
+        self.host._process = lambda *args, **kwargs: provisional
+        self.host.clock = iter((599, 600)).__next__
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            ag.start("one", 1, "tree1", "q1")
+        host = self.reopen()
+        self.assertEqual(host.status("one"), dict(before, start_floor=600))
+        self.now = 599
+        with self.assertRaises(ValueError):
+            Session(host, ag.peer).start("one", 1, "tree1", "q1")
+
+    def test_expired_unacknowledged_request_cannot_be_revived(self):
+        self.offer()
+        ag = self.ui["ag"]
+        seq = ag.listen()[0]["seq"]
+        self.now = 600
+        with self.assertRaisesRegex(ValueError, "expired request"):
+            ag.ack(seq)
+        self.now = 599
+        with self.assertRaisesRegex(ValueError, "expired request"):
+            Session(self.reopen(), ag.peer).ack(seq)
+
+    def test_expired_connection_at_ack_is_retired(self):
+        self.offer()
+        ag = self.ui["ag"]
+        seq = ag.listen()[0]["seq"]
+        for self.now in (610, 599, 0):
+            with self.assertRaisesRegex(ValueError, "inactive connection"):
+                Session(self.reopen(), ag.peer).ack(seq)
+
+    def test_unacknowledged_start_records_expiry(self):
+        self.offer()
+        ag = self.ui["ag"]
+        seq = ag.listen()[0]["seq"]
+        self.now = 600
+        with self.assertRaises(ValueError):
+            ag.start("one", 1, "tree1", "q1")
+        self.now = 599
+        with self.assertRaises(ValueError):
+            ag.ack(seq)
+
     def test_connection_expiry_during_start_survives_rollback(self):
         self.offer()
         old = self.ui["ag"]
@@ -564,6 +613,10 @@ class Relay(unittest.TestCase):
         self.host = self.reopen()
         self.now = 599
         stale = Session(self.host, old.peer)
+        self.now = 0
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            stale.start("one", 1, "tree1", "q1")
+        self.now = 599
         with self.assertRaisesRegex(ValueError, "inactive connection"):
             stale.start("one", 1, "tree1", "q1")
         new = self.host.bind(Peer("ag", 2), candidate("ag", TASK).route, "gemini", 700)

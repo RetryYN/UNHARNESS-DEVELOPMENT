@@ -147,10 +147,15 @@ class MandateDispatch(Case):
             for step in steps:
                 with self.subTest(name, step=step[0]):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
+                    if step[0] == "start":
+                        with self.at(self.until):
+                            self.unchanged("mandate expired, withdrawn or changed", *step)
             self.d.write("host.json", config)
             self.d.control.write_bytes(control)
         with self.at(self.until):
             for step in steps:
+                if step[0] == "start":  # Expiry is tested on its own booking below.
+                    continue
                 with self.subTest("too late", step=step[0]):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
 
@@ -261,6 +266,40 @@ class MandateDispatch(Case):
         with patch.object(wd.Dispatch, "_review", review):
             self.assertEqual(self.d.ok("reserve")["scheduled"], {})
         self.assertEqual(self.d.ok("status"), [])
+
+    def test_shorter_proof_cannot_reopen_under_a_still_valid_mandate(self):
+        end = self.now + 60_000
+        self.config["seats"]["dev"]["proofs"]["implementation"]["expires_at"] = end
+        self.d.write("host.json", self.config)
+        self.reserve()
+        self.sent("m-sent")
+        args = self.ack()
+        self.assertEqual(wd.Dispatch(self.d.host).job(self.op)["expires"], end)
+        self.assertLess(end, self.until)
+        with self.at(end):
+            self.d.refused("mandate expired", *args)
+        with self.at(end - 1):
+            self.unchanged("not ready", *args)
+
+    def test_start_after_expiry_only_records_the_clock_floor(self):
+        self.reserve()
+        self.sent("m-sent")
+        args = self.ack()
+        before = self.d.snapshot_all()
+        with self.at(self.until):
+            self.d.refused("mandate expired", *args)
+        after = self.d.snapshot_all()
+        for snapshot in (before, after):
+            snapshot.pop("raw_ledger")
+        rows = after["tables"]["gui_jobs"]
+        self.assertEqual(len(rows), 1)
+        job = json.loads(rows[0][-1])
+        self.assertEqual(job.pop("start_floor"), self.until)
+        self.assertEqual(job, json.loads(before["tables"]["gui_jobs"][0][-1]))
+        rows[0] = (*rows[0][:-1], before["tables"]["gui_jobs"][0][-1])
+        self.assertEqual(before, after)
+        with self.at(self.until - 1):
+            self.unchanged("not ready", *args)
 
     def test_a_changed_mandate_stops_the_start(self):
         self.reserve()

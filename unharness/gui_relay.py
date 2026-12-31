@@ -109,6 +109,25 @@ class _ExpiredConnection(ValueError):
     pass
 
 
+class _StartHold(ValueError):
+    def __init__(self, reason, job, at):
+        super().__init__(reason)
+        self.job, self.at = job, at
+
+
+def _hold_start(db, scope, job, at):
+    # Never copy provisional process evidence or overwrite a concurrent start.
+    original = _load(db, scope, job["operation"], job["generation"])
+    if original["phase"] in ("offered", "acknowledged") and at > original.get("start_floor", 0):
+        original["start_floor"] = at
+        _save(db, scope, original)
+
+
+def _retire(db, scope, peer):
+    db.execute("UPDATE gui_peers SET expires=0 WHERE scope=? AND actor=? AND epoch=?",
+               (scope, peer.actor, peer.epoch))
+
+
 @contextmanager
 def _start_transaction(host, peer):
     # Either connection check can observe expiry. Retire only that epoch
@@ -118,15 +137,18 @@ def _start_transaction(host, peer):
             yield db
             return
         except _ExpiredConnection:
-            db.execute("UPDATE gui_peers SET expires=0 WHERE scope=? AND actor=? AND epoch=?",
-                       (host.scope, peer.actor, peer.epoch))
-    raise ValueError("inactive connection")
+            _retire(db, host.scope, peer)
+            reason = "inactive connection"
+        except _StartHold as exc:
+            _hold_start(db, host.scope, exc.job, exc.at)
+            reason = str(exc)
+    raise ValueError(reason)
 
 
 def _current(db, scope, peer, at):
     row = db.execute("SELECT * FROM gui_peers WHERE scope=? AND actor=?", (scope, peer.actor)).fetchone()
     _expect(row and type(peer.epoch) is int and peer.epoch == row["epoch"], "inactive connection")
-    if not at < row["expires"]:
+    if not row["expires"] or at >= row["expires"]:
         raise _ExpiredConnection("inactive connection")
     return row
 
@@ -364,14 +386,20 @@ class Supervisor:
         _expect(self._control is not None, "development scope not enabled")
         return self._control
 
-    def _process(self, operation, *, starting, offers=None, source=None):
+    def _process(self, operation, *, starting, offers=None, source=None, readings=None):
         # No Git subprocesses under the shared SQLite write lock.
+        def clock():
+            at = self.clock()
+            if readings is not None:
+                readings.append(at)
+            return at
+
         check = None
         reason = "reconcile development assignment"
         if self._control:
             from development import INVALID, prepare
             try:
-                check = prepare(self, operation, self.clock(), starting=starting, offers=offers, source=source)
+                check = prepare(self, operation, clock(), starting=starting, offers=offers, source=source)
             except INVALID as exc:
                 # Keep the reason for this operation. Receipt lookup and stops remain accessible.
                 reason = f"{reason}: {exc}"
@@ -381,7 +409,7 @@ class Supervisor:
             if self._control:
                 _expect(check is not None, reason)
                 try:
-                    check(db, job, self.clock)
+                    check(db, job, clock)
                 except INVALID as exc:
                     raise ValueError(f"changed development assignment: {exc}") from exc
 
@@ -898,7 +926,7 @@ class Session:
     def __init__(self, host, peer):
         self.host, self.peer = host, peer
 
-    def _get(self, db, operation, generation, *, at=None):
+    def _get(self, db, operation, generation, *, at=None, request=None):
         _expect(type(generation) is int, "missing generation")
         peer = _current(db, self.host.scope, self.peer, self.host.clock() if at is None else at)
         job = _load(db, self.host.scope, operation, generation)
@@ -906,6 +934,9 @@ class Session:
                 job["phase"] != "prepared" and job["actor"] == self.peer.actor
                 and job["epoch"] == self.peer.epoch and job["route"] == peer["route"]):
             raise _Unavailable("not assigned")
+        if request and job["actor"] == self.peer.actor and job["phase"] in ("offered", "acknowledged"):
+            if at >= job["expires"] or at < job.get("start_floor", 0):
+                raise _StartHold(request, job, at)
         if not self.host.verify(job):
             raise _Unavailable("changed evidence or authority")
         return job
@@ -1001,18 +1032,21 @@ class Session:
 
     def ack(self, seq):
         """Acknowledge one notice, never mark the work started or accept a result here."""
-        with transaction(self.host.path) as db:
+        with _start_transaction(self.host, self.peer) as db:
             scope = self.host.scope
             row = db.execute("SELECT * FROM gui_mail WHERE seq=? AND scope=? AND recipient=?",
                              (seq, scope, self.peer.actor)).fetchone()
             _expect(row, "notice missing")
-            job = self._get(db, row["operation"], row["generation"])
+            job = self._get(db, row["operation"], row["generation"], at=self.host.clock(),
+                            request="expired request" if row["kind"] == "request" else None)
             at = self.host.clock()
             _current(db, scope, self.peer, at)
             if row["kind"] in ("handoff", "renewal-required"):
                 _expect(row["kind"] == _resume(job, at), "superseded notice")
             if row["kind"] == "request" and row["acknowledged"] is None:
-                _expect(job["phase"] == "offered" and _open(job, at), "expired request")
+                _expect(job["phase"] == "offered", "expired request")
+                if not _open(job, at) or at < job.get("start_floor", 0):
+                    raise _StartHold("expired request", job, at)
                 _check_reviewer(db, self.host, job)
             acknowledge(db, scope, self.peer.actor, seq, at)
             if row["kind"] == "request" and job["phase"] == "offered":
@@ -1022,21 +1056,26 @@ class Session:
 
     def start(self, operation, generation, target, question):
         """Exactly one caller gets a fresh start. On a lost response, reconcile the existing run."""
-        process = self.host._process(operation, starting=True)
+        readings = []
+        process = self.host._process(operation, starting=True, readings=readings)
         with _start_transaction(self.host, self.peer) as db:
-            entered = self.host.clock()
-            job = self._get(db, operation, generation, at=entered)
+            entered = max([*readings, self.host.clock()])
+            job = self._get(db, operation, generation, at=entered, request="not ready")
             _expect(job["actor"] == self.peer.actor and job["target"] == target and
                     job["brief"]["question"] == question, "wrong actor, target or question")
             if "run" in job:
                 return dict(start=False, run=job["run"], phase=job["phase"])
             _check_reviewer(db, self.host, job)
-            process(db, job)
+            try:
+                process(db, job)
+            except ValueError as exc:
+                raise _StartHold(str(exc), job, max([entered, *readings])) from exc
             at = self.host.clock()
             _current(db, self.host.scope, self.peer, at)
             rooms = _windows(db, job["booking"], at)
-            _expect(job["phase"] == "acknowledged", "not ready")
-            floor = max(entered, job.get("start_floor", 0))
+            floor = max(entered, job.get("start_floor", 0), *readings)
+            if job["phase"] != "acknowledged":
+                raise _StartHold("not ready", job, max(at, floor))
             if at >= floor and _open(job, at) and rooms and not any(r["blocked"] for r in rooms):
                 _expect(at >= job.get("process_origin", at),
                         "host clock is before origin_ms: retry once it has passed, or correct a wrong origin_ms")
@@ -1045,9 +1084,7 @@ class Session:
                 return dict(start=True, run=job["run"], phase=job["phase"])
             # Commit only the observed time, not provisional development fields.
             # A new reading can clear a hold at the same tick, never at an earlier one.
-            original = _load(db, self.host.scope, operation, generation)
-            original["start_floor"] = max(floor, at)
-            _save(db, self.host.scope, original)
+            _hold_start(db, self.host.scope, job, max(floor, at))
         raise ValueError("not ready")
 
     def report(self, operation, generation, run, kind, evidence):

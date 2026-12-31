@@ -102,6 +102,11 @@ def mandate_covers(control, mandates, mandate, request, run, step, operations, n
     active = {item.id: item for item in _valid_mandates(mandates, now)}
     if active.get(mandate.id) is not mandate:
         return False
+    return mandate_scope_matches(control, mandate, request, run, step, operations)
+
+
+def mandate_scope_matches(control, mandate, request, run, step, operations):
+    """Check scope and usage only. Never authorizes an operation on its own."""
     try:
         live_map = dev.read(control)["live"]
         live = live_map[request]

@@ -25,7 +25,7 @@ from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
-from gui_relay import Peer, Session, Supervisor, _current, _encode, _load, _save
+from gui_relay import Peer, Session, Supervisor, _ExpiredConnection, _current, _encode, _hold_start, _load, _retire
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
 
@@ -239,13 +239,16 @@ class Dispatch:
                 "SELECT grant_json FROM gui_mandate_grants WHERE scope=?", (self._scope,)))
         return found
 
-    def _covered(self, job, db):
+    def _covered(self, job, db, at, *, expiry_only=False):
         """Read the file again at every check: it may have changed since this command started."""
         same = [json.dumps(value, sort_keys=True) for value in (dev.read(self.path), self.config)]
         dev.require(same[0] == same[1], "the configuration changed")
         mandate, brief = self.mandate(job["operation"].split(":")[1]), job["brief"]
-        return ds.mandate_covers(self.configured, (mandate,), mandate, brief["request"], brief["scope"],
-                                 job["process_step"], self._operations(db) | {job["operation"]}, now_ms())
+        scope = (brief["request"], brief["scope"], job["process_step"],
+                 self._operations(db) | {job["operation"]})
+        if expiry_only:
+            return ds.mandate_scope_matches(self.configured, mandate, *scope)
+        return ds.mandate_covers(self.configured, (mandate,), mandate, *scope, at)
 
     def _bound_ro_or_db(self, db=None):
         configured = self._check_control()
@@ -277,42 +280,41 @@ class Dispatch:
             booked = [e for e in job["brief"]["evidence"] if e.startswith("permit:")][-1:]
             same = (job["actor"] == permit["worker"] and booked == [self.terms(job["operation"], permit)]
                     and (job["actor"], job["family"]) == _identity((job["actor"], seat["family"]))
-                    and job["route"] == self.route(job["actor"]).key()
-                    and (not mandated or self._covered(job, _db)))
+                    and job["route"] == self.route(job["actor"]).key())
         except dev.INVALID:
             same = False
-        if not same:
+        at = now_ms()
+        expired_start = starting and limit == "offer" and at >= job["expires"]
+        if same and mandated:
+            try:
+                same = self._covered(job, _db, at, expiry_only=expired_start)
+            except dev.INVALID:
+                same = False
+        if same and starting and limit == "offer":
+            if expired_start:
+                _hold_start(_db, self._scope, job, job["expires"])
+        if not same or (mandated and expired_start):
             return (("mandate expired, withdrawn or changed" if mandated else "permit withdrawn or changed")
                     + ": restore it, or stop the work with the supervisor")
         # A result handed in on time may still be confirmed after an interruption. A mandate has just been checked.
+        if limit == "offer" and at < job.get("start_floor", 0):
+            return "not ready"
         if limit == "handed in":
             return None
         if limit not in ("offer", "work"):
             return limit
-        at = now_ms()
-        if starting and limit == "offer":
-            # Persist expiry at the very check that refuses the start. Status
-            # and other read-only probes must never change a reservation.
-            current = _load(_db, self._scope, job["operation"], job["generation"])
-            if PHASES[current["phase"]][0] == "offer":
-                if at >= current["expires"]:
-                    if current.get("start_floor", 0) < current["expires"]:
-                        current["start_floor"] = current["expires"]
-                        _save(_db, self._scope, current)
-                elif at < current.get("start_floor", 0):
-                    return "not ready"
         if at >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
             return "expired: not handled by this command, close the work with the supervisor"
         return None
 
-    def observe(self, job, *, unsent=False):
+    def observe(self, job, *, unsent=False, readings=None):
         """The supervisor's own judgement of the request, for blocked(). It reads Git, so never under the lock."""
         host, _ = self._open()
         operation, why = job["operation"], None
         offer = PHASES[job["phase"]][0] == "offer"
         try:
             if offer:  # Nothing was handed over yet, so check as if starting.
-                return host._process(operation, starting=True)
+                return host._process(operation, starting=True, readings=readings)
             state, reason = dev.judge(host)[1].get(operation, ("usable", None))
             if state != "usable":
                 why = reason
@@ -338,11 +340,15 @@ class Dispatch:
         try:
             for actor in (job["actor"], self.config["lead"]):
                 _current(db, self._scope, self.peer(actor), now_ms())
+        except _ExpiredConnection as exc:
+            if starting:
+                _retire(db, self._scope, self.peer(actor))
+            return f"{exc}: {actor}"
         except dev.INVALID as exc:  # A missing seat must not hide the state of the other work.
             return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
         return None
 
-    def blocked(self, db, job, check, *, starting=False):
+    def blocked(self, db, job, check, *, starting=False, readings=None):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
         why = self._precheck(db, job, starting=starting)
         if why:
@@ -350,6 +356,8 @@ class Dispatch:
         try:
             check(db, deepcopy(job))
         except ValueError as exc:
+            if starting and readings:
+                _hold_start(db, self._scope, job, max(readings))
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 
@@ -357,9 +365,10 @@ class Dispatch:
         with self._tx() as (db, _, _):
             why = self._precheck(db, job, starting=starting)
         dev.require(why is None, why)
-        check = self.observe(job)
+        readings = []
+        check = self.observe(job, readings=readings)
         with self._tx() as (db, _, _):
-            why = self.blocked(db, job, check, starting=starting)
+            why = self.blocked(db, job, check, starting=starting, readings=readings)
         dev.require(why is None, why)
 
     def verify(self, job):

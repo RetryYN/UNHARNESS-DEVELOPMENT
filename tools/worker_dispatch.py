@@ -113,6 +113,14 @@ class Dispatch:
             for stage in seat.get("proofs", {}):
                 self.evidence(actor, stage)
         raw_data = dev.read(configured)
+        dev.require(isinstance(raw_data, dict), "invalid control data")
+        dev.require(isinstance(raw_data.get("live"), dict) and isinstance(raw_data.get("orders"), dict),
+                    "invalid live or orders")
+        dev.require("board" in raw_data and "free" in raw_data, "missing board or free")
+        clean_board, _ = dev.isolate(raw_data["board"])
+        dev.select(clean_board, raw_data["free"])
+        if "proposals" in raw_data:
+            dev.require(isinstance(raw_data["proposals"], dict), "invalid proposals")
         for operation, permit in self.config["permits"].items():
             dev.require(permit["step"] == "build", "only the build step is supported")
             pairs(permit["contributors"])

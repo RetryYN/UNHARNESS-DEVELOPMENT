@@ -1029,6 +1029,57 @@ class WorkerDispatch(unittest.TestCase):
         self.write("host.json", self.config)
         self.assertEqual(self.ok("reserve")["scheduled"]["dev"]["state"], "existing")
 
+    def test_malformed_control_top_level_fields_never_contaminate_ledger(self):
+        # Codex boundary (fields94 / effect94): missing or invalid top-level control fields
+        # (board, orders, live, free, proposals) with runs=50 + lead.epoch=2 must be refused
+        # before creating or mutating gui_development, allowance, or gui_peers.
+        good_control = json.loads(self.control.read_bytes())
+        bad_cfg = deepcopy(self.config)
+        bad_cfg["runs"] = 50
+        bad_cfg["seats"]["lead"]["epoch"] = 2
+
+        mutations = [
+            ("missing_board", lambda d: d.pop("board")),
+            ("missing_orders", lambda d: d.pop("orders")),
+            ("missing_live", lambda d: d.pop("live")),
+            ("missing_free", lambda d: d.pop("free")),
+            ("bad_board_type", lambda d: d.__setitem__("board", None)),
+            ("bad_free_type", lambda d: d.__setitem__("free", 123)),
+            ("bad_proposals_type", lambda d: d.__setitem__("proposals", [])),
+        ]
+
+        # (1) Brand-new ledger: none of the malformed controls create ledger.sqlite or leak cap=50.
+        self.write("host.json", bad_cfg)
+        for label, mutate in mutations:
+            with self.subTest(stage="new_ledger", case=label):
+                broken = deepcopy(good_control)
+                mutate(broken)
+                self.write("control.json", broken)
+                before = self.snapshot_all()
+                self.refused("", "reserve")
+                self.assertFalse((self.dir / "ledger.sqlite").exists())
+                self.assertEqual(self.snapshot_all(), before)
+
+        # Restoring valid control with runs=0 must NOT book dev (proves cap=50 never leaked).
+        self.write("control.json", good_control)
+        zero_cfg = deepcopy(self.config)
+        zero_cfg["runs"] = 0
+        self.write("host.json", zero_cfg)
+        res_zero = self.ok("reserve")
+        self.assertEqual(res_zero["assigned"], {})
+        self.assertEqual(res_zero["scheduled"], {})
+
+        # (2) Already-initialized ledger: malformed controls leave all tables & raw bytes untouched.
+        self.write("host.json", bad_cfg)
+        for label, mutate in mutations:
+            with self.subTest(stage="existing_ledger", case=label):
+                broken = deepcopy(good_control)
+                mutate(broken)
+                self.write("control.json", broken)
+                before = self.snapshot_all()
+                self.refused("", "reserve")
+                self.assertEqual(self.snapshot_all(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

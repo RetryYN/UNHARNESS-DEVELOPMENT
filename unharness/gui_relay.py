@@ -494,16 +494,16 @@ class Supervisor:
 
     def _process(self, operation, *, starting, offers=None, source=None):
         # No Git subprocesses under the shared SQLite write lock.
-        prep_now = self.clock()
-        check = None
-        reason = "reconcile development assignment"
-        if self._control:
-            from development import INVALID, prepare
-            try:
-                check = prepare(self, operation, prep_now, starting=starting, offers=offers, source=source)
-            except INVALID as exc:
-                # Keep the reason for this operation. Receipt lookup and stops remain accessible.
-                reason = f"{reason}: {exc}"
+        with self._freeze_clock() as prep_now:
+            check = None
+            reason = "reconcile development assignment"
+            if self._control:
+                from development import INVALID, prepare
+                try:
+                    check = prepare(self, operation, prep_now, starting=starting, offers=offers, source=source)
+                except INVALID as exc:
+                    # Keep the reason for this operation. Receipt lookup and stops remain accessible.
+                    reason = f"{reason}: {exc}"
 
         def verify(db, job):
             _expect(self._bound_path(db) == self._control, "reopen changed supervisor scope")
@@ -1055,7 +1055,7 @@ class Session:
                     return
                 if job and job["phase"] == "prepared":
                     seal_at = max(prep_now, at) if prep_now is not None else at
-                    seal_job_in(db, self.host, job, seal_at)
+                    seal_job_in(db, self.host, job, seal_at, actors=(job["source"],))
 
         with _sealed_tx(self.host, seal_fn=seal) as (db, now):
             job = self._get(db, operation, generation)
@@ -1195,7 +1195,8 @@ class Session:
                     return
                 if job and "run" not in job:
                     seal_at = max(prep_now, at) if prep_now is not None else at
-                    seal_job_in(db, self.host, job, seal_at)
+                    actors = (job["source"],) if self.host._control else ()
+                    seal_job_in(db, self.host, job, seal_at, actors=actors)
 
         with _sealed_tx(self.host, seal_fn=seal) as (db, at):
             job = self._get(db, operation, generation)

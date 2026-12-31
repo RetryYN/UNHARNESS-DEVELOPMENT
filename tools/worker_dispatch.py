@@ -168,6 +168,15 @@ class Dispatch:
                         f"the seat of {actor} changed: raise its epoch")
         return fresh
 
+    def _make_supervisor(self, ledger):
+        holder = []
+        host = Supervisor(
+            ledger, *self._ids,
+            verify=lambda job: self.verify(job, now=holder[0].clock() if holder else None),
+            clock=lambda: self._now())
+        holder.append(host)
+        return host
+
     def _open(self, *, allow_register=False) -> tuple[Supervisor, Path]:
         configured = self._check_control()
         bound, has_jobs = self._inspect_ro()
@@ -181,12 +190,12 @@ class Dispatch:
             peers, jobs = self._inspect_ro_state()
             self._check_seat_conflicts(peers, jobs)
         ledger = Ledger(self._ledger_path)
-        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: self._now())
+        host = self._make_supervisor(ledger)
         if allow_register and host._control is None:
             try:
                 host.use_development(configured)
             except (sqlite3.IntegrityError, ValueError):
-                host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: self._now())
+                host = self._make_supervisor(ledger)
                 dev.require(host._control is not None, "development scope not enabled")
         dev.require(host.development_path() == configured, "changed control path")
         return host, configured
@@ -333,15 +342,17 @@ class Dispatch:
             return "expired: not handled by this command, close the work with the supervisor"
         return None
 
-    def observe(self, job, *, unsent=False):
+    def observe(self, job, *, unsent=False, host=None):
         """The supervisor's own judgement of the request, for blocked(). It reads Git, so never under the lock."""
-        host, _ = self._open()
-        operation, why = job["operation"], None
+        if host is None:
+            host, _ = self._open()
+        operation, why, prep_now = job["operation"], None, None
         offer = PHASES[job["phase"]][0] == "offer"
         try:
             if offer:  # Nothing was handed over yet, so check as if starting.
                 return host._process(operation, starting=True)
-            state, reason = dev.judge(host)[1].get(operation, ("usable", None))
+            with host._freeze_clock() as prep_now:
+                state, reason = dev.judge(host)[1].get(operation, ("usable", None))
             if state != "usable":
                 why = reason
             elif unsent:
@@ -352,6 +363,7 @@ class Dispatch:
         def check(db, job):
             dev.require(why is None, why)
 
+        check.prep_now = prep_now
         return check
 
     def _precheck(self, db, job, host=None):
@@ -387,18 +399,21 @@ class Dispatch:
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 
-    def ready(self, job, *, seal=False):
+    def ready(self, job, *, seal=False, host=None, configured=None):
         seal_op = job["operation"] if seal else None
-        with self._tx(seal_operation=seal_op) as (db, host, _):
+        if host is None or configured is None:
+            host, configured = self._open()
+        with self._tx(host, configured, seal_operation=seal_op) as (db, host, _):
             why = self._precheck(db, job, host=host)
         dev.require(why is None, why)
-        check = self.observe(job)
-        with self._tx(seal_operation=seal_op, prep_now=getattr(check, "prep_now", None)) as (db, host, _):
+        check = self.observe(job, host=host)
+        with self._tx(host, configured, seal_operation=seal_op,
+                      prep_now=getattr(check, "prep_now", None)) as (db, host, _):
             why = self.blocked(db, job, check, host=host)
         dev.require(why is None, why)
 
-    def verify(self, job):
-        return self.problem(job) is None
+    def verify(self, job, *, now=None):
+        return self.problem(job, now=now) is None
 
     def peer(self, actor):
         return Peer(actor, self.seats[actor]["epoch"])
@@ -452,7 +467,7 @@ class Dispatch:
         peers, jobs = self._inspect_ro_state()
         self._check_seat_conflicts(peers, jobs)
         ledger = Ledger(self._ledger_path)
-        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: self._now())
+        host = self._make_supervisor(ledger)
         with transaction(host.path) as db:
             bound_in_tx = host._bound_path(db)
             if bound_in_tx is None:
@@ -586,13 +601,15 @@ class Dispatch:
         return f"【開始確認 {job['operation']}】run: {job['run']}"
 
     def sending(self, operation, undelivered=None, attempt=None):
-        with self._tx(seal_operation=operation) as (db, host, _):
+        host, configured = self._open()
+        with self._tx(host, configured, seal_operation=operation) as (db, host, _):
             job = _load(db, self._scope, operation)
             part = self.part(job)
             why = self._precheck(db, job, host=host)
             dev.require(why is None, why)
-        check = self.observe(job, unsent=True)
-        with self._tx(seal_operation=operation, prep_now=getattr(check, "prep_now", None)) as (db, host, _):
+        check = self.observe(job, unsent=True, host=host)
+        with self._tx(host, configured, seal_operation=operation,
+                      prep_now=getattr(check, "prep_now", None)) as (db, host, _):
             job = _load(db, self._scope, operation)
             part, why = self.part(job), self.blocked(db, job, check, host=host)
             dev.require(why is None, why)
@@ -653,14 +670,26 @@ class Dispatch:
                 self.log(db, job["operation"], job["generation"], kind, message, body)
 
     def start(self, operation, path, sender, message):
-        host, _ = self._open()
+        host, configured = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job, seal=True)
+        self.ready(job, seal=True, host=host, configured=configured)
         session = self.session(host, job["actor"])
-        for notice in session.listen():
+        with host._freeze_clock() as listen_at:
+            try:
+                notices = session.listen()
+            except ValueError:
+                with self._tx(host, configured, seal_operation=operation, prep_now=listen_at):
+                    pass
+                raise
+        found = False
+        for notice in notices:
             if (notice["operation"], notice["kind"]) == (operation, "request"):
+                found = True
                 session.ack(notice["seq"])
+        if not found and job["phase"] == "offered":
+            with self._tx(host, configured, seal_operation=operation, prep_now=listen_at):
+                pass
         out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
         self.keep(job, "start", message, body)  # Only an accepted reply uses up its message ID.
         return dict(out, next="sending, for the start confirmation")

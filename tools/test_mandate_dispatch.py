@@ -512,6 +512,25 @@ class Receipt(Case):
         self.d.write("control.json", data)
         self.assertEqual(self.d.ok("state", self.op)["board"], data["board"])
 
+    def test_host_verify_passes_frozen_clock_to_mandate_covers(self):
+        self.reserve()
+        dispatch = wd.Dispatch(self.d.host)
+        host, _ = dispatch._open()
+        job = host.status(self.op)
+        pinned = self.now + 1234
+        seen = []
+        orig_covers = ds.mandate_covers
+
+        def spy_covers(*args):
+            seen.append(args[-1])
+            return orig_covers(*args)
+
+        with patch.object(ds, "mandate_covers", side_effect=spy_covers):
+            with host._freeze_clock(fixed=pinned):
+                with patch.object(wd, "now_ms", return_value=self.until + 9999):
+                    self.assertTrue(host.verify(job))
+        self.assertEqual(seen, [pinned])
+
 
 if __name__ == "__main__":
     unittest.main()

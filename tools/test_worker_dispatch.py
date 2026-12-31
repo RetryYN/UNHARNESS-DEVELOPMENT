@@ -1302,12 +1302,15 @@ class WorkerDispatch(unittest.TestCase):
         ledger_path = self.dir / "ledger.sqlite"
         saved_ledger = ledger_path.read_bytes()
         orig_freeze = host._freeze_clock
+        freeze_count = [0]
         tx_entered = [False]
 
         @wd.contextmanager
         def tracking_freeze(fixed=None):
             with orig_freeze(fixed=fixed) as at:
-                tx_entered[0] = True
+                freeze_count[0] += 1
+                if freeze_count[0] == 2:
+                    tx_entered[0] = True
                 yield at
 
         host.clock = lambda: live_exp if tx_entered[0] else live_exp - 1
@@ -1337,6 +1340,55 @@ class WorkerDispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.start(OP, job["generation"], job["target"], job["brief"]["question"])
         self.assertEqual(host.status(OP)["phase"], "acknowledged")
+
+    def test_kth_read_in_session_start_cannot_bypass_seal_via_verify(self):
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        deadline = job["expires"]
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        for notice in session.listen():
+            if (notice["operation"], notice["kind"]) == (OP, "request"):
+                session.ack(notice["seq"])
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+
+        # First measure total clock reads N during Session.start at deadline - 1.
+        reads = [0]
+
+        def count_clock():
+            reads[0] += 1
+            return deadline - 1
+
+        with patch.object(wd, "now_ms", side_effect=count_clock):
+            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        total = reads[0]
+        self.assertGreater(total, 0)
+
+        # For every k in 1..total, if k-th read hits deadline and refuses, retrying at deadline - 1 must fail.
+        for k in range(1, total + 1):
+            ledger_path.write_bytes(saved_ledger)
+            seen = [0]
+
+            def kth_clock():
+                seen[0] += 1
+                return deadline if seen[0] == k else deadline - 1
+
+            with patch.object(wd, "now_ms", side_effect=kth_clock):
+                try:
+                    out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+                    refused = False
+                except ValueError:
+                    refused = True
+            if refused:
+                with self.subTest(k=k, total=total):
+                    with patch.object(wd, "now_ms", return_value=deadline - 1):
+                        with self.assertRaises(ValueError):
+                            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+            else:
+                self.assertTrue(out["start"])
 
     def test_lead_expiry_in_precheck_seals_until_next_epoch_reconnect(self):
         self.ok("reserve")

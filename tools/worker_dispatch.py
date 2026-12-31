@@ -25,7 +25,7 @@ from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
-from gui_relay import Peer, Session, Supervisor, _current, _encode, _load
+from gui_relay import Peer, Session, Supervisor, _current, _encode, _load, _save
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
 
@@ -261,7 +261,7 @@ class Dispatch:
         dev.require(bound == configured, "changed control path")
         return configured
 
-    def problem(self, job, *, _db=None):
+    def problem(self, job, *, _db=None, starting=False):
         """What the configuration alone decides. The supervisor asks again inside its own transactions."""
         limit = PHASES.get(job["phase"], ("unknown phase",))[0]
         try:
@@ -289,7 +289,19 @@ class Dispatch:
             return None
         if limit not in ("offer", "work"):
             return limit
-        if now_ms() >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
+        at = now_ms()
+        if starting and limit == "offer":
+            # Persist expiry at the very check that refuses the start. Status
+            # and other read-only probes must never change a reservation.
+            current = _load(_db, self._scope, job["operation"], job["generation"])
+            if PHASES[current["phase"]][0] == "offer":
+                if at >= current["expires"]:
+                    if current.get("start_floor", 0) < current["expires"]:
+                        current["start_floor"] = current["expires"]
+                        _save(_db, self._scope, current)
+                elif at < current.get("start_floor", 0):
+                    return "not ready"
+        if at >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
             return "expired: not handled by this command, close the work with the supervisor"
         return None
 
@@ -314,8 +326,8 @@ class Dispatch:
 
         return check
 
-    def _precheck(self, db, job):
-        why = self.problem(job, _db=db)
+    def _precheck(self, db, job, *, starting=False):
+        why = self.problem(job, _db=db, starting=starting)
         if why:
             return why
         if PHASES[job["phase"]][0] == "closed":
@@ -330,9 +342,9 @@ class Dispatch:
             return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
         return None
 
-    def blocked(self, db, job, check):
+    def blocked(self, db, job, check, *, starting=False):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
-        why = self._precheck(db, job)
+        why = self._precheck(db, job, starting=starting)
         if why:
             return why
         try:
@@ -341,13 +353,13 @@ class Dispatch:
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 
-    def ready(self, job):
+    def ready(self, job, *, starting=False):
         with self._tx() as (db, _, _):
-            why = self._precheck(db, job)
+            why = self._precheck(db, job, starting=starting)
         dev.require(why is None, why)
         check = self.observe(job)
         with self._tx() as (db, _, _):
-            why = self.blocked(db, job, check)
+            why = self.blocked(db, job, check, starting=starting)
         dev.require(why is None, why)
 
     def verify(self, job):
@@ -609,7 +621,7 @@ class Dispatch:
         host, _ = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job)
+        self.ready(job, starting=True)
         session = self.session(host, job["actor"])
         for notice in session.listen():
             if (notice["operation"], notice["kind"]) == (operation, "request"):

@@ -433,6 +433,19 @@ class WorkerDispatch(unittest.TestCase):
         self.assertEqual(self.ok("status")[0]["next"], "result again")
         self.assertEqual(self.ok(*result)["phase"], "received")
 
+    def test_expired_start_survives_clock_rollback_but_status_is_read_only(self):
+        self.send()
+        cutoff = self.supervisor().status(OP)["expires"]
+        args = self.reply("start", self.ack(), "m-start")
+        before = self.snapshot_all()
+        with patch.object(wd, "now_ms", return_value=cutoff):
+            self.assertIn("expired", self.ok("status")[0]["next"])
+            self.assertEqual(before, self.snapshot_all())
+            self.refused("expired", *args)
+        with patch.object(wd, "now_ms", return_value=cutoff - 1):
+            self.refused("not ready", *args)
+        self.assertNotIn("run", self.supervisor().status(OP))
+
     def test_a_refused_start_does_not_use_up_the_reply(self):
         self.send()
         loose = self.repo.root / "area" / "loose"
@@ -542,7 +555,9 @@ class WorkerDispatch(unittest.TestCase):
         last_moment("letter", OP)
         last_moment("sending", OP)
         self.ok("sent", OP, "--message", "m-sent")
-        run = last_moment(*self.reply("start", self.ack(), "m-start"))["run"]
+        # The expiry refusal uses a separate booking in the rollback test.
+        with at(until - 1):
+            run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
         last_moment("sending", OP)
         self.ok("sent", OP, "--message", "m-run")
         last_moment(*self.reply("result", self.done(run, self.commit()), "m-result"))

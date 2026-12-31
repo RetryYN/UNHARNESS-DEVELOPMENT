@@ -539,6 +539,67 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.host.confirm("one", 1, **final), "confirmed")
         self.assertEqual(ledger.balance(following, 705).local_left, 10)
 
+    def test_deadline_seen_at_entry_cannot_be_undone_during_start(self):
+        self.offer()
+        ag = self.ui["ag"]
+        ag.ack(ag.listen()[0]["seq"])
+        self.host.clock = iter((599, 598)).__next__
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            ag.start("one", 1, "tree1", "q1")
+        self.host.clock = iter((600, 598)).__next__
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            ag.start("one", 1, "tree1", "q1")
+        self.now = 599
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            Session(self.reopen(), ag.peer).start("one", 1, "tree1", "q1")
+
+    def test_connection_expiry_during_start_survives_rollback(self):
+        self.offer()
+        old = self.ui["ag"]
+        old.ack(old.listen()[0]["seq"])
+        # The first check passes, the second sees the connection expire.
+        self.host.clock = iter((599, 610)).__next__
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            old.start("one", 1, "tree1", "q1")
+        self.host = self.reopen()
+        self.now = 599
+        stale = Session(self.host, old.peer)
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            stale.start("one", 1, "tree1", "q1")
+        new = self.host.bind(Peer("ag", 2), candidate("ag", TASK).route, "gemini", 700)
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            stale.start("one", 1, "tree1", "q1")
+        self.assertEqual(new.listen(), [])
+        self.assertNotIn("run", self.host.status("one"))
+
+    def test_start_refusal_survives_restart_and_clock_rollback(self):
+        for kind in ("week", "deadline", "reading"):
+            with self.subTest(kind=kind):
+                if kind == "week":
+                    ag, _ = self.cross_week()
+                    cutoff = 700
+                else:
+                    self.setUp()
+                    cutoff = 20
+                    window = replace(WEEK, source="ag")
+                    if kind == "reading":
+                        self.host.ledger.observe(window, Reading(2, cutoff, 60))
+                    self.offer(brief=replace(BRIEF, deadline=cutoff if kind == "deadline" else 600))
+                    ag = self.ui["ag"]
+                    ag.ack(ag.listen()[0]["seq"])
+                for self.now in (cutoff, cutoff - 1, cutoff - 2):
+                    with self.assertRaisesRegex(ValueError, "not ready"):
+                        Session(self.reopen(), ag.peer).start("one", 1, "tree1", "q1")
+                self.assertNotIn("run", self.host.status("one"))
+                if kind == "reading":
+                    self.offer(task_for("two", target="tree2"), "claude")
+                    self.take("claude", task_for("two", target="tree2"))
+                    self.now = cutoff
+                    self.host.ledger.observe(window, Reading(cutoff, 650, 60))
+                    self.assertTrue(ag.start("one", 1, "tree1", "q1")["start"])
+                    self.now -= 1
+                    self.assertFalse(ag.start("one", 1, "tree1", "q1")["start"])
+
     def test_unstarted_booking_of_the_old_week_cannot_start(self):
         ag, following = self.cross_week()
         self.host.ledger.configure(following, Policy(protect=True))

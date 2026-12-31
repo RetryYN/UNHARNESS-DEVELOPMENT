@@ -2,6 +2,8 @@
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import partial
+from contextvars import ContextVar
+from functools import wraps
 import json
 import re
 from pathlib import Path
@@ -99,6 +101,35 @@ class _Unavailable(ValueError):
 
 _UNSTARTED = ("prepared", "offered", "acknowledged")
 _RUNNING = ("started", "submitted", "confirmed")
+
+
+# An operation owns its observations across nested host, control and dispatch
+# calls. Concurrent callers never share a clock or alter the host's time source.
+_trace = ContextVar("relay_clock", default=None)
+
+
+def _tracked(fn):
+    @wraps(fn)
+    def call(*args, **kwargs):
+        if _trace.get() is not None:
+            return fn(*args, **kwargs)
+        token = _trace.set([])
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _trace.reset(token)
+    return call
+
+
+def _observe_time(at):
+    readings = _trace.get()
+    if readings is not None:
+        readings.append(at)
+    return at
+
+
+def _peak(at):
+    return max(_trace.get() or [at])
 
 
 def _open(job, now):
@@ -387,11 +418,19 @@ class Supervisor:
         _expect(self._control is not None, "development scope not enabled")
         return self._control
 
+    @property
+    def clock(self):
+        return self._read_clock
+
+    @clock.setter
+    def clock(self, source):
+        self._read_clock = lambda: _observe_time(source())
+
     def _process(self, operation, *, starting, offers=None, source=None, readings=None):
         # No Git subprocesses under the shared SQLite write lock.
         def clock():
             at = self.clock()
-            if readings is not None:
+            if readings is not None and readings is not _trace.get():
                 readings.append(at)
             return at
 
@@ -940,17 +979,20 @@ class Session:
                 and job["epoch"] == self.peer.epoch and job["route"] == peer["route"]):
             raise _Unavailable("not assigned")
         if request and job["actor"] == self.peer.actor and job["phase"] in ("offered", "acknowledged"):
-            if at >= job["expires"] or at < job.get("start_floor", 0):
-                raise _StartHold(request, job, at)
+            if _peak(at) >= job["expires"] or at < max(_peak(at), job.get("start_floor", 0)):
+                raise _StartHold(request, job, _peak(at))
             if self.host._verify_start:
                 observed = self.host.clock()
-                readings.append(observed)
                 if observed >= job["expires"] or observed < at:
                     raise _StartHold(request, job, max(at, observed))
                 if self.host._verify_start(db, job, observed) is not True:
                     raise _Unavailable("changed evidence or authority")
                 return job
-        if not self.host.verify(job):
+        valid = self.host.verify(job)
+        if request and job["phase"] in ("offered", "acknowledged") and job["actor"] == self.peer.actor:
+            if _peak(at) >= job["expires"] or readings[-1] < _peak(at):
+                raise _StartHold(request, job, _peak(at))
+        if not valid:
             raise _Unavailable("changed evidence or authority")
         return job
 
@@ -1043,6 +1085,7 @@ class Session:
                 view["resume"] = _resume(job, self.host.clock())
             return dict(view, windows=_windows(db, job["booking"], self.host.clock()))
 
+    @_tracked
     def ack(self, seq):
         """Acknowledge one notice, never mark the work started or accept a result here."""
         with _start_transaction(self.host, self.peer) as db:
@@ -1051,7 +1094,7 @@ class Session:
                              (seq, scope, self.peer.actor)).fetchone()
             _expect(row, "notice missing")
             entered = self.host.clock()
-            readings = [entered]
+            readings = _trace.get()
             job = self._get(db, row["operation"], row["generation"], at=entered, readings=readings,
                             request="expired request" if row["kind"] == "request" else None)
             at = self.host.clock()
@@ -1069,9 +1112,10 @@ class Session:
                 _save(db, scope, job)
             return job["phase"]
 
+    @_tracked
     def start(self, operation, generation, target, question):
         """Exactly one caller gets a fresh start. On a lost response, reconcile the existing run."""
-        readings = []
+        readings = _trace.get()
         process = self.host._process(operation, starting=True, readings=readings)
         with _start_transaction(self.host, self.peer) as db:
             entered = max([*readings, self.host.clock()])

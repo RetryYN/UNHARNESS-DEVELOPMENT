@@ -913,7 +913,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
     entered = now
     # Diagnose expiry only after checking the same request at its last valid tick.
     # The verifier below always checks the actual entry and current time.
-    if starting and live["enabled"] is True and whole(live["expires"]) and live["expires"] > 0:
+    if starting and live["enabled"] is True and whole(live["expires"]):
         now = min(now, live["expires"] - 1)
     grant = live["grants"][step]
     identifiers(grant["workers"], "granted workers")
@@ -958,7 +958,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
         actors = {a for a in task["owners"] if not start_blockers(dict(board, tasks=rows), key, a)}
 
     if step not in INDEPENDENT:
-        if starting and active and active["phase"] == "acknowledged":
+        if starting and active and active["phase"] in ("offered", "acknowledged"):
             clone = check_clone(data, key, start=True)
             outside, dirty = inspect_worktree(order["root"], order["base"], target(order, live), order["paths"])
             require(not outside, "changed worktree")
@@ -1048,7 +1048,10 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
             head = output["head"] if output.get("operation") == operation else job["target"]
             require(job.setdefault("output_head", head) == head, "changed build output")
         require(independent(job["actor"], job["family"], authors), "reviewer not independent")
-        if not entered <= clock() < live["expires"]:
+        checked = clock()
+        if starting and active and active["phase"] == "offered" and job["phase"] == "offered":
+            require(checked >= live["snapshot"].get("origin_ms", 0), "host clock is before origin_ms")
+        if not entered <= checked < live["expires"]:
             raise AssignmentClockError("changed or expired assignment")
         job["process_step"] = step
     return verify

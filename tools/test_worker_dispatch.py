@@ -334,7 +334,7 @@ class WorkerDispatch(unittest.TestCase):
         self.assertIn("withdrawn", wd.Dispatch(self.host).problem(dict(job, actor="check")))
         with patch.object(wd, "now_ms", return_value=self.now + 1_800_000):
             self.assertIn("expired", self.ok("status")[0]["next"])
-            self.refused("expired", "sending", OP)
+        # Expired sending is irreversible and tested on its own booking.
         self.ok("sending", OP)
         self.ok("sent", OP, "--message", "m-sent")
         self.write("host.json", dict(self.config, permits={}))
@@ -467,10 +467,65 @@ class WorkerDispatch(unittest.TestCase):
         at = self.now + 10000
         with patch.object(wd, "now_ms", return_value=at):
             self.refused("unattributed worktree edits", *args)
+        self.assertEqual(self.supervisor().status(OP)["phase"], "offered")
         self.assertNotIn("start_floor", self.supervisor().status(OP))
         loose.unlink()
         with patch.object(wd, "now_ms", return_value=at - 1):
             self.ok(*args)
+
+    def test_dispatch_keeps_peak_across_connection_and_snapshot_checks(self):
+        for k in (2, 3, 5, None):
+            case = WorkerDispatch()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            if k is None:
+                case.ok("reserve")
+                args = ("sending", OP)
+            else:
+                case.send()
+                args = case.reply("start", case.ack(), "m-start")
+            end = case.supervisor().status(OP)["expires"]
+            ticks = [end - 1] * (k or 3) + [end]
+            if k is None:
+                ticks += [end] + [end - 1] * 3 + [end]
+            with patch.object(wd, "now_ms", side_effect=ticks + [end - 1] * 30):
+                case.refused("", *args)
+            with patch.object(wd, "now_ms", return_value=end - 1):
+                case.refused("not ready", *args)
+            self.assertEqual(case.supervisor().status(OP)["start_floor"], end)
+
+    def test_zero_and_one_are_immediate_expiry(self):
+        for cutoff in (0, 1):
+            case = WorkerDispatch()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            case.send()
+            args = case.reply("start", case.ack(), "m-start")
+            data = json.loads(case.control.read_bytes())
+            saved = data["live"]["A"]["expires"]
+            data["live"]["A"]["expires"] = cutoff
+            case.write("control.json", data)
+            at = case.now + 10000
+            with patch.object(wd, "now_ms", return_value=at):
+                case.refused("", *args)
+            data["live"]["A"]["expires"] = saved
+            case.write("control.json", data)
+            with patch.object(wd, "now_ms", return_value=at - 1):
+                case.refused("not ready", *args)
+
+    def test_changed_request_does_not_ack_or_record_expiry(self):
+        self.send()
+        args = self.reply("start", self.ack(), "m-start")
+        end = self.supervisor().status(OP)["expires"]
+        for at in (self.now + 10000, end):
+            data = json.loads(self.control.read_bytes())
+            data["live"]["A"]["enabled"] = at < end
+            data["live"]["A"]["snapshot"]["origin_ms"] = 10**15 if at < end else 1
+            self.write("control.json", data)
+            before = self.snapshot_all()
+            with patch.object(wd, "now_ms", return_value=at):
+                self.refused("", *args)
+            self.assertEqual(self.snapshot_all(), before)
 
     def test_cli_ack_cannot_hide_expiry_inside_a_poll(self):
         self.send()
@@ -659,6 +714,14 @@ class WorkerDispatch(unittest.TestCase):
         self.edited(lambda c: c["seats"]["dev"].pop("epoch"))
         self.assertIn("connection changed", self.ok("status")[0]["next"])
 
+    def test_sending_expiry_is_irreversible(self):
+        self.ok("reserve")
+        end = self.config["permits"][OP]["deadline"]
+        with patch.object(wd, "now_ms", return_value=end):
+            self.refused("expired", "sending", OP)
+        with patch.object(wd, "now_ms", return_value=end - 1):
+            self.refused("not ready", "sending", OP)
+
     def test_the_deadline_itself_is_too_late(self):
         until = self.config["permits"][OP]["deadline"]
 
@@ -673,7 +736,8 @@ class WorkerDispatch(unittest.TestCase):
 
         self.ok("reserve")
         last_moment("letter", OP)
-        last_moment("sending", OP)
+        with at(until - 1):
+            self.ok("sending", OP)
         self.ok("sent", OP, "--message", "m-sent")
         # The expiry refusal uses a separate booking in the rollback test.
         with at(until - 1):

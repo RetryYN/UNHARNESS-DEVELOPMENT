@@ -25,6 +25,7 @@ from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
+from gui_relay import _tracked, _trace, _peak, _observe_time
 from gui_relay import Peer, Session, Supervisor, _ExpiredConnection, _StartHold, _current, _encode, _hold_start, _load, _retire
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
@@ -42,6 +43,10 @@ MANDATE = {"step", "features", "targets", "question", "expires", "max_operations
 
 def _has_table(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+class _ExpiredOffer(str):
+    """Check the request under the lock before recording time as the sole refusal."""
 
 
 class Dispatch:
@@ -283,7 +288,8 @@ class Dispatch:
                     and job["route"] == self.route(job["actor"]).key())
         except dev.INVALID:
             same = False
-        at = now_ms() if at is None else at
+        at = _observe_time(now_ms()) if at is None else at
+        at = _peak(at)
         expired_start = starting and limit == "offer" and at >= job["expires"]
         if same and mandated:
             try:
@@ -291,8 +297,8 @@ class Dispatch:
             except dev.INVALID:
                 same = False
         if same and expired_start:
-            _hold_start(_db, self._scope, job, at)
-        if not same or (mandated and expired_start):
+            return _ExpiredOffer("mandate expired, withdrawn or changed" if mandated else "expired")
+        if not same:
             return (("mandate expired, withdrawn or changed" if mandated else "permit withdrawn or changed")
                     + ": restore it, or stop the work with the supervisor")
         # A result handed in on time may still be confirmed after an interruption. A mandate has just been checked.
@@ -338,7 +344,7 @@ class Dispatch:
                     "with the supervisor first")
         try:
             for actor in (job["actor"], self.config["lead"]):
-                _current(db, self._scope, self.peer(actor), now_ms())
+                _current(db, self._scope, self.peer(actor), _observe_time(now_ms()))
         except _ExpiredConnection as exc:
             if starting:
                 _retire(db, self._scope, self.peer(actor))
@@ -350,22 +356,32 @@ class Dispatch:
     def blocked(self, db, job, check, *, starting=False):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
         why = self._precheck(db, job, starting=starting)
-        if why:
+        if why and not isinstance(why, _ExpiredOffer):
             return why
         try:
             check(db, deepcopy(job))
+        except _StartHold as exc:
+            if starting:
+                _hold_start(db, self._scope, job, max(exc.at, _peak(exc.at)))
+            return why or f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         except ValueError as exc:
-            if starting and isinstance(exc, _StartHold):
-                _hold_start(db, self._scope, job, exc.at)
-            return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
-        return None
+            return why or f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
+        readings = _trace.get()
+        if readings and PHASES[job["phase"]][0] == "offer":
+            peak = max(readings)
+            if peak >= job["expires"] or readings[-1] < peak:
+                if starting:
+                    _hold_start(db, self._scope, job, peak)
+                return why or ("expired" if peak >= job["expires"] else "not ready")
+        return why
 
+    @_tracked
     def ready(self, job, *, starting=False):
         with self._tx() as (db, _, _):
             job = _load(db, self._scope, job["operation"], job["generation"])
             why = self._precheck(db, job, starting=starting)
-        dev.require(why is None, why)
-        readings = []
+        dev.require(why is None or isinstance(why, _ExpiredOffer), why)
+        readings = _trace.get()
         check = self.observe(job, readings=readings)
         with self._tx() as (db, _, _):
             job = _load(db, self._scope, job["operation"], job["generation"])
@@ -565,24 +581,26 @@ class Dispatch:
     def confirmation(job):
         return f"【開始確認 {job['operation']}】run: {job['run']}"
 
+    @_tracked
     def sending(self, operation, undelivered=None, attempt=None):
         with self._tx() as (db, _, _):
             job = _load(db, self._scope, operation)
             part = self.part(job)
-            why = self._precheck(db, job)
-            dev.require(why is None, why)
-        check = self.observe(job, unsent=True)
+            why = self._precheck(db, job, starting=True)
+        dev.require(why is None or isinstance(why, _ExpiredOffer), why)
+        check = self.observe(job, unsent=True, readings=_trace.get())
         with self._tx() as (db, _, _):
             job = _load(db, self._scope, operation)
-            part, why = self.part(job), self.blocked(db, job, check)
-            dev.require(why is None, why)
-            sends = self.sends(db, job, part)
-            dev.require(part + " sent" not in sends, "already sent")
-            # Naming the unknown attempt lets only one caller replace it.
-            dev.require(not sends or (dev.text(undelivered) and attempt == len(sends)),
-                        "unknown send result: record sent, or --undelivered with what was checked and "
-                        f"--attempt {len(sends)}")
-            self.log(db, operation, job["generation"], part + " sending", body=undelivered)
+            part, why = self.part(job), self.blocked(db, job, check, starting=True)
+            if not why:
+                sends = self.sends(db, job, part)
+                dev.require(part + " sent" not in sends, "already sent")
+                # Naming the unknown attempt lets only one caller replace it.
+                dev.require(not sends or (dev.text(undelivered) and attempt == len(sends)),
+                            "unknown send result: record sent, or --undelivered with what was checked and "
+                            f"--attempt {len(sends)}")
+                self.log(db, operation, job["generation"], part + " sending", body=undelivered)
+        dev.require(why is None, why)
         text = {} if part == "letter" else dict(text=self.confirmation(job))
         return dict(text, send=self.seats[job["actor"]]["thread"], attempt=len(sends) + 1,
                     next=f"send the {part} once, then record sent")
@@ -632,6 +650,7 @@ class Dispatch:
             if not self.seen(db, job, kind, message, body):
                 self.log(db, job["operation"], job["generation"], kind, message, body)
 
+    @_tracked
     def start(self, operation, path, sender, message):
         host, _ = self._open()
         job = host.status(operation)

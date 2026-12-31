@@ -76,7 +76,7 @@ def _mandate_active(m, now):
         return False
     if not dev.text(m.question):
         return False
-    if not (dev.whole(m.expires) and now < m.expires):
+    if not (dev.whole(m.expires) and (now is None or now < m.expires)):
         return False
     if not (type(m.max_operations) is int and m.max_operations > 0):
         return False
@@ -107,7 +107,7 @@ def mandate_covers(control, mandates, mandate, request, run, step, operations, n
 
 def mandate_scope_matches(control, mandate, request, run, step, operations):
     """Check scope and usage only. Never authorizes an operation on its own."""
-    return _mandate_active(mandate, 0) and _scope_matches(control, mandate, request, run, step, operations)
+    return _mandate_active(mandate, None) and _scope_matches(control, mandate, request, run, step, operations)
 
 
 def _scope_matches(control, mandate, request, run, step, operations):

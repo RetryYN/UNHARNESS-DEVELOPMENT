@@ -94,6 +94,29 @@ class DevelopmentGUI(unittest.TestCase):
         self.g.take("ag", offers["B-scope"]["task"])
         self.g.take("claude", offers["A-judge"]["task"])
 
+    def test_snapshot_clock_cannot_be_lost_before_start(self):
+        for acked in (False, True):
+            case = DevelopmentGUI()
+            case.setUp()
+            self.addCleanup(case.doCleanups)
+            case.live["expires"] = 600
+            case.save()
+            case.g.host.use_development(case.path)
+            case.g.offer(case.task, "ag", case.brief)
+            seq = case.worker.listen()[0]["seq"]
+            if acked:
+                case.worker.ack(seq)
+            case.g.host.clock = iter((599, 600, 599, 599, 599)).__next__
+            with self.assertRaises(ValueError):
+                case.worker.start("A-scope", 1, case.repo.base, "q1")
+            case.g.host.clock = lambda: 599
+            self.assertEqual(case.g.host.status("A-scope")["start_floor"], 600)
+            with self.assertRaises(ValueError):
+                if acked:
+                    case.worker.start("A-scope", 1, case.repo.base, "q1")
+                else:
+                    case.worker.ack(seq)
+
     def test_preparation_expiry_precedes_a_rolled_back_entry(self):
         self.live["expires"] = 1000
         self.save()

@@ -147,14 +147,14 @@ class MandateDispatch(Case):
             for step in steps:
                 with self.subTest(name, step=step[0]):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
-                    if step[0] == "start":
+                    if step[0] in ("start", "sending"):
                         with self.at(self.until):
                             self.unchanged("mandate expired, withdrawn or changed", *step)
             self.d.write("host.json", config)
             self.d.control.write_bytes(control)
         with self.at(self.until):
             for step in steps:
-                if step[0] == "start":  # Expiry is tested on its own booking below.
+                if step[0] in ("start", "sending"):  # Tested on separate bookings below.
                     continue
                 with self.subTest("too late", step=step[0]):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
@@ -192,6 +192,13 @@ class MandateDispatch(Case):
         with wd.transaction(self.d.dir / "ledger.sqlite") as db:
             db.execute("DELETE FROM gui_mandate_grants")
             self.assertEqual(dispatch._operations(db), {self.op})  # A booking counts without its grant.
+
+    def test_expired_mandate_cannot_send_after_rollback(self):
+        self.reserve()
+        with self.at(self.until):
+            self.d.refused("mandate expired", "sending", self.op)
+        with self.at(self.until - 1):
+            self.unchanged("not ready", "sending", self.op)
 
     def test_a_changed_mandate_stops_the_letter(self):
         self.reserve()
@@ -271,6 +278,8 @@ class MandateDispatch(Case):
         dispatch = wd.Dispatch(self.d.host)
         rule = dispatch.mandate("m1")
         run = self.data["live"]["A"]["snapshot"]["run"]
+        self.assertTrue(ds.mandate_scope_matches(self.d.control, replace(rule, expires=0),
+                                                  "A", run, "build", set()))
         for changes in (dict(revoked=True), dict(is_revoked=lambda: True), dict(max_operations=True),
                         dict(steps=frozenset({"scope"})), dict(steps=frozenset({"merge"})),
                         dict(features=frozenset({"F-010"})), dict(targets=frozenset({"other"}))):
@@ -283,6 +292,10 @@ class MandateDispatch(Case):
         self.sent("m-sent")
         args = self.ack()
         for change in (lambda d: d["live"]["A"].update(enabled=False),
+                       lambda d: d["board"]["tasks"][0].update(state="done"),
+                       lambda d: d.update(free=[]),
+                       lambda d: d["live"]["A"]["snapshot"].update(attempts=[]),
+                       lambda d: d["live"]["A"].update(returns=123),
                        lambda d: d["orders"]["A"].update(paths=["outside/"]),
                        lambda d: d["board"]["tasks"][0].update(feature="F-010"),
                        lambda d: d["live"]["A"]["snapshot"].update(holds={"build": "security"})):

@@ -595,6 +595,27 @@ class Relay(unittest.TestCase):
             self.assertEqual(job.get("start_floor"), floor)
             self.assertNotIn("acknowledged", job)
 
+    def test_default_verifier_observes_expiry(self):
+        for acked in (False, True):
+            relay = Relay()
+            relay.setUp()
+            self.addCleanup(relay.doCleanups)
+            relay.offer()
+            ag = relay.ui["ag"]
+            seq = ag.listen()[0]["seq"]
+            if acked:
+                ag.ack(seq)
+            relay.host._verify = lambda job: relay.host.clock() < job["expires"]
+            relay.host.clock = iter((599, 600, 600)).__next__
+            def attempt():
+                return ag.start("one", 1, "tree1", "q1") if acked else ag.ack(seq)
+            with self.assertRaises(ValueError):
+                attempt()
+            relay.host.clock = lambda: 599
+            with self.assertRaises(ValueError):
+                attempt()
+            self.assertEqual(relay.host.status("one")["start_floor"], 600)
+
     def test_expired_offer_precedes_time_dependent_verification(self):
         self.offer()
         ag = self.ui["ag"]

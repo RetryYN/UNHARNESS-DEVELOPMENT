@@ -1000,6 +1000,35 @@ class WorkerDispatch(unittest.TestCase):
         self.refused("already closed: stopped", *self.reply("result", self.done(run, early_head), "m-stopped"))
         self.assertEqual(self.snapshot_all(), before)
 
+    def test_invalid_permit_request_with_raised_lead_epoch_never_contaminates(self):
+        # Codex boundary: permits[OP].request='missing' + seats.lead.epoch=2 + runs=2
+        # must refuse before touching gui_development, allowance, or gui_peers on both
+        # a brand-new ledger and an already-booked ledger.
+        bad = deepcopy(self.config)
+        bad["permits"][OP]["request"] = "missing"
+        bad["seats"]["lead"]["epoch"] = 2
+        bad["runs"] = 2
+
+        # (1) Brand-new ledger: rejected before creating ledger.sqlite; original config succeeds.
+        self.write("host.json", bad)
+        before_new = self.snapshot_all()
+        self.refused("missing", "reserve")
+        self.assertFalse((self.dir / "ledger.sqlite").exists())
+        self.assertEqual(self.snapshot_all(), before_new)
+
+        self.write("host.json", self.config)
+        self.assertEqual(self.ok("reserve")["scheduled"]["dev"]["state"], "reserved")
+
+        # (2) Already-booked ledger: rejected without changing allowance or gui_peers;
+        # original config continues cleanly.
+        self.write("host.json", bad)
+        before_booked = self.snapshot_all()
+        self.refused("missing", "reserve")
+        self.assertEqual(self.snapshot_all(), before_booked)
+
+        self.write("host.json", self.config)
+        self.assertEqual(self.ok("reserve")["scheduled"]["dev"]["state"], "existing")
+
 
 if __name__ == "__main__":
     unittest.main()

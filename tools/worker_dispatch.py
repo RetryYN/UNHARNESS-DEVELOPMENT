@@ -96,7 +96,7 @@ class Dispatch:
         dev.check_roots(dev.read(configured), self._ledger_path)
         return configured
 
-    def _validate_config(self):
+    def _validate_config(self, configured):
         dev.require(len(self._ids) == 3, "expected 3 scope ids")
         dev.require(isinstance(self.seats, dict) and self.config["lead"] in self.seats, "lead seat missing")
         Policy(cap=self.config["runs"])
@@ -112,11 +112,13 @@ class Dispatch:
             self.route(actor)
             for stage in seat.get("proofs", {}):
                 self.evidence(actor, stage)
+        raw_data = dev.read(configured)
         for operation, permit in self.config["permits"].items():
             dev.require(permit["step"] == "build", "only the build step is supported")
             pairs(permit["contributors"])
             dev.require(permit["worker"] in self.seats and permit["reviewer"] in self.seats, "missing seat in permit")
             self.terms(operation, permit)
+        self._build_permits(dict(raw_data, _jobs=[]))
 
     def _check_seat_conflicts(self, bound, jobs):
         for job in jobs:  # A new connection would leave this booking with nobody who can use it.
@@ -140,7 +142,7 @@ class Dispatch:
             dev.require(bound is not None, "development scope not enabled")
             dev.require(bound == configured, "changed control path")
         else:
-            self._validate_config()
+            self._validate_config(configured)
             dev.require(bound is None or bound == configured, "changed control path")
             dev.require(bound is not None or not has_jobs, "development scope not enabled")
             peers, jobs = self._inspect_ro_state()
@@ -332,8 +334,7 @@ class Dispatch:
                 host.bind(self.peer(actor), self.route(actor), seat["family"], self.config["window"][1])
         return host
 
-    def _permits(self, host):
-        data = dev.snapshot(host)
+    def _build_permits(self, data):
         result = {}
         for operation, permit in self.config["permits"].items():
             dev.require(permit["step"] == "build", "only the build step is supported")
@@ -357,6 +358,9 @@ class Dispatch:
                 ((self.peer(worker), self.candidate(worker, work, until)),), evidence=(self.terms(operation, permit),),
                 review_plan=plan)
         return result
+
+    def _permits(self, host):
+        return self._build_permits(dev.snapshot(host))
 
     def reserve(self):
         host = self.setup()

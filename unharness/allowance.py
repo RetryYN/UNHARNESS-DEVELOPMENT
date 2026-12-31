@@ -194,6 +194,31 @@ def _carried(db, w):
             yield row, old.unit == w.unit
 
 
+def _policy_fields(w, policy):
+    shares = (policy.review, policy.emergency, policy.benchmark)
+    if (type(policy.protect) is not bool or not all(map(count, shares))
+            or (policy.cap is not None and (not count(policy.cap) or sum(shares) > policy.cap))
+            or (not policy.protect and policy.cap is None and any(shares))):
+        raise ValueError("invalid allocation")
+    # Keep the original on-disk shape until the new purpose is actually configured.
+    fields = astuple(policy)
+    if not policy.benchmark:
+        fields = fields[:-1]
+    return w.key(), fields
+
+
+def configure_in(db, w, policy):
+    """Apply host policy inside an existing transaction."""
+    key, fields = _policy_fields(w, policy)
+    for row in db.execute("SELECT k FROM allowance WHERE k<>?", (key,)):
+        old = Window(*json.loads(row[0]))
+        if (astuple(old)[:5] == astuple(w)[:5] and old.end > w.start and w.end > old.start):
+            raise ValueError("overlapping period or changed unit")
+    db.execute("""INSERT INTO allowance(k,policy) VALUES(?,?)
+                  ON CONFLICT(k) DO UPDATE SET policy=excluded.policy""",
+               (key, json.dumps(fields)))
+
+
 class Ledger:
     def __init__(self, path):
         self.path = path
@@ -203,24 +228,9 @@ class Ledger:
 
     def configure(self, w, policy):
         """Host policy only. A budget change never clears outstanding operations."""
-        shares = (policy.review, policy.emergency, policy.benchmark)
-        if (type(policy.protect) is not bool or not all(map(count, shares))
-                or (policy.cap is not None and (not count(policy.cap) or sum(shares) > policy.cap))
-                or (not policy.protect and policy.cap is None and any(shares))):
-            raise ValueError("invalid allocation")
-        # Keep the original on-disk shape until the new purpose is actually configured.
-        fields = astuple(policy)
-        if not policy.benchmark:
-            fields = fields[:-1]
-        key = w.key()
+        _policy_fields(w, policy)
         with transaction(self.path) as db:
-            for row in db.execute("SELECT k FROM allowance WHERE k<>?", (key,)):
-                old = Window(*json.loads(row[0]))
-                if (astuple(old)[:5] == astuple(w)[:5] and old.end > w.start and w.end > old.start):
-                    raise ValueError("overlapping period or changed unit")
-            db.execute("""INSERT INTO allowance(k,policy) VALUES(?,?)
-                          ON CONFLICT(k) DO UPDATE SET policy=excluded.policy""",
-                       (key, json.dumps(fields)))
+            configure_in(db, w, policy)
 
     def observe(self, w, reading, *, reflected=()):
         """Accept only an explicit per-operation reconciliation, not a guess from a percent delta."""

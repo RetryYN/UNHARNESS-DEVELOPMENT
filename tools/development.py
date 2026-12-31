@@ -16,9 +16,8 @@ from process_plan import compile_plan, identifiers, text
 from work_scope import inspect_worktree
 from snapshot import OutputOverlap, git_options
 
-sys.path.insert(0, str(ROOT / "experiments/process_review"))
-from route import revision, route
-from review import reconcile, receipt_matches, scope
+from process_review import reconcile, receipt_matches, scope
+from process_route import revision, route
 
 INDEPENDENT = {"judge", "audit", "observe"}
 BUILD_RECOVERY = ("commit the implementation, register operation and head in build_output, "
@@ -79,33 +78,68 @@ def stage(step):
     return step
 
 
-def binding(task, order, plan):
+def _ext_kwargs(*, policy_path=None, catalog=None, design_dir=None):
+    kw = {}
+    if policy_path is not None:
+        kw["policy_path"] = policy_path
+    if catalog is not None:
+        kw["catalog"] = catalog
+    if design_dir is not None:
+        kw["design_dir"] = design_dir
+    return kw
+
+
+def _compile(config, catalog=None, design_dir=None):
+    if catalog is None and design_dir is None:
+        return compile_plan(config)
+    if catalog is None:
+        return compile_plan(config, design_dir=design_dir)
+    if isinstance(catalog, dict):
+        return (compile_plan(config, catalog=catalog) if design_dir is None
+                else compile_plan(config, catalog=catalog, design_dir=design_dir))
+    catalog_path = Path(catalog)
+    resolved_dir = catalog_path.parent if design_dir is None else design_dir
+    loaded = read(catalog_path)
+    return compile_plan(config, catalog=loaded, design_dir=resolved_dir)
+
+
+def _route(plan, snap, *, strict_reset=False, catalog=None):
+    if catalog is None:
+        return route(plan, snap, strict_reset=strict_reset)
+    return route(plan, snap, strict_reset=strict_reset, catalog=catalog)
+
+
+def binding(task, order, plan, *, policy_path=None):
     """A version change invalidates the receipts even if the visible task name is unchanged."""
     fixed = {k: v for k, v in task.items() if k not in ("state", "priority")}
     fixed["owners"] = sorted(task["owners"])  # Their order decides nothing.
-    policy = sha256((ROOT / "HARNESS-POLICY.md").read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    selected = order.get("policy_path") if policy_path is None else policy_path
+    path = ROOT / "HARNESS-POLICY.md" if selected is None else Path(selected)
+    policy = sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
     return "process:" + revision([fixed, order, revision(plan), policy])
 
 
-def identity(task, order):
-    plan = compile_plan(order["config"])
-    return dict(plan=revision(plan), run=binding(task, order, plan), steps=list(plan["steps"]))
+def identity(task, order, *, policy_path=None, catalog=None, design_dir=None):
+    plan = _compile(order["config"], catalog, design_dir)
+    return dict(plan=revision(plan), run=binding(task, order, plan, **_ext_kwargs(policy_path=policy_path)),
+                steps=list(plan["steps"]))
 
 
 def target(order, live):
     return live.get("accepted_head", order["head"])
 
 
-def inspect(task, order, live, now, *, finishing=None):
+def inspect(task, order, live, now, *, finishing=None, policy_path=None, catalog=None, design_dir=None):
     if live.get("invalid_reason"):
         raise LineageHold(live["invalid_reason"])
-    plan = compile_plan(order["config"])
+    plan = _compile(order["config"], catalog, design_dir)
     snap = live["snapshot"]
     require("origin_ms" not in snap or whole(snap["origin_ms"]), "invalid run clock")
     require(live["enabled"] is True and type(live["expires"]) is int and now < live["expires"],
             "stopped or expired")
     require(text(order["run"]) and order["reference"] in task["sources"]
-            and snap["run"] == binding(task, order, plan) and snap["target"] == order["target"],
+            and snap["run"] == binding(task, order, plan, **_ext_kwargs(policy_path=policy_path))
+            and snap["target"] == order["target"],
             "reconcile original instruction, target, policy or run")
     for row in snap["attempts"]:
         require((row["plan"], row["run"]) == (snap["plan"], snap["run"]), "old attempt")
@@ -136,7 +170,7 @@ def inspect(task, order, live, now, *, finishing=None):
         changed, _ = inspect_worktree(order["root"], target(order, live), head, order["paths"],
                                       require_ancestor=True)
         require(not changed and not dirty, "unverified build output")
-    result = route(plan, snap, strict_reset=True)
+    result = _route(plan, snap, strict_reset=True, catalog=catalog)
     # A received return invalidates *completed* descendants, not pending deliveries.
     # Keep their history, but reopen them once all fresh inputs have arrived.
     for step, state in result["steps"].items():
@@ -150,8 +184,9 @@ def inspect(task, order, live, now, *, finishing=None):
     return result, dirty
 
 
-def options(task, order, live, now, *, reserved_step=None, blocked=()):
-    result, dirty = inspect(task, order, live, now)
+def options(task, order, live, now, *, reserved_step=None, blocked=(), policy_path=None, catalog=None, design_dir=None):
+    result, dirty = inspect(task, order, live, now,
+                            **_ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir))
     available = {}
     for step, state in result["steps"].items():
         if reserved_step is not None and step != reserved_step:
@@ -254,7 +289,7 @@ def correct(data, assigned):
             if proposed != chosen.get(worker)}
 
 
-def choose(data, now, *, offers=None, source=None):
+def choose(data, now, *, offers=None, source=None, policy_path=None, catalog=None, design_dir=None):
     """Filter only affected assignments, then reuse the normal priority/ownership matcher.
 
     A string in place of an offer is the reason why dispatch cannot send that operation.
@@ -269,7 +304,10 @@ def choose(data, now, *, offers=None, source=None):
         try:
             require(key not in data.get("_unavailable", ()), UNAVAILABLE)
             require(key in data["live"], "missing live")
-            available, result = options(tasks[key], data["orders"][key], data["live"][key], now, blocked=blocked)
+            available, result = options(tasks[key], data["orders"][key], data["live"][key], now,
+                                        blocked=blocked,
+                                        **_ext_kwargs(policy_path=policy_path, catalog=catalog,
+                                                      design_dir=design_dir))
             available, repo = available_routes(data, key, available, now, offers, source)
             if repo and any(a in free and item["step"] not in INDEPENDENT for a, item in available.items()):
                 clones.setdefault(repo, []).append(key)
@@ -341,7 +379,7 @@ def receipt_floor(data, job):
                         if r.get(k) is not None])
 
 
-def _is_mandate_done(task, order, live, jobs, now):
+def _is_mandate_done(task, order, live, jobs, now, *, policy_path=None, catalog=None, design_dir=None):
     """Return True only when task is currently complete and unreturned per inspect() and jobs."""
     if not isinstance(task, dict) or not isinstance(order, dict) or not isinstance(live, dict):
         return False
@@ -362,7 +400,8 @@ def _is_mandate_done(task, order, live, jobs, now):
     ):
         return False
     try:
-        info, dirty = inspect(task, order, live, now)
+        info, dirty = inspect(task, order, live, now,
+                              **_ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir))
     except INVALID:
         return False
     steps = info.get("steps")
@@ -376,7 +415,7 @@ def _is_mandate_done(task, order, live, jobs, now):
     )
 
 
-def mandate_done_overlay(host, db, control):
+def mandate_done_overlay(host, db, control, *, policy_path=None, catalog=None, design_dir=None):
     """Return a copy of control['board'] with SQLite-confirmed mandate done states overlaid."""
     board = control.get("board")
     if not isinstance(board, dict):
@@ -393,7 +432,7 @@ def mandate_done_overlay(host, db, control):
     tasks = board.get("tasks")
     if not done_pairs or not isinstance(tasks, list):
         return board
-    projected = current(host, db)
+    projected = current(host, db, **_ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir))
     control_live = control.get("live", {})
     projected_live = projected.get("live", {})
     projected_tasks = {
@@ -423,7 +462,7 @@ def mandate_done_overlay(host, db, control):
     return dict(board, tasks=new_tasks) if changed else board
 
 
-def current(host, db):
+def current(host, db, *, policy_path=None, catalog=None, design_dir=None):
     """Project host-confirmed GUI receipts without letting workers advance their own steps."""
     path = host.development_path()
     require(control_path(path) == path, "changed control path")
@@ -554,15 +593,17 @@ def current(host, db):
                 if (key not in malformed and isinstance(live, dict)
                         and not live.get("invalid_reason") and isinstance(live.get("snapshot"), dict)
                         and (key, live["snapshot"].get("run")) in done_pairs
-                        and _is_mandate_done(task, order, live, data["_jobs"], now)):
+                        and _is_mandate_done(task, order, live, data["_jobs"], now,
+                                             **_ext_kwargs(policy_path=policy_path, catalog=catalog,
+                                                           design_dir=design_dir))):
                     task["state"] = "done"
     return data
 
 
-def snapshot(host):
+def snapshot(host, *, policy_path=None, catalog=None, design_dir=None):
     from runtime import transaction
     with transaction(host.path) as db:
-        data = current(host, db)
+        data = current(host, db, **_ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir))
     # Recheck newly linked worktrees and new orders outside the SQLite write lock.
     path = control_path(host.development_path())
     data["_unavailable"] = check_roots(data, path)
@@ -598,7 +639,7 @@ def snapshot(host):
     return data
 
 
-def verdict(data, job, now):
+def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
     """What may happen to a started operation. Progress and release both rely on this alone.
 
     usable  it can go on, so its worker cannot be released
@@ -624,9 +665,11 @@ def verdict(data, job, now):
         return "dead", "request expired"
     try:
         order = data["orders"][key]
-        plan = compile_plan(order["config"])
+        plan = _compile(order["config"], catalog, design_dir)
         require(step is None or step in plan["steps"], f"unknown step {step} in the ledger")
-        known = dict(identity(validate(data["board"])[key], order), target=order["target"])
+        known = dict(identity(validate(data["board"])[key], order,
+                              **_ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)),
+                     target=order["target"])
         for name in ("plan", "run", "target"):
             require(snap[name] == known[name], f"snapshot.{name} is not {known[name]}")
         places = [(k, s) for k, r in data["live"].items() if isinstance(r.get("grants"), dict)
@@ -635,7 +678,7 @@ def verdict(data, job, now):
             return "dead", "grant removed or replaced"
         if target(order, live) != job["target"]:
             return "dead", "superseded by a newer build"
-        returns = route(plan, snap, strict_reset=True)["returns"]
+        returns = _route(plan, snap, strict_reset=True, catalog=catalog)["returns"]
         if step and "origin_ms" in snap:
             start, inputs = elapsed(job, "started", snap["origin_ms"]), scope(plan, step)
             if any(r["to"] in inputs and start <= r["at_s"] for r in returns):
@@ -656,14 +699,15 @@ def verdict(data, job, now):
     return "usable", "its result still counts"
 
 
-def judge(host):
+def judge(host, *, policy_path=None, catalog=None, design_dir=None):
     """Judge the started operations outside the GUI transaction, since the authors of a review need Git."""
     from runtime import transaction
+    ext = _ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)
     with transaction(host.path) as db:
-        data = current(host, db)
+        data = current(host, db, **ext)
     now = host.clock()
-    return data, {j["operation"]: verdict(data, j, now) for j in data["_jobs"]
-                  if j["phase"] in ACTIVE and "started" in j}
+    return data, {j["operation"]: verdict(data, j, now, **ext)
+                  for j in data["_jobs"] if j["phase"] in ACTIVE and "started" in j}
 
 
 def stopped_commits(host, operation, generation):
@@ -841,12 +885,13 @@ def granted(data):
             for step, grant in live["grants"].items() if isinstance(grant, dict)]
 
 
-def prepare(host, operation, now, *, starting, offers=None, source=None):
+def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None, design_dir=None):
     """Perform slow Git observations before the GUI transaction. Verify the input again inside."""
-    data = snapshot(host)
+    ext = _ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)
+    data = snapshot(host, **ext)
     active = next((j for j in data["_jobs"] if j["operation"] == operation and j["phase"] in ACTIVE), None)
     if not starting and active and "started" in active:
-        state, why = verdict(data, active, now)
+        state, why = verdict(data, active, now, **ext)
         if state == "dead":
             why += ": confirm that the worker ended, then close it with record_stop"
         if state != "usable":
@@ -871,7 +916,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None):
         # A booked step is already chosen among those of its request, which may not have been sendable.
         others = {g["operation"]: "another step was sent" for k, s, g in granted(data)
                   if active and k == key and s != step and text(g.get("operation"))}
-        selected = choose(data, now, offers=(offers or {}) | others or None, source=source)["assigned"]
+        selected = choose(data, now, offers=(offers or {}) | others or None, source=source, **ext)["assigned"]
         actors = {actor for actor, job in selected.items()
                   if (job["task"], job["step"]) == (key, step)}
         require(actors, "redirect to current assignment")
@@ -882,13 +927,13 @@ def prepare(host, operation, now, *, starting, offers=None, source=None):
         rows = [dict(row, state="open") if row["id"] == key and row["state"] == "reserved"
                 else row for row in board["tasks"]]
         if reserved:
-            ready, _ = options(task, order, live, now, reserved_step=step)
+            ready, _ = options(task, order, live, now, reserved_step=step, **ext)
             worker = live["reserved"]["worker"]
             require(worker in ready and ready[worker]["step"] == step, "reservation no longer ready")
         else:
             try:
                 result, dirty = inspect(task, order, live, now,
-                                        finishing=operation if step == "build" else None)
+                                        finishing=operation if step == "build" else None, **ext)
             except ValueError as exc:
                 if step == "build" and str(exc) in ("HEAD changed", "unverified build output",
                                                     "unverified build checkpoint"):
@@ -934,7 +979,15 @@ def prepare(host, operation, now, *, starting, offers=None, source=None):
 
     def verify(db, job, clock):
         brief = job["brief"]
-        require(revision(current(host, db)) == revision(data) and now <= clock() < live["expires"],
+        require(revision(current(host, db, **ext)) == revision(data)
+                and now <= clock() < live["expires"],
+                "changed or expired assignment")
+        try:
+            current_id = identity(task, order, **ext)
+        except OSError as exc:
+            raise ValueError("changed or missing policy/catalog") from exc
+        require(current_id["plan"] == live["snapshot"]["plan"]
+                and current_id["run"] == live["snapshot"]["run"],
                 "changed or expired assignment")
         if starting:
             require(data["_peers"][job["actor"]]["channel"] == job["channel"], "changed channel")

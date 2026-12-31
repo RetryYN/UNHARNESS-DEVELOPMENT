@@ -115,13 +115,14 @@ def validate_catalog(catalog):
         names(triggers, risks, f"suggest {key}")
 
 
-def traces(features, *, findings=None):
+def traces(features, *, findings=None, design_dir=None):
     identifiers(features, "features")
     if not features:
         return {}
     requested = set(features)
     result = {}
-    for item in load_scoped(features):
+    loaded = load_scoped(features) if design_dir is None else load_scoped(features, design_dir=design_dir)
+    for item in loaded:
         key = item["id"]
         if findings is not None:
             findings[key] = {f if isinstance(f, str) else f["id"] for f in item["links"]["findings"]}
@@ -302,8 +303,14 @@ def guidance(plan):
     return "今回の保証と前提が同じなら既存記録を使います。採否が変わる未知条件は02の再編候補です。"
 
 
-def compile_plan(config, catalog=None):
-    catalog = read(CATALOG) if catalog is None else catalog
+def compile_plan(config, catalog=None, *, design_dir=None):
+    if catalog is None:
+        catalog = read(CATALOG)
+    elif not isinstance(catalog, dict):
+        catalog_path = Path(catalog)
+        if design_dir is None:
+            design_dir = catalog_path.parent
+        catalog = read(catalog_path)
     validate_catalog(catalog)
     required = {"project", "reason", "profile", "risks"}
     require(isinstance(config, dict) and required <= config.keys()
@@ -316,7 +323,8 @@ def compile_plan(config, catalog=None):
     preset = catalog["profiles"][profile]
     risks = names(config["risks"], catalog["risks"], "risks")
     findings = {}
-    features = traces(config.get("features", []), findings=findings)
+    features = (traces(config.get("features", []), findings=findings) if design_dir is None
+                else traces(config.get("features", []), findings=findings, design_dir=design_dir))
     parts = part_candidates(config.get("parts", []), features)
     if "component" not in risks and any(p.get("method") in COMPONENT_METHODS for p in parts):
         risks = names([*risks, "component"], catalog["risks"], "risks")

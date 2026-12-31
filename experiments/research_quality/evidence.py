@@ -1,36 +1,14 @@
-"""Counterexamples to treating the first search result as local evidence."""
-from dataclasses import dataclass, replace
+"""Counterexamples to treating the first search result as local evidence.
 
+Thin re-export shim for Observation and assess; implementation lives in tools/process_review.py.
+"""
+from dataclasses import replace
+from pathlib import Path
+import sys
 
-@dataclass(frozen=True)
-class Observation:
-    source: str
-    measured: bool | None
-    target: tuple[str, str, str] = ("app", "v2", "linux")
-    kind: str = "observation"
-    current: bool = True
-
-
-def assess(rows, target, planned, kind="observation"):
-    """Check a single binary claim against an independently supplied observation set."""
-    if not planned or not all(planned):
-        raise ValueError("missing observation set")
-    observed = set()
-    values = set()
-    incomplete = False
-    for r in rows:
-        if r.target != target or r.kind != kind or r.current is not True:
-            continue
-        if not r.source or type(r.measured) is not bool:
-            incomplete = True
-            continue
-        observed.add(r.source)
-        values.add(r.measured)
-    if len(values) > 1:
-        return "conflict"
-    if incomplete or not planned <= observed:
-        return "unknown"
-    return "supported" if True in values else "refuted"
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from process_review import Observation, assess  # noqa: E402,F401
 
 
 # The query asks if a local behaviour holds for this target. Source IDs refer to

@@ -100,7 +100,7 @@ def isolate(board):
     return dict(board, tasks=list(rows.values())), faults
 
 
-def prerequisites(tasks):
+def prerequisites(tasks, *, design_dir=None):
     """Combine declared needs with the feature order. A feature gap holds only the task that needs it."""
     by_feature = {}
     for key, row in tasks.items():
@@ -121,7 +121,8 @@ def prerequisites(tasks):
                 if feature not in by_feature:
                     gaps[key].append(("feature-unplanned", feature))
             try:
-                parents = read_feature(feature).get("depends_on")
+                loaded = read_feature(feature) if design_dir is None else read_feature(feature, design_dir=design_dir)
+                parents = loaded.get("depends_on")
                 references(parents, "F")
             except ValueError:
                 gaps[key].append(("feature-unavailable", feature))
@@ -188,13 +189,13 @@ def available(board, free):
     return free
 
 
-def select(board, free=None):
+def select(board, free=None, *, design_dir=None):
     tasks = validate(board)
     free = available(board, free)
     if board["tasks"] is None:
         return {"outcome": "unavailable", "assigned": {}, "ready": [], "excluded": {},
                 "idle": free}
-    needs, gaps = prerequisites(tasks)
+    needs, gaps = prerequisites(tasks) if design_dir is None else prerequisites(tasks, design_dir=design_dir)
     ready, excluded = [], {}
     for task in sorted(tasks.values(), key=rank):
         found = blockers(task, tasks, needs, gaps, board["observed"], free)

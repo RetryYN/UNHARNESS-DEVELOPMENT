@@ -58,9 +58,10 @@ def references(items, prefix, *, required=False):
     require(len(set(keys)) == len(keys), f"repeated {prefix} reference")
 
 
-def check_acceptance_stages(changes, document=None, *, scoped=False):
+def check_acceptance_stages(changes, document=None, *, scoped=False, design_dir=None):
     """An acceptance stage belongs to the feature, not the development workflow."""
-    rules = read(ACCEPTANCE_STAGES)
+    stages_path = ACCEPTANCE_STAGES if design_dir is None else Path(design_dir) / "acceptance-stages.json"
+    rules = read(stages_path)
     require(isinstance(rules, dict), "invalid acceptance stage definitions")
     areas = {f["area"] for f in changes}
     for area, rule in rules.items():
@@ -97,8 +98,9 @@ def check_acceptance_stages(changes, document=None, *, scoped=False):
     return rules
 
 
-def validate_features(changes, acceptance=None, *, scoped=False):
-    template = read(TEMPLATE)
+def validate_features(changes, acceptance=None, *, scoped=False, design_dir=None):
+    template_path = TEMPLATE if design_dir is None else Path(design_dir) / "change.template.json"
+    template = read(template_path)
     used = set()
     graph = {}
 
@@ -150,22 +152,24 @@ def validate_features(changes, acceptance=None, *, scoped=False):
         missing = set(parents) - graph.keys()
         require(not missing, f"{key} missing dependencies {sorted(missing)}")
     TopologicalSorter(graph).prepare()
-    return check_acceptance_stages(changes, acceptance, scoped=scoped)
+    return check_acceptance_stages(changes, acceptance, scoped=scoped, design_dir=design_dir)
 
 
-def read_feature(key):
+def read_feature(key, *, design_dir=None):
     # No unvalidated identifiers in paths, including transitive dependencies.
     require(isinstance(key, str) and re.fullmatch(r"F-[0-9]{3,}", key), f"bad feature ID {key}")
+    features_dir = FEATURES if design_dir is None else Path(design_dir) / "features"
     try:
-        feature = read(FEATURES / f"{key}.json")
+        feature = read(features_dir / f"{key}.json")
     except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"{key}: {exc}") from exc
     require(isinstance(feature, dict) and feature.get("id") == key, f"{key} filename/ID mismatch")
     return feature
 
 
-def load_scoped(ids):
+def load_scoped(ids, *, design_dir=None):
     """Validate requested features, their prerequisites and the shared records they cite."""
+    base = DESIGN if design_dir is None else Path(design_dir)
     references(ids, "F", required=True)
     pending = deque(ids)
     selected = {}
@@ -173,16 +177,21 @@ def load_scoped(ids):
         key = pending.popleft()
         if key in selected:
             continue
-        f = selected[key] = read_feature(key)
+        f = selected[key] = read_feature(key) if design_dir is None else read_feature(key, design_dir=base)
         parents = f.get("depends_on")
         references(parents, "F")
         pending.extend(parents)
     changes = list(selected.values())
-    validate_features(changes, scoped=True)
-    check_references(changes, ROOT / "docs/vmodel", shared_findings)
+    if design_dir is None:
+        validate_features(changes, scoped=True)
+        check_references(changes, ROOT / "docs/vmodel", shared_findings)
+    else:
+        validate_features(changes, scoped=True, design_dir=base)
+        check_references(changes, base.parent / "vmodel", lambda keys: shared_findings(keys, design_dir=base))
     quality = {q for f in changes for c in f["cases"] for q in c["quality"]}
     if quality:
-        catalog = [q for q in read(QUALITY) if isinstance(q, dict) and isinstance(q.get("id"), str)
+        quality_path = QUALITY if design_dir is None else base / "quality.json"
+        catalog = [q for q in read(quality_path) if isinstance(q, dict) and isinstance(q.get("id"), str)
                    and q["id"] in quality]
         check_quality(changes, catalog, scoped=True)
     return changes
@@ -210,22 +219,23 @@ def check_quality(changes, quality, *, scoped=False):
         require(key in seen, f"unknown {key}")
 
 
-def load():
-    paths = sorted(FEATURES.glob("*.json"))
-    changes = [read_feature(path.stem) for path in paths]
+def load(design_dir=None):
+    base = DESIGN if design_dir is None else Path(design_dir)
+    paths = sorted((base / "features").glob("*.json"))
+    changes = [read_feature(path.stem, design_dir=design_dir) for path in paths]
     changes.sort(key=lambda f: int(f["id"][2:]))
-    quality = read(QUALITY)
+    quality = read(QUALITY if design_dir is None else base / "quality.json")
     require(isinstance(quality, list) and all(isinstance(q, dict) and "cases" not in q for q in quality),
             "quality.json must contain shared definitions only")
     return {"schema": "unharness/design/1", "changes": changes, "quality": quality}
 
 
-def validate(data, acceptance=None):
+def validate(data, acceptance=None, *, design_dir=None):
     require(isinstance(data, dict) and data.keys() == {"schema", "changes", "quality"}
             and data["schema"] == "unharness/design/1", "unknown design format")
     for group in ("changes", "quality"):
         require(isinstance(data[group], list) and data[group], f"empty {group}")
-    rules = validate_features(data["changes"], acceptance)
+    rules = validate_features(data["changes"], acceptance, design_dir=design_dir)
     check_quality(data["changes"], data["quality"])
     return rules
 
@@ -267,9 +277,10 @@ def project(data, docs):
     docs[FEATURE] = "\n".join(lines) + "\n"
 
 
-def readable_definitions():
+def readable_definitions(design_dir=None):
     """Reverse lookup for AT and inline FND IDs. Never use a stale generated copy."""
-    for path in FEATURES.glob("F-*.json"):
+    features_dir = FEATURES if design_dir is None else Path(design_dir) / "features"
+    for path in features_dir.glob("F-*.json"):
         try:
             f = read(path)
         except (OSError, ValueError, RecursionError):
@@ -279,10 +290,10 @@ def readable_definitions():
             yield path.stem, f
 
 
-def shared_findings(keys):
+def shared_findings(keys, *, design_dir=None):
     """Reusing another feature's research does not depend on its implementation."""
     found = set()
-    for owner, f in readable_definitions():
+    for owner, f in readable_definitions(design_dir=design_dir):
         links = f.get("links")
         entries = links.get("findings") if isinstance(links, dict) else None
         if not isinstance(entries, list):

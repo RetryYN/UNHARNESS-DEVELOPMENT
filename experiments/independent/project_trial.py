@@ -24,7 +24,7 @@ BUNDLE = {
     "unharness": "runtime.py mcp_stdio.py mcp_project.py provider_tools.py project_manifest.py",
     "experiments/process_review": "review.py route.py",
     "experiments/research_quality": "evidence.py",
-    "tools": "process_plan.py design_views.py design_relations.py design_tables.py",
+    "tools": "process_plan.py process_review.py process_route.py design_views.py design_relations.py design_tables.py",
     "docs/design": "process.json",
 }
 OBSERVE = """

@@ -128,7 +128,7 @@ def configure(root, folders, edges):
 def mutate(root, name, base):
     path = root / name
     if name.endswith(".py"):
-        marker = b"def compile_plan(config, catalog=None):"
+        marker = b"def compile_plan(config, catalog=None, *, design_dir=None):"
         data = path.read_bytes()
         if data.count(marker) != 1:
             raise ValueError(name)

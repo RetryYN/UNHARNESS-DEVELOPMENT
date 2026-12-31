@@ -82,9 +82,12 @@ def downstream(features):
         yield key, sorted(seen)
 
 
-def report(document, data, *, order="define", focus=(), project=None, phase=None):
+def report(document, data, *, order="define", focus=(), project=None, phase=None, design_dir=None):
     priority = read_order(document)
-    views.validate(data)
+    if design_dir is None:
+        views.validate(data)
+    else:
+        views.validate(data, design_dir=design_dir)
     features = {item["id"]: item for item in data["changes"]}
     require(priority.keys() == features.keys(),
             f"表に未掲載 {sorted(features.keys() - priority.keys())} / 未定義 {sorted(priority.keys() - features.keys())}")

@@ -1,4 +1,4 @@
-"""Hand one permitted build to a worker in another thread and return the start and result to the ledger.
+"""Hand one permitted or mandated build to a worker in another thread and return its result to the ledger.
 
 Host only. Messages are sent by the supervisor with existing tools, never by this command.
 The hand-written configuration and the records stay outside every worktree.
@@ -6,6 +6,7 @@ The hand-written configuration and the records stay outside every worktree.
 import argparse
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -34,6 +35,9 @@ PHASES = dict(prepared=("offer", "not handled by this command"), offered=("offer
               submitted=("handed in", "result again"), confirmed=("handed in", "result again"),
               received=("closed", None), stopped=("closed", None), expired=("closed", None),
               transferred=("closed", None))
+MANDATED = "mandate:"  # Prefix of the operations that development_supervisor.py makes from a mandate.
+MANDATE = {"step", "features", "targets", "question", "expires", "max_operations", "worker", "reviewer",
+           "contributors", "revoked"}
 
 
 def _has_table(db, name):
@@ -130,11 +134,18 @@ class Dispatch:
         dev.select(clean_board, raw_data["free"])
         if "proposals" in raw_data:
             dev.require(isinstance(raw_data["proposals"], dict), "invalid proposals")
-        for operation, permit in self.config["permits"].items():
+        mandates = self.config.get("mandates", {})
+        for operation, permit in (*self.config["permits"].items(), *mandates.items()):
             dev.require(permit["step"] == "build", "only the build step is supported")
             pairs(permit["contributors"])
             dev.require(permit["worker"] in self.seats and permit["reviewer"] in self.seats, "missing seat in permit")
             self.terms(operation, permit)
+        dev.require(not any(op.startswith(MANDATED) for op in self.config["permits"]),
+                    f"a permit cannot use the name of a mandate: {MANDATED}")
+        for name, rule in mandates.items():
+            ref(rule["question"])
+            valid = ds._mandate_active(replace(self.mandate(name), revoked=False), 0)
+            dev.require(type(rule["revoked"]) is bool and valid, f"invalid mandate {name}")
         self._build_permits(dict(raw_data, _jobs=[]))
 
     def _check_seat_conflicts(self, bound, jobs):
@@ -192,6 +203,47 @@ class Dispatch:
                            sort_keys=True)
         return "permit:" + sha256(fixed.encode()).hexdigest()
 
+    def mandate(self, name):
+        """One standing permission from the configuration, for one worker. Seats and suites are shared."""
+        rule = self.config["mandates"][name]
+        dev.require(set(rule) == MANDATE, f"mandate {name}: expected fields {sorted(MANDATE)}")
+        for field in ("features", "targets"):
+            dev.require(isinstance(rule[field], list), f"mandate {name}: {field} is not a list")
+        worker = rule["worker"]
+        proof = self.evidence(worker, "implementation")
+        route = ds.RouteGrant(
+            self.peer(worker), self.route(worker), proof, (Need(self.window(worker), 1),),
+            min(rule["expires"], proof.expires_at) if proof else rule["expires"], self.suite("implementation"),
+            self.config["suites"]["implementation"]["min_correct"])
+        return ds.Mandate(name, frozenset(rule["features"]), frozenset(rule["targets"]), frozenset({rule["step"]}),
+                          frozenset({worker}), (route,), rule["question"], rule["expires"], rule["max_operations"],
+                          revoked=rule["revoked"])
+
+    def _permission(self, operation):
+        """The only source of this operation's permission. A mandate and a permit never replace each other."""
+        if operation.startswith(MANDATED):
+            return self.config["mandates"][operation.split(":")[1]]
+        return self.config["permits"][operation]
+
+    def _operations(self, db=None):
+        """Every booked or granted operation, which a mandate's limit counts."""
+        if db is None:
+            db = self._connect_ro()
+            try:
+                return self._operations(db)
+            finally:
+                db.close()
+        found = {row[0] for row in db.execute("SELECT operation FROM gui_jobs WHERE scope=?", (self._scope,))}
+        if _has_table(db, "gui_mandate_grants"):
+            found.update(json.loads(row[0])["operation"] for row in db.execute(
+                "SELECT grant_json FROM gui_mandate_grants WHERE scope=?", (self._scope,)))
+        return found
+
+    def _covered(self, job, db):
+        mandate, brief = self.mandate(job["operation"].split(":")[1]), job["brief"]
+        return ds.mandate_covers(self.configured, (mandate,), mandate, brief["request"], brief["scope"],
+                                 job["process_step"], self._operations(db) | {job["operation"]}, now_ms())
+
     def _bound_ro_or_db(self, db=None):
         configured = self._check_control()
         if db is not None:
@@ -215,19 +267,21 @@ class Dispatch:
             return f"{exc}: restore it"
         if limit == "closed":  # The supervisor checks how it ends. Closing work needs no live permit.
             return None
-        permit = self.config["permits"].get(job["operation"])
+        mandated = job["operation"].startswith(MANDATED)
         try:
-            seat = self.seats[job["actor"]]
+            permit, seat = self._permission(job["operation"]), self.seats[job["actor"]]
             # A handoff or transfer appends its permit, so only the last one is in force.
             booked = [e for e in job["brief"]["evidence"] if e.startswith("permit:")][-1:]
             same = (job["actor"] == permit["worker"] and booked == [self.terms(job["operation"], permit)]
                     and (job["actor"], job["family"]) == _identity((job["actor"], seat["family"]))
-                    and job["route"] == self.route(job["actor"]).key())
+                    and job["route"] == self.route(job["actor"]).key()
+                    and (not mandated or self._covered(job, _db)))
         except dev.INVALID:
             same = False
         if not same:
-            return "permit withdrawn or changed: restore it, or stop the work with the supervisor"
-        # A result handed in on time may still be confirmed after an interruption.
+            return (("mandate expired, withdrawn or changed" if mandated else "permit withdrawn or changed")
+                    + ": restore it, or stop the work with the supervisor")
+        # A result handed in on time may still be confirmed after an interruption. A mandate has just been checked.
         if limit == "handed in":
             return None
         if limit not in ("offer", "work"):
@@ -370,29 +424,29 @@ class Dispatch:
         dev.require(host.development_path() == configured, "changed control path")
         return host
 
+    def _review(self, data, permit, name, target, until):
+        """Who can review this build. A booking needs one reviewer who is independent of every author."""
+        worker, reviewer, rule = permit["worker"], permit["reviewer"], self.config["suites"]["review"]
+        review = Task(*self._ids, name + "/review", target, "review", self.suite("review"), rule["min_correct"])
+        authors = self.authors(data, permit, target)
+        independent = authors is not None and dev.independent(
+            reviewer, self.seats[reviewer]["family"], (*authors, (worker, self.seats[worker]["family"])))
+        return ReviewPlan(review, (self.candidate(reviewer, review, until, independent),), {}, authors)
+
     def _build_permits(self, data):
         result = {}
         for operation, permit in self.config["permits"].items():
             dev.require(permit["step"] == "build", "only the build step is supported")
             order, live = data["orders"][permit["request"]], data["live"][permit["request"]]
-
-            def task(name, purpose, stage):
-                return Task(*self._ids, name, dev.target(order, live), purpose, self.suite(stage),
-                            self.config["suites"][stage]["min_correct"])
-
-            work, review = task(operation, "work", "implementation"), task(operation + "/review", "review", "review")
-            worker, reviewer = permit["worker"], permit["reviewer"]
+            work = Task(*self._ids, operation, dev.target(order, live), "work", self.suite("implementation"),
+                        self.config["suites"]["implementation"]["min_correct"])
+            worker = permit["worker"]
             proof = self.evidence(worker, "implementation")
             until = min(permit["deadline"], proof.expires_at) if proof else permit["deadline"]
-            authors = self.authors(data, permit, work.target)
-            seat = self.seats[worker]
-            independent = authors is not None and dev.independent(
-                reviewer, self.seats[reviewer]["family"], (*authors, (worker, seat["family"])))
-            plan = ReviewPlan(review, (self.candidate(reviewer, review, until, independent),), {}, authors)
             result[operation] = ds.Permit(
                 permit["request"], permit["run"], permit["step"], permit["question"], until,
                 ((self.peer(worker), self.candidate(worker, work, until)),), evidence=(self.terms(operation, permit),),
-                review_plan=plan)
+                review_plan=self._review(data, permit, operation, work.target, until))
         return result
 
     def _permits(self, host):
@@ -400,7 +454,18 @@ class Dispatch:
 
     def reserve(self):
         host = self.setup()
-        result = next(ds.serve(host, self.peer(self.config["lead"]), self._permits(host), Event(), interval=1))
+
+        def complete(permit):
+            """Fix the terms and find a reviewer for a mandated build, as _build_permits does by hand."""
+            candidate = permit.routes[0][1]
+            operation, until = candidate.task.operation, min(permit.deadline, candidate.approved_until)
+            rule = dict(self._permission(operation), request=permit.request)
+            return replace(permit, deadline=until, evidence=(self.terms(operation, self._permission(operation)),),
+                           review_plan=self._review(dev.snapshot(host), rule, operation, candidate.task.target, until))
+
+        mandates = tuple(self.mandate(name) for name in self.config.get("mandates", {}))
+        result = next(ds.serve(host, self.peer(self.config["lead"]), self._permits(host), Event(), interval=1,
+                               mandates=mandates, complete=complete))
         return {k: result[k] for k in ("outcome", "assigned", "scheduled", "held", "reason") if k in result}
 
     def job(self, operation):
@@ -613,6 +678,37 @@ class Dispatch:
                 os.replace(temp, configured)
         return before, raw_before, written
 
+    def _received(self, operation):
+        """The ledger's state while this build is the current one of its request. Needs no live permission."""
+        host, configured = self._open()
+        with self._tx(host, configured) as (db, _, _):
+            job, data = _load(db, self._scope, operation), dev.current(host, db)
+            data["board"] = dev.read(configured)["board"]  # As written, so that wrong rows keep their reason.
+        dev.require(job["phase"] == "received" and job.get("process_step") == "build",
+                    f"no received build: {job['phase']}")
+        key = job["brief"]["request"]
+        live = data["live"][key]
+        dev.require(not live.get("invalid_reason"), f"restore the request: {live.get('invalid_reason')}")
+        dev.require(live["snapshot"]["run"] == job["brief"]["scope"], "the build of a former run")
+        dev.require(live.get("accepted_head") == job["output_head"], "this build was returned or replaced")
+        return job, data
+
+    def state(self, operation):
+        """Input for pr_flow.py receive. The accepted build exists only in the ledger, not in the control file."""
+        _, data = self._received(operation)
+        return {key: data[key] for key in ("board", "orders", "live", "free")}
+
+    def link(self, operation, repository, number, recipient, links=None):
+        """Bind the received build to its PR, keeping the other links."""
+        job, _ = self._received(operation)
+        dev.require(number > 0 and dev.text(repository) and dev.text(recipient), "missing PR or recipient")
+        known, key = dev.read(Path(links)) if links else {}, job["brief"]["request"]
+        dev.require(isinstance(known, dict), "invalid links")
+        entry = dict(repo=repository, number=number, head=job["output_head"], run=job["brief"]["scope"],
+                     recipient=recipient)
+        dev.require(known.setdefault(key, entry) == entry, f"{key} already has another link or a decision")
+        return known
+
     def status(self):
         self._check_control()
         bound, has_jobs = self._inspect_ro()
@@ -666,7 +762,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", type=Path, help="hand-written configuration outside the worktree")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("reserve", "status", "letter", "sending", "sent", "start", "result"):
+    for name in ("reserve", "status", "letter", "sending", "sent", "start", "result", "state", "link"):
         sub = commands.add_parser(name)
         if name not in ("reserve", "status"):
             sub.add_argument("operation")
@@ -680,6 +776,11 @@ def main(argv=None):
             sub.add_argument("--message", required=True)
         if name == "result":
             sub.add_argument("--model", required=True, help="model in the thread record")
+        if name == "link":
+            sub.add_argument("--repository", required=True)
+            sub.add_argument("--number", type=int, required=True)
+            sub.add_argument("--recipient", required=True)
+            sub.add_argument("--links", help="existing links to add this one to")
     args = vars(parser.parse_args(argv))
     path, command = args.pop("host"), args.pop("command")
     try:

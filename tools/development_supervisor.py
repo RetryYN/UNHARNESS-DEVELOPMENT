@@ -1,6 +1,6 @@
 """Supply GUI jobs from host-approved routes. No worker input or executable configuration."""
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import re
@@ -93,6 +93,38 @@ def _valid_mandates(mandates, now):
         if isinstance(m, Mandate) and isinstance(m.id, str) and MANDATE_ID_RE.fullmatch(m.id)
     )
     return [m for m in mandates if _mandate_active(m, now) and counts.get(m.id) == 1]
+
+
+def mandate_covers(control, mandates, mandate, request, run, step, operations, now):
+    """Whether this mandate still covers its operation. The booking and every later step ask the same.
+
+    operations holds every operation in the ledger, including this one. Other mandates do not count."""
+    active = {item.id: item for item in _valid_mandates(mandates, now)}
+    if active.get(mandate.id) is not mandate:
+        return False
+    try:
+        live_map = dev.read(control)["live"]
+        live = live_map[request]
+        # A handwritten grant for the step always takes precedence.
+        if (live["snapshot"]["run"] != run or not isinstance(live["grants"], dict) or live["grants"].get(step)):
+            return False
+    except Exception:
+        return False
+    written = [grant.get("operation") for item in live_map.values()
+               if isinstance(item, dict) and isinstance(item.get("grants"), dict)
+               for grant in item["grants"].values() if isinstance(grant, dict)]
+    prefix = f"mandate:{mandate.id}:"
+    used = {op for op in (*operations, *written) if dev.text(op) and op.startswith(prefix)}
+    return len(used) <= mandate.max_operations
+
+
+def _completed(permit, complete):
+    """The host may add evidence and a review plan to a mandated permit, or end it earlier. Nothing else."""
+    result = complete(permit)
+    dev.require(isinstance(result, Permit) and dev.whole(result.deadline) and result.deadline <= permit.deadline
+                and replace(result, deadline=permit.deadline, evidence=permit.evidence,
+                            review_plan=permit.review_plan) == permit, "changed mandated permit")
+    return result
 
 
 def _ensure_mandate_tables(db):
@@ -677,12 +709,13 @@ def offers(host, permits, *, allow_handoffs=False, mandates=(), _mandated_ops=No
     return result
 
 
-def serve(host, source, permits, stop, *, interval, mandates=()):
+def serve(host, source, permits, stop, *, interval, mandates=(), complete=None):
     """Run on the trusted host. The catalog maps operation IDs to immutable Permits.
 
     Reopen the same ledger with a booking-time check, preserving the host verifier.
     Sessions, confirmation and receipt stay with the original host. A transfer
     needs a host-attested Handoff even if the former route is disconnected.
+    complete(permit) returns a mandated permit with what this operation still needs, see _completed.
     """
     from gui_relay import Supervisor
     issued = {}
@@ -692,6 +725,8 @@ def serve(host, source, permits, stop, *, interval, mandates=()):
     def supply():
         nonlocal mandated_ops, supply_used_ops
         auto_permits, auto_mandates = materialize_permits(host, mandates, permits=permits)
+        if complete is not None:
+            auto_permits = {op: _completed(permit, complete) for op, permit in auto_permits.items()}
         issued.clear()
         issued.update(auto_permits)
         issued.update(permits)
@@ -725,41 +760,8 @@ def serve(host, source, permits, stop, *, interval, mandates=()):
             m = mandated_ops.get(op)
             if m is None:
                 return False
-            active = {item.id: item for item in _valid_mandates(mandates, host.clock())}
-            if active.get(m.id) is not m:
-                return False
-            try:
-                fresh_raw = dev.read(host.development_path())
-            except Exception:
-                return False
-            if not isinstance(fresh_raw, dict):
-                return False
-            fresh_live_map = fresh_raw.get("live", {})
-            if not isinstance(fresh_live_map, dict):
-                return False
-            fresh_live = fresh_live_map.get(permit.request)
-            if not isinstance(fresh_live, dict):
-                return False
-            fresh_snap = fresh_live.get("snapshot")
-            if not isinstance(fresh_snap, dict) or fresh_snap.get("run") != permit.run:
-                return False
-            fresh_grants = fresh_live.get("grants")
-            if not isinstance(fresh_grants, dict):
-                return False
-            fresh_grant = fresh_grants.get(permit.step)
-            if fresh_grant:
-                return False
-            prefix = f"mandate:{m.id}:"
-            fresh_ops = set(supply_used_ops.get(m.id, ()))
-            fresh_ops.add(op)
-            for live_item in fresh_live_map.values():
-                if isinstance(live_item, dict) and isinstance(live_item.get("grants"), dict):
-                    for grant_item in live_item["grants"].values():
-                        if isinstance(grant_item, dict):
-                            g_op = grant_item.get("operation")
-                            if dev.text(g_op) and g_op.startswith(prefix):
-                                fresh_ops.add(g_op)
-            if len(fresh_ops) > m.max_operations:
+            if not mandate_covers(host.development_path(), mandates, m, permit.request, permit.run, permit.step,
+                                  {*supply_used_ops.get(m.id, ()), op}, host.clock()):
                 return False
         handoff = permit.handoff
         actor_epoch = job["actor"], job["epoch"]

@@ -155,6 +155,24 @@ def pages(path, paginate):
     return json.loads(data, object_pairs_hook=records.unique)
 
 
+def moved(host, link, task):
+    """Why the PR is not the build that was received. Empty if the versions do not explain it."""
+    order, live = host["orders"][task], host["live"][task]
+    target, built = sync.dev.target(order, live), live.get("build_output")
+    if link["head"] != target:
+        if "accepted_head" not in live and isinstance(built, dict) and built.get("head") == link["head"]:
+            return "the control file does not hold the received build, pass the output of worker_dispatch.py state"
+        return f"the link names {link['head']}, the received build is {target}"
+    if link["run"] != live["snapshot"]["run"]:
+        return "the link belongs to another run"
+    pr = pages(f"repos/{link['repo']}/pulls/{link['number']}", False)
+    if pr["head"]["sha"] != target:
+        return f"the PR moved to {pr['head']['sha']} after the build {target} was received"
+    if pr["base"]["sha"] != order["base"]:
+        return f"the PR base is {pr['base']['sha']}, the order used {order['base']}"
+    return ""
+
+
 def receive(host, links, task, given, previous=None):
     """Record a receipt only while progress_sync itself reports the task as waiting for one."""
     link = links[task]
@@ -163,7 +181,13 @@ def receive(host, links, task, given, previous=None):
     def refreshed(rows, expected):
         report = sync.refresh(host, link["repo"], rows, pages, previous=previous)
         found = report["states"].get(task)
-        require(found == expected, f"task state is {found}, not {expected}")
+        why = ""
+        if found == "refresh" != expected:
+            try:
+                why = moved(host, link, task)
+            except UNREADABLE:
+                pass  # The reason only helps. The state alone refuses.
+        require(found == expected, f"task state is {found}, not {expected}" + (why and ": " + why))
         return report
 
     # A receipt can hide a changed run or replace a rejection, so look before adding it.

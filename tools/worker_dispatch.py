@@ -1,0 +1,656 @@
+"""Hand one permitted build to a worker in another thread and return the start and result to the ledger.
+
+Host only. Messages are sent by the supervisor with existing tools, never by this command.
+The hand-written configuration and the records stay outside every worktree.
+"""
+import argparse
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from threading import Event
+
+import development as dev
+import development_supervisor as ds
+
+sys.path.insert(0, str(dev.ROOT / "unharness"))
+from allowance import Ledger, Policy, Window
+from benchmarks import Evidence, Suite, Trial
+from continuation import Route
+from gui_mail import ref
+from gui_relay import Peer, Session, Supervisor, _current, _encode, _load
+from placement import Candidate, Need, ReviewPlan, Task, _identity
+from runtime import now_ms, transaction
+
+# Every phase of gui_relay.py: what still limits it here, and the next step to show.
+PHASES = dict(prepared=("offer", "not handled by this command"), offered=("offer", "start"),
+              acknowledged=("offer", "start"), started=("work", "result"),
+              submitted=("handed in", "result again"), confirmed=("handed in", "result again"),
+              received=("closed", None), stopped=("closed", None), expired=("closed", None),
+              transferred=("closed", None))
+
+
+def _has_table(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+class Dispatch:
+    def __init__(self, path):
+        path = Path(path).resolve(strict=True)
+        self.config = dev.read(path)
+        control = dev.check_location(path.parent / self.config["control"])
+        ledger = (path.parent / self.config["ledger"]).resolve()
+        dev.require(not ledger.is_symlink(), "private ledger file required")
+        for private in (path, ledger):
+            dev.require(dev.ROOT not in private.parents, "configuration and records must be outside the checkout")
+            dev.check_roots(dev.read(control), private)
+        ids = self.config["ids"]
+        dev.require(isinstance(ids, list) and len(ids) == 3, "expected 3 scope ids")
+        self._ids = tuple(ref(v) for v in ids)
+        self._scope = _encode(self._ids)
+        self.configured, self._ledger_path, self.seats = control, ledger, self.config["seats"]
+
+    def _connect_ro(self):
+        return sqlite3.connect(self._ledger_path.as_uri() + "?mode=ro", uri=True)
+
+    def _inspect_ro(self) -> tuple[Path | None, bool]:
+        if not self._ledger_path.exists():
+            return None, False
+        db = self._connect_ro()
+        try:
+            bound = None
+            if _has_table(db, "gui_development"):
+                row = db.execute("SELECT control FROM gui_development WHERE scope=?", (self._scope,)).fetchone()
+                bound = Path(row[0]) if row else None
+            has_jobs = False
+            if _has_table(db, "gui_jobs"):
+                has_jobs = db.execute("SELECT 1 FROM gui_jobs WHERE scope=? LIMIT 1",
+                                      (self._scope,)).fetchone() is not None
+            return bound, has_jobs
+        finally:
+            db.close()
+
+    def _inspect_ro_state(self):
+        if not self._ledger_path.exists():
+            return {}, []
+        db = self._connect_ro()
+        db.row_factory = sqlite3.Row
+        try:
+            bound = ({r["actor"]: dict(r) for r in db.execute("SELECT * FROM gui_peers WHERE scope=?", (self._scope,))}
+                     if _has_table(db, "gui_peers") else {})
+            jobs = ([json.loads(r[0]) for r in db.execute("SELECT data FROM gui_jobs WHERE scope=?", (self._scope,))]
+                    if _has_table(db, "gui_jobs") else [])
+            return bound, jobs
+        finally:
+            db.close()
+
+    def _check_control(self):
+        configured = dev.check_location(Path(self.configured))
+        dev.require(not self._ledger_path.is_symlink(), "private ledger file required")
+        dev.check_roots(dev.read(configured), self._ledger_path)
+        return configured
+
+    def _validate_config(self):
+        dev.require(len(self._ids) == 3, "expected 3 scope ids")
+        dev.require(isinstance(self.seats, dict) and self.config["lead"] in self.seats, "lead seat missing")
+        Policy(cap=self.config["runs"])
+        window = self.config["window"]
+        dev.require(isinstance(window, list) and len(window) == 2, "invalid window")
+        self.window(self.config["lead"])
+        for stage in self.config["suites"]:
+            self.suite(stage)
+        for actor, seat in self.seats.items():
+            dev.require(_identity((actor, seat["family"])), f"unknown family of {actor}")
+            dev.require(type(seat["epoch"]) is int and seat["epoch"] > 0, f"invalid epoch of {actor}")
+            dev.require(dev.text(seat["thread"]), f"missing thread of {actor}")
+            self.route(actor)
+            for stage in seat.get("proofs", {}):
+                self.evidence(actor, stage)
+        for operation, permit in self.config["permits"].items():
+            dev.require(permit["step"] == "build", "only the build step is supported")
+            pairs(permit["contributors"])
+            dev.require(permit["worker"] in self.seats and permit["reviewer"] in self.seats, "missing seat in permit")
+            self.terms(operation, permit)
+
+    def _check_seat_conflicts(self, bound, jobs):
+        for job in jobs:  # A new connection would leave this booking with nobody who can use it.
+            if PHASES[job["phase"]][0] != "closed" and job["actor"] in self.seats:
+                dev.require(self.seats[job["actor"]]["epoch"] <= max(job["epoch"], bound[job["actor"]]["epoch"]),
+                            f"{job['operation']} still uses epoch {job['epoch']} of {job['actor']}: keep it")
+        fresh = [actor for actor, seat in self.seats.items() if actor not in bound
+                 or bound[actor]["epoch"] < seat["epoch"]]
+        for actor, seat in self.seats.items():  # An earlier attempt may have bound a seat that was wrong.
+            identity = _identity((actor, seat["family"]))
+            dev.require(identity, f"unknown family of {actor}")
+            dev.require(actor in fresh or [bound[actor][k] for k in ("epoch", "family", "route", "channel")]
+                        == [seat["epoch"], identity[1], self.route(actor).key(), "gui"],
+                        f"the seat of {actor} changed: raise its epoch")
+        return fresh
+
+    def _open(self, *, allow_register=False) -> tuple[Supervisor, Path]:
+        configured = self._check_control()
+        bound, has_jobs = self._inspect_ro()
+        if not allow_register:
+            dev.require(bound is not None, "development scope not enabled")
+            dev.require(bound == configured, "changed control path")
+        else:
+            self._validate_config()
+            dev.require(bound is None or bound == configured, "changed control path")
+            dev.require(bound is not None or not has_jobs, "development scope not enabled")
+            peers, jobs = self._inspect_ro_state()
+            self._check_seat_conflicts(peers, jobs)
+        ledger = Ledger(self._ledger_path)
+        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+        if allow_register and host._control is None:
+            try:
+                host.use_development(configured)
+            except (sqlite3.IntegrityError, ValueError):
+                host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+                dev.require(host._control is not None, "development scope not enabled")
+        dev.require(host.development_path() == configured, "changed control path")
+        return host, configured
+
+    @contextmanager
+    def _tx(self, host=None, configured=None):
+        if host is None or configured is None:
+            host, configured = self._open(allow_register=False)
+        with transaction(host.path) as db:
+            bound = host._bound_path(db)
+            dev.require(bound is not None, "development scope not enabled")
+            dev.require(bound == configured, "changed control path")
+            yield db, host, configured
+
+    def terms(self, operation, permit):
+        """Fingerprint of everything the booking relied on. A handoff keeps the one of the former operation."""
+        seats = [{k: v for k, v in self.seats[permit[role]].items() if k != "epoch"} for role in ("worker", "reviewer")]
+        fixed = json.dumps([operation, permit, seats, *(self.config[k] for k in ("suites", "window", "lead"))],
+                           sort_keys=True)
+        return "permit:" + sha256(fixed.encode()).hexdigest()
+
+    def _bound_ro_or_db(self, db=None):
+        configured = self._check_control()
+        if db is not None:
+            if not _has_table(db, "gui_development"):
+                bound = None
+            else:
+                row = db.execute("SELECT control FROM gui_development WHERE scope=?", (self._scope,)).fetchone()
+                bound = Path(row[0]) if row else None
+        else:
+            bound, _ = self._inspect_ro()
+        dev.require(bound is not None, "development scope not enabled")
+        dev.require(bound == configured, "changed control path")
+        return configured
+
+    def problem(self, job, *, _db=None):
+        """What the configuration alone decides. The supervisor asks again inside its own transactions."""
+        limit = PHASES.get(job["phase"], ("unknown phase",))[0]
+        try:
+            self._bound_ro_or_db(_db)
+        except ValueError as exc:
+            return f"{exc}: restore it"
+        if limit == "closed":  # The supervisor checks how it ends. Closing work needs no live permit.
+            return None
+        permit = self.config["permits"].get(job["operation"])
+        try:
+            seat = self.seats[job["actor"]]
+            # A handoff or transfer appends its permit, so only the last one is in force.
+            booked = [e for e in job["brief"]["evidence"] if e.startswith("permit:")][-1:]
+            same = (job["actor"] == permit["worker"] and booked == [self.terms(job["operation"], permit)]
+                    and (job["actor"], job["family"]) == _identity((job["actor"], seat["family"]))
+                    and job["route"] == self.route(job["actor"]).key())
+        except dev.INVALID:
+            same = False
+        if not same:
+            return "permit withdrawn or changed: restore it, or stop the work with the supervisor"
+        # A result handed in on time may still be confirmed after an interruption.
+        if limit == "handed in":
+            return None
+        if limit not in ("offer", "work"):
+            return limit
+        if now_ms() >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
+            return "expired: not handled by this command, close the work with the supervisor"
+        return None
+
+    def observe(self, job, *, unsent=False):
+        """The supervisor's own judgement of the request, for blocked(). It reads Git, so never under the lock."""
+        host, _ = self._open()
+        operation, why = job["operation"], None
+        offer = PHASES[job["phase"]][0] == "offer"
+        try:
+            if offer:  # Nothing was handed over yet, so check as if starting.
+                return host._process(operation, starting=True)
+            state, reason = dev.judge(host)[1].get(operation, ("usable", None))
+            if state != "usable":
+                why = reason
+            elif unsent:
+                return host._process(operation, starting=False)
+        except (*dev.INVALID, subprocess.SubprocessError) as exc:
+            why = str(exc)
+
+        def check(db, job):
+            dev.require(why is None, why)
+
+        return check
+
+    def _precheck(self, db, job):
+        why = self.problem(job, _db=db)
+        if why:
+            return why
+        if PHASES[job["phase"]][0] == "closed":
+            return "already closed: " + job["phase"]
+        if self.seats[job["actor"]].get("epoch") != job["epoch"]:
+            return (f"connection changed: put epoch {job['epoch']} back, or reconnect the started work "
+                    "with the supervisor first")
+        try:
+            for actor in (job["actor"], self.config["lead"]):
+                _current(db, self._scope, self.peer(actor), now_ms())
+        except dev.INVALID as exc:  # A missing seat must not hide the state of the other work.
+            return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
+        return None
+
+    def blocked(self, db, job, check):
+        """Permit, connection of both ends and request, in one transaction with the record that follows."""
+        why = self._precheck(db, job)
+        if why:
+            return why
+        try:
+            check(db, deepcopy(job))
+        except ValueError as exc:
+            return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
+        return None
+
+    def ready(self, job):
+        with self._tx() as (db, _, _):
+            why = self._precheck(db, job)
+        dev.require(why is None, why)
+        check = self.observe(job)
+        with self._tx() as (db, _, _):
+            why = self.blocked(db, job, check)
+        dev.require(why is None, why)
+
+    def verify(self, job):
+        return self.problem(job) is None
+
+    def peer(self, actor):
+        return Peer(actor, self.seats[actor]["epoch"])
+
+    def session(self, host, actor):
+        return Session(host, self.peer(actor))
+
+    def window(self, actor):
+        return Window(*self._ids[:2], actor, "dispatch-runs", "local-cap", *self.config["window"], "runs")
+
+    def route(self, actor):
+        seat = self.seats[actor]
+        return Route(seat["provider"], seat["model"], "t3-thread", "t3-reply/" + actor, "v1")
+
+    def suite(self, stage):
+        rule = self.config["suites"][stage]
+        return Suite(stage, *(rule[k] for k in ("revision", "conditions", "version")),
+                     tuple(rule["cases"]), tuple(rule["required"]), rule["unit"])
+
+    def evidence(self, actor, stage):
+        """The grading record exactly as judged. placement.py decides whether it fits this seat and stage."""
+        proof = self.seats[actor].get("proofs", {}).get(stage)
+        if proof is None:
+            return None
+        graded = proof["suite"]
+        return Evidence(
+            Suite(*(graded[k] for k in ("stage", "revision", "conditions", "version")),
+                  tuple(graded["cases"]), tuple(graded["required"]), graded["unit"]),
+            Route(*proof["route"]).key(), proof["actual_model"], proof["judged_at"], proof["expires_at"],
+            proof["independent"], tuple(Trial(**row) for row in proof["trials"]))
+
+    def candidate(self, actor, task, until, independent=None):
+        return Candidate(task, self.route(actor), self.evidence(actor, task.suite.stage),
+                         (Need(self.window(actor), 1),), until, independent=independent)
+
+    def authors(self, data, permit, target):
+        """Everyone the ledger knows, plus those the supervisor confirmed by hand. None if unknown."""
+        try:
+            found = dev.contributors(data, permit["request"], target)
+        except (*dev.INVALID, subprocess.SubprocessError):
+            return None
+        return tuple(sorted(found | set(pairs(permit["contributors"]))))
+
+    def setup(self):
+        """Every step can be repeated after an interruption."""
+        host, configured = self._open(allow_register=True)
+        with self._tx(host, configured) as (db, host, configured):
+            bound = {r["actor"]: dict(r) for r in db.execute("SELECT * FROM gui_peers WHERE scope=?", (host.scope,))}
+            jobs = [json.loads(r[0]) for r in db.execute("SELECT data FROM gui_jobs WHERE scope=?", (host.scope,))]
+            fresh = self._check_seat_conflicts(bound, jobs)
+        for actor, seat in self.seats.items():
+            if actor in fresh:
+                host.ledger.configure(self.window(actor), Policy(cap=self.config["runs"]))
+                host.bind(self.peer(actor), self.route(actor), seat["family"], self.config["window"][1])
+        return host
+
+    def _permits(self, host):
+        data = dev.snapshot(host)
+        result = {}
+        for operation, permit in self.config["permits"].items():
+            dev.require(permit["step"] == "build", "only the build step is supported")
+            order, live = data["orders"][permit["request"]], data["live"][permit["request"]]
+
+            def task(name, purpose, stage):
+                return Task(*self._ids, name, dev.target(order, live), purpose, self.suite(stage),
+                            self.config["suites"][stage]["min_correct"])
+
+            work, review = task(operation, "work", "implementation"), task(operation + "/review", "review", "review")
+            worker, reviewer = permit["worker"], permit["reviewer"]
+            proof = self.evidence(worker, "implementation")
+            until = min(permit["deadline"], proof.expires_at) if proof else permit["deadline"]
+            authors = self.authors(data, permit, work.target)
+            seat = self.seats[worker]
+            independent = authors is not None and dev.independent(
+                reviewer, self.seats[reviewer]["family"], (*authors, (worker, seat["family"])))
+            plan = ReviewPlan(review, (self.candidate(reviewer, review, until, independent),), {}, authors)
+            result[operation] = ds.Permit(
+                permit["request"], permit["run"], permit["step"], permit["question"], until,
+                ((self.peer(worker), self.candidate(worker, work, until)),), evidence=(self.terms(operation, permit),),
+                review_plan=plan)
+        return result
+
+    def reserve(self):
+        host = self.setup()
+        result = next(ds.serve(host, self.peer(self.config["lead"]), self._permits(host), Event(), interval=1))
+        return {k: result[k] for k in ("outcome", "assigned", "scheduled", "held", "reason") if k in result}
+
+    def job(self, operation):
+        host, _ = self._open()
+        return host.status(operation)
+
+    def order(self, job):
+        """The order as booked, for the letter and the scope check. The run ID covers all of it."""
+        _, configured = self._open()
+        data, key = dev.read(configured), job["brief"]["request"]
+        order = data["orders"][key]
+        task = dev.validate(dev.isolate(data["board"])[0])[key]
+        dev.require(dev.identity(task, order)["run"] == job["brief"]["scope"], "not the booked order")
+        return order
+
+    def letter(self, operation):
+        job = self.job(operation)
+        dev.require(self.part(job) == "letter", "the letter was already accepted")
+        self.ready(job)
+        brief, order, generation = job["brief"], self.order(job), job["generation"]
+
+        def at(ms):
+            return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        head = dict(operation=operation, generation=generation)
+        result = dict(head, run="開始確認のrun", verdict="done", output="成果コミットの完全なSHA", summary="行ったこと",
+                      checks=[dict(command="実行した検査", exit=0)], children=[], imported=[])
+        return "\n".join((
+            f"【依頼 {operation}（世代{generation}）】",
+            f"- 対象版: {job['target']}",
+            f"- 変更できる範囲: {', '.join(order['paths'])}（末尾が / のものは配下すべて）",
+            f"- 問い: {brief['question']}",
+            f"- 期限: 開始の返信は {at(job['expires'])} まで、作業全体は {at(brief['deadline'])} まで",
+            f"- 残作業: {brief['remaining']}",
+            f"- 元の指示: {brief['reference']}",
+            f"- 作業場所: {order['root']}",
+            "",
+            "1. 始められるなら次のJSONだけを返信する。開始確認の run が届くまでファイルを変えない。",
+            json.dumps(head),
+            "2. 対象版の続きにコミットし、未コミットを残さず、次の形のJSONだけを返信する。",
+            "   children には子作業の [担当, 系列] を全員書く（いなければ []）。",
+            "   他の系譜の変更を持ち込んだら、受領時に元のコミットか担当を申告してください。",
+            "   imported に [担当, 系列] を書く（なければ []）。担当が不明なら結果を返さず、元のコミットを進行役へ伝える。",
+            json.dumps(result, ensure_ascii=False)))
+
+    def log(self, db, operation, generation, kind, message=None, body=None):
+        db.execute("""CREATE TABLE IF NOT EXISTS dispatch_log(
+            scope TEXT, operation TEXT, generation INTEGER, kind TEXT, message TEXT, body TEXT,
+            UNIQUE(scope,message))""")
+        db.execute("INSERT INTO dispatch_log VALUES(?,?,?,?,?,?)",
+                   (self._scope, operation, generation, kind, message, body))
+
+    def sends(self, db, job, part):
+        if not _has_table(db, "dispatch_log"):
+            return []
+        return [r[0] for r in db.execute("""SELECT kind FROM dispatch_log WHERE scope=? AND operation=?
+            AND generation=? AND kind IN (?,?) ORDER BY rowid""", (
+                self._scope, job["operation"], job["generation"], part + " sending", part + " sent"))]
+
+    @staticmethod
+    def part(job):
+        """Two messages go to the worker: the letter, then the run that lets it change files."""
+        dev.require(job["phase"] in ("offered", "started"), "nothing to send in phase " + job["phase"])
+        return "letter" if job["phase"] == "offered" else "run"
+
+    @staticmethod
+    def confirmation(job):
+        return f"【開始確認 {job['operation']}】run: {job['run']}"
+
+    def sending(self, operation, undelivered=None, attempt=None):
+        with self._tx() as (db, _, _):
+            job = _load(db, self._scope, operation)
+            part = self.part(job)
+            why = self._precheck(db, job)
+            dev.require(why is None, why)
+        check = self.observe(job, unsent=True)
+        with self._tx() as (db, _, _):
+            job = _load(db, self._scope, operation)
+            part, why = self.part(job), self.blocked(db, job, check)
+            dev.require(why is None, why)
+            sends = self.sends(db, job, part)
+            dev.require(part + " sent" not in sends, "already sent")
+            # Naming the unknown attempt lets only one caller replace it.
+            dev.require(not sends or (dev.text(undelivered) and attempt == len(sends)),
+                        "unknown send result: record sent, or --undelivered with what was checked and "
+                        f"--attempt {len(sends)}")
+            self.log(db, operation, job["generation"], part + " sending", body=undelivered)
+        text = {} if part == "letter" else dict(text=self.confirmation(job))
+        return dict(text, send=self.seats[job["actor"]]["thread"], attempt=len(sends) + 1,
+                    next=f"send the {part} once, then record sent")
+
+    def sent(self, operation, message):
+        dev.require(dev.text(message), "no message ID")
+        with self._tx() as (db, _, _):
+            job = _load(db, self._scope, operation)
+            part = self.part(job)
+            old = (db.execute("SELECT operation,generation,kind FROM dispatch_log WHERE scope=? AND message=?",
+                              (self._scope, message)).fetchone()
+                   if _has_table(db, "dispatch_log") else None)
+            if old:
+                dev.require(tuple(old) == (operation, job["generation"], part + " sent"), "message ID already used")
+                return dict(recorded="existing")
+            dev.require(self.sends(db, job, part)[-1:] == [part + " sending"], "no open send")
+            self.log(db, operation, job["generation"], part + " sent", message)
+        return dict(recorded=part + " sent")
+
+    def reply(self, job, kind, path, sender, message):
+        """Match sender, operation, generation and ID. Nothing is written before every other check."""
+        value = dev.read(Path(path))
+        dev.require(sender == self.seats[job["actor"]]["thread"], "not from the assigned worker")
+        dev.require(value["operation"] == job["operation"], "reply for another operation")
+        dev.require(type(value["generation"]) is int and value["generation"] == job["generation"],
+                    "reply for another generation")
+        dev.require(dev.text(message), "no message ID")
+        body = json.dumps(value, ensure_ascii=False, sort_keys=True)
+        part = "letter" if kind == "start" else "run"
+        with self._tx() as (db, _, _):
+            dev.require(self.sends(db, job, part)[-1:] == [part + " sent"], f"record the sent {part} first")
+            self.seen(db, job, kind, message, body)
+        return value, body
+
+    def seen(self, db, job, kind, message, body):
+        if not _has_table(db, "dispatch_log"):
+            return False
+        old = db.execute("SELECT operation,generation,kind,body FROM dispatch_log WHERE scope=? AND message=?",
+                         (self._scope, message)).fetchone()
+        if old:
+            dev.require(tuple(old)[:3] == (job["operation"], job["generation"], kind), "message ID already used")
+            dev.require(old["body"] == body, "same message ID with different content")
+        return old is not None
+
+    def keep(self, job, kind, message, body):
+        with self._tx() as (db, _, _):
+            if not self.seen(db, job, kind, message, body):
+                self.log(db, job["operation"], job["generation"], kind, message, body)
+
+    def start(self, operation, path, sender, message):
+        host, _ = self._open()
+        job = host.status(operation)
+        _, body = self.reply(job, "start", path, sender, message)
+        self.ready(job)
+        session = self.session(host, job["actor"])
+        for notice in session.listen():
+            if (notice["operation"], notice["kind"]) == (operation, "request"):
+                session.ack(notice["seq"])
+        out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
+        self.keep(job, "start", message, body)  # Only an accepted reply uses up its message ID.
+        return dict(out, next="sending, for the start confirmation")
+
+    def result(self, operation, path, sender, message, model):
+        host, _ = self._open()
+        job = host.status(operation)
+        dev.require("run" in job, "not started")
+        value, body = self.reply(job, "result", path, sender, message)
+        evidence = "sha256:" + sha256(body.encode()).hexdigest()
+        dev.require(job.get("submission", evidence) == evidence, "a submitted result cannot change")
+        dev.require(value["run"] == job["run"], "result of another run")
+        dev.require(value["verdict"] == "done" and dev.text(value["summary"]), "missing verdict or summary")
+        checks, head = value["checks"], value["output"]
+        dev.require(checks and all(dev.text(c["command"]) and type(c["exit"]) is int and c["exit"] == 0
+                                   for c in checks), "checks did not pass")
+        dev.require(model == self.seats[job["actor"]]["model"], "observed model differs from the seat")
+        others = tuple(dict.fromkeys(pairs(value["children"]) + pairs(value["imported"])))
+        if job["phase"] == "received":
+            return dict(phase="received", decision=job["decision"])
+        self.ready(job)
+        order = self.order(job)
+        dev.require(head != job["target"], "no new commit")
+        outside, dirty = dev.inspect_worktree(order["root"], job["target"], head, order["paths"],
+                                              require_ancestor=True)
+        dev.require(not outside, "changes outside the permitted paths: " + repr(outside))
+        dev.require(not dirty, "uncommitted changes remain")
+        worker, lead = self.session(host, job["actor"]), self.session(host, self.config["lead"])
+        generation, run = job["generation"], job["run"]
+        request, output = job["brief"]["request"], dict(operation=operation, head=head)
+        _, raw_before, written = self.register(request, output)
+        try:
+            worker.report(operation, generation, run, "done", evidence)
+        except BaseException:
+            if self.job(operation)["phase"] == "started":
+                self.register(request, None, expected=written, restore_bytes=raw_before)
+            raise
+        self.keep(job, "result", message, body)
+        host.confirm(operation, generation, target=job["target"], run=run, evidence=evidence,
+                     actuals={self.window(job["actor"]): 1}, decision="done",
+                     observed=(job["actor"], job["family"]), contributors=others)
+        return dict(phase="received", decision=lead.receive(operation, generation, run, evidence))
+
+    def register(self, request, output, expected=None, *, restore_bytes=None):
+        """The only edit to the control file: the output which the ledger checks before the receipt."""
+        with self._tx() as (_, _, configured):
+            raw_before = configured.read_bytes()
+            if restore_bytes is not None:
+                if expected is None or raw_before == expected:
+                    temp = configured.with_name(configured.name + ".tmp")
+                    temp.write_bytes(restore_bytes)
+                    os.replace(temp, configured)
+                return None, raw_before, restore_bytes
+            data = json.loads(raw_before.decode("utf-8"))
+            live = data["live"][request]
+            before = live.get("build_output")
+            written = raw_before
+            if before != output and expected in (None, before):
+                live["build_output"] = output
+                if output is None:
+                    del live["build_output"]
+                written = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+                temp = configured.with_name(configured.name + ".tmp")
+                temp.write_bytes(written)
+                os.replace(temp, configured)
+        return before, raw_before, written
+
+    def status(self):
+        self._check_control()
+        bound, has_jobs = self._inspect_ro()
+        if bound is None and not has_jobs:
+            return [dict(operation=op, phase="unreserved", next="reserve") for op in self.config["permits"]]
+        host, configured = self._open(allow_register=False)
+        with self._tx(host, configured) as (db, host, _):
+            booked = [r[0] for r in db.execute("SELECT DISTINCT operation FROM gui_jobs WHERE scope=?", (host.scope,))]
+        rows = [dict(operation=op, phase="unreserved", next="reserve")
+                for op in self.config["permits"] if op not in booked]
+        for operation in booked:
+            job = host.status(operation)
+            phase = job["phase"]
+            if PHASES[phase][0] == "closed":
+                continue
+            with self._tx(host, configured) as (db, _, _):
+                sends = {part: self.sends(db, job, part) for part in ("letter", "run")}
+                pre_why = self._precheck(db, job)
+            if pre_why:
+                why = pre_why
+            else:
+                check = self.observe(job, unsent=phase == "started" and not sends["run"])
+                with self._tx(host, configured) as (db, _, _):
+                    why = self.blocked(db, job, check)
+            row = dict(operation=operation, generation=job["generation"], phase=phase)
+
+            def after(part, step):
+                if part + " sent" in sends[part]:
+                    return step
+                if sends[part]:
+                    return f"check the thread: sent, or sending --undelivered --attempt {len(sends[part])}"
+                return "letter, then sending" if part == "letter" else "sending, for the start confirmation"
+
+            if phase == "started":  # Repeating this text is harmless, a second run is not.
+                row["text"] = self.confirmation(job)
+            step = PHASES[phase][1]
+            if phase in ("offered", "started"):
+                step = after("letter" if phase == "offered" else "run", step)
+            rows.append(dict(row, next=why or step))
+        return rows
+
+
+def pairs(rows):
+    """[[actor, family], ...] as named people. Never guess a name out of another shape."""
+    dev.require(isinstance(rows, list) and all(isinstance(r, list) and _identity(tuple(r)) for r in rows),
+                "expected a list of [actor, family] pairs with known names")
+    return tuple(map(tuple, rows))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=Path, help="hand-written configuration outside the worktree")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("reserve", "status", "letter", "sending", "sent", "start", "result"):
+        sub = commands.add_parser(name)
+        if name not in ("reserve", "status"):
+            sub.add_argument("operation")
+        if name == "sending":
+            sub.add_argument("--undelivered", help="how non-delivery was confirmed")
+            sub.add_argument("--attempt", type=int, help="the attempt that was not delivered")
+        if name in ("start", "result"):
+            sub.add_argument("--reply", dest="path", required=True, help="file holding the reply JSON")
+            sub.add_argument("--sender", required=True)
+        if name in ("sent", "start", "result"):
+            sub.add_argument("--message", required=True)
+        if name == "result":
+            sub.add_argument("--model", required=True, help="model in the thread record")
+    args = vars(parser.parse_args(argv))
+    path, command = args.pop("host"), args.pop("command")
+    try:
+        out = getattr(Dispatch(path), command)(**args)
+    except (*dev.INVALID, sqlite3.Error, subprocess.SubprocessError) as exc:
+        print(json.dumps(dict(refused=f"{type(exc).__name__}: {exc}"), ensure_ascii=False))
+        return 1
+    print(out if isinstance(out, str) else json.dumps(out, ensure_ascii=False, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.exit(main())

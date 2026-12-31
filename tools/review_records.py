@@ -11,26 +11,49 @@ import stat
 import sys
 
 
-MD_DETECT = re.compile(r"\.md(?:$|[#.:/\\])", re.I)
+MD_DETECT = re.compile(r"\.md(?=$|[^A-Za-z0-9_-])", re.I)
 SAFE_MD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.md")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _HTML_ANCHOR_RE = re.compile(r"""<a\s+(?:id|name)=["']([^"']+)["']""", re.I)
 _HTML_ANCHOR_ONLY_RE = re.compile(r"""^(?:\s*<a\s+[^>]*>(?:\s*</a>)?\s*)+$""", re.I)
+_HR_RE = re.compile(r"^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
 _HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*$")
+_H1_RE = re.compile(r"^\s*#\s+(.+?)\s*#*$")
 _H2_RE = re.compile(r"^\s*##(?:\s|$)")
-_PREAMBLE_HEAD_RE = re.compile(r"\bhead\b[^0-9a-fA-F\n]{0,24}([0-9a-fA-F]{40})", re.I)
-_PREAMBLE_PR_RE = re.compile(
-    r"(?:^#\s*PR(?:\s+#?|\s*#)|対象\s*PR\s*[:：]\s*`?#?|\bPR(?:\s+#?|\s*#))([1-9][0-9]*)\b",
-    re.I | re.M,
-)
-_PREAMBLE_VERDICT_RE = re.compile(
-    r"(?:判定|\bverdict\b|\bdecision\b)[\s*:：]*\*{0,2}\s*(PASS|REJECT|RESOLVED|合格|差戻し|差し戻し|不合格|解消)",
+_PREV_PREFIX_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:前版|前回|以前|(?:previous|old|prior)\b)",
     re.I,
 )
-_HEADING_VERDICT_RE = re.compile(r"^#[^\n]*\b(PASS|REJECT|RESOLVED)\b", re.I | re.M)
+
+_EXPLICIT_PR_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:対象\s*)?PR\*{0,2}\s*[:：]\s*(.+)$",
+    re.I,
+)
+_PR_NUMBER_RE = re.compile(r"\bPR\s*#?([1-9][0-9]*)(?!\d)", re.I)
+_EXPLICIT_PR_VALUE_NUM_RE = re.compile(r"^\s*`?#?([1-9][0-9]*)(?!\d)")
+
+_LABEL_PATTERNS = {
+    "base": re.compile(r"^\s*(?:[-*]\s*)?`?\*{0,2}(?:base|基準(?:版)?)\*{0,2}`?\s*[:：]\s*(.+)$", re.I),
+    "head": re.compile(r"^\s*(?:[-*]\s*)?`?\*{0,2}(?:head|対象(?:版)?)\*{0,2}`?\s*[:：]\s*(.+)$", re.I),
+    "tree": re.compile(
+        r"^\s*(?:[-*]\s*)?`?\*{0,2}(?:(?:merge[d]?[\s-]*)?tree|予定ツリー|合流予定(?:の)?ツリー)\*{0,2}`?\s*[:：]\s*(.+)$",
+        re.I,
+    ),
+}
+_SHA40_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{40})(?![0-9a-fA-F])")
+
+_EXPLICIT_VERDICT_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:判定|verdict|decision|result)\*{0,2}\s*[:：]\s*(.+)$",
+    re.I,
+)
+_VERDICT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z])(PASS|REJECT|RESOLVED)(?![A-Za-z])|(合格|差戻し|差し戻し|不合格|解消)",
+    re.I,
+)
 _EXPLICIT_FAMILY_LINE_RE = re.compile(
-    r"(?:査読(?:者|系列)|reviewer|family)\s*[:：]\s*([^\n]+)",
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:査読系列|査読者|独立査読|family|reviewer)\*{0,2}\s*[:：]\s*(.+)$",
     re.I,
 )
 
@@ -129,10 +152,37 @@ def _read_markdown_file(root, name):
     return raw, decoded.removeprefix("\ufeff")
 
 
-def _parse_markdown_structure(lines):
+def _fenced_mask(lines):
+    """Return a list of booleans where True means the line is inside (or is) a code fence."""
+    mask = [False] * len(lines)
+    fence_char = None
+    fence_len = 0
+    for idx, line in enumerate(lines):
+        if fence_char is None:
+            fm = _FENCE_OPEN_RE.match(line)
+            if fm:
+                fence_char = fm.group(1)[0]
+                fence_len = len(fm.group(1))
+                mask[idx] = True
+        else:
+            mask[idx] = True
+            stripped = line.lstrip(" \t")
+            close_pat = rf"{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_pat, stripped):
+                fence_char = None
+                fence_len = 0
+    return mask
+
+
+def _parse_markdown_structure(lines, fenced=None):
+    if fenced is None:
+        fenced = _fenced_mask(lines)
     headings = []
     anchors = {}
+    anchor_lines = set()
     for idx, line in enumerate(lines):
+        if fenced[idx]:
+            continue
         hm = _HEADING_RE.match(line)
         if hm:
             headings.append((idx, len(hm.group(1)), hm.group(2).strip()))
@@ -140,10 +190,58 @@ def _parse_markdown_structure(lines):
             key = am.group(1).strip().casefold()
             if key and key not in anchors:
                 anchors[key] = idx
-    return headings, anchors
+            anchor_lines.add(idx)
+    return headings, anchors, anchor_lines
 
 
-def _resolve_section(lines, headings, anchors, frag):
+def _has_substantive_body(lines, start_idx, end_idx, fenced):
+    in_comment = False
+    for idx in range(start_idx + 1, end_idx):
+        line = lines[idx]
+        if fenced[idx]:
+            if in_comment:
+                continue
+            # A fence delimiter itself is not substantive body text.
+            if _FENCE_OPEN_RE.match(line):
+                continue
+            if line.strip():
+                return True
+            continue
+        # Strip HTML comments (single-line and multi-line).
+        work = line
+        out_parts = []
+        while work:
+            if in_comment:
+                close_pos = work.find("-->")
+                if close_pos == -1:
+                    work = ""
+                else:
+                    in_comment = False
+                    work = work[close_pos + 3:]
+            else:
+                open_pos = work.find("<!--")
+                if open_pos == -1:
+                    out_parts.append(work)
+                    work = ""
+                else:
+                    out_parts.append(work[:open_pos])
+                    in_comment = True
+                    work = work[open_pos + 4:]
+        remaining = "".join(out_parts)
+        stripped = remaining.strip()
+        if not stripped:
+            continue
+        if _HTML_ANCHOR_ONLY_RE.match(remaining):
+            continue
+        if _HR_RE.match(remaining):
+            continue
+        if _HEADING_RE.match(remaining):
+            continue
+        return True
+    return False
+
+
+def _resolve_section(lines, headings, anchors, anchor_lines, fenced, frag):
     key = frag.strip().casefold()
     start_idx = None
     start_level = None
@@ -154,11 +252,13 @@ def _resolve_section(lines, headings, anchors, frag):
             start_idx = anchor_idx
             start_level = len(hm_same.group(1))
         else:
-            # Find immediately following heading line (skipping blank / anchor-only lines).
+            # Find immediately following heading line (skipping blank / anchor-only lines outside fences).
             probe = anchor_idx + 1
-            while probe < len(lines) and (not lines[probe].strip() or _HTML_ANCHOR_ONLY_RE.match(lines[probe])):
+            while probe < len(lines) and not fenced[probe] and (
+                not lines[probe].strip() or _HTML_ANCHOR_ONLY_RE.match(lines[probe])
+            ):
                 probe += 1
-            hm_next = _HEADING_RE.match(lines[probe]) if probe < len(lines) else None
+            hm_next = _HEADING_RE.match(lines[probe]) if (probe < len(lines) and not fenced[probe]) else None
             if hm_next:
                 start_idx = probe
                 start_level = len(hm_next.group(1))
@@ -175,32 +275,37 @@ def _resolve_section(lines, headings, anchors, frag):
     if start_idx is None:
         raise ValueError("review markdown section missing or empty")
     end_idx = len(lines)
-    for idx, level, _ in headings:
-        if idx <= start_idx:
-            continue
-        if start_level is None or level <= start_level:
-            end_idx = idx
-            break
-    has_body = False
-    for line in lines[start_idx + 1:end_idx]:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if _HTML_ANCHOR_ONLY_RE.match(line):
-            continue
-        has_body = True
-        break
-    if not has_body:
+    if start_level is not None:
+        for idx, level, _ in headings:
+            if idx <= start_idx:
+                continue
+            if level <= start_level:
+                end_idx = idx
+                break
+    else:
+        heading_indices = {idx for idx, _, _ in headings}
+        for idx in range(start_idx + 1, len(lines)):
+            if fenced[idx]:
+                continue
+            if idx in heading_indices or idx in anchor_lines:
+                end_idx = idx
+                break
+    if not _has_substantive_body(lines, start_idx, end_idx, fenced):
         raise ValueError("review markdown section missing or empty")
-    return start_idx
+    return start_idx, end_idx
 
 
-def _extract_preamble(text):
+def _extract_preamble_lines(text):
     lines = text.splitlines()
+    fenced = _fenced_mask(lines)
+    result = []
     for idx, line in enumerate(lines):
+        if fenced[idx]:
+            continue
         if _H2_RE.match(line):
-            return "\n".join(lines[:idx])
-    return text
+            break
+        result.append(line)
+    return result
 
 
 def _has_sha_token(text, sha):
@@ -215,78 +320,120 @@ def _canonical_verdict(word):
     return None
 
 
+def _extract_families(value):
+    # Prioritize text before parentheses so "Claude（Antigravity とは別系列）" resolves to {"claude"}.
+    head = re.split(r"[（(]", value, maxsplit=1)[0].strip().strip("`*")
+    if not head:
+        head = value.strip().strip("`*")
+    matched = [fam for fam, pat in _FAMILY_PATTERNS.items() if pat.search(head)]
+    if matched:
+        return matched
+    try:
+        return [family(head)]
+    except ValueError:
+        return []
+
+
 def _check_markdown_metadata(row, text, has_sha):
     kind = row.get("kind")
     result = row.get("result")
     if kind == "writers":
         head = row.get("head")
         if not isinstance(head, str) or not _has_sha_token(text, head):
-            raise ValueError("review markdown metadata mismatch")
+            raise ValueError("review markdown head mismatch")
         return
-    if result == "withdrawn":
+    if result in ("withdrawn", "reject"):
         return
-    base = row.get("base")
-    head = row.get("head")
-    tree = row.get("tree")
-    for sha in (base, head, tree):
-        if not isinstance(sha, str) or not _has_sha_token(text, sha):
-            raise ValueError("review markdown metadata mismatch")
-    if not re.search(rf"(?:base|基準(?:版)?)[^0-9a-fA-F\n]{{0,24}}{re.escape(base)}", text, re.I):
-        raise ValueError("review markdown metadata mismatch")
-    if not re.search(
-        rf"(?:(?:merge[d]?[\s-]*)?tree|予定ツリー|合流予定(?:の)?ツリー)[^0-9a-fA-F\n]{{0,24}}{re.escape(tree)}",
-        text,
-        re.I,
-    ):
-        raise ValueError("review markdown metadata mismatch")
 
-    preamble = _extract_preamble(text)
+    preamble_lines = _extract_preamble_lines(text)
+    active_lines = [line for line in preamble_lines if not _PREV_PREFIX_RE.match(line)]
 
-    explicit_heads = [m.group(1).casefold() for m in _PREAMBLE_HEAD_RE.finditer(preamble)]
-    if explicit_heads and any(h != head.casefold() for h in explicit_heads):
-        raise ValueError("review markdown metadata mismatch")
-
+    # 1. PR number from H1 title headings and explicit PR lines.
     pr = row.get("pr")
     pr_str = str(pr)
-    pr_matches = [m.group(1) for m in _PREAMBLE_PR_RE.finditer(preamble)]
-    if pr_matches and pr_str not in pr_matches:
-        raise ValueError("review markdown metadata mismatch")
+    pr_values = []
+    for line in active_lines:
+        hm = _H1_RE.match(line)
+        if hm:
+            pr_values.extend(m.group(1) for m in _PR_NUMBER_RE.finditer(hm.group(1)))
+            continue
+        pm = _EXPLICIT_PR_LINE_RE.match(line)
+        if pm:
+            pr_values.extend(m.group(1) for m in _EXPLICIT_PR_VALUE_NUM_RE.finditer(pm.group(1)))
+    if pr_values and set(pr_values) != {pr_str}:
+        raise ValueError("review markdown pr mismatch")
+    if has_sha and not pr_values:
+        raise ValueError("review markdown pr mismatch")
 
-    verdict_matches = [_canonical_verdict(m.group(1)) for m in _PREAMBLE_VERDICT_RE.finditer(preamble)]
-    verdict_matches += [_canonical_verdict(m.group(1)) for m in _HEADING_VERDICT_RE.finditer(preamble)]
-    verdict_matches = [v for v in verdict_matches if v is not None]
-    if verdict_matches and result in _VERDICT_WORDS:
-        if any(v != result for v in verdict_matches):
-            raise ValueError("review markdown metadata mismatch")
+    # 2. base / head / tree from explicit labeled lines in preamble (and legacy whole-text presence).
+    for field in ("base", "head", "tree"):
+        expected = row.get(field)
+        if not isinstance(expected, str):
+            raise ValueError(f"review markdown {field} mismatch")
+        exp_low = expected.casefold()
+        found = []
+        pat = _LABEL_PATTERNS[field]
+        for line in active_lines:
+            lm = pat.match(line)
+            if lm:
+                found.extend(m.group(1).casefold() for m in _SHA40_RE.finditer(lm.group(1)))
+        if found and set(found) != {exp_low}:
+            raise ValueError(f"review markdown {field} mismatch")
+        if has_sha and not found:
+            raise ValueError(f"review markdown {field} mismatch")
+        if not _has_sha_token(text, expected):
+            raise ValueError(f"review markdown {field} mismatch")
+
+    # 3. Verdict / result from H1 title headings and explicit verdict lines.
+    verdicts = []
+    for line in active_lines:
+        hm = _H1_RE.match(line)
+        if hm:
+            for vm in _VERDICT_TOKEN_RE.finditer(hm.group(1)):
+                tok = vm.group(1) or vm.group(2)
+                canon = _canonical_verdict(tok)
+                if canon is not None:
+                    verdicts.append(canon)
+            continue
+        em = _EXPLICIT_VERDICT_LINE_RE.match(line)
+        if em:
+            for vm in _VERDICT_TOKEN_RE.finditer(em.group(1)):
+                tok = vm.group(1) or vm.group(2)
+                canon = _canonical_verdict(tok)
+                if canon is not None:
+                    verdicts.append(canon)
+    if verdicts:
+        if result not in _VERDICT_WORDS or set(verdicts) != {result}:
+            raise ValueError("review markdown result mismatch")
+    elif has_sha:
+        raise ValueError("review markdown result mismatch")
 
     if not has_sha:
         return
 
-    # Strict checks when source_sha256 is present.
-    if not re.search(rf"(?:\bhead\b|対象(?:版)?)[^0-9a-fA-F\n]{{0,24}}{re.escape(head)}", text, re.I):
-        raise ValueError("review markdown metadata mismatch")
-    if not pr_matches or pr_str not in pr_matches:
-        raise ValueError("review markdown metadata mismatch")
-    if result not in _VERDICT_WORDS or not verdict_matches or any(v != result for v in verdict_matches):
-        raise ValueError("review markdown metadata mismatch")
-
+    # 4. Reviewer family from explicit family lines (parenthetical notes ignored when evaluating primary name).
     fam = family(row.get("family"))
-    fam_pat = _FAMILY_PATTERNS.get(fam, re.compile(rf"(?<!\w){re.escape(fam)}(?!\w)", re.I))
-    if not fam_pat.search(preamble):
-        raise ValueError("review markdown metadata mismatch")
-    for lm in _EXPLICIT_FAMILY_LINE_RE.finditer(preamble):
-        val = lm.group(1)
-        for other_fam, other_pat in _FAMILY_PATTERNS.items():
-            if other_fam != fam and other_pat.search(val):
-                raise ValueError("review markdown metadata mismatch")
+    found_families = []
+    for line in active_lines:
+        fm = _EXPLICIT_FAMILY_LINE_RE.match(line)
+        if fm:
+            found_families.extend(_extract_families(fm.group(1)))
+    if not found_families or set(found_families) != {fam}:
+        raise ValueError("review markdown family mismatch")
 
 
-def _validate_row_markdown(row, root=None):
+def _row_has_markdown(row):
+    return (is_md_ref(row.get("source")) or is_md_ref(row.get("component"))
+            or is_md_ref(row.get("composition")) or "source_sha256" in row)
+
+
+def validate_markdown_row(row, root=None, *, require_sha=None, check_format=None):
     has_sha = "source_sha256" in row
     source = row.get("source")
     comp = row.get("component")
     compo = row.get("composition")
     result = row.get("result")
+    is_reject = result == "reject"
     source_is_md = is_md_ref(source)
     any_section_md = is_md_ref(comp) or is_md_ref(compo)
 
@@ -298,22 +445,32 @@ def _validate_row_markdown(row, root=None):
         if not (isinstance(row["source_sha256"], str) and SHA256_RE.fullmatch(row["source_sha256"])):
             raise ValueError("invalid source_sha256")
 
+    effective_require_sha = (result != "withdrawn" and not is_reject) if require_sha is None else require_sha
+    effective_check_format = (result != "withdrawn" and not is_reject) if check_format is None else check_format
+
     section_refs = []
     source_clean = None
     if source_is_md:
         source_clean = source.strip()
         _check_safe_md_name(source_clean)
-        if result != "withdrawn":
+        if effective_check_format:
             for val in (comp, compo):
                 if isinstance(val, str) and val.strip():
                     section_refs.append(_split_md_section(val, expected_name=source_clean))
             if (isinstance(comp, str) and comp.strip()) and (isinstance(compo, str) and compo.strip()):
                 if section_refs[0][1].casefold() == section_refs[1][1].casefold():
                     raise ValueError("review markdown sections must be distinct")
+        elif result != "withdrawn":
+            for val in (comp, compo):
+                if is_md_ref(val):
+                    _split_md_section(val, expected_name=source_clean)
     if result == "withdrawn" and any_section_md:
         for val in (comp, compo):
             if is_md_ref(val):
                 _split_md_section(val, expected_name=None)
+
+    if source_is_md and effective_require_sha and not has_sha:
+        raise ValueError("unhashed review markdown")
 
     if root is None or not source_is_md:
         return
@@ -322,22 +479,34 @@ def _validate_row_markdown(row, root=None):
     if has_sha and hashlib.sha256(raw).hexdigest() != row["source_sha256"]:
         raise ValueError("review markdown hash mismatch")
 
-    if result != "withdrawn" and section_refs:
+    if not effective_check_format:
+        return
+
+    if section_refs:
         lines = text.splitlines()
-        headings, anchors = _parse_markdown_structure(lines)
-        starts = [_resolve_section(lines, headings, anchors, frag) for _, frag in section_refs]
-        if len(starts) == 2 and starts[0] == starts[1]:
-            raise ValueError("review markdown sections must be distinct")
+        fenced = _fenced_mask(lines)
+        headings, anchors, anchor_lines = _parse_markdown_structure(lines, fenced)
+        ranges = [_resolve_section(lines, headings, anchors, anchor_lines, fenced, frag) for _, frag in section_refs]
+        if len(ranges) == 2:
+            (s1, e1), (s2, e2) = ranges
+            if not (e1 <= s2 or e2 <= s1):
+                raise ValueError("review markdown sections must be distinct")
 
     _check_markdown_metadata(row, text, has_sha)
 
 
-def verify_journal_markdown(root, pr):
+def _validate_row_markdown(row, root=None):
+    validate_markdown_row(row, root=root, require_sha=False)
+
+
+def verify_journal_markdown(root, pr, current=None):
     if type(pr) is not int or pr <= 0:
         raise ValueError("invalid PR")
     path = Path(root) / f"{pr}.jsonl"
     if not path.is_file():
         return
+    rows = []
+    revoked = set()
     for line in path.read_bytes().splitlines(keepends=True):
         try:
             row = json.loads(line)
@@ -345,9 +514,22 @@ def verify_journal_markdown(root, pr):
             continue
         if not isinstance(row, dict) or encode(row) != line:
             continue
-        if (is_md_ref(row.get("source")) or is_md_ref(row.get("component"))
-                or is_md_ref(row.get("composition")) or "source_sha256" in row):
-            _validate_row_markdown(row, root=root)
+        rows.append(row)
+        if row.get("result") == "withdrawn" and row.get("verified") is True and isinstance(row.get("withdraws"), str):
+            revoked.add(row["withdraws"])
+    for row in rows:
+        if not _row_has_markdown(row):
+            continue
+        is_withdrawn_or_revoked = row.get("result") == "withdrawn" or row.get("id") in revoked
+        if is_withdrawn_or_revoked and "source_sha256" not in row:
+            continue
+        if current is not None and row.get("kind") != "writers":
+            matches_current = (row.get("base"), row.get("head"), row.get("tree")) == current
+            req_sha = (not is_withdrawn_or_revoked and matches_current
+                       and row.get("result") in ("pass", "resolved"))
+        else:
+            req_sha = False
+        validate_markdown_row(row, root=root, require_sha=req_sha)
 
 
 @contextmanager
@@ -377,13 +559,9 @@ def encode(row):
 def append(root, pr, row):
     if not isinstance(row, dict) or type(row.get("pr")) is not int or row["pr"] != pr:
         raise ValueError("wrong PR")
-    has_md = (is_md_ref(row.get("source")) or is_md_ref(row.get("component"))
-              or is_md_ref(row.get("composition")) or "source_sha256" in row)
-    if has_md:
-        _validate_row_markdown(row, root=None)
-        if row.get("result") != "withdrawn" and "source_sha256" not in row:
-            raise ValueError("unhashed review markdown")
-        _validate_row_markdown(row, root=root)
+    if _row_has_markdown(row):
+        validate_markdown_row(row, root=None)
+        validate_markdown_row(row, root=root)
     line = encode(row)
     with journal(root, pr) as stream:
         for old in stream:

@@ -360,6 +360,80 @@ class Flow(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "duplicate"):
             flow.pages("x", True)
 
+    def _write_md(self, name="gemini-review.md", content=None, verdict="PASS", family="Antigravity"):
+        import hashlib
+        if content is None:
+            content = (
+                f"# PR #11 {verdict}\n"
+                f"Reviewer: {family}\n"
+                f"base: {BASE}\n"
+                f"head: {HEAD}\n"
+                f"tree: {TREE}\n\n"
+                "## Component\nComponent ok.\n\n"
+                "## Composition\nComposition ok.\n"
+            )
+        raw = content.encode("utf-8")
+        (self.directory / name).write_bytes(raw)
+        return name, hashlib.sha256(raw).hexdigest()
+
+    def test_markdown_record_to_next_step_and_merge_evidence(self):
+        self.ci("completed", "success")
+        name, sha = self._write_md()
+        v = self.verdict(source=name, source_sha256=sha,
+                         component=f"{name}#Component", composition=f"{name}#Composition")
+        flow.record(self.directory, v)
+        ready = self.step()
+        self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
+    def test_markdown_pass_unhashed_or_missing_refused_before_write(self):
+        name, _ = self._write_md()
+        unhashed = self.verdict(source=name, component=f"{name}#Component", composition=f"{name}#Composition")
+        with self.assertRaises(ValueError) as ctx:
+            flow.record(self.directory, unhashed)
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "unhashed review markdown")
+        self.assertEqual(list(self.directory.glob("*.jsonl")), [])
+
+        missing = self.verdict(source="missing.md", source_sha256="0" * 64,
+                               component="missing.md#Component", composition="missing.md#Composition")
+        with self.assertRaises(ValueError) as ctx:
+            flow.record(self.directory, missing)
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "missing review markdown")
+        self.assertEqual(list(self.directory.glob("*.jsonl")), [])
+
+    def test_withdrawing_unhashed_pass_and_recording_hashed_pass_recovers(self):
+        self.ci("completed", "success")
+        name, sha = self._write_md()
+        writers = dict(pr=11, id="w1", kind="writers", head=HEAD, families=["codex"],
+                       complete=True, verified=True, at="2025-01-01T00:00:00Z", source="writers/1")
+        unhashed = dict(self.verdict(id="old-pass", family="antigravity", source=name,
+                                     component=f"{name}#Component", composition=f"{name}#Composition"),
+                        revoked=False)
+        (self.directory / "11.jsonl").write_bytes(flow.records.encode(writers) + flow.records.encode(unhashed))
+        held = self.step()
+        self.assertEqual(held["action"], "hold")
+        self.assertIn("unhashed review markdown", held["reason"])
+        withdrawal = dict(unhashed, id="withdraw-old", result="withdrawn", withdraws="old-pass",
+                          at="2025-01-01T00:00:02Z")
+        flow.records.append(self.directory, 11, withdrawal)
+        hashed = self.verdict(id="new-pass", source=name, source_sha256=sha,
+                              component=f"{name}#Component", composition=f"{name}#Composition",
+                              at="2025-01-01T00:00:03Z")
+        flow.record(self.directory, hashed)
+        ready = self.step()
+        self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
+    def test_markdown_reject_without_format_is_recorded(self):
+        self.ci("completed", "success")
+        name, _ = self._write_md(name="reject.md", content="Unformatted rejection note.\n")
+        rej = self.verdict(result="reject", writers_complete=False,
+                           source=name, component=f"{name}#Missing", composition=f"{name}#Missing")
+        flow.record(self.directory, rej)
+        held = self.step()
+        self.assertEqual(held["action"], "hold")
+        self.assertIn("incomplete writer", held["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

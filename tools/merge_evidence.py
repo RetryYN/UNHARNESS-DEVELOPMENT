@@ -125,17 +125,26 @@ def check_actions(get, number, base, head, repository=None):
     return {name: job["id"] for name, job in jobs.items()}
 
 
-def check_review(evidence, repo, number, now, directory=None):
+def check_review(evidence, repo, number, now, directory=None, current=None):
     """Only the trusted recorder checks provenance and independence at collection time."""
     if directory is not None:
-        records.verify_journal_markdown(directory, number)
+        records.verify_journal_markdown(directory, number, current=current)
     rows = evidence["verdicts"]
+    revoked_ids = {
+        row["withdraws"] for row in rows
+        if row.get("result") == "withdrawn" and isinstance(row.get("withdraws"), str)
+    }
     for row in rows:
-        if row.get("result") in ("pass", "resolved"):
-            if (records.is_md_ref(row.get("source"))
-                    or records.is_md_ref(row.get("component"))
-                    or records.is_md_ref(row.get("composition"))):
-                require("source_sha256" in row, "unhashed review markdown")
+        if row.get("result") not in ("pass", "resolved"):
+            continue
+        if row.get("id") in revoked_ids or row.get("revoked") is True:
+            continue
+        if current is not None and (row.get("base"), row.get("head"), row.get("tree")) != current:
+            continue
+        if (records.is_md_ref(row.get("source"))
+                or records.is_md_ref(row.get("component"))
+                or records.is_md_ref(row.get("composition"))):
+            require("source_sha256" in row, "unhashed review markdown")
     require(evidence["writers"][str(number)]["complete"], "incomplete writer history")
     approved = []
     valid = []
@@ -193,9 +202,9 @@ def verify(repo, number, directory, read=github):
     jobs = check_actions(get, number, base, head, repo)
     require(target() == (base, head, merge), "PR moved during verification")
     require((directory / f"{number}.jsonl").is_file(), "no review journal")
-    records.verify_journal_markdown(directory, number)
+    records.verify_journal_markdown(directory, number, current=(base, head, tree))
     data = records.evidence(directory, number, base, head, tree, as_of=datetime.now(timezone.utc))
-    check_review(data, repo, number, datetime.now(timezone.utc), directory=directory)
+    check_review(data, repo, number, datetime.now(timezone.utc), directory=directory, current=(base, head, tree))
     return dict(repository=repo, pr=number, base=base, head=head, tree=tree, jobs=jobs)
 
 

@@ -522,20 +522,20 @@ class MarkdownIntegrity(unittest.TestCase):
 
     def test_metadata_mismatches_refused(self):
         cases = [
-            ("wrong pr", dict(pr=99), {}),
-            ("wrong verdict", dict(verdict="REJECT"), {}),
-            ("contradicting verdict", dict(extra_preamble="Decision: REJECT"), {}),
-            ("wrong family", dict(family="Codex"), {}),
-            ("missing family", dict(family="unknown-label"), {}),
-            ("wrong head", dict(version=(V86[0], "0" * 40, V86[2])), {}),
-            ("wrong tree", dict(version=(V86[0], V86[1], "0" * 40)), {}),
-            ("wrong base", dict(version=("0" * 40, V86[1], V86[2])), {}),
+            ("wrong pr", dict(pr=99), {}, "review markdown pr mismatch"),
+            ("wrong verdict", dict(verdict="REJECT"), {}, "review markdown result mismatch"),
+            ("contradicting verdict", dict(extra_preamble="Decision: REJECT"), {}, "review markdown result mismatch"),
+            ("wrong family", dict(family="Codex"), {}, "review markdown family mismatch"),
+            ("missing family", dict(family="unknown-label"), {}, "review markdown family mismatch"),
+            ("wrong head", dict(version=(V86[0], "0" * 40, V86[2])), {}, "review markdown head mismatch"),
+            ("wrong tree", dict(version=(V86[0], V86[1], "0" * 40)), {}, "review markdown tree mismatch"),
+            ("wrong base", dict(version=("0" * 40, V86[1], V86[2])), {}, "review markdown base mismatch"),
         ]
-        for label, md_kw, row_kw in cases:
+        for label, md_kw, row_kw, expected_err in cases:
             with self.subTest(label=label):
                 _, sha = self.write_md(**md_kw)
                 self.assertPlainValueError(
-                    "review markdown metadata mismatch",
+                    expected_err,
                     lambda: append(self.root, 86, self.md_row(sha, **row_kw)),
                 )
 
@@ -546,9 +546,136 @@ class MarkdownIntegrity(unittest.TestCase):
             complete=True, verified=True, at="2020-01-01T00:00:00Z",
             source="claude-review.md", source_sha256=sha,
         )
-        self.assertPlainValueError("review markdown metadata mismatch", lambda: append(self.root, 86, wrow))
-        _, sha_ok = self.write_md(raw_bytes=f"Writer list for {V86[1]}.\n".encode("utf-8"))
+        self.assertPlainValueError("review markdown head mismatch", lambda: append(self.root, 86, wrow))
+        path, sha_ok = self.write_md(raw_bytes=f"Writer list for {V86[1]}.\n".encode("utf-8"))
         self.assertTrue(append(self.root, 86, wrow | {"source_sha256": sha_ok}))
+        # Read-time tamper detection for writers rows.
+        path.write_bytes(path.read_bytes() + b"!")
+        self.assertPlainValueError(
+            "review markdown hash mismatch",
+            lambda: review_records.verify_journal_markdown(self.root, 86),
+        )
+        self.assertEqual(evidence(self.root, 86, *V86, ["Codex"])["verdicts"], [{"pr": 86}])
+
+    def test_overlapping_sections_refused(self):
+        base, head, tree = V86
+        header = (
+            f"# PR #86 PASS\nReviewer: Claude\nbase: {base}\nhead: {head}\ntree: {tree}\n\n"
+        )
+        import hashlib
+        cases = [
+            (
+                "consecutive_anchors_without_heading",
+                header + '<a id="a1"></a>\n<a id="a2"></a>\nBody for both.\n',
+                "a1", "a2", "review markdown section missing or empty",
+            ),
+            (
+                "empty_anchor_before_next_anchor_body",
+                header + '<a id="a1"></a>\n\n<a id="a2"></a>\nReal body here.\n',
+                "a1", "a2", "review markdown section missing or empty",
+            ),
+            (
+                "anchor_inside_heading_section",
+                header + '## Component\n<a id="a2"></a>\nShared body.\n',
+                "Component", "a2", "review markdown sections must be distinct",
+            ),
+        ]
+        for label, text, f1, f2, err in cases:
+            with self.subTest(label=label):
+                _, sha = self.write_md(raw_bytes=text.encode("utf-8"))
+                self.assertPlainValueError(
+                    err,
+                    lambda: append(self.root, 86, self.md_row(sha, comp_frag=f1, compo_frag=f2)),
+                )
+
+    def test_non_substantive_sections_and_fenced_headings_refused(self):
+        for label, body in (
+            ("html_comment_single", "<!-- comment only -->"),
+            ("html_comment_multi", "<!-- start\nstill comment\nend -->"),
+            ("hr_dashes", "---"),
+            ("hr_stars", "***"),
+            ("subheading_only", "### Subheading without body"),
+        ):
+            with self.subTest(label=label):
+                _, sha = self.write_md(comp_body=body)
+                self.assertPlainValueError(
+                    "review markdown section missing or empty",
+                    lambda: append(self.root, 86, self.md_row(sha)),
+                )
+        # Headings inside code fences must be ignored.
+        _, sha = self.write_md(
+            comp_heading="## Component",
+            comp_body="```markdown\n## Composition\nFake section\n```",
+            compo_heading="~~~markdown\n## FakeCompo\n~~~",
+            compo_body="Not real.",
+        )
+        self.assertPlainValueError(
+            "review markdown section missing or empty",
+            lambda: append(self.root, 86, self.md_row(sha, comp_frag="Component", compo_frag="FakeCompo")),
+        )
+        # Sub-heading WITH substantive body text below it IS valid.
+        _, sha_ok = self.write_md(comp_body="### Subheading\nActual verification details.")
+        self.assertTrue(append(self.root, 86, self.md_row(sha_ok)))
+
+    def test_md_detection_suffix_variants_refused(self):
+        for bad in ("r.md のとおり", "r.md)", "r.md?x", "r.md%23a", "r.md.", "r.md:ads"):
+            with self.subTest(bad=bad):
+                self.assertTrue(review_records.is_md_ref(bad))
+                row = decision(source=bad)
+                self.assertPlainValueError(
+                    "review markdown path escapes ledger",
+                    lambda: append(self.root, 86, row),
+                )
+
+    def test_preamble_contradictions_and_prev_prefix_and_family_note(self):
+        # Contradicting PR number between H1 and explicit PR line.
+        _, sha = self.write_md(pr=99, extra_preamble="対象 PR: #86\n")
+        self.assertPlainValueError("review markdown pr mismatch", lambda: append(self.root, 86, self.md_row(sha)))
+
+        # Multiple contradicting head SHAs.
+        _, sha = self.write_md(extra_preamble=f"head: {'1' * 40}\n")
+        self.assertPlainValueError("review markdown head mismatch", lambda: append(self.root, 86, self.md_row(sha)))
+
+        # Previous-version lines and parenthetical family note accepted.
+        _, sha_ok = self.write_md(
+            family="Claude（Antigravity とは別系列）",
+            extra_preamble=f"前版の判定: REJECT\n前版 head: {'2' * 40}\n",
+        )
+        self.assertTrue(append(self.root, 86, self.md_row(sha_ok)))
+
+    def test_resolved_unhashed_refused_and_legacy_mismatch_refused(self):
+        self.write_md()
+        res_row = self.md_row("0" * 64, result="resolved", independent=False, resolves=["rej1"])
+        del res_row["source_sha256"]
+        self.assertPlainValueError("unhashed review markdown", lambda: append(self.root, 86, res_row))
+
+        # Legacy unhashed row written directly into journal with wrong verdict / wrong PR.
+        for label, md_kw, expected_err in (
+            ("legacy_verdict", dict(verdict="REJECT"), "review markdown result mismatch"),
+            ("legacy_pr", dict(pr=99), "review markdown pr mismatch"),
+        ):
+            with self.subTest(label=label):
+                self.write_md(**md_kw)
+                legacy_row = self.md_row("0" * 64)
+                del legacy_row["source_sha256"]
+                (self.root / "86.jsonl").write_bytes(review_records.encode(legacy_row))
+                self.assertPlainValueError(
+                    expected_err,
+                    lambda: review_records.verify_journal_markdown(self.root, 86),
+                )
+
+    def test_reject_without_format_or_hash_is_preserved(self):
+        path, sha = self.write_md(raw_bytes=b"Short rejection note without headers or sections.\n")
+        rej_no_sha = self.md_row(sha, id="rej1", result="reject")
+        del rej_no_sha["source_sha256"]
+        self.assertTrue(append(self.root, 86, rej_no_sha))
+        # If source_sha256 IS provided on reject, mismatch is still refused.
+        rej_bad_sha = self.md_row("0" * 64, id="rej2", result="reject")
+        self.assertPlainValueError("review markdown hash mismatch", lambda: append(self.root, 86, rej_bad_sha))
+        # Path escape on reject is still refused.
+        rej_escape = self.md_row(sha, id="rej3", result="reject", name="../escape.md")
+        self.assertPlainValueError("review markdown path escapes ledger", lambda: append(self.root, 86, rej_escape))
+        review_records.verify_journal_markdown(self.root, 86)
 
 
 if __name__ == "__main__":

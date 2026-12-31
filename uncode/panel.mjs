@@ -175,6 +175,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
   };
   function revoke() {
     revoked = true;
+    unwatch?.();
     setReply(null);
     clearTimeout(timer);
     observed = undefined;
@@ -255,5 +256,8 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     if (focus) content.querySelector(detail ? focus : ".row")?.focus({preventScroll:true});
     dialog.scrollTop = scroll;
   }
+  // Another view can finish the same question while the shell stays unchanged.
+  // refresh() rechecks this view's own grant and does nothing without a live row.
+  const unwatch = replies?.watch(() => refresh(true));
   return {update, revoke};
 }

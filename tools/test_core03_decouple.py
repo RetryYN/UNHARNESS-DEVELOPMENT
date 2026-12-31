@@ -259,6 +259,151 @@ def _write_minimal_design(dest: Path) -> tuple[Path, Path]:
     return roadmap, design
 
 
+MANDATE_STANDALONE_SCRIPT = r"""
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from unittest.mock import patch
+
+bundle = Path(sys.argv[1]).resolve()
+fixtures = Path(sys.argv[2]).resolve()
+repo_root = Path(sys.argv[3]).resolve()
+sys.path[:0] = [str(bundle / "unharness"), str(bundle / "tools")]
+assert all(repo_root not in Path(p).resolve().parents and Path(p).resolve() != repo_root for p in sys.path if p)
+assert not (bundle / "docs").exists()
+
+import development as dev
+import runtime
+
+catalog_path = fixtures / "process.json"
+catalog_dict = json.loads(catalog_path.read_text(encoding="utf-8"))
+policy_path = fixtures / "HARNESS-POLICY.md"
+
+repo = fixtures / "mandate_repo"
+repo.mkdir()
+(repo / "a.txt").write_bytes(b"v1\n")
+subprocess.check_call(["git", "init", "-q"], cwd=repo)
+subprocess.check_call(["git", "config", "core.autocrlf", "false"], cwd=repo)
+subprocess.check_call(["git", "config", "user.name", "UNHARNESS"], cwd=repo)
+subprocess.check_call(["git", "config", "user.email", ""], cwd=repo)
+subprocess.check_call(["git", "add", "a.txt"], cwd=repo)
+subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo)
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+task_a = dict(
+    id="A", title="Task A", state="open", priority=0,
+    registered="2026-01-01T00:00:00+00:00", owners=["w0"],
+    sources={"REQ": "v1"},
+)
+task_d = dict(
+    id="D", title="Task D", state="open", priority=1,
+    registered="2026-01-01T00:00:01+00:00", owners=["w0"],
+    needs=["A"], sources={"REQ": "v1"},
+)
+base_cfg = dict(project="mandate", reason="check", profile="Micro", risks=[])
+order_a = dict(run="rA", reference="REQ", root=str(repo), base=head, head=head,
+               paths=["a.txt"], target="feedback", config=base_cfg)
+order_d = dict(run="rD", reference="REQ", root=str(repo), base=head, head=head,
+               paths=["a.txt"], target="scope", config=base_cfg)
+id_a = dev.identity(task_a, order_a, policy_path=policy_path, catalog=catalog_dict)
+id_d = dev.identity(task_d, order_d, policy_path=policy_path, catalog=catalog_dict)
+
+attempts_a = [
+    dict(
+        plan=id_a["plan"], run=id_a["run"], step=s, id=f"a-{s}",
+        start=3 * i, delivered=3 * i + 1, received=3 * i + 2,
+        delivered_version="v1", received_version="v1",
+    )
+    for i, s in enumerate(id_a["steps"])
+]
+control_path = (fixtures / "control.json").resolve()
+control = dict(
+    board=dict(workers=["w0"], observed={"REQ": {"version": "v1", "reviewed": True}}, tasks=[task_a, task_d]),
+    free=["w0"],
+    orders={"A": order_a, "D": order_d},
+    live={
+        "A": dict(
+            enabled=True, expires=10**13,
+            snapshot=dict(plan=id_a["plan"], run=id_a["run"], target="feedback",
+                          as_of=3 * len(id_a["steps"]), attempts=attempts_a, covered=id_a["steps"],
+                          origin_ms=0),
+            grants={},
+        ),
+        "D": dict(
+            enabled=True, expires=10**13,
+            snapshot=dict(plan=id_d["plan"], run=id_d["run"], target="scope",
+                          as_of=0, attempts=[], covered=id_d["steps"], origin_ms=0),
+            grants={"scope": dict(operation="d.scope.1", workers=["w0"], question="q1", remaining="scope")},
+        ),
+    },
+)
+control_path.write_text(json.dumps(control), encoding="utf-8")
+
+db_path = fixtures / "gui.db"
+with closing(sqlite3.connect(db_path)) as db:
+    db.executescript('''
+        CREATE TABLE gui_peers (scope TEXT, actor TEXT, family TEXT, route TEXT, expires INTEGER, channel TEXT, epoch INTEGER);
+        CREATE TABLE gui_jobs (scope TEXT, data TEXT);
+        CREATE TABLE gui_origins (scope TEXT, sha TEXT, writers TEXT);
+        CREATE TABLE gui_mandate_done (scope TEXT, request TEXT, run TEXT);
+    ''')
+    db.execute("INSERT INTO gui_peers VALUES (?,?,?,?,?,?,?)",
+               ("s1", "w0", "family-w0", "r0", 10**13, "gui", 1))
+    db.execute("INSERT INTO gui_mandate_done VALUES (?,?,?)", ("s1", "A", id_a["run"]))
+    db.commit()
+
+class Host:
+    path = db_path
+    scope = "s1"
+    def development_path(self):
+        return control_path
+    def clock(self):
+        return 1000
+
+host = Host()
+
+for cat in (catalog_dict, catalog_path):
+    with runtime.transaction(db_path) as db:
+        cur = dev.current(host, db, policy_path=policy_path, catalog=cat)
+        states = {t["id"]: t["state"] for t in cur["board"]["tasks"]}
+        assert states == {"A": "done", "D": "open"}, (cat, states)
+
+        overlaid = dev.mandate_done_overlay(host, db, control, policy_path=policy_path, catalog=cat)
+        ostates = {t["id"]: t["state"] for t in overlaid["tasks"]}
+        assert ostates == {"A": "done", "D": "open"}, (cat, ostates)
+
+    snap = dev.snapshot(host, policy_path=policy_path, catalog=cat)
+    sstates = {t["id"]: t["state"] for t in snap["board"]["tasks"]}
+    assert sstates == {"A": "done", "D": "open"}, (cat, sstates)
+
+# Control: without explicit catalog, default docs/design/process.json is absent so A falls back to open.
+with runtime.transaction(db_path) as db:
+    cur_no_cat = dev.current(host, db, policy_path=policy_path)
+    assert {t["id"]: t["state"] for t in cur_no_cat["board"]["tasks"]}["A"] == "open"
+    ov_no_cat = dev.mandate_done_overlay(host, db, control, policy_path=policy_path)
+    assert {t["id"]: t["state"] for t in ov_no_cat["tasks"]}["A"] == "open"
+
+# prepare(..., starting=True, policy_path=..., catalog=...) and its returned verify(db, job, clock) pass for D.
+with patch.object(dev, "check_clone", return_value="repo-d"):
+    verify = dev.prepare(host, "d.scope.1", 1000, starting=True,
+                         policy_path=policy_path, catalog=catalog_dict)
+job = dict(
+    operation="d.scope.1", generation=1, actor="w0", family="family-w0",
+    channel="gui", purpose="work", stage="research", target=head, phase="offered",
+    brief=dict(request="D", reference="REQ", scope=id_d["run"], remaining="scope",
+               previous=None, question="q1"),
+)
+with runtime.transaction(db_path) as db:
+    verify(db, job, host.clock)
+assert job["process_step"] == "scope"
+
+print("MANDATE_STANDALONE_OK")
+"""
+
+
 class Core03DecoupleTests(unittest.TestCase):
     def test_standalone_bundle_without_repo_files(self):
         with TemporaryDirectory() as tmp:
@@ -405,6 +550,27 @@ class Core03DecoupleTests(unittest.TestCase):
         self._run_policy_toctou_case(lambda p: p.unlink())
         # 3. Control: unchanged external policy succeeds and reaches started.
         self._run_policy_toctou_case(None)
+
+    def test_standalone_mandate_done_propagates_policy_and_catalog(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            for name in ("tools", "unharness"):
+                shutil.copytree(ROOT / name, bundle / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+            shutil.copyfile(ROOT / "docs/design/process.json", fixtures / "process.json")
+            shutil.copyfile(ROOT / "HARNESS-POLICY.md", fixtures / "HARNESS-POLICY.md")
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", "-c", MANDATE_STANDALONE_SCRIPT,
+                 str(bundle), str(fixtures), str(ROOT)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("MANDATE_STANDALONE_OK", proc.stdout)
 
 
 if __name__ == "__main__":

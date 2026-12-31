@@ -79,7 +79,10 @@ def stage(step):
 
 
 def _compile(config, catalog=None):
-    return compile_plan(config) if catalog is None else compile_plan(config, catalog=catalog)
+    if catalog is None:
+        return compile_plan(config)
+    loaded = catalog if isinstance(catalog, dict) else read(Path(catalog))
+    return compile_plan(config, catalog=loaded)
 
 
 def _route(plan, snap, *, strict_reset=False, catalog=None):
@@ -355,7 +358,7 @@ def receipt_floor(data, job):
                         if r.get(k) is not None])
 
 
-def _is_mandate_done(task, order, live, jobs, now):
+def _is_mandate_done(task, order, live, jobs, now, *, policy_path=None, catalog=None):
     """Return True only when task is currently complete and unreturned per inspect() and jobs."""
     if not isinstance(task, dict) or not isinstance(order, dict) or not isinstance(live, dict):
         return False
@@ -376,7 +379,7 @@ def _is_mandate_done(task, order, live, jobs, now):
     ):
         return False
     try:
-        info, dirty = inspect(task, order, live, now)
+        info, dirty = inspect(task, order, live, now, policy_path=policy_path, catalog=catalog)
     except INVALID:
         return False
     steps = info.get("steps")
@@ -390,7 +393,7 @@ def _is_mandate_done(task, order, live, jobs, now):
     )
 
 
-def mandate_done_overlay(host, db, control):
+def mandate_done_overlay(host, db, control, *, policy_path=None, catalog=None):
     """Return a copy of control['board'] with SQLite-confirmed mandate done states overlaid."""
     board = control.get("board")
     if not isinstance(board, dict):
@@ -407,7 +410,7 @@ def mandate_done_overlay(host, db, control):
     tasks = board.get("tasks")
     if not done_pairs or not isinstance(tasks, list):
         return board
-    projected = current(host, db)
+    projected = current(host, db, policy_path=policy_path, catalog=catalog)
     control_live = control.get("live", {})
     projected_live = projected.get("live", {})
     projected_tasks = {
@@ -437,7 +440,7 @@ def mandate_done_overlay(host, db, control):
     return dict(board, tasks=new_tasks) if changed else board
 
 
-def current(host, db):
+def current(host, db, *, policy_path=None, catalog=None):
     """Project host-confirmed GUI receipts without letting workers advance their own steps."""
     path = host.development_path()
     require(control_path(path) == path, "changed control path")
@@ -568,15 +571,16 @@ def current(host, db):
                 if (key not in malformed and isinstance(live, dict)
                         and not live.get("invalid_reason") and isinstance(live.get("snapshot"), dict)
                         and (key, live["snapshot"].get("run")) in done_pairs
-                        and _is_mandate_done(task, order, live, data["_jobs"], now)):
+                        and _is_mandate_done(task, order, live, data["_jobs"], now,
+                                             policy_path=policy_path, catalog=catalog)):
                     task["state"] = "done"
     return data
 
 
-def snapshot(host):
+def snapshot(host, *, policy_path=None, catalog=None):
     from runtime import transaction
     with transaction(host.path) as db:
-        data = current(host, db)
+        data = current(host, db, policy_path=policy_path, catalog=catalog)
     # Recheck newly linked worktrees and new orders outside the SQLite write lock.
     path = control_path(host.development_path())
     data["_unavailable"] = check_roots(data, path)
@@ -671,14 +675,14 @@ def verdict(data, job, now, *, policy_path=None, catalog=None):
     return "usable", "its result still counts"
 
 
-def judge(host):
+def judge(host, *, policy_path=None, catalog=None):
     """Judge the started operations outside the GUI transaction, since the authors of a review need Git."""
     from runtime import transaction
     with transaction(host.path) as db:
-        data = current(host, db)
+        data = current(host, db, policy_path=policy_path, catalog=catalog)
     now = host.clock()
-    return data, {j["operation"]: verdict(data, j, now) for j in data["_jobs"]
-                  if j["phase"] in ACTIVE and "started" in j}
+    return data, {j["operation"]: verdict(data, j, now, policy_path=policy_path, catalog=catalog)
+                  for j in data["_jobs"] if j["phase"] in ACTIVE and "started" in j}
 
 
 def stopped_commits(host, operation, generation):
@@ -858,7 +862,7 @@ def granted(data):
 
 def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None):
     """Perform slow Git observations before the GUI transaction. Verify the input again inside."""
-    data = snapshot(host)
+    data = snapshot(host, policy_path=policy_path, catalog=catalog)
     active = next((j for j in data["_jobs"] if j["operation"] == operation and j["phase"] in ACTIVE), None)
     if not starting and active and "started" in active:
         state, why = verdict(data, active, now, policy_path=policy_path, catalog=catalog)
@@ -952,7 +956,8 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
 
     def verify(db, job, clock):
         brief = job["brief"]
-        require(revision(current(host, db)) == revision(data) and now <= clock() < live["expires"],
+        require(revision(current(host, db, policy_path=policy_path, catalog=catalog)) == revision(data)
+                and now <= clock() < live["expires"],
                 "changed or expired assignment")
         try:
             current_id = identity(task, order, policy_path=policy_path, catalog=catalog)

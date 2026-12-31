@@ -214,3 +214,100 @@ class Coverage(unittest.TestCase):
                 checks.node_suite(files)
             path.write_text(start + "describe('group',()=>test('ok',()=>{}))", encoding="utf8")
             checks.node_suite(files)
+
+    def test_design_workflow_uses_parallel_tools_with_extended_timeout(self):
+        workflow = checks.ROOT / ".github/workflows/design.yml"
+        lines = [line.strip() for line in workflow.read_text(encoding="utf8").splitlines()]
+        self.assertIn("timeout-minutes: 10", lines)
+        self.assertIn("run: python3 -B tools/pr_regression.py --tools", lines)
+
+    def test_tools_suites_collect_and_filter_support_helper(self):
+        import importlib
+        import sys
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "test_alpha.py").write_text("", encoding="utf8")
+            (tools / "helper.py").write_text("", encoding="utf8")
+            with patch.object(checks, "ROOT", root):
+                self.assertEqual(checks.tools_suites(), ["tools/test_alpha.py"])
+
+            helper = tools / "test_workers.py"
+            contract = tools / "test_workers_contract.py"
+            helper.write_text("VALUE = 1\n", encoding="utf8")
+            with patch.object(checks, "ROOT", root):
+                with self.assertRaisesRegex(ValueError, "test_workers_contract.py"):
+                    checks.tools_suites()
+
+            contract.write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                                encoding="utf8")
+            sys.modules.pop("test_workers", None)
+            importlib.invalidate_caches()
+            with patch.object(checks, "ROOT", root), \
+                    patch.object(checks.unittest, "defaultTestLoader", unittest.TestLoader()):
+                self.assertEqual(checks.tools_suites(),
+                                 ["tools/test_alpha.py", "tools/test_workers_contract.py"])
+
+            helper.write_text("import unittest\nclass H(unittest.TestCase):\n    def test_ok(self): pass\n",
+                              encoding="utf8")
+            sys.modules.pop("test_workers", None)
+            importlib.invalidate_caches()
+            with patch.object(checks, "ROOT", root), \
+                    patch.object(checks.unittest, "defaultTestLoader", unittest.TestLoader()):
+                self.assertEqual(checks.tools_suites(),
+                                 ["tools/test_alpha.py", "tools/test_workers.py",
+                                  "tools/test_workers_contract.py"])
+            sys.modules.pop("test_workers", None)
+
+        with TemporaryDirectory() as tmp:
+            empty = Path(tmp)
+            (empty / "tools").mkdir()
+            with patch.object(checks, "ROOT", empty):
+                with self.assertRaisesRegex(ValueError, "No tests collected for tools/"):
+                    checks.tools_suites()
+
+    def test_tools_main_orders_longest_first_and_tags_failures(self):
+        import os
+        from unittest.mock import patch
+
+        class Pool:
+            def __init__(self, max_workers):
+                self.max_workers = max_workers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def submit(self, work, *args):
+                submitted.append(args[0])
+                done = Future()
+                done.set_result(work(*args))
+                return done
+
+        python = sorted(["tools/test_a.py", *checks.TOOLS_LONGEST, "tools/test_z.py"])
+        for fail_set, expected_exit, expected_tags in (
+            (set(), 0, []),
+            ({"tools/test_a.py", checks.TOOLS_LONGEST[1]}, 1,
+             [f"suite-{python.index(p) + 1}" for p in sorted(["tools/test_a.py", checks.TOOLS_LONGEST[1]])]),
+        ):
+            submitted, output = [], StringIO()
+
+            def simulate(path, skips):
+                self.assertNotIn("UNHARNESS_CI_SUITE_TAG", os.environ)
+                return int(path in fail_set)
+
+            with self.subTest(fail_set=fail_set), \
+                    patch.dict("os.environ", UNHARNESS_CI_SUITE_TAG="suite-"), \
+                    patch.object(checks, "ThreadPoolExecutor", Pool), \
+                    patch.object(checks, "tools_suites", return_value=python), \
+                    patch.object(checks, "run", simulate), \
+                    redirect_stdout(output):
+                self.assertEqual(checks.tools_main(), expected_exit)
+            self.assertEqual(submitted, [*checks.TOOLS_LONGEST, "tools/test_a.py", "tools/test_z.py"])
+            self.assertEqual([s for s in output.getvalue().splitlines() if s.startswith("suite-")],
+                             expected_tags)

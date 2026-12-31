@@ -15,6 +15,14 @@ SERIAL = {f"experiments/independent/test_{name}.py" for name in
           ("contention", "pr_process", "soak", "machine_soak")}
 # The longest file starts first, or the other worker waits for it at the end. It may not exist yet.
 LONGEST = "experiments/independent/test_pr_check.py"
+TOOLS_LONGEST = (
+    "tools/test_development_gui.py",
+    "tools/test_worker_dispatch.py",
+    "tools/test_mandate_dispatch.py",
+    "tools/test_development_supervisor.py",
+)
+# Test-free helper modules named test_*.py that are imported by a contract suite.
+TOOLS_SUPPORT = {"tools/test_workers.py": "tools/test_workers_contract.py"}
 # These probes need separately prepared binaries, sources or SDKs. Never install them from a PR.
 EXTERNAL = {"experiments/provenance/test_compare.py"} | {
     f"experiments/reuse/test_{name}.py" for name in
@@ -140,5 +148,53 @@ def main():
     return int(bool(failed))
 
 
+def tools_suites():
+    python = sorted(p.relative_to(ROOT).as_posix()
+                    for p in (ROOT / "tools").glob("test_*.py") if p.is_file())
+    found = set(python)
+    for helper, contract in TOOLS_SUPPORT.items():
+        if helper in found:
+            if contract not in found:
+                raise ValueError(f"Missing contract suite for {helper}: {contract}")
+            tests = unittest.defaultTestLoader.discover(
+                str(ROOT / "tools"), pattern=escape(Path(helper).name))
+            if tests.countTestCases() == 0:
+                python.remove(helper)
+    if not python:
+        raise ValueError("No tests collected for tools/")
+    return python
+
+
+def tools_main():
+    tag = os.environ.pop("UNHARNESS_CI_SUITE_TAG", "")  # Do not pass it to test processes.
+    python = tools_suites()
+    order = lambda path: (
+        TOOLS_LONGEST.index(path) if path in TOOLS_LONGEST else len(TOOLS_LONGEST),
+        path,
+    )
+    skips = {}
+    max_workers = min(4, os.cpu_count() or 1)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        jobs = {path: pool.submit(run, path, skips) for path in sorted(python, key=order)}
+        failed = [path for path, job in jobs.items() if job.result()]
+    # All workers have stopped writing. Use collection order.
+    if tag and failed:
+        for index, path in enumerate(python, 1):
+            if path in failed:
+                print(f"{tag}{index}", flush=True)
+    skipped = sum(n for _, n in skips.values())
+    all_skipped = sorted(p for p, (total, n) in skips.items() if total == n)
+    print(f"Python skipped: {skipped}, all skipped: {all_skipped}")
+    print(f"Python files: {len(python)}, failed: {failed}")
+    return int(bool(failed))
+
+
 if __name__ == "__main__":
-    sys.exit(main() if len(sys.argv) == 1 else python_suite(*sys.argv[1:]))
+    if len(sys.argv) == 1:
+        sys.exit(main())
+    elif sys.argv[1:] == ["--tools"]:
+        sys.exit(tools_main())
+    elif len(sys.argv) == 3:
+        sys.exit(python_suite(*sys.argv[1:]))
+    else:
+        sys.exit(f"Usage: {sys.argv[0]} [--tools | PATH DONE]")

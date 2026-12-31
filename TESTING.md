@@ -19,7 +19,7 @@ python3 -B tools/pr_regression.py
 - [展開結果の照合](.github/workflows/platform-export.yml)は、[展開処理](tools/snapshot.py)と[照合処理](tools/snapshot_check.py)、その試験を変更したときに、同じ版を Linux と Windows で各2回展開して比べます。必須チェックではありません。Windows では各ファイルの実行属性を確認できないため、`modes_unverified` に未確認のファイル数を示します。
 - Windows では `python` を使い、UTF-8 を有効にして実行してください。Linux の回帰試験にはプロセスやファイル属性に関する OS 固有の検査があります。
 
-main 合流後の標準の全回帰には design と regression の両方が必要です。別環境を要する EXTERNAL と許容スキップは未検証の範囲に残します。Python の失敗番号は、該当版の `tools/pr_regression.py` が集めた Python ファイルをパス順で 1 から数えた番号です。実行の終了順には依存しません。
+main 合流後の標準の全回帰には design と regression の両方が必要です。別環境を要する EXTERNAL と許容スキップは未検証の範囲に残します。Python の失敗番号は、該当版の `tools/pr_regression.py`（`--tools` を含む）が集めた Python ファイルをパス順で 1 から数えた番号です。実行の終了順には依存しません。
 
 CI の通常ログには[実行用スクリプト](.github/ci.py)を通して固定形式の集計だけを出します。失敗時は同じ版で該当のコマンドを手元で実行してください。この仕組みは任意の変更やネットワークから秘密を守るための隔離環境ではありません。外部からの変更は認証情報や個人データを持たない環境で試します。
 

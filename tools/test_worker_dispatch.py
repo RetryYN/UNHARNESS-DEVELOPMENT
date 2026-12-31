@@ -1390,6 +1390,58 @@ class WorkerDispatch(unittest.TestCase):
             else:
                 self.assertTrue(out["start"])
 
+    def test_kth_read_in_dispatch_start_seals_job_and_lead_expiry(self):
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        ack_args = self.reply("start", self.ack(), "m-start")
+        ledger_path = self.dir / "ledger.sqlite"
+        base_ledger = ledger_path.read_bytes()
+
+        for axis in ("job_expires", "lead_peer"):
+            ledger_path.write_bytes(base_ledger)
+            if axis == "job_expires":
+                deadline = job["expires"]
+            else:
+                deadline = self.now + 600_000
+                with wd.transaction(host.path) as db:
+                    db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                               (deadline, host.scope, self.config["lead"]))
+            saved_ledger = ledger_path.read_bytes()
+
+            reads = [0]
+
+            def count_clock():
+                reads[0] += 1
+                return deadline - 1
+
+            with patch.object(wd, "now_ms", side_effect=count_clock):
+                code, out = self.run_cli(*ack_args)
+            self.assertEqual(code, 0, out)
+            total = reads[0]
+            self.assertGreater(total, 0)
+
+            for k in range(1, total + 1):
+                ledger_path.write_bytes(saved_ledger)
+                seen = [0]
+
+                def kth_clock():
+                    seen[0] += 1
+                    return deadline if seen[0] == k else deadline - 1
+
+                with patch.object(wd, "now_ms", side_effect=kth_clock):
+                    code, out = self.run_cli(*ack_args)
+                if code == 1:
+                    with self.subTest(axis=axis, k=k, total=total):
+                        with patch.object(wd, "now_ms", return_value=deadline - 1):
+                            retry_code, retry_out = self.run_cli(*ack_args)
+                        self.assertEqual(retry_code, 1, retry_out)
+                else:
+                    self.assertEqual(code, 0, out)
+                    self.assertTrue(out["start"])
+
     def test_lead_expiry_in_precheck_seals_until_next_epoch_reconnect(self):
         self.ok("reserve")
         host, _ = wd.Dispatch(self.host)._open()

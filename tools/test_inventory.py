@@ -216,6 +216,41 @@ class Inventory(unittest.TestCase):
         self.assertEqual({(u["path"], u["reason"]) for u in result["unsupported"]},
                          {(rel, "private-not-read") for rel in private_paths})
 
+    def test_private_credential_key_and_journal_names(self):
+        private_paths = (
+            ".credentials.json",
+            "upper/.CREDENTIALS.JSON",
+            "id_ed25519_sk",
+            "upper/ID_ED25519_SK",
+            "id_ecdsa_sk",
+            "upper/Id_Ecdsa_Sk",
+            "state.sqlite-journal",
+            "upper/STATE.SQLITE-JOURNAL",
+            "state.sqlite3-journal",
+            "state.db-journal",
+            "upper/State.DB-Journal",
+        )
+        ordinary_paths = (
+            "credentials.json.md",
+            "x.credentials.json",
+            "journal.md",
+            "db-journal.md",
+            "state.db-journal.txt",
+            "id_card.txt",
+            "id_ed25519_skill.md",
+        )
+        for rel in private_paths:
+            self.put(rel, b"PRIVATE_TEXT demo-agent\xff")
+        for rel in ordinary_paths:
+            self.put(rel, "demo-agent")
+        result = self.cli(1)
+        rows = result["findings"]
+        self.assertEqual({(r["path"], r["category"], r["action"]) for r in rows if r["role"] == "private"},
+                         {(rel, "private", "exclude") for rel in private_paths})
+        self.assertEqual({(u["path"], u["reason"]) for u in result["unsupported"]},
+                         {(rel, "private-not-read") for rel in private_paths})
+        self.assertEqual({r["path"] for r in rows if r["action"] == "convert"}, set(ordinary_paths))
+
     def test_protected_attribution_files_preserved(self):
         protected_paths = (
             "COPYING.LESSER",

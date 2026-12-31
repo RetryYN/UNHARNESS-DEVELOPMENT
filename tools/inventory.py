@@ -30,9 +30,10 @@ LEGACY = re.compile(r"^(?:dev/)?\.demo-agent/(?:audit|cache|evidence|handover|me
 PROGRAM = re.compile(r"\.(?:[cm]?[jt]sx?|py|sh|ps1)$")
 CREDIT = re.compile(r"copyright\b|spdx-(?:license-identifier|filecopyrighttext):|©", re.I)
 PRIVATE = re.compile(
-    r"^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|credentials\.json|settings\.local\.json"
-    r"|id_(?:rsa|ed25519|ecdsa|dsa)"
-    r"|.+\.(?:pem|key|p12|pfx|jks|keystore|sqlite[0-9]*(?:-(?:wal|shm))?|db(?:-(?:wal|shm))?|log))$", re.I)
+    r"^(?:\.env(?:\..+)?|\.npmrc|\.netrc|\.pypirc|\.?credentials\.json|settings\.local\.json"
+    r"|id_(?:rsa|ed25519(?:_sk)?|ecdsa(?:_sk)?|dsa)"
+    r"|.+\.(?:pem|key|p12|pfx|jks|keystore|sqlite[0-9]*(?:-(?:wal|shm|journal))?|db(?:-(?:wal|shm|journal))?|log))$",
+    re.I)
 ARCHIVE = re.compile(r"\.(zip|tgz|gz|tar|bz2|xz|7z|jar|zst)$", re.I)
 DELIVERY = re.compile(r"(?:^|/)(?:\.github/workflows/|distribution|update-check|release-upgrade|pack-repo)")
 PATH_RULE = re.compile(rf"(?<![a-z0-9])(?:{PRODUCT}|demo[-_]agent)(?![a-z0-9])", re.I)

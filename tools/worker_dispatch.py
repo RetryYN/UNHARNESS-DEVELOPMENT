@@ -47,7 +47,7 @@ def _has_table(db, name):
 class Dispatch:
     def __init__(self, path):
         path = Path(path).resolve(strict=True)
-        self.config = dev.read(path)
+        self.path, self.config = path, dev.read(path)
         control = dev.check_location(path.parent / self.config["control"])
         ledger = (path.parent / self.config["ledger"]).resolve()
         dev.require(not ledger.is_symlink(), "private ledger file required")
@@ -240,6 +240,9 @@ class Dispatch:
         return found
 
     def _covered(self, job, db):
+        """Read the file again at every check: it may have changed since this command started."""
+        same = [json.dumps(value, sort_keys=True) for value in (dev.read(self.path), self.config)]
+        dev.require(same[0] == same[1], "the configuration changed")
         mandate, brief = self.mandate(job["operation"].split(":")[1]), job["brief"]
         return ds.mandate_covers(self.configured, (mandate,), mandate, brief["request"], brief["scope"],
                                  job["process_step"], self._operations(db) | {job["operation"]}, now_ms())

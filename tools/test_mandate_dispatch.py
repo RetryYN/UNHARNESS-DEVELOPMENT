@@ -1,8 +1,10 @@
 """One mandated build from its reservation to the receipt of its PR. Real Git and SQLite, synthetic GitHub."""
+from contextlib import closing
 from copy import deepcopy
 from dataclasses import replace
 from io import BytesIO, StringIO
 import json
+import sqlite3
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -191,6 +193,74 @@ class MandateDispatch(Case):
         self.refuses_every_change(("letter", self.op), ("sending", self.op))
         with self.at(self.now + 1000):
             self.d.ok("letter", self.op)
+
+    def withdrawn_at_every_check(self, call):
+        """Withdraw the mandate in the file just before each check of one running command, then restore it."""
+        checked, number = wd.Dispatch.problem, 0
+
+        def rows():
+            with closing(sqlite3.connect(self.d.dir / "ledger.sqlite")) as db:
+                return db.execute("SELECT * FROM gui_jobs").fetchall()
+
+        while True:
+            number, seen = number + 1, []
+
+            def problem(dispatch, job, **kw):
+                seen.append(None)
+                if len(seen) == number:
+                    self.d.write("host.json", dict(self.config, mandates={"m1": dict(self.rule, revoked=True)}))
+                    seen[-1] = rows()
+                return checked(dispatch, job, **kw)
+
+            with patch.object(wd.Dispatch, "problem", problem):
+                code, out = call()
+            self.d.write("host.json", self.config)
+            if len(seen) < number:
+                self.assertEqual(code, 0, out)
+                return number - 1
+            with self.subTest(check=number):
+                self.assertEqual(code, 1, out)
+                self.assertEqual(rows(), seen[number - 1])  # Nothing advanced after the withdrawal.
+
+    def test_a_withdrawal_during_a_command_stops_it(self):
+        self.reserve()
+
+        def every_check(*args):
+            self.assertGreater(self.withdrawn_at_every_check(lambda: self.d.run_cli(*args)), 1)
+
+        every_check("letter", self.op)
+        self.d.ok("letter", self.op)
+        self.sent("m-sent")
+        every_check(*self.ack())
+        self.d.ok("sending", self.op)
+        every_check("sending", self.op, "--undelivered", "checked", "--attempt", "1")
+        self.d.ok("sent", self.op, "--message", "m-run")
+        every_check(*self.result(wd.Dispatch(self.d.host).job(self.op)["run"], self.d.commit()))
+
+    def test_an_open_handle_sees_every_later_change(self):
+        self.reserve()
+        dispatch = wd.Dispatch(self.d.host)
+        for text in (json.dumps(dict(self.config, mandates={"m1": dict(self.rule, revoked=True)})),
+                     json.dumps(dict(self.config, mandates={"m1": dict(self.rule, revoked=0)})), "{", ""):
+            self.d.host.write_text(text, encoding="utf-8")
+            before = self.d.snapshot_all()
+            for call in (dispatch.letter, dispatch.sending):
+                with self.subTest(text[:9], call=call.__name__), self.assertRaisesRegex(ValueError, "mandate expired"):
+                    call(self.op)
+            self.assertEqual(self.d.snapshot_all(), before)
+        self.d.write("host.json", self.config)
+        self.assertEqual(dispatch.sending(self.op)["attempt"], 1)
+
+    def test_a_withdrawal_during_the_booking_books_nothing(self):
+        found = wd.Dispatch._review
+
+        def review(dispatch, *args):
+            self.d.write("host.json", dict(self.config, mandates={"m1": dict(self.rule, revoked=True)}))
+            return found(dispatch, *args)
+
+        with patch.object(wd.Dispatch, "_review", review):
+            self.assertEqual(self.d.ok("reserve")["scheduled"], {})
+        self.assertEqual(self.d.ok("status"), [])
 
     def test_a_changed_mandate_stops_the_start(self):
         self.reserve()

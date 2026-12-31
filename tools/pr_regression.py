@@ -26,7 +26,7 @@ OPTIONAL = {
     "experiments/independent/test_silent_link.py": ("Linux, CPython 3.12+, unprivileged namespaces, iproute2 and netem", 8),
     "experiments/resume/test_resume.py": ("meter.py uses Windows x64 Job Objects", 1),
     "experiments/independent/test_machine_soak.py": ("Windows counters", 1),
-    "experiments/independent/test_supervised.py": ("optional MCP", 1),
+    "experiments/independent/test_supervised.py": ("optional MCP", 2),
     "modules/design_cycle/test_probes.py": ("FFmpeg tools required", 1),
     "unharness/test_runtime.py": ("optional MCP test SDK", 1),
 }

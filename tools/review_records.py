@@ -16,6 +16,19 @@ SAFE_MD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.md")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_INDENTED_RE = re.compile(r"^(?: {4}| {0,3}\t)")
+_CODE_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)")
+_ESCAPED_RE = re.compile(r"\\[`<]")
+# A line that starts an HTML block: a comment, a block-level tag, or one tag alone.
+_HTML_BLOCK_RE = re.compile(
+    r"^ {0,3}(?:<[!?]"
+    r"|</?(?:address|article|aside|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt"
+    r"|fieldset|figcaption|figure|footer|form|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|nav|ol"
+    r"|optgroup|option|p|pre|script|section|source|style|summary|table|tbody|td|textarea|tfoot|th|thead|tr|track|ul)"
+    r"(?=[ \t/>]|$)"
+    r"|</?[A-Za-z][A-Za-z0-9-]*(?:[ \t][^<>]*)?/?>[ \t]*$)",
+    re.I,
+)
 _HTML_ANCHOR_RE = re.compile(r"""<a\s+(?:id|name)=["']([^"']+)["']""", re.I)
 _HTML_ANCHOR_ONLY_RE = re.compile(r"""^(?:\s*<a\s+[^>]*>(?:\s*</a>)?\s*)+$""", re.I)
 _HR_RE = re.compile(r"^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
@@ -152,18 +165,70 @@ def _read_markdown_file(root, name):
     return raw, decoded.removeprefix("\ufeff")
 
 
-def _fenced_mask(lines):
-    """Return a list of booleans where True means the line is inside (or is) a code fence."""
+def _comment_open_after(line, in_comment):
+    """Return whether an HTML comment is still open at the end of a line of an HTML block."""
+    pos = 0
+    while True:
+        marker = "-->" if in_comment else "<!--"
+        pos = line.find(marker, pos)
+        if pos == -1:
+            return in_comment
+        pos += len(marker)
+        in_comment = not in_comment
+
+
+def _scan_code(lines):
+    """Return the fence mask, fence delimiters, shown indented code and hidden fence lines.
+
+    Two things are followed apart. HTML blocks decide where a fence can open: inside
+    one, a fence marker is not a fence. A comment opened in an HTML block decides what
+    is seen: it can stay open after its block, and then hides the fences that follow.
+    A `<!--` in paragraph text or code cannot hide a fence, which ends the paragraph;
+    a whole comment inside one paragraph can still supply the `-->` that ends a hiding one.
+    """
     mask = [False] * len(lines)
+    delimiters, shown, hidden = set(), set(), set()
     fence_char = None
     fence_len = 0
+    fence_hidden = False
+    comment_block = False  # An HTML block opened by a comment, ended by the first `-->`.
+    raw = False  # Any other HTML block, ended by a blank line.
+    comment_open = False
+    inline_open = False  # A comment opened inside the current paragraph.
+    block_start = True  # An indented line here starts or continues an indented code block.
     for idx, line in enumerate(lines):
+        if not line.strip():
+            raw = inline_open = False
         if fence_char is None:
-            fm = _FENCE_OPEN_RE.match(line)
+            block = _HTML_BLOCK_RE.match(line)
+            if block and not raw:
+                if line.lstrip().startswith("<!--"):
+                    comment_block = True
+                elif not comment_block:
+                    raw = True
+            in_html = comment_block or raw
+            indented_code = block_start and not in_html and bool(_INDENTED_RE.match(line))
+            if indented_code and not comment_open and "<!--" in line:
+                shown.add(idx)
+            block_start = indented_code or not line.strip() or bool(_HEADING_RE.match(line))
+            fm = None if in_html else _FENCE_OPEN_RE.match(line)
             if fm:
                 fence_char = fm.group(1)[0]
                 fence_len = len(fm.group(1))
+                fence_hidden = comment_open
                 mask[idx] = True
+                delimiters.add(idx)
+                inline_open = False
+            elif in_html:
+                comment_open = _comment_open_after(line, comment_open)
+                if comment_block and "-->" in line:
+                    comment_block, block_start = False, True
+            elif comment_open and not indented_code:
+                text = _CODE_SPAN_RE.sub("", _ESCAPED_RE.sub("", line))
+                start = 0 if inline_open else text.find("<!--")
+                if start != -1:
+                    inline_open = text.find("-->", start) == -1
+                    comment_open = inline_open
         else:
             mask[idx] = True
             stripped = line.lstrip(" \t")
@@ -171,7 +236,16 @@ def _fenced_mask(lines):
             if re.match(close_pat, stripped):
                 fence_char = None
                 fence_len = 0
-    return mask
+                block_start = True
+                delimiters.add(idx)
+        if mask[idx] and fence_hidden:
+            hidden.add(idx)
+    return mask, delimiters, shown, hidden
+
+
+def _fenced_mask(lines):
+    """Return a list of booleans where True means the line is inside (or is) a code fence."""
+    return _scan_code(lines)[0]
 
 
 def _strip_html_comments(lines, fenced=None):
@@ -233,11 +307,16 @@ def _parse_markdown_structure(lines, fenced=None):
 
 def _has_substantive_body(lines, start_idx, end_idx, fenced):
     clean_lines = _strip_html_comments(lines, fenced)
+    _, delimiters, shown, hidden = _scan_code(lines)
     for idx in range(start_idx + 1, end_idx):
+        if idx in shown:
+            return True
+        if idx in hidden:
+            continue
         line = clean_lines[idx]
         if fenced[idx]:
             # A fence delimiter itself is not substantive body text.
-            if _FENCE_OPEN_RE.match(line):
+            if idx in delimiters:
                 continue
             if line.strip():
                 return True
@@ -305,7 +384,7 @@ def _resolve_section(lines, headings, anchors, anchor_lines, fenced, frag):
             if idx in heading_indices or idx in anchor_lines:
                 end_idx = idx
                 break
-    if not _has_substantive_body(clean_lines, start_idx, end_idx, fenced):
+    if not _has_substantive_body(lines, start_idx, end_idx, fenced):
         raise ValueError("review markdown section missing or empty")
     return start_idx, end_idx
 

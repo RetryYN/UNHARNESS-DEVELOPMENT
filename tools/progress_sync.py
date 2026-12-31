@@ -14,6 +14,7 @@ import issue_intake as intake
 import merge_evidence
 import supervisor_plan as supervisor
 from design_views import require
+from process_review import review
 
 
 NEXT = {
@@ -28,6 +29,7 @@ NEXT = {
     "investigate_main_ci": "本線 CI 異常。調査担当が合流版の結果を確認",
     "receive": "受領担当が合流結果を照合",
     "received": "受領済み",
+    "reopened": "受領後の差戻しまたは保留。進行役が工程の記録を照合",
     "update_base": "旧基準のため更新待ち。作成者が main を反映後、進行役が版を照合",
     "refresh": "進行役が変更後の版を再取得",
     "unavailable": "進行役が照合できない記録を再取得",
@@ -133,6 +135,37 @@ def require_receipt(decision, link, base, merge):
             and decision["commit"] == merge, "receipt does not match original version, recipient or merge")
 
 
+def returns_settled(plan, snap):
+    """Whether process_review counts a receipt for the source of every return, each in its own run.
+
+    Work of another run settles nothing: development.py does not plan on such a mixed record either.
+    The coordinator reconciles it and passes the attempts of the current run alone.
+    """
+    runs = {row["run"] for row in snap["attempts"]} | {snap["run"]}
+    received = {(run, step) for run in runs for step in plan["steps"]  # Not only what the ordered target needs.
+                if review(plan, dict(snap, run=run, target=step), strict_reset=True)["target_received_s"] is not None}
+    return all((row["run"], row["step"]) in received for row in snap["attempts"] if "cause" in row)
+
+
+def received_state(task, host, link):
+    """A PR receipt does not settle a recorded return or hold of the same task.
+
+    Steps that were never started are no objection: a receipt may follow the build alone.
+    """
+    live = host["live"].get(task["id"])
+    if live is None:  # A finished task may have left the control. There is nothing to contradict it.
+        return "received"
+    order, snap = host["orders"][task["id"]], live["snapshot"]
+    if (live.get("invalid_reason") or snap["target"] != order["target"]
+            or snap["run"] not in (link["run"], dev.identity(task, order)["run"])
+            # The rules of another plan are not at hand, so its returns cannot be read.
+            or any("cause" in row and row["plan"] != snap["plan"] for row in snap["attempts"])):
+        return "refresh"
+    plan = dev._compile(order["config"])
+    settled = returns_settled(plan, snap)  # First, because an unreadable record confirms nothing, even a hold.
+    return "received" if settled and not snap.get("holds") else "reopened"
+
+
 def state(task, host, link, snapshot, opened, get):
     key, repo, base = task["id"], snapshot["repo"], snapshot["base"]
     order = host["orders"][key]
@@ -156,7 +189,7 @@ def state(task, host, link, snapshot, opened, get):
     if archived and receipt and pr["state"] == "closed" and pr["merged"] is True:
         require(number not in opened and decision["request"] == link["request"], "receipt request mismatch")
         require_receipt(decision, link, original, merged_commit(pr, repo, base, get))
-        return "received"
+        return received_state(task, host, link)
 
     live = host["live"][key]
     run = dev.identity(task, order)["run"]
@@ -201,7 +234,7 @@ def state(task, host, link, snapshot, opened, get):
         return "rejected"
     if receipt:
         require_receipt(decision, link, original, merge)
-        return "received"
+        return received_state(task, host, link)
     return main_ci_action(repo, merge, get)
 
 

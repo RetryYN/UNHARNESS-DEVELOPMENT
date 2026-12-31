@@ -14,6 +14,7 @@ import issue_intake as intake
 import merge_evidence
 import supervisor_plan as supervisor
 from design_views import require
+from process_review import review
 
 
 NEXT = {
@@ -134,7 +135,33 @@ def require_receipt(decision, link, base, merge):
             and decision["commit"] == merge, "receipt does not match original version, recipient or merge")
 
 
-def received_state(task, host):
+def received_steps(plan, snap, run):
+    """The steps one run has received. The whole plan is read, not only what the ordered target needs."""
+    parents = {parent for step in plan["steps"] for parent in plan["depends"][step]}
+    return {step for last in plan["steps"].keys() - parents
+            for step, found in review(plan, dict(snap, run=run, target=last), strict_reset=True)["states"].items()
+            if found["state"] == "received"}
+
+
+def returns_settled(plan, snap):
+    """Every recorded return ends with its source received again, which needs all steps before it."""
+    rows = [row for row in snap["attempts"] if row["plan"] == snap["plan"]]
+    done = {run: received_steps(plan, snap, run) for run in {row["run"] for row in rows}}
+    for row in (row for row in snap["attempts"] if "cause" in row):
+        if row["plan"] == snap["plan"] and row["step"] in done[row["run"]]:
+            continue
+        # A new policy or source version starts a new run, which settles nothing by itself.
+        # It can redo the work, from the destination of the return on.
+        back = plan["steps"].get(row["step"], {"back": {}})["back"].get(row["cause"])
+        restarts = {run: [r["start"] for r in rows if (r["run"], r["step"]) == (run, back)]
+                    for run in done if row["step"] in done[run]}
+        end = row.get("received")
+        if end is None or not any(starts and max(starts) > end for starts in restarts.values()):
+            return False
+    return True
+
+
+def received_state(task, host, link):
     """A PR receipt does not settle a recorded return or hold of the same task.
 
     Steps that were never started are no objection: a receipt may follow the build alone.
@@ -142,20 +169,13 @@ def received_state(task, host):
     live = host["live"].get(task["id"])
     if live is None:  # A finished task may have left the control. There is nothing to contradict it.
         return "received"
-    if live.get("invalid_reason"):
+    order, snap = host["orders"][task["id"]], live["snapshot"]
+    if (live.get("invalid_reason") or snap["target"] != order["target"]
+            or snap["run"] not in (link["run"], dev.identity(task, order)["run"])):
         return "refresh"
-    snap = live["snapshot"]
-    found = dev._route(dev._compile(host["orders"][task["id"]]["config"]), snap, strict_reset=True)
-    steps = found["steps"]
-    # A return stays in the history. It is settled once its source and its destination were received again.
-    # A source beyond the target has no state here, so its destination is checked as well.
-    returned = {row["to"] for row in found["returns"] + found["unresolved_returns"]}
-    returned.update(row["step"] for row in snap["attempts"]
-                    if "cause" in row and (row["plan"], row["run"]) == (snap["plan"], snap["run"]))
-    if (any(steps[step]["state"] != "received" for step in returned & steps.keys())
-            or any("hold_reason" in row for row in steps.values())):
-        return "reopened"
-    return "received"
+    plan = dev._compile(order["config"])
+    received_steps(plan, snap, snap["run"])  # An unreadable record confirms nothing, even without a return.
+    return "received" if not snap.get("holds") and returns_settled(plan, snap) else "reopened"
 
 
 def state(task, host, link, snapshot, opened, get):
@@ -181,7 +201,7 @@ def state(task, host, link, snapshot, opened, get):
     if archived and receipt and pr["state"] == "closed" and pr["merged"] is True:
         require(number not in opened and decision["request"] == link["request"], "receipt request mismatch")
         require_receipt(decision, link, original, merged_commit(pr, repo, base, get))
-        return received_state(task, host)
+        return received_state(task, host, link)
 
     live = host["live"][key]
     run = dev.identity(task, order)["run"]
@@ -226,7 +246,7 @@ def state(task, host, link, snapshot, opened, get):
         return "rejected"
     if receipt:
         require_receipt(decision, link, original, merge)
-        return received_state(task, host)
+        return received_state(task, host, link)
     return main_ci_action(repo, merge, get)
 
 

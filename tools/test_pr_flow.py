@@ -1,0 +1,350 @@
+"""One PR from waiting CI to receipt, and the refusals. Synthetic responses from the existing fixtures."""
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import pr_flow as flow
+import test_progress_sync as progress
+from test_merge_evidence import BASE, HEAD, MERGE, REPO, TREE
+
+
+class Flow(unittest.TestCase):
+    def setUp(self):
+        self.host = progress.Progress()
+        self.host.setUp()
+        self.addCleanup(self.host.doCleanups)
+        self.host.renumber_pr()  # Issue #1 already uses number 1.
+        self.api = self.host.api
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+
+    def verdict(self, **changes):
+        return dict(repository=REPO, pr=11, id="review-1", kind="external", source="example/original/1",
+                    at="2025-01-01T00:00:01Z", verified=True, independent=True, mission="red-team",
+                    result="pass", family="gemini", base=BASE, head=HEAD, tree=TREE, writers=["gpt"],
+                    writers_complete=True, component="component/1", composition="composition/1",
+                    expires="2100-01-01T00:00:00Z", findings=[]) | changes
+
+    def step(self, read=None, directory=None):
+        return flow.next_step(REPO, 11, BASE, HEAD, directory or self.directory, read or self.host.read)
+
+    def journal(self):
+        path = self.directory / "11.jsonl"
+        return path.read_bytes() if path.exists() else b""
+
+    def ci(self, status, conclusion):
+        for row in (self.api["actions/runs/1"], self.api[f"commits/{HEAD}/check-runs?filter=latest&per_page=100"]
+                    ["check_runs"][0], self.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]):
+            row.update(status=status, conclusion=conclusion)
+
+    def merge(self):
+        self.host.merge()
+        self.api["git/ref/heads/main"] = {"object": {"sha": MERGE}}
+
+    def test_from_waiting_ci_to_receipt_and_the_next_task(self):
+        self.ci("in_progress", None)
+        self.assertEqual(self.step()["action"], "wait_ci")
+        self.ci("completed", "success")
+        self.assertEqual(self.step()["action"], "independent_review")
+        flow.record(self.directory, self.verdict())
+        flow.record(self.directory, self.verdict())  # A resend adds nothing.
+        self.assertEqual(self.journal().count(b"\n"), 2)
+        ready = self.step()
+        self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+        self.merge()
+        self.host.runs[0].update(status="queued", conclusion=None)
+        self.assertEqual(self.step()["action"], "wait_main_ci")
+        self.host.runs[0].update(status="completed", conclusion="failure")
+        self.host.jobs[0]["conclusion"] = "failure"
+        self.assertEqual(self.step()["action"], "investigate_main_ci")
+        self.host.runs[0]["conclusion"] = self.host.jobs[0]["conclusion"] = "success"
+        done = self.step()
+        self.assertEqual((done["action"], done["merge"]), ("receive", MERGE))
+        given = dict(ref="example/receipt/1", recipient="owner", verified=True)
+        self.host.links["A"] = flow.receipt(done, self.host.link, given, self.host.host["orders"]["A"]["run"])
+        report = self.host.refresh()
+        self.assertEqual(report["states"], {"A": "received"})
+        self.assertEqual(report["roadmap"]["assigned"], {"ag": "B"})
+
+    def test_existing_gate_refuses_what_the_entry_records(self):
+        finding = dict(severity="Medium", title="synthetic")
+        for changes, action, why in (
+                (dict(writers=["ag"]), "independent_review", "no current"),
+                (dict(writers=["gemini"]), "independent_review", "no current"),
+                (dict(family="gpt"), "independent_review", "no current"),
+                (dict(family="unheard"), "independent_review", "no current"),
+                (dict(writers=["unheard"]), "hold", "incomplete writer"),
+                (dict(tree="e"*40), "independent_review", "no current"),
+                (dict(head="e"*40), "hold", "incomplete writer"),
+                (dict(base="e"*40), "independent_review", "no current"),
+                (dict(expires="2025-01-02T00:00:00Z"), "independent_review", "no current"),
+                (dict(findings=[finding]), "hold", "unresolved"),
+                (dict(result="reject"), "hold", "unresolved")):
+            with self.subTest(changes=changes), TemporaryDirectory() as tmp:
+                flow.record(Path(tmp), self.verdict(**changes))
+                held = self.step(directory=Path(tmp))
+                self.assertEqual(held["action"], action)
+                self.assertIn(why, held["reason"])
+
+    def test_findings_and_severity_are_copied_unchanged(self):
+        findings = [dict(severity="Low", title="a"), dict(severity="Critical", title="b", state="open")]
+        flow.record(self.directory, self.verdict(findings=findings))
+        self.assertEqual(json.loads(self.journal().splitlines()[1])["findings"], findings)
+
+    def test_an_objection_is_recorded_whatever_else_is_missing(self):
+        serious = dict(findings=[dict(severity="High", title="synthetic")])
+        short = {k: v for k, v in self.verdict().items() if k in flow.OBJECTION}
+        objections = [short | dict(result="reject")]
+        for base in (dict(result="reject"), serious):
+            objections += [self.verdict(**base, **changes) for changes in (
+                {}, dict(verified=False), dict(writers_complete=False), dict(writers=["gpt", "gemini"]),
+                dict(writers=[]), dict(component=" ", composition=None, expires="", mission=""))]
+        for number, objection in enumerate(objections):
+            for passed_first in (True, False):
+                with self.subTest(number=number, passed_first=passed_first), TemporaryDirectory() as tmp:
+                    if passed_first:
+                        flow.record(Path(tmp), self.verdict())
+                        self.assertEqual(self.step(directory=Path(tmp))["action"], "merge_evidence")
+                    flow.record(Path(tmp), objection | dict(id="objection", family="claude"))
+                    self.assertEqual(self.step(directory=Path(tmp))["action"], "hold")
+                    row = json.loads((Path(tmp) / "11.jsonl").read_bytes().splitlines()[-1])
+                    self.assertEqual({k: row[k] for k in objection if k not in ("id", "family")},
+                                     {k: v for k, v in objection.items() if k not in ("id", "family")})
+
+    def test_an_unconfirmed_objection_does_not_block_a_later_pass_of_the_same_family(self):
+        for changes in (dict(verified=False), dict(writers_complete=False)):
+            with self.subTest(changes=changes), TemporaryDirectory() as tmp:
+                flow.record(Path(tmp), self.verdict(result="reject", **changes))
+                self.assertEqual(self.step(directory=Path(tmp))["action"], "hold")
+                flow.record(Path(tmp), self.verdict(id="review-2", at="2025-01-01T00:00:02Z"))
+                self.assertEqual(self.step(directory=Path(tmp))["action"], "merge_evidence")
+
+    def test_incomplete_or_conflicting_verdicts_leave_the_journal_alone(self):
+        bad = [{k: v for k, v in self.verdict().items() if k != key} for key in flow.VERDICT]
+        bad += [self.verdict(**changes) for changes in (
+            dict(issues=[]), dict(kind="check"), dict(result="withdrawn"), dict(writers=[]), dict(writers="gpt"),
+            dict(component=" "), dict(composition=None), dict(expires="2100-01-01T00:00:00"),
+            dict(mission=""), dict(repository=""), dict(findings={}), dict(findings=[{}]),
+            dict(findings=[dict(severity=" ")]), dict(at="2100-01-01T00:00:00Z"), dict(tree=None),
+            dict(source=""), dict(independent="yes"), dict(verified=False), dict(writers_complete=False),
+            dict(findings=["text"]), dict(verified=False, findings=[dict(severity=" low ", title="a")]),
+            dict(verified=False, findings=[dict(severity="High", title="a", state="resolved")]))]
+        bad += [{k: v for k, v in self.verdict(result="reject").items() if k != key} for key in flow.OBJECTION]
+        bad.append(self.verdict(result="reject", note="extra"))
+        for verdict in bad:
+            with self.subTest(verdict=verdict), self.assertRaises((ValueError, KeyError, TypeError)):
+                flow.record(self.directory, verdict)
+        self.assertEqual(list(self.directory.iterdir()), [])  # An empty journal would turn next into a hold.
+        for why, verdict in (("unknown fields: tree", {k: v for k, v in self.verdict().items() if k != "tree"}),
+                             ("review_records.py", self.verdict(result="resolved"))):
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                flow.record(self.directory, verdict)
+        flow.record(self.directory, self.verdict())
+        before = self.journal()
+        for why, changes in (("conflicting id", dict(result="reject")),
+                             ("unsettle", dict(id="2", writers=["gpt", "claude"])),
+                             ("confirm the original", dict(id="2", writers_complete=False)),
+                             ("confirm the original", dict(id="2", verified=False))):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, why):
+                flow.record(self.directory, self.verdict(**changes))
+            self.assertEqual(self.journal(), before)
+        self.assertEqual(self.step()["action"], "merge_evidence")
+
+    def test_the_check_and_both_lines_share_one_lock(self):
+        with patch.object(flow.records, "journal", wraps=flow.records.journal) as opened:
+            flow.record(self.directory, self.verdict())
+        self.assertEqual((opened.call_count, self.journal().count(b"\n")), (1, 2))
+
+    def test_failures_name_the_exact_attempt_for_investigation(self):
+        self.ci("completed", "failure")
+        self.assertEqual(self.step()["incidents"], [dict(repository=REPO, number=11, base=BASE, head=HEAD,
+                                                         workflow="design", job=1)])
+        self.api[f"commits/{HEAD}/check-runs?filter=latest&per_page=100"].update(
+            total_count=1, check_runs=self.api[f"commits/{HEAD}/check-runs?filter=latest&per_page=100"]
+            ["check_runs"][1:])
+        self.api["actions/runs/1"]["conclusion"] = "startup_failure"
+        self.api["actions/runs/1/attempts/1/jobs?per_page=100"].update(total_count=0, jobs=[])
+        self.assertEqual(self.step()["incidents"], [dict(repository=REPO, number=11, base=BASE, head=HEAD,
+                                                         workflow="design", run=1, attempt=1)])
+
+    def test_unconfirmed_versions_hold_with_a_reason(self):
+        for changes, why in ((dict(draft=True), "draft"), (dict(head=dict(sha=TREE)), "differs"),
+                             (dict(base=dict(self.host.pr["base"], sha=TREE)), "differs"),
+                             (dict(state="closed", merged=False), "without merge")):
+            self.api["git/ref/heads/main"] = {"object": {"sha": BASE}}
+            with self.subTest(why=why), patch.dict(self.host.pr, changes):
+                held = self.step()
+                self.assertEqual(held["action"], "hold")
+                self.assertIn(why, held["reason"])
+        self.merge()
+        with patch.dict(self.host.pr["base"], ref="topic"):
+            self.assertIn("differs", self.step()["reason"])
+        self.host.pr.update(state="open", merged=False)
+        # The head can move and return between reads, so the compared version must be the requested one.
+        for version in (dict(base=BASE, head=TREE), dict(base=TREE, head=HEAD)):
+            with patch.object(flow.gate, "verify", return_value=version):
+                self.assertIn("differs", self.step()["reason"])
+        del self.api["actions/runs/1"]
+        self.assertEqual(self.step()["reason"], "cannot confirm required CI")
+
+    def test_a_change_during_observation_holds(self):
+        flow.record(self.directory, self.verdict())
+
+        def moving(trigger, **changes):
+            def read(path):
+                if path.endswith(trigger):
+                    self.host.pr.update(changes)
+                return self.host.read(path)
+            return read
+
+        with patch.dict(self.host.pr):
+            # The last observation before the final reread is the review comparison.
+            held = self.step(moving(f"compare/{BASE}...{HEAD}", head=dict(sha=TREE)))
+            self.assertEqual(held["action"], "hold")
+        for changes in (dict(state="closed"), dict(draft=True), dict(merged=True), dict(merge_commit_sha=TREE)):
+            def verified(*_):
+                self.host.pr.update(changes)  # After the last read of the review comparison.
+                return dict(base=BASE, head=HEAD)
+            with self.subTest(changes=changes), patch.dict(self.host.pr), \
+                    patch.object(flow.gate, "verify", side_effect=verified):
+                self.assertEqual(self.step()["reason"], "PR changed during observation")
+        self.merge()
+        held = self.step(moving(self.host.main_query, merge_commit_sha=TREE))
+        self.assertEqual((held["action"], held["reason"]), ("hold", "PR changed during observation"))
+
+    def test_receipt_needs_the_passed_main_ci_and_the_confirmed_receiver(self):
+        self.merge()
+        done, link = self.step(), self.host.link
+        given = dict(ref="example/receipt/1", recipient="owner", verified=True)
+        for step, row, value in (
+                (dict(done, action="wait_main_ci"), link, given),
+                (done, dict(link, head=BASE), given), (done, dict(link, number=2), given),
+                (done, dict(link, repo="other/owner"), given),
+                (done, link, dict(given, recipient="other")), (done, link, dict(given, verified=False)),
+                (done, link, dict(given, ref=" ")), (done, link, dict(ref="x", recipient="owner")),
+                (done, link, dict(given, revoked=True)), (done, link, dict(given, note="extra"))):
+            with self.subTest(step=step["action"], value=value), self.assertRaises(ValueError):
+                flow.receipt(step, row, value, "original")
+        archived = flow.receipt(done, link, given, "original")
+        self.assertEqual((archived["request"], archived["base"], archived["decision"]["request"]),
+                         ("original", BASE, "original"))
+
+    def command(self, argv, value, raw=None):
+        out = StringIO()
+        with patch("sys.argv", ["pr_flow.py", *map(str, argv)]), patch("sys.stdout", out), \
+                patch("sys.stderr", out), patch.object(flow, "pages", self.host.reader()), \
+                patch("sys.stdin", SimpleNamespace(buffer=BytesIO(raw or json.dumps(value).encode()))):
+            return flow.main(), out.getvalue()
+
+    def receive(self, *, previous=None):
+        paths = [self.directory / f"{name}.json" for name in ("host", "links", "previous")]
+        for path, value in zip(paths, (self.host.host, self.host.links, previous)):
+            path.write_text(json.dumps(value), encoding="utf-8")
+        extra = [] if previous is None else ["--previous", paths[2]]
+        return self.command(["receive", *paths[:2], "A", *extra],
+                            dict(ref="example/receipt/1", recipient="owner", verified=True))
+
+    def test_commands_refuse_ambiguous_input_and_hide_raw_errors(self):
+        self.merge()
+        self.assertEqual(self.receive()[0], 0)
+        paths = [self.directory / f"{name}.json" for name in ("host", "links")]
+        given = b'{"ref": "a", "ref": "b", "recipient": "owner", "verified": true}'
+        double = json.dumps(self.verdict()).encode().replace(b'"id":', b'"id": "first", "id":')
+        for argv, raw in ((["receive", *paths, "A"], given), (["record", self.directory], double)):
+            code, out = self.command(argv, None, raw)
+            self.assertEqual(code, 1)
+            self.assertIn("duplicate", out)
+        self.assertEqual(self.journal(), b"")
+        good = dict(ref="a", recipient="owner", verified=True)
+        for argv, raw in ((["receive", *paths, "secret-task"], None), (["receive", *paths, "A"], b"secret-text"),
+                          (["receive", self.directory / "secret-file", paths[1], "A"], None)):
+            code, out = self.command(argv, good, raw)
+            self.assertEqual((code, out), (1, "hold: missing or unreadable evidence\n"))
+
+    def test_commands_keep_the_journal_outside_the_checkout(self):
+        inside = flow.ROOT / "journal"
+        for argv in (["record", inside], ["next", REPO, 11, BASE, HEAD, inside]):
+            code, out = self.command(argv, self.verdict())
+            self.assertEqual(code, 1)
+            self.assertIn("separate review directory", out)
+        self.assertFalse(inside.exists())
+        self.assertEqual(self.command(["record", self.directory], self.verdict())[0], 0)
+        with patch.object(flow, "next_step", return_value=dict(action="wait_ci")) as asked:
+            code, out = self.command(["next", REPO, 11, BASE, HEAD, self.directory], None)
+        self.assertEqual((code, json.loads(out)), (0, dict(action="wait_ci")))
+        asked.assert_called_once_with(REPO, 11, BASE, HEAD, self.directory)
+
+    def test_receive_adds_the_receipt_and_recomputes_the_remaining_work(self):
+        self.merge()
+        for archived in ({}, dict(request=self.host.host["orders"]["A"]["run"], base=BASE)):
+            with self.subTest(archived=archived), patch.dict(self.host.link, archived):
+                code, out = self.receive(previous=dict(repo=REPO, pending=[11]))
+                self.assertEqual(code, 0, out)
+                result = json.loads(out)
+                self.assertEqual(result["links"]["A"]["decision"]["commit"], MERGE)
+                self.assertEqual(result["refresh"]["states"], {"A": "received"})
+                self.assertEqual(result["refresh"]["remaining"], ["B", "C"])
+        self.assertEqual(self.receive(previous=dict(repo="other/owner", pending=[]))[0], 1)
+        paths = [self.directory / f"{name}.json" for name in ("host", "links", "previous")]
+        paths[2].write_text("null", encoding="utf-8")  # Not the same as an omitted option.
+        code, out = self.command(["receive", *paths[:2], "A", "--previous", paths[2]],
+                                 dict(ref="example/receipt/1", recipient="owner", verified=True))
+        self.assertEqual(code, 1)
+        self.assertIn("previous checkpoint", out)
+
+    def test_the_receipt_survives_later_policy_and_source_revisions(self):
+        self.merge()
+        self.host.links = json.loads(self.receive()[1])["links"]
+        self.host.host["board"]["observed"]["issue-1"]["version"] = "v2"
+        for policy in ({}, dict(return_value="revised")):
+            with patch.object(flow.sync.dev, "binding", **policy) if policy else patch.dict({}):
+                report = self.host.refresh()
+                self.assertEqual((report["states"], report["remaining"], report["roadmap"]["assigned"]),
+                                 ({"A": "received"}, ["B", "C"], {"ag": "B"}))
+                self.assertIsNotNone(report["preview"])
+
+    def test_receive_never_hides_a_changed_run_or_an_earlier_decision(self):
+        self.merge()
+        archived = dict(request=self.host.host["orders"]["A"]["run"], base=BASE)
+        link = dict(self.host.link, **archived)
+
+        def held(why, links=None):
+            with patch.dict(self.host.links, links or {"A": link}):
+                code, out = self.receive()
+            self.assertEqual(code, 1, out)
+            self.assertIn(why, out)
+
+        with patch.dict(self.host.host["live"]["A"], invalid_reason="withdrawn"):
+            held("state is refresh")
+        held("state is refresh", {"A": dict(link, run="other")})
+        held("state is refresh", {"A": dict(link, base=TREE)})
+        held("state is unavailable", {"A": link, "B": link})  # One PR cannot settle two tasks.
+        held("no PR is bound", {"A": None})
+        for kind in ("rejected", "received"):
+            self.host.decide(kind)
+            decision = dict(self.host.link.pop("decision"), request=link["request"])
+            held(f"state is {kind}", {"A": dict(link, decision=decision)})
+        with patch.object(flow.sync, "refresh", side_effect=[
+                {"states": {"A": "receive"}}, {"states": {"A": "refresh"}}]):
+            held("not received")
+
+    def test_reads_use_the_existing_reader_and_every_page(self):
+        with patch.object(flow.gate, "github", return_value=1) as single:
+            self.assertEqual(flow.pages("x", False), 1)
+        single.assert_called_once_with("x")
+        with patch.object(flow.subprocess, "check_output", return_value=b"[[1], [2]]") as call:
+            self.assertEqual(flow.pages("x", True), [[1], [2]])
+        call.assert_called_once_with(["gh", "api", "--hostname", "github.com", "--paginate", "--slurp", "x"],
+                                     stderr=flow.subprocess.PIPE, timeout=120)
+        with patch.object(flow.subprocess, "check_output", return_value=b'[{"a": 1, "a": 2}]'), \
+                self.assertRaisesRegex(ValueError, "duplicate"):
+            flow.pages("x", True)
+
+
+if __name__ == "__main__":
+    unittest.main()

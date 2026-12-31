@@ -2,7 +2,7 @@
 
 ホストは変更を正本に記録し、待受中の相手に確認の合図だけを渡します。合図に本文、作業権限、認証情報を含めません。
 
-[gui_issue_watch.py](gui_issue_watch.py) · [gui_issue_feed.py](gui_issue_feed.py) · [test_gui_issue.py](test_gui_issue.py)
+[gui_issue_watch.py](gui_issue_watch.py) · [gui_issue_feed.py](gui_issue_feed.py) · [test_gui_issue.py](test_gui_issue.py) · [unharness/issue_feed.py](../../unharness/issue_feed.py)
 
 ## 試験手順
 

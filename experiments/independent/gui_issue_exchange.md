@@ -2,7 +2,7 @@
 
 3人の参加者に対して、送信元と宛先が異なる6方向を作ります。通知で気付いた時刻、変更を読んだ時刻、返答を受領した時刻を分けます。
 
-[gui_issue_feed.py](gui_issue_feed.py) · [gui_checkpoint.py](gui_checkpoint.py) · [gui_notify.py](gui_notify.py) · [gui_lane.py](gui_lane.py)
+[gui_issue_feed.py](gui_issue_feed.py) · [gui_checkpoint.py](gui_checkpoint.py) · [gui_notify.py](gui_notify.py) · [gui_lane.py](gui_lane.py) · [unharness/issue_feed.py](../../unharness/issue_feed.py)
 
 ## 試験手順
 

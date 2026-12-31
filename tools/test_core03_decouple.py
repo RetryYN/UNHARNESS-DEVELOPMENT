@@ -735,6 +735,8 @@ assert all(repo_root not in Path(p).resolve().parents and Path(p).resolve() != r
 assert not (bundle / "experiments").exists()
 
 import instruction_watch
+legacy_dir = bundle / "experiments" / "independent"
+assert all(Path(p).resolve() != legacy_dir for p in sys.path if p), sys.path
 import progress_sync
 import pr_flow
 import worker_dispatch
@@ -784,6 +786,27 @@ print("SHIM_OK")
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("SHIM_OK", proc.stdout)
+
+    def test_issue_feed_shim_keeps_preset_search_path(self):
+        unharness_dir = str(ROOT / "unharness")
+        shim_dir = str(ROOT / "experiments" / "independent")
+        check_shim = r"""
+import sys
+unharness_dir, shim_dir = sys.argv[1], sys.argv[2]
+sys.path[:0] = [unharness_dir, shim_dir]
+before = list(sys.path)
+import gui_issue_feed
+assert sys.path == before, (before, sys.path)
+print("SHIM_PATH_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", "-c", check_shim, unharness_dir, shim_dir],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("SHIM_PATH_OK", proc.stdout)
 
 
 if __name__ == "__main__":

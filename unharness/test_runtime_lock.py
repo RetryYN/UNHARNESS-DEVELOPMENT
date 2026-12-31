@@ -5,6 +5,7 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 import time
 import unittest
@@ -192,6 +193,47 @@ class RuntimeLocks(unittest.TestCase):
               self.assertRaises(sqlite3.OperationalError)):
             case.ctrl.limit(case.t, 1)
         self.assertEqual((model.tries, model.now), ([3000], 3000))
+
+    def test_watch_writes_take_a_lock_released_between_native_checks(self):
+        import supervised
+
+        receiver = rt.os.getpid()
+        child = Mock(pid=receiver + 1, returncode=0,
+                     args=[sys.executable, "-E", "-s", "-B", *rt.COMMANDS["test"]])
+        parent = Mock(pid=receiver)
+        parent.wait.return_value = supervised._RECOVER_EXITED
+        for name, phase in (("permit", "permitted"), ("exited", "exited"),
+                            ("recover", "exited"), ("_resolve", "exited")):
+            with self.subTest(write=name):
+                case = self.ledger_case()
+                watch = supervised.Watch(case.path, "owner", receiver)
+                with rt.transaction(case.path) as db:
+                    db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'claimed',NULL,NULL,NULL)",
+                               (*supervised.key(case.t), case.t.pool, case.t.reservation))
+                    watch.claim(db, case.t)
+                if name != "permit":
+                    watch.permit(case.t)
+                    with rt.transaction(case.path) as db:
+                        started = rt.now_ms()
+                        db.execute("UPDATE launches SET state='running',started=?", (started,))
+                        watch.started(db, case.t, child, started)
+                if name in ("recover", "_resolve"):
+                    watch.exited(case.t, child, 0, "finished")
+                write = partial(getattr(watch, name), *{
+                    "permit": (case.t,), "exited": (case.t, child, 0, "finished"),
+                    "recover": (parent, {}), "_resolve": (parent, case.t, {})}[name])
+                model = Contended(1, self.between_native_checks)
+                # Windows has no SIGKILL, which the recovery writes compare exit codes against.
+                with (patch.object(supervised, "signal", Mock(SIGKILL=9)),
+                      patch.object(rt, "time", model.clock),
+                      patch.object(rt.sqlite3, "connect", model.connect)):
+                    write()
+                self.assertEqual(set(model.tries), {5})
+                self.assertAlmostEqual(model.now, 340, delta=5)
+                with rt.transaction(case.path) as db:
+                    self.assertEqual(db.execute("SELECT phase FROM watch_record").fetchone()[0], phase)
+                if name in ("recover", "_resolve"):
+                    self.assertEqual(case.launches(), [("op", "finished", 0)])
 
     def test_stop_uses_a_gap_that_opens_after_its_first_short_wait(self):
         case = self.ledger_case()

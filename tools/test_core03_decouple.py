@@ -404,6 +404,76 @@ print("MANDATE_STANDALONE_OK")
 """
 
 
+FEATURES_STANDALONE_SCRIPT = r"""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+bundle = Path(sys.argv[1]).resolve()
+fixtures = Path(sys.argv[2]).resolve()
+repo_root = Path(sys.argv[3]).resolve()
+sys.path[:0] = [str(bundle / "unharness"), str(bundle / "tools")]
+assert all(repo_root not in Path(p).resolve().parents and Path(p).resolve() != repo_root for p in sys.path if p)
+assert not (bundle / "docs").exists()
+assert not (bundle / "experiments").exists()
+
+import development as dev
+from process_plan import compile_plan
+
+ext_design = fixtures / "docs" / "design"
+catalog_path = ext_design / "process.json"
+catalog_dict = json.loads(catalog_path.read_text(encoding="utf-8"))
+policy_path = fixtures / "HARNESS-POLICY.md"
+
+repo = fixtures / "feat_repo"
+repo.mkdir()
+(repo / "a.txt").write_bytes(b"v1\n")
+subprocess.check_call(["git", "init", "-q"], cwd=repo)
+subprocess.check_call(["git", "config", "core.autocrlf", "false"], cwd=repo)
+subprocess.check_call(["git", "config", "user.name", "UNHARNESS"], cwd=repo)
+subprocess.check_call(["git", "config", "user.email", ""], cwd=repo)
+subprocess.check_call(["git", "add", "a.txt"], cwd=repo)
+subprocess.check_call(["git", "commit", "-q", "-m", "init"], cwd=repo)
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+task = dict(
+    id="T-F", title="Feature Task", state="open", priority=0,
+    registered="2026-01-01T00:00:00+00:00", owners=["w0"],
+    sources={"REQ": "v1"},
+)
+order = dict(
+    run="rF", reference="REQ", root=str(repo), base=head, head=head,
+    paths=["a.txt"], target="test",
+    config=dict(project="feat-proj", reason="check", profile="Micro", risks=[], features=["F-001"]),
+)
+
+# 1. catalog=Path("ext_design/process.json") auto-derives design_dir = ext_design
+plan_from_path = compile_plan(order["config"], catalog=catalog_path)
+assert "F-001" in plan_from_path["features"] and "F-003" in plan_from_path["features"], plan_from_path["features"]
+ident_path = dev.identity(task, order, policy_path=policy_path, catalog=catalog_path)
+live_path = dict(
+    enabled=True, expires=10**13,
+    snapshot=dict(plan=ident_path["plan"], run=ident_path["run"], target="test",
+                  as_of=0, attempts=[], covered=ident_path["steps"]),
+    grants={},
+)
+res_path, dirty_path = dev.inspect(task, order, live_path, 1, policy_path=policy_path, catalog=catalog_path)
+assert not dirty_path and res_path["steps"]["scope"]["state"] == "unstarted"
+
+# 2. catalog=dict + explicit design_dir=ext_design produces identical plan and passes inspect
+plan_from_dict = compile_plan(order["config"], catalog=catalog_dict, design_dir=ext_design)
+assert plan_from_dict["features"] == plan_from_path["features"]
+ident_dict = dev.identity(task, order, policy_path=policy_path, catalog=catalog_dict, design_dir=ext_design)
+assert ident_dict == ident_path
+res_dict, dirty_dict = dev.inspect(task, order, live_path, 1, policy_path=policy_path,
+                                   catalog=catalog_dict, design_dir=ext_design)
+assert not dirty_dict and res_dict["steps"]["scope"]["state"] == "unstarted"
+
+print("FEATURES_STANDALONE_OK")
+"""
+
+
 class Core03DecoupleTests(unittest.TestCase):
     def test_standalone_bundle_without_repo_files(self):
         with TemporaryDirectory() as tmp:
@@ -571,6 +641,28 @@ class Core03DecoupleTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("MANDATE_STANDALONE_OK", proc.stdout)
+
+    def test_standalone_features_compile_and_inspect(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            for name in ("tools", "unharness"):
+                shutil.copytree(ROOT / name, bundle / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+            shutil.copytree(ROOT / "docs/design", fixtures / "docs/design")
+            shutil.copytree(ROOT / "docs/vmodel", fixtures / "docs/vmodel")
+            shutil.copyfile(ROOT / "HARNESS-POLICY.md", fixtures / "HARNESS-POLICY.md")
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", "-c", FEATURES_STANDALONE_SCRIPT,
+                 str(bundle), str(fixtures), str(ROOT)],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("FEATURES_STANDALONE_OK", proc.stdout)
 
 
 if __name__ == "__main__":

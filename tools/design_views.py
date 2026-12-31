@@ -167,8 +167,9 @@ def read_feature(key, *, design_dir=None):
     return feature
 
 
-def load_scoped(ids):
+def load_scoped(ids, *, design_dir=None):
     """Validate requested features, their prerequisites and the shared records they cite."""
+    base = DESIGN if design_dir is None else Path(design_dir)
     references(ids, "F", required=True)
     pending = deque(ids)
     selected = {}
@@ -176,16 +177,21 @@ def load_scoped(ids):
         key = pending.popleft()
         if key in selected:
             continue
-        f = selected[key] = read_feature(key)
+        f = selected[key] = read_feature(key) if design_dir is None else read_feature(key, design_dir=base)
         parents = f.get("depends_on")
         references(parents, "F")
         pending.extend(parents)
     changes = list(selected.values())
-    validate_features(changes, scoped=True)
-    check_references(changes, ROOT / "docs/vmodel", shared_findings)
+    if design_dir is None:
+        validate_features(changes, scoped=True)
+        check_references(changes, ROOT / "docs/vmodel", shared_findings)
+    else:
+        validate_features(changes, scoped=True, design_dir=base)
+        check_references(changes, base.parent / "vmodel", lambda keys: shared_findings(keys, design_dir=base))
     quality = {q for f in changes for c in f["cases"] for q in c["quality"]}
     if quality:
-        catalog = [q for q in read(QUALITY) if isinstance(q, dict) and isinstance(q.get("id"), str)
+        quality_path = QUALITY if design_dir is None else base / "quality.json"
+        catalog = [q for q in read(quality_path) if isinstance(q, dict) and isinstance(q.get("id"), str)
                    and q["id"] in quality]
         check_quality(changes, catalog, scoped=True)
     return changes
@@ -271,9 +277,10 @@ def project(data, docs):
     docs[FEATURE] = "\n".join(lines) + "\n"
 
 
-def readable_definitions():
+def readable_definitions(design_dir=None):
     """Reverse lookup for AT and inline FND IDs. Never use a stale generated copy."""
-    for path in FEATURES.glob("F-*.json"):
+    features_dir = FEATURES if design_dir is None else Path(design_dir) / "features"
+    for path in features_dir.glob("F-*.json"):
         try:
             f = read(path)
         except (OSError, ValueError, RecursionError):
@@ -283,10 +290,10 @@ def readable_definitions():
             yield path.stem, f
 
 
-def shared_findings(keys):
+def shared_findings(keys, *, design_dir=None):
     """Reusing another feature's research does not depend on its implementation."""
     found = set()
-    for owner, f in readable_definitions():
+    for owner, f in readable_definitions(design_dir=design_dir):
         links = f.get("links")
         entries = links.get("findings") if isinstance(links, dict) else None
         if not isinstance(entries, list):

@@ -1266,7 +1266,7 @@ class WorkerDispatch(unittest.TestCase):
 
     def test_live_expires_seals_permanently_even_when_control_board_is_broken(self):
         data = json.loads(self.control.read_bytes())
-        live_exp = self.now + 10_000
+        live_exp = self.now + 600_000
         data["live"]["A"]["expires"] = live_exp
         self.write("control.json", data)
         self.ok("reserve")
@@ -1445,24 +1445,25 @@ class WorkerDispatch(unittest.TestCase):
     def test_lead_expiry_in_precheck_seals_until_next_epoch_reconnect(self):
         self.ok("reserve")
         host, _ = wd.Dispatch(self.host)._open()
-        lead_exp = self.now + 500
+        job = host.status(OP)
+        lead_exp = job["issued"] + 600_000
+        self.assertLess(lead_exp, job["expires"])
         with wd.transaction(host.path) as db:
             db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
                        (lead_exp, host.scope, self.config["lead"]))
         # (c) Expire lead in _precheck, then roll clock back 1ms
         with patch.object(wd, "now_ms", return_value=lead_exp):
             self.refused("inactive connection", "sending", OP)
-        # Same lead epoch stays refused even after rollback (both via Dispatch and direct Session.start)
+        # Same lead epoch stays refused even after rollback (via Dispatch, direct Session.ack and Session.start)
         with patch.object(wd, "now_ms", return_value=lead_exp - 1):
             self.refused("inactive connection", "sending", OP)
-        # Also verify Session.start direct bypass is blocked
-        job = host.status(OP)
         session = wd.Dispatch(self.host).session(host, job["actor"])
         host.clock = lambda: lead_exp - 1
-        for notice in session.listen():
-            if (notice["operation"], notice["kind"]) == (OP, "request"):
-                session.ack(notice["seq"])
-        with self.assertRaises(ValueError):
+        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
+        self.assertEqual(len(notices), 1)
+        with self.assertRaisesRegex(ValueError, "inactive connection: lead"):
+            session.ack(notices[0]["seq"])
+        with self.assertRaisesRegex(ValueError, "inactive connection: lead"):
             session.start(OP, job["generation"], job["target"], job["brief"]["question"])
         # Reconnect lead with epoch + 1 -> same reservation succeeds
         with wd.transaction(host.path) as db:

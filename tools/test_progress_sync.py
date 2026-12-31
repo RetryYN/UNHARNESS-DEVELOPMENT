@@ -903,7 +903,8 @@ class Progress(unittest.TestCase):
         with patch.dict(self.host["live"], A={}):
             self.assertEqual(self.refresh()["states"], {"A": "unavailable"})
         for change, state in ((dict(invalid_reason="lineage"), "refresh"), (dict(snapshot=None), "unavailable"),
-                              (dict(snapshot=dict(live["snapshot"], plan="other")), "unavailable")):
+                              (dict(snapshot=dict(live["snapshot"], plan="other")), "unavailable"),
+                              (dict(snapshot=dict(live["snapshot"], plan="other", attempts=[])), "unavailable")):
             with self.subTest(change=change), patch.dict(live, change):
                 held = self.refresh()
                 self.assertEqual(held["states"], {"A": state})

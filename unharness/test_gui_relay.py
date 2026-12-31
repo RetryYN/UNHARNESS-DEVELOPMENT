@@ -583,6 +583,28 @@ class Relay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expired request"):
             Session(self.reopen(), ag.peer).ack(seq)
 
+    def test_ack_keeps_entry_and_late_expiry_across_nonmonotone_retries(self):
+        self.offer()
+        ag = self.ui["ag"]
+        seq = ag.listen()[0]["seq"]
+        for ticks, floor in (((599, 598), 599), ((599, 600), 600), ((598,), 600), ((599,), 600)):
+            self.host.clock = iter(ticks).__next__
+            with self.assertRaisesRegex(ValueError, "expired request"):
+                ag.ack(seq)
+            job = self.reopen().status("one")
+            self.assertEqual(job.get("start_floor"), floor)
+            self.assertNotIn("acknowledged", job)
+
+    def test_expired_offer_precedes_time_dependent_verification(self):
+        self.offer()
+        ag = self.ui["ag"]
+        seq = ag.listen()[0]["seq"]
+        self.host._verify = lambda job: self.now < job["expires"]
+        for self.now in (600, 599):
+            with self.assertRaisesRegex(ValueError, "expired request"):
+                ag.ack(seq)
+        self.assertEqual(self.host.status("one")["start_floor"], 600)
+
     def test_expired_connection_at_ack_is_retired(self):
         self.offer()
         ag = self.ui["ag"]

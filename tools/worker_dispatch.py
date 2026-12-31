@@ -25,7 +25,7 @@ from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
-from gui_relay import Peer, Session, Supervisor, _ExpiredConnection, _current, _encode, _hold_start, _load, _retire
+from gui_relay import Peer, Session, Supervisor, _ExpiredConnection, _StartHold, _current, _encode, _hold_start, _load, _retire
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
 
@@ -176,12 +176,12 @@ class Dispatch:
             peers, jobs = self._inspect_ro_state()
             self._check_seat_conflicts(peers, jobs)
         ledger = Ledger(self._ledger_path)
-        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+        host = Supervisor(ledger, *self._ids, verify=self.verify, verify_start=self.verify_start, clock=lambda: now_ms())
         if allow_register and host._control is None:
             try:
                 host.use_development(configured)
             except (sqlite3.IntegrityError, ValueError):
-                host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+                host = Supervisor(ledger, *self._ids, verify=self.verify, verify_start=self.verify_start, clock=lambda: now_ms())
                 dev.require(host._control is not None, "development scope not enabled")
         dev.require(host.development_path() == configured, "changed control path")
         return host, configured
@@ -264,7 +264,7 @@ class Dispatch:
         dev.require(bound == configured, "changed control path")
         return configured
 
-    def problem(self, job, *, _db=None, starting=False):
+    def problem(self, job, *, _db=None, starting=False, at=None):
         """What the configuration alone decides. The supervisor asks again inside its own transactions."""
         limit = PHASES.get(job["phase"], ("unknown phase",))[0]
         try:
@@ -283,16 +283,15 @@ class Dispatch:
                     and job["route"] == self.route(job["actor"]).key())
         except dev.INVALID:
             same = False
-        at = now_ms()
+        at = now_ms() if at is None else at
         expired_start = starting and limit == "offer" and at >= job["expires"]
         if same and mandated:
             try:
                 same = self._covered(job, _db, at, expiry_only=expired_start)
             except dev.INVALID:
                 same = False
-        if same and starting and limit == "offer":
-            if expired_start:
-                _hold_start(_db, self._scope, job, job["expires"])
+        if same and expired_start:
+            _hold_start(_db, self._scope, job, at)
         if not same or (mandated and expired_start):
             return (("mandate expired, withdrawn or changed" if mandated else "permit withdrawn or changed")
                     + ": restore it, or stop the work with the supervisor")
@@ -348,7 +347,7 @@ class Dispatch:
             return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
         return None
 
-    def blocked(self, db, job, check, *, starting=False, readings=None):
+    def blocked(self, db, job, check, *, starting=False):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
         why = self._precheck(db, job, starting=starting)
         if why:
@@ -356,20 +355,26 @@ class Dispatch:
         try:
             check(db, deepcopy(job))
         except ValueError as exc:
-            if starting and readings:
-                _hold_start(db, self._scope, job, max(readings))
+            if starting and isinstance(exc, _StartHold):
+                _hold_start(db, self._scope, job, exc.at)
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 
     def ready(self, job, *, starting=False):
         with self._tx() as (db, _, _):
+            job = _load(db, self._scope, job["operation"], job["generation"])
             why = self._precheck(db, job, starting=starting)
         dev.require(why is None, why)
         readings = []
         check = self.observe(job, readings=readings)
         with self._tx() as (db, _, _):
-            why = self.blocked(db, job, check, starting=starting, readings=readings)
+            job = _load(db, self._scope, job["operation"], job["generation"])
+            why = self.blocked(db, job, check, starting=starting)
         dev.require(why is None, why)
+        return job
+
+    def verify_start(self, db, job, at):
+        return self.problem(job, _db=db, at=at) is None
 
     def verify(self, job):
         return self.problem(job) is None
@@ -426,7 +431,7 @@ class Dispatch:
         peers, jobs = self._inspect_ro_state()
         self._check_seat_conflicts(peers, jobs)
         ledger = Ledger(self._ledger_path)
-        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+        host = Supervisor(ledger, *self._ids, verify=self.verify, verify_start=self.verify_start, clock=lambda: now_ms())
         with transaction(host.path) as db:
             bound_in_tx = host._bound_path(db)
             if bound_in_tx is None:
@@ -508,7 +513,8 @@ class Dispatch:
     def letter(self, operation):
         job = self.job(operation)
         dev.require(self.part(job) == "letter", "the letter was already accepted")
-        self.ready(job)
+        job = self.ready(job)
+        dev.require(self.part(job) == "letter", "the letter was already accepted")
         brief, order, generation = job["brief"], self.order(job), job["generation"]
 
         def at(ms):
@@ -630,11 +636,17 @@ class Dispatch:
         host, _ = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job, starting=True)
+        job = self.ready(job, starting=True)
         session = self.session(host, job["actor"])
-        for notice in session.listen():
-            if (notice["operation"], notice["kind"]) == (operation, "request"):
-                session.ack(notice["seq"])
+        # A general inbox poll may silently filter an expired request. Let ack
+        # check just this notification and persist its refusal under the lock.
+        with self._tx(host, self.configured) as (db, _, _):
+            notice = db.execute("""SELECT seq FROM gui_mail WHERE scope=? AND recipient=?
+                                AND operation=? AND generation=? AND kind='request'
+                                AND acknowledged IS NULL""",
+                                (self._scope, job["actor"], operation, job["generation"])).fetchone()
+        if notice:
+            session.ack(notice["seq"])
         out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
         self.keep(job, "start", message, body)  # Only an accepted reply uses up its message ID.
         return dict(out, next="sending, for the start confirmation")
@@ -744,11 +756,11 @@ class Dispatch:
         rows = [dict(operation=op, phase="unreserved", next="reserve")
                 for op in self.config["permits"] if op not in booked]
         for operation in booked:
-            job = host.status(operation)
-            phase = job["phase"]
-            if PHASES[phase][0] == "closed":
-                continue
             with self._tx(host, configured) as (db, _, _):
+                job = _load(db, self._scope, operation)
+                phase = job["phase"]
+                if PHASES[phase][0] == "closed":
+                    continue
                 sends = {part: self.sends(db, job, part) for part in ("letter", "run")}
                 pre_why = self._precheck(db, job)
             if pre_why:
@@ -756,7 +768,9 @@ class Dispatch:
             else:
                 check = self.observe(job, unsent=phase == "started" and not sends["run"])
                 with self._tx(host, configured) as (db, _, _):
-                    why = self.blocked(db, job, check)
+                    current = _load(db, self._scope, operation)
+                    why = (self.blocked(db, current, check) if current == job
+                           else "reservation changed: refresh status")
             row = dict(operation=operation, generation=job["generation"], phase=phase)
 
             def after(part, step):

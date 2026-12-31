@@ -885,6 +885,10 @@ def granted(data):
             for step, grant in live["grants"].items() if isinstance(grant, dict)]
 
 
+class AssignmentClockError(ValueError):
+    """The original request is intact but its time window is no longer valid."""
+
+
 def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None, design_dir=None):
     """Perform slow Git observations before the GUI transaction. Verify the input again inside."""
     ext = _ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)
@@ -906,6 +910,11 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
     order, live = data["orders"][key], data["live"][key]
     if live.get("invalid_reason"):
         raise LineageHold(live["invalid_reason"])
+    entered = now
+    # Diagnose expiry only after checking the same request at its last valid tick.
+    # The verifier below always checks the actual entry and current time.
+    if starting and live["enabled"] is True and whole(live["expires"]) and live["expires"] > 0:
+        now = min(now, live["expires"] - 1)
     grant = live["grants"][step]
     identifiers(grant["workers"], "granted workers")
     authors = contributors(data, key, target(order, live)) if step in INDEPENDENT else set()
@@ -979,8 +988,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
 
     def verify(db, job, clock):
         brief = job["brief"]
-        require(revision(current(host, db, **ext)) == revision(data)
-                and now <= clock() < live["expires"],
+        require(revision(current(host, db, **ext)) == revision(data),
                 "changed or expired assignment")
         try:
             current_id = identity(task, order, **ext)
@@ -1040,6 +1048,8 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
             head = output["head"] if output.get("operation") == operation else job["target"]
             require(job.setdefault("output_head", head) == head, "changed build output")
         require(independent(job["actor"], job["family"], authors), "reviewer not independent")
+        if not entered <= clock() < live["expires"]:
+            raise AssignmentClockError("changed or expired assignment")
         job["process_step"] = step
     return verify
 

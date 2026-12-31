@@ -267,6 +267,48 @@ class MandateDispatch(Case):
             self.assertEqual(self.d.ok("reserve")["scheduled"], {})
         self.assertEqual(self.d.ok("status"), [])
 
+    def test_scope_match_rejects_invalid_rules_even_when_ignoring_expiry(self):
+        dispatch = wd.Dispatch(self.d.host)
+        rule = dispatch.mandate("m1")
+        run = self.data["live"]["A"]["snapshot"]["run"]
+        for changes in (dict(revoked=True), dict(is_revoked=lambda: True), dict(max_operations=True),
+                        dict(steps=frozenset({"scope"})), dict(steps=frozenset({"merge"})),
+                        dict(features=frozenset({"F-010"})), dict(targets=frozenset({"other"}))):
+            candidate = replace(rule, **changes)
+            step = "merge" if "merge" in candidate.steps else "build"
+            self.assertFalse(ds.mandate_scope_matches(self.d.control, candidate, "A", run, step, set()))
+
+    def test_changed_request_never_records_a_clock_refusal(self):
+        self.reserve()
+        self.sent("m-sent")
+        args = self.ack()
+        for change in (lambda d: d["live"]["A"].update(enabled=False),
+                       lambda d: d["orders"]["A"].update(paths=["outside/"]),
+                       lambda d: d["board"]["tasks"][0].update(feature="F-010"),
+                       lambda d: d["live"]["A"]["snapshot"].update(holds={"build": "security"})):
+            data = deepcopy(self.data)
+            change(data)
+            self.d.write("control.json", data)
+            for at in (self.now + 10000, self.until):
+                with self.at(at):
+                    self.unchanged("", *args)
+        self.d.write("control.json", self.data)
+        with self.at(self.now + 9999):
+            self.d.ok(*args)
+
+    def test_ack_reaches_mandate_expiry_during_verification(self):
+        self.reserve()
+        self.sent("m-sent")
+        dispatch = wd.Dispatch(self.d.host)
+        host, _ = dispatch._open()
+        session = dispatch.session(host, "dev")
+        seq = session.listen()[0]["seq"]
+        with patch.object(wd, "now_ms", side_effect=[self.until - 1, self.until]):
+            with self.assertRaises(ValueError):
+                session.ack(seq)
+        with self.at(self.until - 1):
+            self.unchanged("not ready", *self.ack())
+
     def test_shorter_proof_cannot_reopen_under_a_still_valid_mandate(self):
         end = self.now + 60_000
         self.config["seats"]["dev"]["proofs"]["implementation"]["expires_at"] = end

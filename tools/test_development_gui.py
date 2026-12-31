@@ -94,6 +94,31 @@ class DevelopmentGUI(unittest.TestCase):
         self.g.take("ag", offers["B-scope"]["task"])
         self.g.take("claude", offers["A-judge"]["task"])
 
+    def test_preparation_expiry_precedes_a_rolled_back_entry(self):
+        self.live["expires"] = 1000
+        self.save()
+        self.g.host.use_development(self.path)
+        self.g.offer(self.task, "ag", self.brief)
+        self.worker.ack(self.worker.listen()[0]["seq"])
+        self.g.host.clock = iter((600, 600, 599, 599, 599)).__next__
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            self.worker.start("A-scope", 1, self.repo.base, "q1")
+        self.assertEqual(self.g.reopen().status("A-scope")["start_floor"], 600)
+
+    def test_start_remembers_preparation_and_verification_readings(self):
+        self.live["expires"] = 600
+        self.save()
+        self.g.host.use_development(self.path)
+        self.g.offer(self.task, "ag", self.brief)
+        self.worker.ack(self.worker.listen()[0]["seq"])
+        for ticks, floor in (((598, 598, 598, 599, 598), 599),
+                             ((599, 599, 599, 600), 600),
+                             ((600, 600, 599), 600)):
+            self.g.host.clock = iter(ticks).__next__
+            with self.assertRaises(ValueError):
+                self.worker.start("A-scope", 1, self.repo.base, "q1")
+            self.assertEqual(self.g.reopen().status("A-scope")["start_floor"], floor)
+
     def test_shared_workers_first(self):
         self.shared_workers(["ag", "claude"])
 

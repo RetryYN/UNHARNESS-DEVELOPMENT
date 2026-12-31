@@ -102,14 +102,28 @@ def mandate_covers(control, mandates, mandate, request, run, step, operations, n
     active = {item.id: item for item in _valid_mandates(mandates, now)}
     if active.get(mandate.id) is not mandate:
         return False
-    return mandate_scope_matches(control, mandate, request, run, step, operations)
+    return _scope_matches(control, mandate, request, run, step, operations)
 
 
 def mandate_scope_matches(control, mandate, request, run, step, operations):
     """Check scope and usage only. Never authorizes an operation on its own."""
+    return _mandate_active(mandate, 0) and _scope_matches(control, mandate, request, run, step, operations)
+
+
+def _scope_matches(control, mandate, request, run, step, operations):
     try:
-        live_map = dev.read(control)["live"]
+        if step not in mandate.steps:
+            return False
+        data = dev.read(control)
+        live_map = data["live"]
         live = live_map[request]
+        task = next(t for t in data["board"]["tasks"] if t["id"] == request)
+        order = data["orders"][request]
+        if (not live["enabled"] or task.get("feature") not in mandate.features
+                or dev.target(order, live) not in mandate.targets
+                or live["snapshot"].get("holds", {}).get(step)
+                or dev.identity(task, order)["run"] != run):
+            return False
         # A handwritten grant for the step always takes precedence.
         if (live["snapshot"]["run"] != run or not isinstance(live["grants"], dict) or live["grants"].get(step)):
             return False

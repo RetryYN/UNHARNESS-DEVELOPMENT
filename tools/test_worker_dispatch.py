@@ -406,7 +406,7 @@ class WorkerDispatch(unittest.TestCase):
 
         every_step_refuses(("letter", OP), limit=None)
         write(order(paths=["outside/"]))  # Changed after the check: the letter still never shows another scope.
-        with patch.object(wd.Dispatch, "ready"):
+        with patch.object(wd.Dispatch, "ready", side_effect=lambda job: job):
             self.refused("not the booked order", "letter", OP)
         every_step_refuses(("sending", OP))
         self.ok("sending", OP)
@@ -445,6 +445,71 @@ class WorkerDispatch(unittest.TestCase):
         with patch.object(wd, "now_ms", return_value=cutoff - 1):
             self.refused("not ready", *args)
         self.assertNotIn("run", self.supervisor().status(OP))
+
+    def test_letter_reloads_after_another_caller_records_expiry(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        stale = dispatch.job(OP)
+        end = stale["expires"]
+        with patch.object(wd, "now_ms", return_value=end):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                dispatch.ready(stale, starting=True)
+        with patch.object(wd, "now_ms", return_value=end - 1), patch.object(dispatch, "job", return_value=stale):
+            with self.assertRaisesRegex(ValueError, "not ready"):
+                dispatch.letter(OP)
+            self.assertIn("not ready", dispatch.status()[0]["next"])
+
+    def test_unattributed_edit_does_not_set_a_clock_floor(self):
+        self.send()
+        loose = self.repo.root / "area" / "loose"
+        loose.write_bytes(b"x")
+        args = self.reply("start", self.ack(), "m-start")
+        at = self.now + 10000
+        with patch.object(wd, "now_ms", return_value=at):
+            self.refused("unattributed worktree edits", *args)
+        self.assertNotIn("start_floor", self.supervisor().status(OP))
+        loose.unlink()
+        with patch.object(wd, "now_ms", return_value=at - 1):
+            self.ok(*args)
+
+    def test_cli_ack_cannot_hide_expiry_inside_a_poll(self):
+        self.send()
+        end = self.supervisor().status(OP)["expires"]
+        args = self.reply("start", self.ack(), "m-start")
+        with patch.object(wd, "now_ms", side_effect=[end - 1] * 10 + [end] * 3 + [end - 1] * 20):
+            self.refused("", *args)
+        with patch.object(wd, "now_ms", return_value=end - 1):
+            self.refused("not ready", *args)
+
+    def test_direct_start_reaches_deadline_in_authority_check(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        host, _ = dispatch._open()
+        session = dispatch.session(host, "dev")
+        session.ack(session.listen()[0]["seq"])
+        job = host.status(OP)
+        end = job["expires"]
+        with patch.object(wd, "now_ms", side_effect=[end - 1] * 3 + [end]):
+            with self.assertRaises(ValueError):
+                session.start(OP, 1, job["target"], "q1")
+        with patch.object(wd, "now_ms", return_value=end - 1):
+            with self.assertRaises(ValueError):
+                session.start(OP, 1, job["target"], "q1")
+        self.assertEqual(host.status(OP)["start_floor"], end)
+
+    def test_live_deadline_crossed_during_locked_verification(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        job = dispatch.job(OP)
+        end = job["expires"] - 10000
+        data = json.loads(self.control.read_bytes())
+        data["live"]["A"]["expires"] = end
+        self.write("control.json", data)
+        with patch.object(wd, "now_ms", return_value=end - 1):
+            check = dispatch.observe(job, readings=[])
+        with patch.object(wd, "now_ms", return_value=end), dispatch._tx() as (db, _, _):
+            self.assertIn("request changed", dispatch.blocked(db, job, check, starting=True))
+        self.assertEqual(dispatch.job(OP)["start_floor"], end)
 
     def test_direct_session_checks_expiry_before_dispatch_verification(self):
         self.send()

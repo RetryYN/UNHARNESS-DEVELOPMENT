@@ -311,8 +311,9 @@ def _check_reviewer(db, host, job):
 class Supervisor:
     """Local single authority. Only the bound Session methods belong in an agent adapter."""
     def __init__(self, ledger, tenant, contract, project, *, verify, clock=now_ms, verify_renewal=None,
-                 verify_receipt_delegation=None):
+                 verify_receipt_delegation=None, verify_start=None):
         self.ledger, self.path, self.clock = ledger, ledger.path, clock
+        self._verify_start = verify_start
         self._verify = verify  # Host observes the target, write scope, authority and question again.
         self._verify_renewal = verify_renewal  # Trusted receipt lookup, never a peer assertion.
         self._verify_receipt_delegation = verify_receipt_delegation
@@ -397,7 +398,7 @@ class Supervisor:
         check = None
         reason = "reconcile development assignment"
         if self._control:
-            from development import INVALID, prepare
+            from development import AssignmentClockError, INVALID, prepare
             try:
                 check = prepare(self, operation, clock(), starting=starting, offers=offers, source=source)
             except INVALID as exc:
@@ -410,6 +411,10 @@ class Supervisor:
                 _expect(check is not None, reason)
                 try:
                     check(db, job, clock)
+                except AssignmentClockError as exc:
+                    if readings:
+                        raise _StartHold(f"changed development assignment: {exc}", job, max(readings)) from exc
+                    raise ValueError(f"changed development assignment: {exc}") from exc
                 except INVALID as exc:
                     raise ValueError(f"changed development assignment: {exc}") from exc
 
@@ -926,7 +931,7 @@ class Session:
     def __init__(self, host, peer):
         self.host, self.peer = host, peer
 
-    def _get(self, db, operation, generation, *, at=None, request=None):
+    def _get(self, db, operation, generation, *, at=None, request=None, readings=None):
         _expect(type(generation) is int, "missing generation")
         peer = _current(db, self.host.scope, self.peer, self.host.clock() if at is None else at)
         job = _load(db, self.host.scope, operation, generation)
@@ -937,6 +942,14 @@ class Session:
         if request and job["actor"] == self.peer.actor and job["phase"] in ("offered", "acknowledged"):
             if at >= job["expires"] or at < job.get("start_floor", 0):
                 raise _StartHold(request, job, at)
+            if self.host._verify_start:
+                observed = self.host.clock()
+                readings.append(observed)
+                if observed >= job["expires"] or observed < at:
+                    raise _StartHold(request, job, max(at, observed))
+                if self.host._verify_start(db, job, observed) is not True:
+                    raise _Unavailable("changed evidence or authority")
+                return job
         if not self.host.verify(job):
             raise _Unavailable("changed evidence or authority")
         return job
@@ -1037,7 +1050,9 @@ class Session:
             row = db.execute("SELECT * FROM gui_mail WHERE seq=? AND scope=? AND recipient=?",
                              (seq, scope, self.peer.actor)).fetchone()
             _expect(row, "notice missing")
-            job = self._get(db, row["operation"], row["generation"], at=self.host.clock(),
+            entered = self.host.clock()
+            readings = [entered]
+            job = self._get(db, row["operation"], row["generation"], at=entered, readings=readings,
                             request="expired request" if row["kind"] == "request" else None)
             at = self.host.clock()
             _current(db, scope, self.peer, at)
@@ -1045,8 +1060,8 @@ class Session:
                 _expect(row["kind"] == _resume(job, at), "superseded notice")
             if row["kind"] == "request" and row["acknowledged"] is None:
                 _expect(job["phase"] == "offered", "expired request")
-                if not _open(job, at) or at < job.get("start_floor", 0):
-                    raise _StartHold("expired request", job, at)
+                if not _open(job, at) or at < max(*readings, job.get("start_floor", 0)):
+                    raise _StartHold("expired request", job, max(*readings, at))
                 _check_reviewer(db, self.host, job)
             acknowledge(db, scope, self.peer.actor, seq, at)
             if row["kind"] == "request" and job["phase"] == "offered":
@@ -1060,16 +1075,13 @@ class Session:
         process = self.host._process(operation, starting=True, readings=readings)
         with _start_transaction(self.host, self.peer) as db:
             entered = max([*readings, self.host.clock()])
-            job = self._get(db, operation, generation, at=entered, request="not ready")
+            job = self._get(db, operation, generation, at=entered, request="not ready", readings=readings)
             _expect(job["actor"] == self.peer.actor and job["target"] == target and
                     job["brief"]["question"] == question, "wrong actor, target or question")
             if "run" in job:
                 return dict(start=False, run=job["run"], phase=job["phase"])
             _check_reviewer(db, self.host, job)
-            try:
-                process(db, job)
-            except ValueError as exc:
-                raise _StartHold(str(exc), job, max([entered, *readings])) from exc
+            process(db, job)
             at = self.host.clock()
             _current(db, self.host.scope, self.peer, at)
             rooms = _windows(db, job["booking"], at)

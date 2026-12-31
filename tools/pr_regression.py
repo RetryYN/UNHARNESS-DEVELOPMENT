@@ -7,14 +7,19 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 # Synchronized writers to one UNHARNESS ledger (9, 5, 9 and 9 processes respectively).
 SERIAL = {f"experiments/independent/test_{name}.py" for name in
           ("contention", "pr_process", "soak", "machine_soak")}
-# The longest file starts first, or the other worker waits for it at the end. It may not exist yet.
-LONGEST = "experiments/independent/test_pr_check.py"
+# Long files start first, or the other workers wait for them at the end. A missing one is ignored.
+LONGEST = (
+    "experiments/reserve/test_controllers.py",
+    "experiments/reserve/test_connect.py",
+    "experiments/independent/test_pr_check.py",
+)
 TOOLS_LONGEST = (
     "tools/test_development_gui.py",
     "tools/test_worker_dispatch.py",
@@ -102,15 +107,23 @@ def check_events(paths, lines):
         raise ValueError(f"Unexpected or missing Node suites: {seen ^ set(paths)}")
 
 
-def run(path, skips=None):
+def run(path, skips=None, logs=None):
     # An imported module or a test can exit(0) before unittest finishes.
     with tempfile.TemporaryDirectory() as tmp:
         done = Path(tmp) / "done"
+        started = time.monotonic()
         result = subprocess.run([sys.executable, "-B", __file__, path, done], cwd=ROOT,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        print(f"--- {path} (exit {result.returncode})\n{result.stdout.decode('utf8', 'replace')}", flush=True)
-        if result.returncode == 0 and not done.is_file():
-            print(f"Incomplete test run: {path}", flush=True)
+        log = (f"--- {path} (exit {result.returncode}, {time.monotonic() - started:.1f}s)\n"
+               f"{result.stdout.decode('utf8', 'replace')}\n")
+        incomplete = result.returncode == 0 and not done.is_file()
+        if incomplete:
+            log += f"Incomplete test run: {path}\n"
+        if logs is None:
+            print(log, end="", flush=True)
+        else:  # The caller prints it in a fixed order.
+            logs[path] = log
+        if incomplete:
             return 1
         if result.returncode == 0 and skips is not None:
             expected, skipped = json.loads(done.read_text(encoding="utf8"))
@@ -128,13 +141,20 @@ def main():
     if absent := sorted(SERIAL.difference(python)):  # Renamed, it would run beside the others.
         raise ValueError(f"Not collected, update SERIAL: {absent}")
     print("Separate environment:", *sorted(EXTERNAL.intersection(paths)), sep="\n", flush=True)
-    skips = {}
+    skips, logs = {}, {}
     failed = [path for path in python if path in SERIAL and run(path, skips)]
+    order = lambda path: LONGEST.index(path) if path in LONGEST else len(LONGEST)
     with ThreadPoolExecutor(max_workers=2) as pool:
         js = pool.submit(node_suite, node)
-        jobs = {path: pool.submit(run, path, skips)
-                for path in sorted(python, key=lambda path: path != LONGEST) if path not in SERIAL}
-        failed.extend(path for path, job in jobs.items() if job.result())
+        jobs = {path: pool.submit(run, path, skips, logs)
+                for path in sorted(python, key=order) if path not in SERIAL}
+        # Print in collection order, not completion order. The public log keeps only the "Ran"
+        # lines, so their position is what ties each duration to its file.
+        for path in python:
+            if path in jobs:
+                if jobs[path].result():
+                    failed.append(path)
+                print(logs.pop(path, ""), end="", flush=True)
     # Both workers have stopped writing. Use collection order even if Node also failed.
     if tag and failed:
         for index, path in enumerate(python, 1):

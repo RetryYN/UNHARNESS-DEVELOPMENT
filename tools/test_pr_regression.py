@@ -44,7 +44,7 @@ class Coverage(unittest.TestCase):
         node = ["uncode/a.test.mjs", "modules/b.test.ts"]
         seen, output = [], StringIO()
 
-        def simulate(path, skips):
+        def simulate(path, skips, logs=None):
             self.assertNotIn("UNHARNESS_CI_SUITE_TAG", os.environ)
             if path in alone:
                 pool.assert_not_called()
@@ -135,14 +135,16 @@ class Coverage(unittest.TestCase):
                 done.set_result(work(*args))
                 return done
 
-        def simulate(path, skips):
+        def simulate(path, skips, logs=None):
             ran.append(path)
             return 0
 
         alone = sorted(checks.SERIAL)
         others = ["experiments/a/test_a.py", "experiments/z/test_z.py", "modules/test_a.py", "unharness/test_a.py"]
         node = ["uncode/a.test.mjs"]
-        for longest in ([], [checks.LONGEST]):  # The file may not have been merged yet.
+        for path in checks.LONGEST:  # A renamed file would silently start late again.
+            self.assertTrue((checks.ROOT / path).is_file(), path)
+        for longest in ([], list(checks.LONGEST)):
             python = sorted(alone + others + longest)
             submitted, ran = [], []
             with self.subTest(longest=longest), patch.object(checks, "ThreadPoolExecutor", Pool), \
@@ -153,6 +155,41 @@ class Coverage(unittest.TestCase):
                 self.assertEqual(checks.main(), 0)
                 self.assertEqual(submitted, [node, *longest, *others])
                 self.assertEqual(sorted(ran), python)
+
+    def test_output_follows_collection_order_not_completion_order(self):
+        from threading import Event
+        from unittest.mock import patch
+
+        first, last = checks.LONGEST[0], "experiments/a/test_a.py"
+        python = sorted([first, last])
+        later = Event()
+
+        def simulate(path, skips, logs=None):
+            if path == python[0]:
+                self.assertTrue(later.wait(10))  # Finishes after the other file.
+            logs[path] = f"log {path}\n"
+            later.set()
+            return int(path == last)
+
+        output = StringIO()
+        with patch.object(checks.subprocess, "check_output", return_value=b""), \
+                patch.object(checks, "suites", return_value=(python, [])), \
+                patch.object(checks, "SERIAL", set()), \
+                patch.object(checks, "node_suite"), patch.object(checks, "run", simulate), \
+                redirect_stdout(output):
+            self.assertEqual(checks.main(), 1)
+        self.assertEqual([s for s in output.getvalue().splitlines() if s.startswith("log ")],
+                         [f"log {path}" for path in python])
+
+    def test_buffered_output_still_rejects_an_early_exit(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test_case.py"
+            path.write_text("import os\nos._exit(0)\n", encoding="utf8")
+            logs = {}
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(checks.run(str(path), {}, logs), 1)
+            self.assertEqual(output.getvalue(), "")
+            self.assertIn("Incomplete test run", logs[str(path)])
 
     def test_python_failure_empty_and_unexpected_skip(self):
         with TemporaryDirectory() as tmp:
@@ -168,7 +205,7 @@ class Coverage(unittest.TestCase):
     def test_report_partial_and_full_python_skips(self):
         from unittest.mock import patch
 
-        def simulate(path, skips):
+        def simulate(path, skips, logs=None):
             skips[path] = (2 if path == "partial" else 1, 1)
             return 0
 

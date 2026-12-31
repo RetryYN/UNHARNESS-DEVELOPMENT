@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from inventory import scan
+from inventory import role_for, scan
 
 
 class Inventory(unittest.TestCase):
@@ -229,6 +229,9 @@ class Inventory(unittest.TestCase):
             "state.sqlite3-journal",
             "state.db-journal",
             "upper/State.DB-Journal",
+            "state.sqlite",
+            "state.sqlite3",
+            "state.db",
         )
         ordinary_paths = (
             "credentials.json.md",
@@ -238,6 +241,13 @@ class Inventory(unittest.TestCase):
             "state.db-journal.txt",
             "id_card.txt",
             "id_ed25519_skill.md",
+            "_credentials.json",
+            "..credentials.json",
+            "credentials_json",
+            "id_ecdsa_skill.md",
+            "id_ed25519_sk.pub",
+            "state.sqlite-journal.txt",
+            "db-journal",
         )
         for rel in private_paths:
             self.put(rel, b"PRIVATE_TEXT demo-agent\xff")
@@ -250,6 +260,9 @@ class Inventory(unittest.TestCase):
         self.assertEqual({(u["path"], u["reason"]) for u in result["unsupported"]},
                          {(rel, "private-not-read") for rel in private_paths})
         self.assertEqual({r["path"] for r in rows if r["action"] == "convert"}, set(ordinary_paths))
+        # inspect_file lowers paths; direct callers of role_for must get the same answer.
+        for rel in private_paths:
+            self.assertEqual(role_for(rel.upper().rsplit("/", 1)[-1]), "private", rel)
 
     def test_protected_attribution_files_preserved(self):
         protected_paths = (

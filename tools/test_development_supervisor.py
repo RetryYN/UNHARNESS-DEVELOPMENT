@@ -1100,6 +1100,48 @@ class HostLoop(unittest.TestCase):
         offered = supervisor.offers(self.g.host, {op_a: stale_permit}, _mandated_ops={op_a: mandate})
         self.assertEqual(offered[op_a], "explicit grant supersedes mandate")
 
+    def test_mandate_done_overlay_does_not_transfer_done_across_mismatched_control_run(self):
+        # Codex boundary: mandate_done_overlay(host, db, old_control) must not transfer
+        # done from a different current run on disk onto old_control's board.
+        from runtime import transaction
+
+        self.queue("A")
+        all_steps = ("scope", "spec", "red", "build", "test", "observe", "judge", "feedback")
+        task_a = next(t for t in self.case.data["board"]["tasks"] if t["id"] == "A")
+        task_a["feature"] = "F-009"
+        r_done = self._bind_run("A", "overlay-f009")
+        fixture.cases.receipts(self.case.data, *all_steps, key="A")
+        self.case.save()
+        done_bytes = self.g.host.development_path().read_bytes()
+        control_f009 = fixture.dev.read(self.g.host.development_path())
+
+        with transaction(self.g.host.path) as db:
+            supervisor._ensure_mandate_tables(db)
+            db.execute(
+                "INSERT INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                (self.g.host.scope, "A", r_done),
+            )
+
+        # Switch A to F-008 with a new run and empty attempts, and read old_control.
+        task_a["feature"] = "F-008"
+        r_other = self._bind_run("A", "overlay-f008")
+        self.assertNotEqual(r_other, r_done)
+        self.case.data["live"]["A"]["snapshot"]["attempts"] = []
+        self.case.save()
+        control_f008 = fixture.dev.read(self.g.host.development_path())
+
+        with transaction(self.g.host.path) as db:
+            before = fixture.dev.mandate_done_overlay(self.g.host, db, control_f008)
+        self.assertEqual(next(t["state"] for t in before["tasks"] if t["id"] == "A"), "open")
+
+        # Restore completed F-009 on disk right before DB read; old control_f008 must stay open.
+        self.g.host.development_path().write_bytes(done_bytes)
+        with transaction(self.g.host.path) as db:
+            after_mismatch = fixture.dev.mandate_done_overlay(self.g.host, db, control_f008)
+            after_match = fixture.dev.mandate_done_overlay(self.g.host, db, control_f009)
+        self.assertEqual(next(t["state"] for t in after_mismatch["tasks"] if t["id"] == "A"), "open")
+        self.assertEqual(next(t["state"] for t in after_match["tasks"] if t["id"] == "A"), "done")
+
 
 if __name__ == "__main__":
     unittest.main()

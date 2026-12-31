@@ -394,6 +394,7 @@ def mandate_done_overlay(host, db, control):
     if not done_pairs or not isinstance(tasks, list):
         return board
     projected = current(host, db)
+    control_live = control.get("live", {})
     projected_live = projected.get("live", {})
     projected_tasks = {
         t.get("id"): t for t in projected.get("board", {}).get("tasks", ())
@@ -404,13 +405,18 @@ def mandate_done_overlay(host, db, control):
     for task in tasks:
         if isinstance(task, dict) and task.get("state") == "open":
             key = task.get("id")
+            ctrl_live = control_live.get(key) if isinstance(control_live, dict) else None
+            ctrl_snap = ctrl_live.get("snapshot") if isinstance(ctrl_live, dict) else None
+            ctrl_run = ctrl_snap.get("run") if isinstance(ctrl_snap, dict) else None
             proj_task = projected_tasks.get(key)
             proj_live = projected_live.get(key)
-            if (isinstance(proj_task, dict) and proj_task.get("state") == "done"
+            if (text(ctrl_run)
+                    and isinstance(proj_task, dict) and proj_task.get("state") == "done"
                     and isinstance(proj_live, dict)
                     and not proj_live.get("invalid_reason")
                     and isinstance(proj_live.get("snapshot"), dict)
-                    and (key, proj_live["snapshot"].get("run")) in done_pairs):
+                    and proj_live["snapshot"].get("run") == ctrl_run
+                    and (key, ctrl_run) in done_pairs):
                 task = dict(task, state="done")
                 changed = True
         new_tasks.append(task)

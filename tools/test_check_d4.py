@@ -147,6 +147,106 @@ class CheckD4(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     inspect_record(data, SHA)
 
+    def reject(self, mutate, reason):
+        data = fixture()
+        mutate(data)
+        with self.assertRaisesRegex(ValueError, reason):
+            inspect_record(data, SHA)
+
+    def test_seed_records_must_be_listed_before_upgrade(self):
+        for index in (0, 1):
+            with self.subTest(seed=index):
+                def mutate(data):
+                    for items in data["results"][0]["records"].values():
+                        del items[index]
+                self.reject(mutate, "利用者記録")
+
+    def test_each_frozen_table_value_is_compared(self):
+        for key, value in (("tablePath", "docs/example/changes/other.json"),
+                           ("tableSha256", "f" * 64), ("baseCommit", "a" * 40)):
+            with self.subTest(key=key):
+                self.reject(lambda d: d["precondition"].update({key: value}), "r5と不一致")
+
+    def test_origin_pin_source_tag_commit_and_asset_list(self):
+        for key, value in (("repository", "example-source/other"), ("tag", "v0.2.0-canary.99"),
+                           ("tag_commit_sha", "1" * 39), ("tag_commit_sha", "0" * 40),
+                           ("assets", []), ("assets", 1)):
+            with self.subTest(key=key, value=value):
+                self.reject(lambda d: d["results"][0]["pin"].update({key: value}), "起点が不一致")
+
+    def test_origin_asset_entries(self):
+        good = "sha256:" + "2" * 64
+        for case, asset in (
+            ("not an object", "extra"),
+            ("name type", {"name": 1, "sha256": good}),
+            ("empty name", {"name": "", "sha256": good}),
+            ("duplicate name", {"name": "v0.2.0-canary.14.tar.gz", "sha256": good}),
+            ("digest type", {"name": "extra", "sha256": 1}),
+            ("digest prefix", {"name": "extra", "sha256": "2" * 64}),
+            ("digest length", {"name": "extra", "sha256": "sha256:" + "2" * 63}),
+        ):
+            with self.subTest(case=case):
+                self.reject(lambda d: d["results"][0]["pin"]["assets"].append(asset), "起点の資産")
+
+    def test_smoke_failure_count(self):
+        for phase in ("origin", "post"):
+            for failed in (1, False, 0.0):
+                with self.subTest(phase=phase, failed=failed):
+                    self.reject(lambda d: d["results"][0]["smoke"][phase].update(failed=failed), "動作確認")
+
+    def test_smoke_checked_count_format(self):
+        for checked in (7.0, True, 0, -1):
+            with self.subTest(checked=checked):
+                def mutate(data):
+                    row = data["results"][0]
+                    for run in row["smoke"].values():
+                        run["checked"] = checked
+                    for step in row["steps"]:
+                        if step["id"] in ("002-origin-works", "004-post-works", "005-origin-works-again"):
+                            step["detail"] = f"status=0 checked={checked} failed=0"
+                self.reject(mutate, "動作確認")
+
+    def test_smoke_checked_count_cannot_decrease(self):
+        def mutate(data):
+            row = data["results"][0]
+            row["smoke"]["post"]["checked"] = 6
+            next(s for s in row["steps"] if s["id"] == "004-post-works")["detail"] = "status=0 checked=6 failed=0"
+        self.reject(mutate, "検査数が減っています")
+
+    def test_record_row_format(self):
+        value = "644 " + "9" * 64
+
+        def add(row):
+            def mutate(data):
+                for items in data["results"][0]["records"].values():
+                    items.append(row)
+            return mutate
+
+        data = fixture()
+        add(["docs/records/user-note.md", value])(data)
+        self.assertEqual(inspect_record(data, SHA), SHA)
+        for case, row in (
+            ("not a list", {"path": "extra", "value": value}),
+            ("too long", ["extra", value, "more"]),
+            ("path type", [1, value]),
+            ("empty path", ["", value]),
+            ("value type", ["extra", 1]),
+            ("mode", ["extra", "888 " + "9" * 64]),
+            ("digest length", ["extra", "644 " + "9" * 63]),
+        ):
+            with self.subTest(case=case):
+                self.reject(add(row), "の記録が不正")
+
+    def test_record_list_must_be_a_list(self):
+        self.reject(lambda d: d["results"][0]["records"].update(before=1), "記録一覧がありません")
+
+    def test_whole_record_shape_and_version(self):
+        self.reject(lambda d: d.update(schema="demo-agent.at-restructure-upgrade-083/v2"), "詳細JSON")
+        self.reject(lambda d: d.pop("schema"), "詳細JSON")
+        for data in (None, [fixture()]):
+            with self.subTest(data=type(data).__name__), self.assertRaisesRegex(ValueError, "詳細JSON"):
+                inspect_record(data, SHA)
+
     def test_distinct_commit(self):
         with self.assertRaises(ValueError):
             inspect_record(fixture(), "b" * 40)

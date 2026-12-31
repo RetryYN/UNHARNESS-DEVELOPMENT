@@ -902,6 +902,13 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
         brief = job["brief"]
         require(revision(current(host, db)) == revision(data) and now <= clock() < live["expires"],
                 "changed or expired assignment")
+        try:
+            current_id = identity(task, order, policy_path=policy_path, catalog=catalog)
+        except OSError as exc:
+            raise ValueError("changed or missing policy/catalog") from exc
+        require(current_id["plan"] == live["snapshot"]["plan"]
+                and current_id["run"] == live["snapshot"]["run"],
+                "changed or expired assignment")
         if starting:
             require(data["_peers"][job["actor"]]["channel"] == job["channel"], "changed channel")
             require(not any(row["actor"] == job["actor"] and row["operation"] != operation

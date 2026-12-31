@@ -1,4 +1,5 @@
 """Standalone bundle tests for Layer C decoupling (#10 / #100 / #96 Phase 1.5)."""
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -7,11 +8,16 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import development as dev
 from process_plan import compile_plan
 from process_route import revision, route
 import supervisor_plan as sp
+import test_development as cases
+
+with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "unharness"), *sys.path]):
+    import test_gui_relay as gui
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -311,6 +317,94 @@ class Core03DecoupleTests(unittest.TestCase):
             missing = Path(tmp) / "missing.json"
             with self.assertRaises(FileNotFoundError):
                 route(plan, snap, catalog=missing)
+
+    def _run_policy_toctou_case(self, mutate):
+        sha = "a" * 40
+        fixed = dict(
+            inspect_worktree=lambda *a, **kw: ((), ()),
+            check_roots=lambda *a: [],
+            discover=lambda job: [],
+            commits=lambda *a, **kw: set(),
+            contributors=lambda data, *a: set(),
+            check_clone=lambda data, key, start=False: dict(repository=key, clone_root=".", baseline=[])
+            if start else key,
+        )
+        with TemporaryDirectory() as tmp:
+            policy_path = Path(tmp) / "EXTERNAL-POLICY.md"
+            policy_path.write_bytes(b"policy v1\n")
+            patches = [patch.object(dev, name, value) for name, value in fixed.items()]
+            patches.append(patch.dict(gui.ACTORS, {"w0": ("gemini", "family-w0")}))
+            for p in patches:
+                p.start()
+            try:
+                relay = gui.Relay()
+                relay.setUp()
+                try:
+                    control_path = relay.path.with_name("supervisor.json").resolve()
+                    data = cases.batch("A", ".", sha)
+                    order, task = data["orders"]["A"], data["board"]["tasks"][0]
+                    order["policy_path"] = str(policy_path)
+                    data["board"]["workers"] = task["owners"] = data["free"] = ["w0"]
+                    plan = dev.identity(task, order)
+                    live = data["live"]["A"]
+                    live["snapshot"].update(plan=plan["plan"], run=plan["run"], covered=plan["steps"],
+                                            origin_ms=300, as_of=0)
+                    live["grants"] = {s: dict(operation="none-" + s, workers=["nobody"], question="q1")
+                                      for s in plan["steps"]}
+                    live["grants"]["scope"].update(operation="scope.1", workers=["w0"], remaining="scope.1",
+                                                   previous=None)
+                    live["returns"] = {}
+                    relay.now = max(relay.now, 300)
+                    control_path.write_text(json.dumps(data), encoding="utf-8")
+                    relay.host.use_development(control_path)
+
+                    gui_task = gui.task_for("scope.1", dev.stage("scope"), sha)
+                    brief = replace(gui.BRIEF, request="A", reference="issue-1", remaining="scope.1",
+                                    previous=None, scope=live["snapshot"]["run"])
+                    self.assertEqual(relay.offer(gui_task, "w0", brief)["state"], "reserved")
+                    worker = relay.ui["w0"]
+                    notice, = [n for n in worker.listen() if n["operation"] == "scope.1" and n["kind"] == "request"]
+                    worker.ack(notice["seq"])
+
+                    real_process = relay.host._process
+                    mutated = {"done": False}
+                    action = (lambda _p: None) if mutate is None else mutate
+
+                    def hook(operation, *, starting, offers=None, source=None):
+                        verify = real_process(operation, starting=starting, offers=offers, source=source)
+
+                        def wrapped(db, job):
+                            if starting and not mutated["done"]:
+                                mutated["done"] = True
+                                action(policy_path)
+                            return verify(db, job)
+
+                        return wrapped
+
+                    with patch.object(relay.host, "_process", side_effect=hook):
+                        if mutate is not None:
+                            with self.assertRaisesRegex(ValueError, "changed development assignment"):
+                                worker.start("scope.1", 1, sha, "q1")
+                            self.assertTrue(mutated["done"])
+                            self.assertNotIn("started", relay.host.status("scope.1"))
+                        else:
+                            started = worker.start("scope.1", 1, sha, "q1")
+                            self.assertTrue(mutated["done"])
+                            self.assertIn("run", started)
+                            self.assertIn("started", relay.host.status("scope.1"))
+                finally:
+                    relay.doCleanups()
+            finally:
+                for p in reversed(patches):
+                    p.stop()
+
+    def test_external_policy_toctou_rejected_on_modify_and_delete(self):
+        # 1. Modified after prepare() returns verify, before SQLite transaction starts.
+        self._run_policy_toctou_case(lambda p: p.write_bytes(b"policy v2\n"))
+        # 2. Deleted after prepare() returns verify, before SQLite transaction starts.
+        self._run_policy_toctou_case(lambda p: p.unlink())
+        # 3. Control: unchanged external policy succeeds and reaches started.
+        self._run_policy_toctou_case(None)
 
 
 if __name__ == "__main__":

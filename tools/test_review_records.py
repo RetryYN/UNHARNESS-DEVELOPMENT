@@ -646,6 +646,65 @@ class MarkdownIntegrity(unittest.TestCase):
                 _, sha = self.write_md(comp_body=body)
                 self.assertTrue(append(self.root, 86, self.md_row(sha, id=f"ok-{n}")))
 
+    def test_comment_markers_shown_as_code_hide_no_fence(self):
+        for n, (label, body) in enumerate((
+            ("inline_then_commented_fence", "記号 `<!--` を確認した。\n\n```html\n<!-- a -->\n```\n\n終わりは `-->`。"),
+            ("inline_then_closing_fence", "`<!--`\n```\n-->\n```\n`-->`"),
+            ("inline_then_fence_only_text", "`<!--`\n```\nvisible\n```"),
+            ("inline_across_lines", "a `code\n<b <!-- c` d\n```\nvisible\n```"),
+            ("indented_markers", "    <!--\n```\nvisible\n```\n    -->"),
+            ("tab_indented_marker", "\t<!--\n~~~\nvisible\n~~~\n\t-->"),
+            ("other_fence_marker_inside_fence", "<!--\n```\n-->\n```\n~~~"),
+            ("indented_marker_after_tag_in_comment", "<!--\n```\n<div>\n-->\n    <!--"),
+            ("indented_marker_after_reclosed_comment",
+             "<!--\n```\n<!-- a --> <!--\n<!-- a -->\n    <!--"),
+            ("marker_in_paragraph_text", "x <!--\n```\n-->\n```\n`-->`"),
+            ("fence_after_paragraph_comment", "<!-- a --> <!--\nx <!--\n-->\n```\nvisible\n```"),
+            ("escaped_backtick_before_paragraph_comment", "<!-- a --> <!--\n\\`<!--`\n-->\n```\nvisible\n```"),
+            ("fences_after_reopened_comment", "<!-- ` --> ` <!--\n```\n-->\n```\n<!-- a -->"),
+            ("indented_marker_after_commented_fence", "<!--\n```\n-->\n    <!--"),
+        )):
+            # An unclosed marker also hides the next heading, so these only fit the last section.
+            last_only = label not in ("inline_then_commented_fence", "inline_then_closing_fence",
+                                      "indented_markers", "tab_indented_marker")
+            for section in ("compo_body",) if last_only else ("comp_body", "compo_body"):
+                with self.subTest(label=label, section=section):
+                    _, sha = self.write_md(**{section: body})
+                    self.assertTrue(append(self.root, 86, self.md_row(sha, id=f"{section}-{n}")))
+
+    def test_indented_comment_continuing_a_paragraph_is_not_body(self):
+        _, sha = self.write_md(comp_body="<a id='x'></a>\n    <!-- hidden -->")
+        self.assertPlainValueError(
+            "review markdown section missing or empty",
+            lambda: append(self.root, 86, self.md_row(sha)),
+        )
+        self.assertFalse((self.root / "86.jsonl").exists())
+
+    def test_indented_marker_after_reopened_comment_is_not_body(self):
+        _, sha = self.write_md(compo_body="<!-- a --> <!--\n```\n-->\n    <!--")
+        self.assertPlainValueError(
+            "review markdown section missing or empty",
+            lambda: append(self.root, 86, self.md_row(sha)),
+        )
+        self.assertFalse((self.root / "86.jsonl").exists())
+
+    def test_real_comments_near_code_markers_still_hide_fences(self):
+        # Some of these show a stray backtick or tag, so only the fence itself is checked.
+        for label, body in (
+            ("backtick_in_comment", "<!-- ` -->\n<!--\n```\nhidden\n```\n-->"),
+            ("unclosed_backtick_after_comment", "<!-- ` --> <!-- `\n```\nhidden\n```\n-->"),
+            ("reopened_on_the_same_line", "<!-- a --> ` <!--\n```\nhidden\n```\n-->"),
+            ("reopened_past_a_paragraph_closer", "<!-- a --> <!--\n-->\n```\nhidden\n```"),
+            ("backticks_around_block_comment", "`\n<!--\n```\nhidden\n```\n-->\n`"),
+            ("inside_html_block", "<div>\n`<!--`\n```\nhidden\n```\n-->"),
+            ("indented_in_html_block", "<div>\n    <!--\n```\nhidden\n```\n-->"),
+        ):
+            with self.subTest(label=label):
+                lines = body.splitlines()
+                mask, _, _, hidden = review_records._scan_code(lines)
+                idx = lines.index("hidden")
+                self.assertTrue(not mask[idx] or idx in hidden)
+
     def test_md_detection_suffix_variants_refused(self):
         for bad in ("r.md のとおり", "r.md)", "r.md?x", "r.md%23a", "r.md.", "r.md:ads"):
             with self.subTest(bad=bad):

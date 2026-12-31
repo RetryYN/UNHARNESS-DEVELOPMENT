@@ -64,7 +64,7 @@ class Change:
         # Its earliest end stands for it, which is safe only because decisive() rejects overlaps.
         self.shift, self.width = offset[1], SECOND - 1 + offset[1] - offset[0]
         self.reasons, self.events, self.spans, self.waits = set(), [], [], []
-        self.worker = self.booked = self.done = self.thread = None
+        self.worker = self.booked = self.done = self.thread = self.ack = None
         self.trees, self.reviewers = {}, {}
         self.checks, self.verdicts = [], []
         self.pr_intervals, self.main_intervals = [], []
@@ -149,7 +149,8 @@ def booking(change, row):
 
 def run(change, row, attempts):
     role, purpose = row["role"], row["purpose"]
-    check(role in ("author", "reviewer", "recipient") and purpose in ("start", "repair"), "invalid-record")
+    check(role in ("author", "reviewer", "recipient")
+          and purpose in (("start", "repair", "ack") if role == "author" else ("start", "repair")), "invalid-record")
     ref = ident(row["run"])
     thread = ident(row["thread"])
     worker = ident(row["worker"])
@@ -168,6 +169,12 @@ def run(change, row, attempts):
             change.thread = thread
         elif thread != change.thread:
             change.reasons.add("thread-mismatch")
+        if purpose == "ack":
+            # The author only answered the request. Never count this as a start, a repair or active time.
+            check(change.ack is None, "duplicate-ack")
+            check(completed is not None, "run-not-completed")
+            change.ack = started, completed, change.clock(row["confirmed"])
+            return
         change.spans.append((started, change.end if completed is None else completed))
         attempts.append((started, ref, purpose, observed))
         change.decisions.append(started)
@@ -337,6 +344,11 @@ def phases(change, attempts):
     first = attempts[0][0]
     if change.booked is not None and first < change.booked:
         change.reasons.add("reversed-time")
+    if change.ack is not None:
+        # The ledger issues the confirmation after the answer. Work may begin only after that.
+        answered, ended, confirmed = change.ack
+        if change.booked is not None and answered < change.booked or not ended < confirmed < first:
+            change.reasons.add("reversed-time")
     requests = change.requests + [start for _, start, _ in change.pr_intervals]
     if any(at < first for at in requests):
         change.reasons.add("evidence-before-work")

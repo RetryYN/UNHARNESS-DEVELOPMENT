@@ -688,6 +688,89 @@ class TrialRecord(unittest.TestCase):
         sources["changes"]["A"]["runs"].append(author("A", "private-worker-A", 11, 12, "repair"))
         self.assertTrue(self.score(plan, sources)[1]["live_confirmed"])
 
+    def answered(self):
+        """Each author answers the request first and works in a second run, as worker_dispatch.py asks."""
+        plan, sources = example()
+        for key, row in sources["changes"].items():
+            first = row["runs"][0]
+            offset = dict(A=0, B=8, C=60)[key]
+            first.update(started=iso(offset + 5), requested=iso(offset + 4), observed=iso(offset + 6))
+            ack = author(key, first["worker"], offset + 2, offset + 3, "ack") | dict(
+                run=key + "-answer", confirmed=iso(offset + 4))
+            row["runs"].insert(0, ack)
+        return plan, sources
+
+    def test_an_answer_before_the_work_is_not_a_start(self):
+        plan, sources = self.answered()
+        observed, report = self.score(plan, sources)
+        self.assertTrue(report["live_confirmed"], report)
+        for row in sources["changes"].values():
+            row["runs"] = row["runs"][1:]
+        without, _ = self.score(plan, sources)
+        self.assertEqual(observed, without)  # No event, no active time and no shorter wait.
+        started = [e for e in observed["changes"]["A"]["events"] if e["kind"] == "started"]
+        self.assertEqual([e["at"] for e in started], [(BASE + 5) * 1000])
+        plan, sources = self.answered()
+        for row in sources["changes"].values():
+            row["runs"].reverse()  # The order of the rows decides nothing.
+        self.assertEqual(self.score(plan, sources)[0], observed)
+
+    def test_an_answer_that_may_hide_work_is_held(self):
+        def ack(**values):
+            return lambda rows: rows["A"]["runs"][0].update(values)
+
+        def extra(purpose, start, end, **values):
+            return lambda rows: rows["A"]["runs"].append(
+                author("A", "private-worker-A", start, end, purpose) | values)
+
+        def micro(second):
+            return iso(second).replace("Z", ".000001Z")
+
+        for code, edit in (
+                ("reversed-time", ack(confirmed=iso(3))), ("reversed-time", ack(confirmed=iso(5))),
+                ("reversed-time", ack(confirmed=iso(2))), ("reversed-time", ack(confirmed=iso(7))),
+                ("reversed-time", ack(completed=iso(5))), ("reversed-time", ack(completed=micro(4))),
+                ("reversed-time", lambda rows: rows["A"]["booking"].update(at=micro(2))),
+                ("reversed-time", ack(started=iso(11), requested=iso(11), observed=iso(11), completed=iso(12),
+                                      confirmed=iso(13))),
+                ("invalid-record", lambda rows: rows["A"]["runs"][0].pop("confirmed")),
+                ("invalid-time", ack(confirmed="later")), ("invalid-clock", ack(confirmed=iso(101))),
+                ("run-not-completed", ack(completed=None, status="running")),
+                ("run-not-completed", ack(completed=None)), ("run-not-completed", ack(status="interrupted")),
+                ("missing-start-record", ack(started=None)),
+                ("missing-start-record", lambda rows: rows["A"]["runs"].pop(1)),
+                ("worker-mismatch", ack(worker="private-other")), ("thread-mismatch", ack(thread="private-other")),
+                ("invalid-record", ack(role="reviewer")), ("invalid-record", ack(role="recipient")),
+                ("invalid-record", ack(purpose="answer")),
+                ("duplicate-ack", extra("ack", 3, 4, run="again", completed=micro(3), confirmed=iso(4))),
+                ("duplicate-run", lambda rows: rows["A"]["runs"][0].update(run=rows["A"]["runs"][1]["run"])),
+                ("duplicate-start", extra("start", 11, 12)), ("unexpected-repair", extra("repair", 11, 12)),
+                ("evidence-before-work", lambda rows: rows["A"]["checks"][0].update(started=iso(3)))):
+            self.held(code, edit, factory=self.answered)
+
+    def test_an_answer_keeps_threads_apart(self):
+        def shared(rows):
+            rows["A"]["runs"][0]["thread"] = rows["B"]["runs"][1]["thread"]
+
+        observed, _ = self.held("duplicate-thread", shared, "AB", factory=self.answered)
+        self.assertIn("thread-mismatch", observed["changes"]["A"]["reasons"])
+
+    def test_an_answer_does_not_replace_a_failure_before_a_repair(self):
+        def factory():
+            plan, sources = repaired()
+            first = sources["changes"]["A"]["runs"][0]
+            first.update(started=iso(3), requested=iso(3))
+            sources["changes"]["A"]["runs"].append(
+                author("A", first["worker"], 1, 1, "ack") | dict(run="answer", started=iso(1).replace("Z", ".1Z"),
+                                                                completed=iso(2), confirmed=iso(2).replace("Z", ".5Z")))
+            return plan, sources
+
+        observed, report = self.score(*factory())
+        self.assertTrue(report["live_confirmed"], observed["changes"]["A"]["reasons"])
+        self.assertEqual([e["kind"] for e in observed["changes"]["A"]["events"] if "start" in e["kind"]],
+                         ["started", "repair_started"])
+        self.held("unexpected-repair", lambda rows: rows["A"].update(checks=rows["A"]["checks"][2:]), factory=factory)
+
     def test_command_line(self):
         plan, sources = example()
         tool = Path(__file__).with_name("trial_record.py")

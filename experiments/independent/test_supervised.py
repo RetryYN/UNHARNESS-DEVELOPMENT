@@ -1,5 +1,6 @@
 """Exercise real Linux CLI and stdio receivers. Failure injection lives only here."""
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 from dataclasses import replace
 from importlib.util import find_spec
 import json
@@ -10,6 +11,8 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -19,13 +22,45 @@ from reconnect import LEGACY, META, Wire
 import supervised as host
 
 
+_PTRACE_TRACEME = 0
+_PTRACE_DETACH = 17
+
+
+def _proc_state(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return ""
+    return stat.rsplit(")", 1)[1].split()[0]
+
+
 def instrument():
     # Only called inside the disposable receiver started by this test.
     owner, path = sys.argv[2], Path(sys.argv[3])
     del sys.argv[1:3]
     stage = path.stem
+    yield_child = os.environ.get("SUPERVISED_TEST_YIELD_CHILD") == "1"
     with rt.transaction(path) as db:
         binding = db.execute("SELECT ticket FROM tasks WHERE op='job'").fetchone()[0]
+
+    ptrace = None
+    if stage in ("active", "stopped", "timeout"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        ptrace = libc.ptrace
+        ptrace.argtypes = (ctypes.c_ulong, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        ptrace.restype = ctypes.c_long
+        original_execute_child = subprocess.Popen._execute_child
+
+        def traced_execute_child(self, args, executable, preexec_fn, *rest, **kwargs):
+            def trace_child():
+                if preexec_fn is not None:
+                    preexec_fn()
+                if ptrace(_PTRACE_TRACEME, 0, None, None) != 0:
+                    raise OSError(ctypes.get_errno(), "ptrace(PTRACE_TRACEME) failed")
+
+            return original_execute_child(self, args, executable, trace_child, *rest, **kwargs)
+
+        subprocess.Popen._execute_child = traced_execute_child
 
     def stop():
         os.kill(os.getpid(), signal.SIGKILL)
@@ -47,12 +82,20 @@ def instrument():
         if code is subprocess.Popen.__init__.__code__:
             child = current["self"]
             log(dict(pid=child.pid, ticket=binding, argv=child.args))
-            if stage == "active":
-                # Keep the real check alive across its parent's death.
-                os.kill(child.pid, signal.SIGSTOP)
+            if stage in ("active", "stopped", "timeout"):
+                if yield_child:
+                    deadline = time.monotonic() + 5.0
+                    while _proc_state(child.pid) in ("R", "S", "D") and time.monotonic() < deadline:
+                        os.sched_yield()
+                # Child paused at execve via PTRACE_TRACEME before running user code.
+                traced = os.waitid(os.P_PID, child.pid, os.WSTOPPED)
+                if traced.si_code != os.CLD_TRAPPED:
+                    raise RuntimeError(f"child was not trapped at exec: {traced.si_code}")
+                if ptrace(_PTRACE_DETACH, child.pid, None, signal.SIGSTOP) != 0:
+                    raise RuntimeError(f"ptrace(PTRACE_DETACH) failed: {ctypes.get_errno()}")
                 stopped = os.waitid(os.P_PID, child.pid, os.WSTOPPED)
                 if stopped.si_code != os.CLD_STOPPED:
-                    raise RuntimeError("child was not paused")
+                    raise RuntimeError(f"child was not paused: {stopped.si_code}")
             if stage == "spawn":
                 child.wait()
                 stop()
@@ -305,6 +348,65 @@ class Supervised(unittest.TestCase):
                     proof = db.execute("SELECT phase,outcome,ended,code,reaped FROM watch_record").fetchone()
                     self.assertEqual(tuple(proof), ("exited", state, receipt["finished"],
                                                    -signal.SIGKILL, -signal.SIGKILL))
+
+    def test_exec_pause_prevents_preemption_race_for_active_and_forced_stop(self):
+        for stage, expected in (("active", "stopped"), ("stopped", "stopped"), ("timeout", "timeout")):
+            with self.subTest(stage=stage):
+                self.new(stage)
+                with patch.dict(os.environ, {"SUPERVISED_TEST_YIELD_CHILD": "1"}):
+                    self.fault()
+                self.verify(expected, 1)
+                if stage in ("stopped", "timeout"):
+                    self.assertEqual(self.call("status", "job")["code"], -signal.SIGKILL)
+
+    def test_recover_exited_waits_through_transient_exclusive_lock(self):
+        self.new("recover-busy")
+        process = subprocess.Popen([sys.executable, "-c", f"raise SystemExit({host._RECOVER_EXITED})"])
+        self.addCleanup(process.wait)
+        watch = host.Watch(self.path, "owner-busy", process.pid)
+        started_ms = rt.now_ms()
+        with rt.transaction(self.path) as db:
+            watch.claim(db, self.ticket)
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'claimed',NULL,NULL,NULL)",
+                       (*host.key(self.ticket), self.ticket.pool, self.ticket.reservation))
+        watch.permit(self.ticket)
+        fake_child = type("Child", (), {
+            "args": [sys.executable, "-E", "-s", "-B", *rt.COMMANDS[self.ticket.step]],
+            "pid": process.pid + 1,
+            "returncode": 0,
+        })()
+        with rt.transaction(self.path) as db:
+            watch.started(db, self.ticket, fake_child, started_ms)
+            db.execute("UPDATE launches SET state='running',started=?" + host.WHERE,
+                       (started_ms, *host.key(self.ticket)))
+        watch.exited(self.ticket, fake_child, 0, "finished")
+
+        locked = threading.Event()
+
+        def hold_lock():
+            holder = sqlite3.connect(self.path, isolation_level=None)
+            try:
+                holder.execute("BEGIN EXCLUSIVE")
+                locked.set()
+                time.sleep(1.2)
+            finally:
+                holder.rollback()
+                holder.close()
+
+        thread = threading.Thread(target=hold_lock)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.assertTrue(locked.wait(timeout=5))
+        watch.recover(process, {})
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        with rt.transaction(self.path) as db:
+            launch = db.execute("SELECT state,code FROM launches" + host.WHERE,
+                                host.key(self.ticket)).fetchone()
+            proof = db.execute("SELECT phase,reaped FROM watch_record" + host.WHERE,
+                               host.key(self.ticket)).fetchone()
+        self.assertEqual(tuple(launch), ("finished", 0))
+        self.assertEqual(tuple(proof), ("exited", host._RECOVER_EXITED))
 
     def test_missing_authority_or_disagreeing_pid_never_promotes(self):
         for stage in ("tamper", "hidden", "expired", "revoked"):

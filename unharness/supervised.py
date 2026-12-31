@@ -1,5 +1,4 @@
 """Opt-in Linux host for runtime.py and mcp_stdio.py. See experiments/independent/protocol.md."""
-from contextlib import closing
 import ctypes
 import json
 import os
@@ -88,7 +87,7 @@ class Watch:
                 VALUES(?,?,?,?,?,?,?,?,'waiting')""", args)
 
     def permit(self, t):
-        with rt.transaction(self.path) as db:
+        with rt.transaction(self.path, short=True) as db:
             self.record(db, t, "waiting")
             self.write(db, t, "phase='permitted'")
 
@@ -111,7 +110,7 @@ class Watch:
 
     def exited(self, t, child, code, state):
         check(type(code) is int and child.returncode == code)
-        with rt.transaction(self.path) as db:
+        with rt.transaction(self.path, short=True) as db:
             proof = self.record(db, t, "started")
             check(proof["child"] == child.pid)
             self.write(db, t, "phase='exited',ended=?,code=?,outcome=?", rt.now_ms(), code, state)
@@ -126,13 +125,8 @@ class Watch:
         check(process.pid == self.receiver)
         code = process.wait()
         check(code in (_RECOVER_EXITED, -signal.SIGKILL))
-        if code == _RECOVER_EXITED:
-            # The write transaction rechecks both ledgers, authority and evidence.
-            with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
-                tickets = self._pending(db, clean=True)
-        else:
-            with rt.transaction(self.path) as db:
-                tickets = self._pending(db, clean=False)
+        with rt.transaction(self.path, short=True) as db:
+            tickets = self._pending(db, clean=(code == _RECOVER_EXITED))
         for ticket in tickets:
             try:
                 self._resolve(process, rt.Ticket(**json.loads(ticket[0])), orphans)
@@ -153,7 +147,7 @@ class Watch:
         check(process.pid == self.receiver)
         code = process.wait()
         check(code in (_RECOVER_EXITED, -signal.SIGKILL))
-        with rt.transaction(self.path) as db:
+        with rt.transaction(self.path, short=True) as db:
             proof = self.record(db, t)
             if code == _RECOVER_EXITED and proof["phase"] != "exited":
                 return

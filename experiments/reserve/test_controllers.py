@@ -454,6 +454,34 @@ def patient(limit):
 
 
 class Together(unittest.TestCase):
+    def test_claim_checks_time_after_status_commit(self):
+        for tick, valid in ((19, True), (20, False), (21, False), (None, False)):
+            with self.subTest(tick=tick), tempfile.TemporaryDirectory() as tmp:
+                world = World(Path(tmp) / "ledger.db", {"J1": "p"}, ["w"], 1)
+                link = world.host
+                candidate = link.offer()["candidates"]["w"]
+                state = link._state
+
+                def observe(db):
+                    # Advance only at the final status COMMIT, after reading the live lease.
+                    def trace(sql):
+                        if sql == "COMMIT":
+                            world.now = tick
+
+                    db.set_trace_callback(trace)
+                    return state(db)
+
+                with patch.object(link, "_state", observe):
+                    reply = link.claim("one", candidate, 20)
+                self.assertEqual(world.now, tick)
+                self.assertEqual(reply, dict(reply="reserved_once", generation=1, current=1, valid=valid))
+                world.now = 21
+                self.assertEqual(link.claim("one", candidate, 20),
+                                 dict(reply="replay", generation=1, current=1, valid=False))
+                self.assertEqual(link.desk.write("J1", 1, "w", TARGET, "p", "x"), "expired")
+                self.assertEqual(world.rows("SELECT generation, state FROM leases"), [(1, "expired")])
+                self.assertEqual(world.rows("SELECT * FROM writes"), [])
+
     def test_a_lock_that_is_never_released_still_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ledger.db"

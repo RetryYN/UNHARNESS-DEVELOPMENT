@@ -2,6 +2,7 @@
 import json
 
 from reserve import covers, transaction
+from allowance import count
 
 
 class Link:
@@ -82,8 +83,13 @@ class Link:
         with transaction(self.desk.path) as db:
             now, _, live = self._state(db)
             current = db.execute("SELECT max(generation) FROM leases WHERE task=?", (task,)).fetchone()[0]
-        return dict(generation=generation, current=current or 0, valid=now is not None and any(
-            r["task"] == task and r["generation"] == generation for r in live))
+        # COMMIT can wait for readers. Keep the receipt but check the deadline again.
+        lease = next((r for r in live if r["task"] == task and r["generation"] == generation), None)
+        valid = False
+        if now is not None and lease is not None:
+            tick = self.desk.clock()
+            valid = count(tick) and tick < lease["expires"]
+        return dict(generation=generation, current=current or 0, valid=valid)
 
     def finish(self, task, generation, worker, version):
         """Check the lease and publish the completion in one transaction, which also ends the lease.

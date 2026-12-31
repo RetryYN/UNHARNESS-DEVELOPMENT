@@ -55,6 +55,30 @@ class Scan(unittest.TestCase):
         self.assertEqual(feed.intake(snapshot, old, {"5": proof})["unknown_gaps"], [])
         self.assertEqual(feed.intake(snapshot, got["checkpoint"])["unknown_gaps"], [5])
 
+    def test_returning_issue_uses_last_valid_row_across_gaps(self):
+        self.rows[4]["state"] = "closed"
+        old = feed.intake(self.scan(), {})["checkpoint"]
+        saved = self.rows.pop(4)
+        for _ in range(2):
+            gap = feed.intake(self.scan(), old)
+            self.assertEqual(gap["unknown_gaps"], [5])
+            old = json.loads(json.dumps(gap["checkpoint"]))
+        self.rows.insert(4, saved)
+        same = feed.intake(self.scan(), old)
+        self.assertEqual((same["status"], same["detected"]), ("ok", []))
+
+        saved.update(state="open", updated_at="2026-12-28T01:11:08Z")
+        self.rows[6]["title"] = "changed"
+        stale = feed.intake(self.scan(), old)
+        self.assertEqual(stale["invalid_issues"], [5])
+        self.assertEqual([(r["number"], r["event"]) for r in stale["detected"]], [(7, "updated")])
+        saved["updated_at"] = "2026-12-28T01:11:10Z"
+        for state, expected in (("open", "reopened"), ("closed", "updated")):
+            saved.update(state=state, title="edited")
+            valid = feed.intake(self.scan(), stale["checkpoint"])
+            self.assertEqual([(r["number"], r["event"]) for r in valid["detected"]], [(5, expected)])
+            self.assertEqual(feed.intake(self.scan(), valid["checkpoint"])["detected"], [])
+
     def test_previous_tail_disappeared(self):
         old = feed.intake(self.scan(), {})["checkpoint"]
         current = self.scan()

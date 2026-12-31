@@ -176,8 +176,8 @@ def intake(snapshot, previous, known=None):
             if prior and prior["state"] == "closed" and row["state"] == "open":
                 event = "reopened"
             detected.append(dict(row, number=int(n), event=event))
-    # Keep what was read before a refusal, here or in the scan, so that the next scan is still compared with it.
-    held = {n: old[n] for n in old if n.isdecimal() and int(n) in invalid}
+    # Only a valid observation replaces the last accepted row, even across gaps.
+    held = {n: row for n, row in old.items() if n.isdecimal() and n not in good}
     return dict(status=UNKNOWN if invalid or unknown else "ok", gaps=sorted(gaps), disappeared=disappeared,
                 invalid_issues=sorted(invalid, key=str), unknown_gaps=unknown,
                 detected=sorted(detected, key=lambda row: row["number"]),

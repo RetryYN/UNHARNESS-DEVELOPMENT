@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pr_flow as flow
 import test_progress_sync as progress
+from test_development import receipts
 from test_merge_evidence import BASE, HEAD, MERGE, REPO, TREE
 
 
@@ -307,6 +308,20 @@ class Flow(unittest.TestCase):
                 self.assertEqual((report["states"], report["remaining"], report["roadmap"]["assigned"]),
                                  ({"A": "received"}, ["B", "C"], {"ag": "B"}))
                 self.assertIsNotNone(report["preview"])
+
+    def test_receive_refuses_a_task_with_an_open_return_or_hold(self):
+        self.merge()
+        snap = self.host.host["live"]["A"]["snapshot"]
+        snap.update(attempts=[], as_of=30)
+        receipts(self.host.host, "scope", "spec", "red", "build", "test", "observe", "judge")
+        returned = patch.dict(snap["attempts"][-1], cause="実装差")
+        for name, objection in (("return", returned), ("hold", patch.dict(snap, holds={"judge": "照合中"}))):
+            with self.subTest(name), objection:
+                code, out = self.receive()
+                self.assertEqual(code, 1, out)
+                self.assertIn("task state is reopened, not received", out)
+        code, out = self.receive()
+        self.assertEqual(code, 0, out)
 
     def test_receive_never_hides_a_changed_run_or_an_earlier_decision(self):
         self.merge()

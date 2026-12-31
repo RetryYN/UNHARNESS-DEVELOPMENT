@@ -12,9 +12,9 @@ from design_views import ROOT, read, require
 from next_work import prerequisites, select, validate
 from process_plan import identifiers, text
 
-sys.path[:0] = [str(ROOT / "unharness"), str(ROOT / "experiments/independent")]
+sys.path.insert(0, str(ROOT / "unharness"))
 from allowance import count
-from gui_issue_feed import pickup
+from issue_feed import pickup
 from runtime import now_ms, transaction
 
 SOURCE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/issues/([1-9][0-9]*)")

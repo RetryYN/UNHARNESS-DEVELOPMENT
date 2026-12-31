@@ -700,6 +700,91 @@ class Core03DecoupleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compile_plan(order["config"], catalog=ext_catalog)
 
+    def test_tools_cli_and_imports_without_experiments(self):
+        import os
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            for name in ("tools", "unharness"):
+                shutil.copytree(ROOT / name, bundle / name, ignore=shutil.ignore_patterns("__pycache__", "test_*.py"))
+            self.assertFalse((bundle / "experiments").exists())
+
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            env["PYTHONPATH"] = ""
+            for script in ("pr_flow.py", "instruction_watch.py", "progress_sync.py", "worker_dispatch.py"):
+                with self.subTest(script=script):
+                    proc = subprocess.run(
+                        [sys.executable, "-B", "-X", "utf8", str(bundle / "tools" / script), "--help"],
+                        cwd=bundle,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            check_imports = r"""
+from pathlib import Path
+import sys
+
+bundle = Path(sys.argv[1]).resolve()
+repo_root = Path(sys.argv[2]).resolve()
+sys.path[:0] = [str(bundle / "unharness"), str(bundle / "tools")]
+assert all(repo_root not in Path(p).resolve().parents and Path(p).resolve() != repo_root for p in sys.path if p)
+assert not (bundle / "experiments").exists()
+
+import instruction_watch
+import progress_sync
+import pr_flow
+import worker_dispatch
+import issue_feed
+
+assert "experiments" not in sys.modules
+assert "gui_issue_feed" not in sys.modules
+assert instruction_watch.pickup is issue_feed.pickup
+for mod in (instruction_watch, progress_sync, pr_flow, worker_dispatch, issue_feed):
+    mod_file = Path(mod.__file__).resolve()
+    assert bundle in mod_file.parents, (mod.__name__, mod_file)
+print("IMPORTS_OK")
+"""
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-X", "utf8", "-c", check_imports, str(bundle), str(ROOT)],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("IMPORTS_OK", proc.stdout)
+
+    def test_issue_feed_shim_reexports_unharness(self):
+        unharness_dir = str(ROOT / "unharness")
+        shim_dir = str(ROOT / "experiments" / "independent")
+        check_shim = r"""
+import sys
+unharness_dir, shim_dir = sys.argv[1], sys.argv[2]
+sys.path.insert(0, shim_dir)
+import gui_issue_feed
+assert unharness_dir not in sys.path
+sys.path.insert(0, unharness_dir)
+import issue_feed
+assert gui_issue_feed.pickup is issue_feed.pickup
+assert gui_issue_feed._declaration is issue_feed._declaration
+assert gui_issue_feed._item is issue_feed._item
+assert gui_issue_feed.main is issue_feed.main
+print("SHIM_OK")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", "-c", check_shim, unharness_dir, shim_dir],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("SHIM_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

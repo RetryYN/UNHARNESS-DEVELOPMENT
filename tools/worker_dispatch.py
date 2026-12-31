@@ -92,14 +92,14 @@ class Dispatch:
         why = self.problem(job)
         if why:
             return why
-        if self.seats[job["actor"]]["epoch"] != job["epoch"]:
+        if self.seats[job["actor"]].get("epoch") != job["epoch"]:
             return (f"connection changed: put epoch {job['epoch']} back, or reconnect the started work "
                     "with the supervisor first")
         try:
             for actor in (job["actor"], self.config["lead"]):
                 _current(db, self.host.scope, self.peer(actor), now_ms())
-        except ValueError as exc:
-            return f"{exc}: {actor}"
+        except dev.INVALID as exc:  # A missing seat must not hide the state of the other work.
+            return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
         try:
             check(db, deepcopy(job))
         except ValueError as exc:

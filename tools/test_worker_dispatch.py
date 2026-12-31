@@ -472,6 +472,11 @@ class WorkerDispatch(unittest.TestCase):
         self.assertEqual(wd.Dispatch(self.host).job(OP)["family"], "claude")
         self.edited(lambda c: (c["seats"]["dev"].update(epoch=2), c["seats"].pop("check")))
         self.assertIn("permit withdrawn", self.ok("status")[0]["next"])  # A broken entry does not hide the state.
+        self.edited(lambda c: (c["seats"]["dev"].update(epoch=2), c["seats"].pop("lead")))
+        self.assertEqual(self.ok("status")[0]["next"], "missing seat: lead")
+        self.refused("missing seat: lead", "sending", OP)
+        self.edited(lambda c: c["seats"]["dev"].pop("epoch"))
+        self.assertIn("connection changed", self.ok("status")[0]["next"])
 
     def test_the_deadline_itself_is_too_late(self):
         until = self.config["permits"][OP]["deadline"]

@@ -1,7 +1,11 @@
 """Exercise the real comparison with synthetic REST responses and a private journal."""
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import merge_evidence as gate
 import review_records as records
@@ -157,6 +161,114 @@ class Gate(unittest.TestCase):
         self.api["actions/runs/2/attempts/1/jobs?per_page=100"] = dict(total_count=0, jobs=[])
         observed = gate.observe_actions(read, 1, BASE, HEAD, REPO)
         self.assertEqual(observed["regression"]["incident"], {"id": 2, "attempt": 1})
+
+    def _holds(self, message, *rows, before_read=None):
+        with self.assertRaisesRegex(ValueError, message):
+            self.check(self.writers, *(rows or (self.approval,)), before_read=before_read)
+
+    def test_future_review_holds(self):
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+        evidence = records.evidence(self.directory, 1, BASE, HEAD, TREE)
+        at = datetime.fromisoformat(self.approval["at"])
+        gate.check_review(evidence, REPO, 1, at)
+        with self.assertRaisesRegex(ValueError, "future review"):
+            gate.check_review(evidence, REPO, 1, at - timedelta(seconds=1))
+
+    def test_duplicate_reviews_of_one_family_hold(self):
+        self._holds("ambiguous reviews", self.approval, self.approval | dict(id="again"))
+
+    def test_pr_not_ready_holds(self):
+        for override in ({"state": "closed"}, {"merged": True}, {"mergeable": False}, {"mergeable": None},
+                         {"base": {"ref": "release"}}):
+            with self.subTest(override=override):
+                self.setUp()
+                if "base" in override:
+                    self.pr["base"].update(override["base"])
+                else:
+                    self.pr.update(override)
+                self._holds("PR is not ready")
+
+    def test_run_bound_to_another_pr_version_holds(self):
+        for side in ("base", "head"):
+            with self.subTest(side=side):
+                self.setUp()
+                self.runs[0]["pull_requests"] = [self.pr | {side: self.pr[side] | {"sha": "e" * 40}}]
+                self._holds("wrong PR revision")
+
+    def test_merge_result_with_other_parents_holds(self):
+        for parents in (("e" * 40, HEAD), (BASE, "e" * 40), (HEAD, BASE), (BASE,)):
+            with self.subTest(parents=parents):
+                self.setUp()
+                self.api[f"commits/{MERGE}"]["parents"] = [{"sha": sha} for sha in parents]
+                self._holds("merge parents changed")
+
+    def test_single_run_differing_from_list_holds(self):
+        self.api["actions/runs/1"] = self.runs[0] | {"run_attempt": 2}
+        self._holds("workflow changed")
+
+    def test_run_changing_after_its_jobs_were_read_holds(self):
+        def rerun(url):
+            if url.endswith("actions/runs/2/attempts/1/jobs?per_page=100"):
+                self.runs[0]["run_attempt"] = 2
+
+        self._holds("CI changed during observation", before_read=rerun)
+
+    def _lists(self):
+        return (("runs", f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100", "workflow_runs"),
+                ("checks", f"commits/{HEAD}/check-runs?filter=latest&per_page=100", "check_runs"),
+                ("jobs", "actions/runs/1/attempts/1/jobs?per_page=100", "jobs"))
+
+    def test_list_with_wrong_count_holds(self):
+        for label, url, _ in self._lists():
+            with self.subTest(list=label):
+                self.setUp()
+                self.api[url]["total_count"] += 1
+                self._holds("incomplete Actions list")
+
+    def test_list_with_repeated_id_holds(self):
+        for label, url, field in self._lists():
+            with self.subTest(list=label):
+                self.setUp()
+                page = self.api[url]
+                page[field].append(page[field][0] | dict(name="extra", path="extra.yml"))
+                page["total_count"] = len(page[field])
+                self._holds("invalid Actions IDs")
+
+    def test_run_of_another_repository_or_revision_holds(self):
+        for key, value in (("repository", {"full_name": "other/project"}), ("head_sha", "e" * 40)):
+            with self.subTest(key=key):
+                self.setUp()
+                self.runs[0][key] = value
+                self._holds("wrong workflow or revision")
+
+    def test_check_of_another_repository_revision_or_run_holds(self):
+        for key, value in (("head_sha", "e" * 40), ("check_suite", {"id": 9}),
+                           ("details_url", "https://github.com/other/project/actions/runs/1/job/1"),
+                           ("details_url", f"https://github.com/{REPO}/actions/runs/9/job/1")):
+            with self.subTest(key=key, value=value):
+                self.setUp()
+                self.checks[0][key] = value
+                self._holds("unbound check")
+
+    def test_job_of_another_revision_or_run_holds(self):
+        for key, value in (("run_id", 9), ("head_sha", "e" * 40), ("run_attempt", 2), ("id", 9)):
+            with self.subTest(key=key):
+                self.setUp()
+                self.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0][key] = value
+                self._holds("wrong attempt")
+
+    def test_review_directory_inside_the_repository_holds(self):
+        root = Path(gate.__file__).resolve().parents[1]
+        for directory, status in ((root, 1), (root / "reviews", 1), (self.directory, 0)):
+            out, err = StringIO(), StringIO()
+            with self.subTest(directory=directory), \
+                    patch("sys.argv", ["merge_evidence.py", REPO, "1", str(directory)]), \
+                    patch.object(gate, "verify", return_value={}) as verify, \
+                    redirect_stdout(out), redirect_stderr(err):
+                self.assertEqual(gate.main(), status)
+                self.assertEqual(verify.called, status == 0)
+                self.assertEqual("use a separate review directory" in err.getvalue(), status == 1)
 
 
 if __name__ == "__main__":

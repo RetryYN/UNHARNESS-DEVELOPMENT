@@ -270,6 +270,109 @@ class Gate(unittest.TestCase):
                 self.assertEqual(verify.called, status == 0)
                 self.assertEqual("use a separate review directory" in err.getvalue(), status == 1)
 
+    def _write_md_approval(self, name="claude-review.md", verdict="PASS", result="pass",
+                           family="Claude", head=HEAD, tree=TREE, **changes):
+        import hashlib
+        text = (
+            f"# PR #1 {verdict}\n"
+            f"Reviewer: {family}\n"
+            f"base: {BASE}\n"
+            f"head: {head}\n"
+            f"tree: {tree}\n\n"
+            "## Component\nComponent details verified.\n\n"
+            "## Composition\nComposition details verified.\n"
+        )
+        raw = text.encode("utf-8")
+        path = self.directory / name
+        path.write_bytes(raw)
+        sha = hashlib.sha256(raw).hexdigest()
+        row = self.approval | dict(
+            source=name, source_sha256=sha, result=result, family=family,
+            head=head, tree=tree,
+            component=f"{name}#Component", composition=f"{name}#Composition",
+        ) | changes
+        return path, row
+
+    def test_markdown_approval_tamper_and_delete_propagate_specific_error(self):
+        path, row = self._write_md_approval()
+        self.assertEqual(self.check(self.writers, row)["tree"], TREE)
+        # Tamper 1 byte -> must raise specific hash mismatch (not "no current").
+        path.write_bytes(path.read_bytes() + b" ")
+        with self.assertRaises(ValueError) as ctx:
+            self.check()
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "review markdown hash mismatch")
+        # Delete file -> must raise specific missing review markdown.
+        path.unlink()
+        with self.assertRaises(ValueError) as ctx:
+            self.check()
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "missing review markdown")
+
+    def test_tampered_reject_markdown_holds_gate(self):
+        _, pass_row = self._write_md_approval()
+        rej_path, rej_row = self._write_md_approval(
+            name="ag-reject.md", verdict="REJECT", result="reject",
+            family="AG", id="rej1", head="e" * 40,
+        )
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, pass_row)
+        records.append(self.directory, 1, rej_row)
+        rej_path.write_bytes(rej_path.read_bytes() + b"x")
+        with self.assertRaises(ValueError) as ctx:
+            self.check()
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "review markdown hash mismatch")
+
+    def test_unhashed_markdown_approval_rejected_in_check_review(self):
+        _, row = self._write_md_approval()
+        del row["source_sha256"]
+        fake_evidence = {"writers": {"1": {"families": ["codex"], "complete": True}}, "verdicts": [row]}
+        with self.assertRaises(ValueError) as ctx:
+            gate.check_review(fake_evidence, REPO, 1, datetime.fromisoformat(row["at"]))
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "unhashed review markdown")
+
+    def test_hand_edited_jsonl_without_source_sha256_blocked(self):
+        _, row = self._write_md_approval()
+        del row["source_sha256"]
+        journal_path = self.directory / "1.jsonl"
+        journal_path.write_bytes(records.encode(self.writers) + records.encode(row))
+        with self.assertRaises(ValueError) as ctx:
+            self.check()
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "unhashed review markdown")
+
+    def test_old_or_withdrawn_unhashed_markdown_does_not_lock_gate(self):
+        _, hashed = self._write_md_approval(id="new-pass", at="2025-01-01T00:00:05Z")
+        _, old_unhashed = self._write_md_approval(
+            name="claude-old-review.md", id="old-ver", head="e" * 40, at="2025-01-01T00:00:01Z",
+        )
+        del old_unhashed["source_sha256"]
+        withdrawn_unhashed = hashed | dict(id="old-cur", at="2025-01-01T00:00:02Z")
+        del withdrawn_unhashed["source_sha256"]
+        withdrawal = withdrawn_unhashed | dict(
+            id="withdraw-old-cur", result="withdrawn", withdraws="old-cur", at="2025-01-01T00:00:03Z",
+        )
+        journal_path = self.directory / "1.jsonl"
+        journal_path.write_bytes(
+            records.encode(self.writers)
+            + records.encode(old_unhashed)
+            + records.encode(withdrawn_unhashed)
+            + records.encode(withdrawal)
+            + records.encode(hashed)
+        )
+        self.assertEqual(self.check()["tree"], TREE)
+
+    def test_unhashed_current_resolved_rejected(self):
+        _, row = self._write_md_approval(id="res1", result="resolved", independent=False, resolves=["rej1"])
+        del row["source_sha256"]
+        fake_evidence = {"writers": {"1": {"families": ["codex"], "complete": True}}, "verdicts": [row]}
+        with self.assertRaises(ValueError) as ctx:
+            gate.check_review(fake_evidence, REPO, 1, datetime.fromisoformat(row["at"]), current=(BASE, HEAD, TREE))
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), "unhashed review markdown")
+
 
 if __name__ == "__main__":
     unittest.main()

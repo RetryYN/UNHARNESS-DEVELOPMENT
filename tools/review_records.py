@@ -2,11 +2,574 @@
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
+
+
+MD_DETECT = re.compile(r"\.md(?=$|[^A-Za-z0-9_-])", re.I)
+SAFE_MD_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.md")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_HTML_ANCHOR_RE = re.compile(r"""<a\s+(?:id|name)=["']([^"']+)["']""", re.I)
+_HTML_ANCHOR_ONLY_RE = re.compile(r"""^(?:\s*<a\s+[^>]*>(?:\s*</a>)?\s*)+$""", re.I)
+_HR_RE = re.compile(r"^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$")
+_HEADING_RE = re.compile(r"^\s*(#{1,6})\s+(.+?)\s*#*$")
+_H1_RE = re.compile(r"^\s*#\s+(.+?)\s*#*$")
+_H2_RE = re.compile(r"^\s*##(?:\s|$)")
+_PREV_PREFIX_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:前版|前回|以前|(?:previous|old|prior)\b)",
+    re.I,
+)
+
+_EXPLICIT_PR_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:対象\s*)?PR\*{0,2}\s*[:：]\s*(.+)$",
+    re.I,
+)
+_PR_NUMBER_RE = re.compile(r"\bPR\s*#?([1-9][0-9]*)(?!\d)", re.I)
+_EXPLICIT_PR_VALUE_NUM_RE = re.compile(r"^\s*`?#?([1-9][0-9]*)(?!\d)")
+
+_LABEL_PATTERNS = {
+    "base": re.compile(r"^\s*(?:[-*]\s*)?`?\*{0,2}(?:base|基準(?:版)?)\*{0,2}`?\s*[:：]\s*(.+)$", re.I),
+    "head": re.compile(r"^\s*(?:[-*]\s*)?`?\*{0,2}(?:head|対象(?:版)?)\*{0,2}`?\s*[:：]\s*(.+)$", re.I),
+    "tree": re.compile(
+        r"^\s*(?:[-*]\s*)?`?\*{0,2}(?:(?:merge[d]?[\s-]*)?tree|予定ツリー|合流予定(?:の)?ツリー)\*{0,2}`?\s*[:：]\s*(.+)$",
+        re.I,
+    ),
+}
+_SHA40_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{40})(?![0-9a-fA-F])")
+
+_EXPLICIT_VERDICT_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:判定|verdict|decision|result)\*{0,2}\s*[:：]\s*(.+)$",
+    re.I,
+)
+_VERDICT_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z])(PASS|REJECT|RESOLVED)(?![A-Za-z])|(合格|差戻し|差し戻し|不合格|解消)",
+    re.I,
+)
+_EXPLICIT_FAMILY_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}(?:査読系列|査読者|独立査読|family|reviewer)\*{0,2}\s*[:：]\s*(.+)$",
+    re.I,
+)
+
+_VERDICT_WORDS = {
+    "pass": ("pass", "合格"),
+    "reject": ("reject", "差戻し", "差し戻し", "不合格"),
+    "resolved": ("resolved", "解消"),
+}
+
+_FAMILY_PATTERNS = {
+    "claude": re.compile(r"claude|anthropic", re.I),
+    "codex": re.compile(r"codex|openai", re.I),
+    "antigravity": re.compile(r"antigravity|\bag\b|gemini|ag\s*系列", re.I),
+}
+
+
+def is_md_ref(value):
+    return isinstance(value, str) and bool(MD_DETECT.search(value.strip()))
+
+
+def _slugify_heading(title):
+    text = re.sub(r"[`*_~]", "", title.strip()).casefold()
+    text = re.sub(r"[^\w\s-]", "", text)
+    text = re.sub(r"\s+", "-", text.strip())
+    return text
+
+
+def _check_safe_md_name(name):
+    if "#" in name or ".." in name or not SAFE_MD_NAME.fullmatch(name):
+        raise ValueError("review markdown path escapes ledger")
+    return name
+
+
+def _split_md_section(value, expected_name=None):
+    if not isinstance(value, str):
+        raise ValueError("review markdown path escapes ledger")
+    cleaned = value.strip()
+    if cleaned.count("#") != 1:
+        raise ValueError("review markdown path escapes ledger")
+    fname, frag = cleaned.split("#", 1)
+    _check_safe_md_name(fname)
+    if expected_name is not None and fname != expected_name:
+        raise ValueError("review markdown path escapes ledger")
+    frag = frag.strip()
+    if not frag:
+        raise ValueError("review markdown section missing or empty")
+    return fname, frag
+
+
+def _read_markdown_file(root, name):
+    try:
+        root_real = Path(root).resolve(strict=True)
+    except OSError:
+        raise ValueError("missing review markdown") from None
+    target = Path(root) / name
+    if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+        raise ValueError("review markdown symlink refused")
+    try:
+        st_link = os.lstat(target)
+    except OSError:
+        raise ValueError("missing review markdown") from None
+    if not stat.S_ISREG(st_link.st_mode):
+        raise ValueError("review markdown symlink refused")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError:
+        if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+            raise ValueError("review markdown symlink refused") from None
+        raise ValueError("missing review markdown") from None
+    try:
+        st_fd = os.fstat(fd)
+        if (st_fd.st_dev, st_fd.st_ino) != (st_link.st_dev, st_link.st_ino) or not stat.S_ISREG(st_fd.st_mode):
+            raise ValueError("review markdown symlink refused")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError:
+        raise ValueError("missing review markdown") from None
+    if resolved.parent != root_real or resolved.name != name:
+        raise ValueError("review markdown path escapes ledger")
+    if not raw.strip():
+        raise ValueError("empty review markdown")
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("invalid utf-8 in review markdown") from None
+    return raw, decoded.removeprefix("\ufeff")
+
+
+def _fenced_mask(lines):
+    """Return a list of booleans where True means the line is inside (or is) a code fence."""
+    mask = [False] * len(lines)
+    fence_char = None
+    fence_len = 0
+    for idx, line in enumerate(lines):
+        if fence_char is None:
+            fm = _FENCE_OPEN_RE.match(line)
+            if fm:
+                fence_char = fm.group(1)[0]
+                fence_len = len(fm.group(1))
+                mask[idx] = True
+        else:
+            mask[idx] = True
+            stripped = line.lstrip(" \t")
+            close_pat = rf"{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_pat, stripped):
+                fence_char = None
+                fence_len = 0
+    return mask
+
+
+def _strip_html_comments(lines, fenced=None):
+    """Replace HTML comments outside code fences with spaces, preserving line count."""
+    if fenced is None:
+        fenced = _fenced_mask(lines)
+    out = []
+    in_comment = False
+    for idx, line in enumerate(lines):
+        if fenced[idx]:
+            out.append(line)
+            continue
+        work = line
+        parts = []
+        while work:
+            if in_comment:
+                close_pos = work.find("-->")
+                if close_pos == -1:
+                    parts.append(" " * len(work))
+                    work = ""
+                else:
+                    parts.append(" " * (close_pos + 3))
+                    in_comment = False
+                    work = work[close_pos + 3:]
+            else:
+                open_pos = work.find("<!--")
+                if open_pos == -1:
+                    parts.append(work)
+                    work = ""
+                else:
+                    parts.append(work[:open_pos])
+                    in_comment = True
+                    work = work[open_pos + 4:]
+                    parts.append(" " * 4)
+        out.append("".join(parts))
+    return out
+
+
+def _parse_markdown_structure(lines, fenced=None):
+    if fenced is None:
+        fenced = _fenced_mask(lines)
+    clean_lines = _strip_html_comments(lines, fenced)
+    headings = []
+    anchors = {}
+    anchor_lines = set()
+    for idx, line in enumerate(clean_lines):
+        if fenced[idx]:
+            continue
+        hm = _HEADING_RE.match(line)
+        if hm:
+            headings.append((idx, len(hm.group(1)), hm.group(2).strip()))
+        for am in _HTML_ANCHOR_RE.finditer(line):
+            key = am.group(1).strip().casefold()
+            if key and key not in anchors:
+                anchors[key] = idx
+            anchor_lines.add(idx)
+    return headings, anchors, anchor_lines
+
+
+def _has_substantive_body(lines, start_idx, end_idx, fenced):
+    clean_lines = _strip_html_comments(lines, fenced)
+    for idx in range(start_idx + 1, end_idx):
+        line = clean_lines[idx]
+        if fenced[idx]:
+            # A fence delimiter itself is not substantive body text.
+            if _FENCE_OPEN_RE.match(line):
+                continue
+            if line.strip():
+                return True
+            continue
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if _HTML_ANCHOR_ONLY_RE.match(line):
+            continue
+        if _HR_RE.match(line):
+            continue
+        if _HEADING_RE.match(line):
+            continue
+        return True
+    return False
+
+
+def _resolve_section(lines, headings, anchors, anchor_lines, fenced, frag):
+    clean_lines = _strip_html_comments(lines, fenced)
+    key = frag.strip().casefold()
+    start_idx = None
+    start_level = None
+    if key in anchors:
+        anchor_idx = anchors[key]
+        hm_same = _HEADING_RE.match(clean_lines[anchor_idx])
+        if hm_same:
+            start_idx = anchor_idx
+            start_level = len(hm_same.group(1))
+        else:
+            # Find immediately following heading line (skipping blank / anchor-only lines outside fences).
+            probe = anchor_idx + 1
+            while probe < len(clean_lines) and not fenced[probe] and (
+                not clean_lines[probe].strip() or _HTML_ANCHOR_ONLY_RE.match(clean_lines[probe])
+            ):
+                probe += 1
+            hm_next = _HEADING_RE.match(clean_lines[probe]) if (probe < len(clean_lines) and not fenced[probe]) else None
+            if hm_next:
+                start_idx = probe
+                start_level = len(hm_next.group(1))
+            else:
+                start_idx = anchor_idx
+                start_level = None
+    if start_idx is None:
+        frag_slug = _slugify_heading(frag)
+        for idx, level, title in headings:
+            if title.casefold() == key or _slugify_heading(title) == frag_slug:
+                start_idx = idx
+                start_level = level
+                break
+    if start_idx is None:
+        raise ValueError("review markdown section missing or empty")
+    end_idx = len(clean_lines)
+    if start_level is not None:
+        for idx, level, _ in headings:
+            if idx <= start_idx:
+                continue
+            if level <= start_level:
+                end_idx = idx
+                break
+    else:
+        heading_indices = {idx for idx, _, _ in headings}
+        for idx in range(start_idx + 1, len(clean_lines)):
+            if fenced[idx]:
+                continue
+            if idx in heading_indices or idx in anchor_lines:
+                end_idx = idx
+                break
+    if not _has_substantive_body(clean_lines, start_idx, end_idx, fenced):
+        raise ValueError("review markdown section missing or empty")
+    return start_idx, end_idx
+
+
+def _extract_preamble_lines(text):
+    lines = text.splitlines()
+    fenced = _fenced_mask(lines)
+    clean_lines = _strip_html_comments(lines, fenced)
+    result = []
+    for idx, line in enumerate(clean_lines):
+        if fenced[idx]:
+            continue
+        if _H2_RE.match(line):
+            break
+        result.append(line)
+    return result
+
+
+def _has_sha_token(text, sha):
+    return bool(re.search(rf"(?<![0-9a-fA-F]){re.escape(sha)}(?![0-9a-fA-F])", text, re.I))
+
+
+def _canonical_verdict(word):
+    low = word.casefold()
+    for kind, words in _VERDICT_WORDS.items():
+        if low in words:
+            return kind
+    return None
+
+
+def _extract_families(value):
+    # Prioritize text before parentheses so "Claude（Antigravity とは別系列）" resolves to {"claude"}.
+    head = re.split(r"[（(]", value, maxsplit=1)[0].strip().strip("`*")
+    if not head:
+        head = value.strip().strip("`*")
+    matched = [fam for fam, pat in _FAMILY_PATTERNS.items() if pat.search(head)]
+    if matched:
+        return matched
+    try:
+        return [family(head)]
+    except ValueError:
+        return []
+
+
+def _extract_verdict_tokens(value, *, strip_parens=False):
+    target = value
+    if strip_parens:
+        head = re.split(r"[（(]", value, maxsplit=1)[0].strip()
+        if head and _VERDICT_TOKEN_RE.search(head):
+            target = head
+    found = []
+    for vm in _VERDICT_TOKEN_RE.finditer(target):
+        tok = vm.group(1) or vm.group(2)
+        canon = _canonical_verdict(tok)
+        if canon is not None:
+            found.append(canon)
+    return found
+
+
+def is_objection(row):
+    """True if row is a rejection or carries an unresolved non-low finding."""
+    if row.get("result") == "reject":
+        return True
+    findings = row.get("findings")
+    if isinstance(findings, list):
+        for finding in findings:
+            if not isinstance(finding, dict):
+                continue
+            sev = finding.get("severity")
+            if (finding.get("state") != "resolved"
+                    and isinstance(sev, str) and sev.strip().lower() != "low"):
+                return True
+    return False
+
+
+def _markdown_policy(row, *, writing=False, withdrawn=False, matches_current=True):
+    """Single policy returning (require_sha, check_format, check_file) for all paths."""
+    check_file = True
+    if row.get("kind") == "writers":
+        return False, False, check_file
+    if is_objection(row):
+        return False, False, check_file
+    if withdrawn or not matches_current or row.get("result") == "withdrawn":
+        return False, False, check_file
+    if row.get("result") in ("pass", "resolved"):
+        return bool(writing), True, check_file
+    return False, False, check_file
+
+
+def _check_markdown_metadata(row, text, has_sha):
+    result = row.get("result")
+    preamble_lines = _extract_preamble_lines(text)
+    active_lines = [line for line in preamble_lines if not _PREV_PREFIX_RE.match(line)]
+
+    # 1. PR number from H1 title headings and explicit PR lines.
+    pr = row.get("pr")
+    pr_str = str(pr)
+    pr_values = []
+    for line in active_lines:
+        hm = _H1_RE.match(line)
+        if hm:
+            pr_values.extend(m.group(1) for m in _PR_NUMBER_RE.finditer(hm.group(1)))
+            continue
+        pm = _EXPLICIT_PR_LINE_RE.match(line)
+        if pm:
+            pr_values.extend(m.group(1) for m in _EXPLICIT_PR_VALUE_NUM_RE.finditer(pm.group(1)))
+    if pr_values and set(pr_values) != {pr_str}:
+        raise ValueError("review markdown pr mismatch")
+    if has_sha and not pr_values:
+        raise ValueError("review markdown pr missing")
+
+    # 2. base / head / tree from explicit labeled lines in preamble (and legacy whole-text presence).
+    for field in ("base", "head", "tree"):
+        expected = row.get(field)
+        if not isinstance(expected, str):
+            raise ValueError(f"review markdown {field} missing")
+        exp_low = expected.casefold()
+        found = []
+        pat = _LABEL_PATTERNS[field]
+        for line in active_lines:
+            lm = pat.match(line)
+            if lm:
+                found.extend(m.group(1).casefold() for m in _SHA40_RE.finditer(lm.group(1)))
+        if found and set(found) != {exp_low}:
+            raise ValueError(f"review markdown {field} mismatch")
+        if has_sha and not found:
+            raise ValueError(f"review markdown {field} missing")
+        if not _has_sha_token(text, expected):
+            raise ValueError(f"review markdown {field} mismatch")
+
+    # 3. Verdict / result from H1 title headings and explicit verdict lines.
+    verdicts = []
+    for line in active_lines:
+        hm = _H1_RE.match(line)
+        if hm:
+            verdicts.extend(_extract_verdict_tokens(hm.group(1)))
+            continue
+        em = _EXPLICIT_VERDICT_LINE_RE.match(line)
+        if em:
+            verdicts.extend(_extract_verdict_tokens(em.group(1), strip_parens=True))
+    if verdicts:
+        if result not in _VERDICT_WORDS or set(verdicts) != {result}:
+            raise ValueError("review markdown result mismatch")
+    elif has_sha:
+        raise ValueError("review markdown result missing")
+
+    if not has_sha:
+        return
+
+    # 4. Reviewer family from explicit family lines (parenthetical notes ignored when evaluating primary name).
+    fam = family(row.get("family"))
+    found_families = []
+    for line in active_lines:
+        fm = _EXPLICIT_FAMILY_LINE_RE.match(line)
+        if fm:
+            found_families.extend(_extract_families(fm.group(1)))
+    if not found_families:
+        raise ValueError("review markdown family missing")
+    if set(found_families) != {fam}:
+        raise ValueError("review markdown family mismatch")
+
+
+def _row_has_markdown(row):
+    return (is_md_ref(row.get("source")) or is_md_ref(row.get("component"))
+            or is_md_ref(row.get("composition")) or "source_sha256" in row)
+
+
+def validate_markdown_row(row, root=None, *, writing=False, withdrawn=False, matches_current=True):
+    has_sha = "source_sha256" in row
+    source = row.get("source")
+    comp = row.get("component")
+    compo = row.get("composition")
+    result = row.get("result")
+    source_is_md = is_md_ref(source)
+    any_section_md = is_md_ref(comp) or is_md_ref(compo)
+
+    if not source_is_md and has_sha:
+        raise ValueError("source_sha256 requires a markdown source")
+    if result != "withdrawn" and any_section_md and not source_is_md:
+        raise ValueError("section markdown requires markdown source")
+    if has_sha:
+        if not (isinstance(row["source_sha256"], str) and SHA256_RE.fullmatch(row["source_sha256"])):
+            raise ValueError("invalid source_sha256")
+
+    effective_require_sha, effective_check_format, check_file = _markdown_policy(
+        row, writing=writing, withdrawn=withdrawn, matches_current=matches_current,
+    )
+
+    section_refs = []
+    source_clean = None
+    if source_is_md:
+        source_clean = source.strip()
+        _check_safe_md_name(source_clean)
+        if effective_check_format:
+            for val in (comp, compo):
+                if isinstance(val, str) and val.strip():
+                    section_refs.append(_split_md_section(val, expected_name=source_clean))
+            if (isinstance(comp, str) and comp.strip()) and (isinstance(compo, str) and compo.strip()):
+                if section_refs[0][1].casefold() == section_refs[1][1].casefold():
+                    raise ValueError("review markdown sections must be distinct")
+        elif result != "withdrawn":
+            for val in (comp, compo):
+                if is_md_ref(val):
+                    _split_md_section(val, expected_name=source_clean)
+    if result == "withdrawn" and any_section_md:
+        for val in (comp, compo):
+            if is_md_ref(val):
+                _split_md_section(val, expected_name=None)
+
+    if source_is_md and effective_require_sha and not has_sha:
+        raise ValueError("unhashed review markdown")
+
+    if root is None or not source_is_md or not check_file:
+        return
+
+    raw, text = _read_markdown_file(root, source_clean)
+    if has_sha and hashlib.sha256(raw).hexdigest() != row["source_sha256"]:
+        raise ValueError("review markdown hash mismatch")
+
+    if not effective_check_format:
+        return
+
+    if section_refs:
+        lines = text.splitlines()
+        fenced = _fenced_mask(lines)
+        headings, anchors, anchor_lines = _parse_markdown_structure(lines, fenced)
+        ranges = [_resolve_section(lines, headings, anchors, anchor_lines, fenced, frag) for _, frag in section_refs]
+        if len(ranges) == 2:
+            (s1, e1), (s2, e2) = ranges
+            if not (e1 <= s2 or e2 <= s1):
+                raise ValueError("review markdown sections must be distinct")
+
+    _check_markdown_metadata(row, text, has_sha)
+
+
+def verify_journal_markdown(root, pr, current=None):
+    if type(pr) is not int or pr <= 0:
+        raise ValueError("invalid PR")
+    path = Path(root) / f"{pr}.jsonl"
+    if not path.is_file():
+        return
+    rows = []
+    revoked = set()
+    for line in path.read_bytes().splitlines(keepends=True):
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(row, dict) or encode(row) != line:
+            continue
+        rows.append(row)
+        if row.get("result") == "withdrawn" and row.get("verified") is True and isinstance(row.get("withdraws"), str):
+            revoked.add(row["withdraws"])
+    for row in rows:
+        if not _row_has_markdown(row):
+            continue
+        is_withdrawn = row.get("result") == "withdrawn" or row.get("id") in revoked
+        matches_current = True if current is None else (
+            True if row.get("kind") == "writers"
+            else (row.get("base"), row.get("head"), row.get("tree")) == current
+        )
+        validate_markdown_row(
+            row, root=root, writing=False, withdrawn=is_withdrawn, matches_current=matches_current,
+        )
 
 
 @contextmanager
@@ -36,6 +599,9 @@ def encode(row):
 def append(root, pr, row):
     if not isinstance(row, dict) or type(row.get("pr")) is not int or row["pr"] != pr:
         raise ValueError("wrong PR")
+    if _row_has_markdown(row):
+        validate_markdown_row(row, root=None, writing=True)
+        validate_markdown_row(row, root=root, writing=True)
     line = encode(row)
     with journal(root, pr) as stream:
         for old in stream:
@@ -102,8 +668,10 @@ def authorship(declared, head, given):
     return names, complete
 
 
-def reconcile(lines, pr, current, given, *, as_of=None):
+def reconcile(lines, pr, current, given, *, as_of=None, root=None):
     records, latest, revoked, declared = {}, {}, set(), {}
+    pending_validation = []
+    withdrawn_ids = set()
     for line in lines:
         r = json.loads(line)
         if not isinstance(r, dict) or encode(r) != line or type(r["pr"]) is not int or r["pr"] != pr:
@@ -126,6 +694,10 @@ def reconcile(lines, pr, current, given, *, as_of=None):
                     raise ValueError("invalid writers")
                 for name in r["families"]:
                     normalized(name)
+            else:
+                if r.get("verified") is True and isinstance(r.get("withdraws"), str):
+                    withdrawn_ids.add(r["withdraws"])
+            pending_validation.append((r, True))
             declared[key] = r, when
             continue
         who = family(r["family"])
@@ -148,9 +720,19 @@ def reconcile(lines, pr, current, given, *, as_of=None):
                 raise ValueError("a resolution only names prior rejections")
         elif "resolves" in r:
             raise ValueError("resolves requires a resolution")
+        if r["result"] == "withdrawn" and r.get("verified") is True and isinstance(r.get("withdraws"), str):
+            withdrawn_ids.add(r["withdraws"])
+        pending_validation.append((r, target == current))
         records[key] = r, who, when, target
         if r["kind"] != "check" and r["result"] in ("pass", "reject"):
             latest[who] = max(when, latest.get(who, when))
+
+    for r, matches_current in pending_validation:
+        if _row_has_markdown(r):
+            is_withdrawn = r.get("result") == "withdrawn" or r.get("id") in withdrawn_ids
+            validate_markdown_row(
+                r, root=root, writing=False, withdrawn=is_withdrawn, matches_current=matches_current,
+            )
 
     for r, who, when, target in records.values():
         if r["result"] == "withdrawn":
@@ -194,7 +776,7 @@ def evidence(root, pr, base, head, tree, writers=ABSENT, *, as_of=None):
     given = named(writers)
     with journal(root, pr) as stream:
         try:
-            rows, authors, complete = reconcile(stream, pr, current, given, as_of=as_of)
+            rows, authors, complete = reconcile(stream, pr, current, given, as_of=as_of, root=root)
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
             # pr_check treats this as unreadable for this PR alone.
             rows, authors, complete = [{"pr": pr}], given or set(), False

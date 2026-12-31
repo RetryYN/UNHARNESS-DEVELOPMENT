@@ -144,8 +144,7 @@ def main():
     skips, logs = {}, {}
     failed = [path for path in python if path in SERIAL and run(path, skips)]
     order = lambda path: LONGEST.index(path) if path in LONGEST else len(LONGEST)
-    # Node holds one worker until it ends, so two would leave a single one for Python.
-    with ThreadPoolExecutor(max_workers=max(2, min(4, os.cpu_count() or 1))) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         js = pool.submit(node_suite, node)
         jobs = {path: pool.submit(run, path, skips, logs)
                 for path in sorted(python, key=order) if path not in SERIAL}

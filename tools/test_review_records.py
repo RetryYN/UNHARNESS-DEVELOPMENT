@@ -331,5 +331,225 @@ class Records(unittest.TestCase):
         self.authors(False)
 
 
+class MarkdownIntegrity(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def write_md(self, name="claude-review.md", *, pr=86, version=V86, verdict="PASS",
+                 family="Claude", comp_body="Component check ok.", compo_body="Composition check ok.",
+                 bom=False, extra_preamble="", comp_heading="## Component", compo_heading="## Composition",
+                 raw_bytes=None):
+        base, head, tree = version
+        if raw_bytes is None:
+            text = (
+                f"# PR #{pr} {verdict}\n"
+                f"Reviewer: {family}\n"
+                f"base: {base}\n"
+                f"head: {head}\n"
+                f"tree: {tree}\n"
+                f"{extra_preamble}\n"
+                f"{comp_heading}\n"
+                f"{comp_body}\n\n"
+                f"{compo_heading}\n"
+                f"{compo_body}\n"
+            )
+            raw_bytes = (b"\xef\xbb\xbf" if bom else b"") + text.encode("utf-8")
+        path = self.root / name
+        path.write_bytes(raw_bytes)
+        import hashlib
+        return path, hashlib.sha256(raw_bytes).hexdigest()
+
+    def md_row(self, sha, *, name="claude-review.md", comp_frag="Component", compo_frag="Composition",
+               pr=86, version=V86, **changes):
+        base, head, tree = version
+        row = dict(
+            pr=pr, base=base, head=head, tree=tree, family="Claude", id="md1",
+            at="2020-01-01T00:00:01Z", result="pass", kind="external",
+            independent=True, verified=True, source=name, source_sha256=sha,
+            component=f"{name}#{comp_frag}", composition=f"{name}#{compo_frag}",
+        ) | changes
+        return row
+
+    def assertPlainValueError(self, pattern, fn):
+        with self.assertRaises(ValueError) as ctx:
+            fn()
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), pattern)
+
+    def test_valid_markdown_with_bom_and_html_anchors(self):
+        _, sha = self.write_md(
+            bom=True,
+            comp_heading='<a id="sec-comp"></a>\n## Component Check',
+            compo_heading='<a name="sec-compo"></a>\n## Composition Check',
+        )
+        row = self.md_row(sha, comp_frag="sec-comp", compo_frag="sec-compo")
+        self.assertTrue(append(self.root, 86, row))
+        review_records.verify_journal_markdown(self.root, 86)
+        data = evidence(self.root, 86, *V86, ["Codex"])
+        self.assertTrue(data["verdicts"][0]["verified"])
+
+    def test_unhashed_markdown_refused_on_append_without_creating_journal(self):
+        self.write_md()
+        row = self.md_row("0" * 64)
+        del row["source_sha256"]
+        self.assertPlainValueError("unhashed review markdown", lambda: append(self.root, 86, row))
+        self.assertFalse((self.root / "86.jsonl").exists())
+
+    def test_withdrawn_legacy_markdown_ref_allowed_without_sha(self):
+        row = decision(
+            1, result="withdrawn", withdraws="0", source="fixture/old",
+            component="codex-old.md#sec-a", composition="codex-old.md#sec-b",
+        )
+        self.assertTrue(append(self.root, 86, row))
+
+    def test_invalid_source_sha256_and_cross_field_rules(self):
+        self.write_md()
+        bad_non_md = decision(source="fixture/1", source_sha256="a" * 64)
+        self.assertPlainValueError("source_sha256 requires a markdown source", lambda: append(self.root, 86, bad_non_md))
+        bad_section = decision(source="fixture/1", component="a.md#sec")
+        self.assertPlainValueError("section markdown requires markdown source", lambda: append(self.root, 86, bad_section))
+        for bad_sha in ("abc", "A" * 64, 123, None, "a" * 63):
+            with self.subTest(bad_sha=bad_sha):
+                self.assertPlainValueError("invalid source_sha256", lambda: append(self.root, 86, self.md_row(bad_sha)))
+
+    def test_path_escape_and_cross_file_sections_refused(self):
+        _, sha = self.write_md()
+        for bad_source in ("../evil.md", "sub/evil.md", "a.md#frag", ".hidden.md", "a..b.md", "a\\b.md"):
+            with self.subTest(bad_source=bad_source):
+                self.assertPlainValueError(
+                    "review markdown path escapes ledger",
+                    lambda: append(self.root, 86, self.md_row(sha, name=bad_source)),
+                )
+        cross = self.md_row(sha, component="other.md#Component")
+        self.assertPlainValueError("review markdown path escapes ledger", lambda: append(self.root, 86, cross))
+        multi_hash = self.md_row(sha, component="claude-review.md#a#b")
+        self.assertPlainValueError("review markdown path escapes ledger", lambda: append(self.root, 86, multi_hash))
+
+    def test_missing_empty_invalid_utf8_and_tampered_markdown(self):
+        self.assertPlainValueError("missing review markdown", lambda: append(self.root, 86, self.md_row("0" * 64)))
+        _, sha = self.write_md(raw_bytes=b"   \n\t\n")
+        self.assertPlainValueError("empty review markdown", lambda: append(self.root, 86, self.md_row(sha)))
+        _, sha = self.write_md(raw_bytes=b"\xff\xfe\x00invalid")
+        self.assertPlainValueError("invalid utf-8 in review markdown", lambda: append(self.root, 86, self.md_row(sha)))
+
+        path, sha = self.write_md()
+        self.assertTrue(append(self.root, 86, self.md_row(sha)))
+        # Tamper 1 byte.
+        path.write_bytes(path.read_bytes() + b"!")
+        self.assertPlainValueError("review markdown hash mismatch", lambda: review_records.verify_journal_markdown(self.root, 86))
+        self.assertEqual(evidence(self.root, 86, *V86, ["Codex"])["verdicts"], [{"pr": 86}])
+        # Delete file.
+        path.unlink()
+        self.assertPlainValueError("missing review markdown", lambda: review_records.verify_journal_markdown(self.root, 86))
+        self.assertEqual(evidence(self.root, 86, *V86, ["Codex"])["verdicts"], [{"pr": 86}])
+
+    def test_symlink_or_junction_refused_without_skip(self):
+        import os
+        import stat
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as outside_dir:
+            outside = Path(outside_dir) / "outside.md"
+            base, head, tree = V86
+            outside.write_text(
+                f"# PR #86 PASS\nReviewer: Claude\nbase: {base}\nhead: {head}\ntree: {tree}\n"
+                "## Component\nOk.\n## Composition\nOk.\n",
+                encoding="utf-8",
+            )
+            import hashlib
+            sha = hashlib.sha256(outside.read_bytes()).hexdigest()
+            link = self.root / "linked.md"
+            used_mock = False
+            try:
+                link.symlink_to(outside)
+            except OSError:
+                used_mock = True
+                import _winapi
+                jdir = self.root / "jdir.md"
+                _winapi.CreateJunction(outside_dir, str(jdir))
+                link.write_bytes(outside.read_bytes())
+
+            row = self.md_row(sha, name="linked.md")
+            if not used_mock:
+                self.assertPlainValueError("review markdown symlink refused", lambda: append(self.root, 86, row))
+            else:
+                orig_is_symlink = Path.is_symlink
+                orig_lstat = os.lstat
+
+                def fake_is_symlink(self_path):
+                    if self_path.name == "linked.md":
+                        return True
+                    return orig_is_symlink(self_path)
+
+                class FakeStat:
+                    def __init__(self, real):
+                        self._real = real
+                        self.st_mode = stat.S_IFLNK | 0o777
+                        self.st_dev = real.st_dev
+                        self.st_ino = real.st_ino
+
+                def fake_lstat(path):
+                    if Path(path).name == "linked.md":
+                        return FakeStat(orig_lstat(path))
+                    return orig_lstat(path)
+
+                with patch.object(Path, "is_symlink", fake_is_symlink), patch("os.lstat", fake_lstat):
+                    self.assertPlainValueError("review markdown symlink refused", lambda: append(self.root, 86, row))
+                # Also test junction detection directly on the created junction.
+                jdir = self.root / "jdir.md"
+                if hasattr(jdir, "is_junction"):
+                    self.assertTrue(jdir.is_junction())
+                self.assertPlainValueError(
+                    "review markdown symlink refused",
+                    lambda: append(self.root, 86, self.md_row(sha, name="jdir.md")),
+                )
+
+    def test_sections_missing_empty_or_same_refused(self):
+        _, sha = self.write_md(comp_body="   \n<a id='empty'></a>\n")
+        self.assertPlainValueError("review markdown section missing or empty", lambda: append(self.root, 86, self.md_row(sha)))
+
+        _, sha = self.write_md(comp_heading='<a id="a1"></a>\n<a id="a2"></a>\n## Shared')
+        self.assertPlainValueError(
+            "review markdown sections must be distinct",
+            lambda: append(self.root, 86, self.md_row(sha, comp_frag="a1", compo_frag="a2")),
+        )
+        self.assertPlainValueError(
+            "review markdown sections must be distinct",
+            lambda: append(self.root, 86, self.md_row(sha, comp_frag="Component", compo_frag="component")),
+        )
+
+    def test_metadata_mismatches_refused(self):
+        cases = [
+            ("wrong pr", dict(pr=99), {}),
+            ("wrong verdict", dict(verdict="REJECT"), {}),
+            ("contradicting verdict", dict(extra_preamble="Decision: REJECT"), {}),
+            ("wrong family", dict(family="Codex"), {}),
+            ("missing family", dict(family="unknown-label"), {}),
+            ("wrong head", dict(version=(V86[0], "0" * 40, V86[2])), {}),
+            ("wrong tree", dict(version=(V86[0], V86[1], "0" * 40)), {}),
+            ("wrong base", dict(version=("0" * 40, V86[1], V86[2])), {}),
+        ]
+        for label, md_kw, row_kw in cases:
+            with self.subTest(label=label):
+                _, sha = self.write_md(**md_kw)
+                self.assertPlainValueError(
+                    "review markdown metadata mismatch",
+                    lambda: append(self.root, 86, self.md_row(sha, **row_kw)),
+                )
+
+    def test_writers_markdown_requires_head_sha(self):
+        _, sha = self.write_md(raw_bytes=b"Writer list without head sha.\n")
+        wrow = dict(
+            pr=86, id="w1", kind="writers", head=V86[1], families=["Codex"],
+            complete=True, verified=True, at="2020-01-01T00:00:00Z",
+            source="claude-review.md", source_sha256=sha,
+        )
+        self.assertPlainValueError("review markdown metadata mismatch", lambda: append(self.root, 86, wrow))
+        _, sha_ok = self.write_md(raw_bytes=f"Writer list for {V86[1]}.\n".encode("utf-8"))
+        self.assertTrue(append(self.root, 86, wrow | {"source_sha256": sha_ok}))
+
+
 if __name__ == "__main__":
     unittest.main()

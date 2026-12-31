@@ -20,7 +20,7 @@ import development as dev
 import development_supervisor as ds
 
 sys.path.insert(0, str(dev.ROOT / "unharness"))
-from allowance import Ledger, Policy, Window
+from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
@@ -99,17 +99,26 @@ class Dispatch:
     def _validate_config(self, configured):
         dev.require(len(self._ids) == 3, "expected 3 scope ids")
         dev.require(isinstance(self.seats, dict) and self.config["lead"] in self.seats, "lead seat missing")
-        Policy(cap=self.config["runs"])
+        runs = self.config["runs"]
+        dev.require(runs is None or count(runs), "invalid allocation")
+        Policy(cap=runs)
         window = self.config["window"]
         dev.require(isinstance(window, list) and len(window) == 2, "invalid window")
-        self.window(self.config["lead"])
+        now = now_ms()
+        dev.require(count(window[1]) and window[1] > now, "unknown identity or lease")
+        self.window(self.config["lead"]).key()
         for stage in self.config["suites"]:
             self.suite(stage)
+        seen_routes = set()
         for actor, seat in self.seats.items():
-            dev.require(_identity((actor, seat["family"])), f"unknown family of {actor}")
-            dev.require(type(seat["epoch"]) is int and seat["epoch"] > 0, f"invalid epoch of {actor}")
+            identity = _identity((ref(actor), ref(seat["family"])))
+            dev.require(identity and identity[0] == actor, f"unknown family of {actor}")
+            dev.require(count(seat["epoch"]) and seat["epoch"] > 0, f"invalid epoch of {actor}")
             dev.require(dev.text(seat["thread"]), f"missing thread of {actor}")
-            self.route(actor)
+            self.window(actor).key()
+            route_key = self.route(actor).key()
+            dev.require(route_key not in seen_routes, f"duplicate route for {actor}")
+            seen_routes.add(route_key)
             for stage in seat.get("proofs", {}):
                 self.evidence(actor, stage)
         raw_data = dev.read(configured)
@@ -330,16 +339,35 @@ class Dispatch:
         return tuple(sorted(found | set(pairs(permit["contributors"]))))
 
     def setup(self):
-        """Every step can be repeated after an interruption."""
-        host, configured = self._open(allow_register=True)
-        with self._tx(host, configured) as (db, host, configured):
-            bound = {r["actor"]: dict(r) for r in db.execute("SELECT * FROM gui_peers WHERE scope=?", (host.scope,))}
-            jobs = [json.loads(r[0]) for r in db.execute("SELECT data FROM gui_jobs WHERE scope=?", (host.scope,))]
-            fresh = self._check_seat_conflicts(bound, jobs)
-        for actor, seat in self.seats.items():
-            if actor in fresh:
-                host.ledger.configure(self.window(actor), Policy(cap=self.config["runs"]))
-                host.bind(self.peer(actor), self.route(actor), seat["family"], self.config["window"][1])
+        """Register control path, policies and seats in one atomic transaction."""
+        configured = self._check_control()
+        self._validate_config(configured)
+        bound, has_jobs = self._inspect_ro()
+        dev.require(bound is None or bound == configured, "changed control path")
+        dev.require(bound is not None or not has_jobs, "development scope not enabled")
+        peers, jobs = self._inspect_ro_state()
+        self._check_seat_conflicts(peers, jobs)
+        ledger = Ledger(self._ledger_path)
+        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+        with transaction(host.path) as db:
+            bound_in_tx = host._bound_path(db)
+            if bound_in_tx is None:
+                has_jobs_in_tx = db.execute("SELECT 1 FROM gui_jobs WHERE scope=? LIMIT 1",
+                                            (host.scope,)).fetchone() is not None
+                dev.require(not has_jobs_in_tx, "development scope not enabled")
+                host.use_development_in(db, configured)
+            else:
+                dev.require(bound_in_tx == configured, "changed control path")
+            tx_peers = {r["actor"]: dict(r) for r in db.execute("SELECT * FROM gui_peers WHERE scope=?", (host.scope,))}
+            tx_jobs = [json.loads(r[0]) for r in db.execute("SELECT data FROM gui_jobs WHERE scope=?", (host.scope,))]
+            fresh = self._check_seat_conflicts(tx_peers, tx_jobs)
+            policy = Policy(cap=self.config["runs"])
+            for actor, seat in self.seats.items():
+                if actor in fresh:
+                    configure_in(db, self.window(actor), policy)
+                    host.bind_in(db, self.peer(actor), self.route(actor), seat["family"], self.config["window"][1])
+        host._control = configured
+        dev.require(host.development_path() == configured, "changed control path")
         return host
 
     def _build_permits(self, data):

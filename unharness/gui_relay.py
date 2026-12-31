@@ -323,15 +323,22 @@ class Supervisor:
         row = db.execute("SELECT control FROM gui_development WHERE scope=?", (self.scope,)).fetchone()
         return Path(row[0]) if row else None
 
+    def use_development_in(self, db, path):
+        """Activate a fresh development scope inside an existing transaction without touching self._control."""
+        from development import check_location
+        path = check_location(Path(path))
+        _expect(not db.execute("SELECT 1 FROM gui_jobs WHERE scope=?", (self.scope,)).fetchone(),
+                "use a fresh development scope")
+        db.execute("INSERT INTO gui_development VALUES(?,?)", (self.scope, str(path)))
+        return path
+
     def use_development(self, path):
         """Supervisor only. Activate on a fresh scope, never at the request of a GUI peer."""
         from development import check_location
         path = check_location(Path(path))
         with transaction(self.path) as db:
-            _expect(not db.execute("SELECT 1 FROM gui_jobs WHERE scope=?", (self.scope,)).fetchone(),
-                    "use a fresh development scope")
-            db.execute("INSERT INTO gui_development VALUES(?,?)", (self.scope, str(path)))
-            self._control = path
+            path = self.use_development_in(db, path)
+        self._control = path
 
     def development_path(self):
         _expect(self._control is not None, "development scope not enabled")
@@ -366,20 +373,33 @@ class Supervisor:
         except OSError:
             return False  # One unavailable evidence store cannot hide other projects or jobs.
 
-    def bind(self, peer, route, family, expires, *, channel="gui"):
-        """Trusted adapter already verified actual model family, actor, permissions and scope."""
+    def _checked_bind(self, peer, route, family, expires, channel):
         identity = _identity((ref(peer.actor), ref(family)))
         _expect(channel in ("gui", "cli") and identity and identity[0] == peer.actor
                 and count(peer.epoch) and peer.epoch and
                 count(expires) and expires > self.clock(), "unknown identity or lease")
+        return identity[1], route.key()
+
+    def _bind_row(self, db, peer, checked_family, route_key, expires, channel):
+        old = db.execute("SELECT epoch FROM gui_peers WHERE scope=? AND actor=?",
+                         (self.scope, peer.actor)).fetchone()
+        _expect(not old or old[0] < peer.epoch, "stale connection")
+        db.execute("""INSERT INTO gui_peers VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,actor)
+            DO UPDATE SET epoch=excluded.epoch, family=excluded.family,
+            route=excluded.route, expires=excluded.expires, channel=excluded.channel""",
+                   (self.scope, peer.actor, peer.epoch, checked_family, route_key, expires, channel))
+
+    def bind_in(self, db, peer, route, family, expires, *, channel="gui"):
+        """Bind a verified peer inside an existing transaction."""
+        checked_family, route_key = self._checked_bind(peer, route, family, expires, channel)
+        self._bind_row(db, peer, checked_family, route_key, expires, channel)
+        return Session(self, peer)
+
+    def bind(self, peer, route, family, expires, *, channel="gui"):
+        """Trusted adapter already verified actual model family, actor, permissions and scope."""
+        checked_family, route_key = self._checked_bind(peer, route, family, expires, channel)
         with transaction(self.path) as db:
-            old = db.execute("SELECT epoch FROM gui_peers WHERE scope=? AND actor=?",
-                             (self.scope, peer.actor)).fetchone()
-            _expect(not old or old[0] < peer.epoch, "stale connection")
-            db.execute("""INSERT INTO gui_peers VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope,actor)
-                DO UPDATE SET epoch=excluded.epoch, family=excluded.family,
-                route=excluded.route, expires=excluded.expires, channel=excluded.channel""",
-                       (self.scope, peer.actor, peer.epoch, identity[1], route.key(), expires, channel))
+            self._bind_row(db, peer, checked_family, route_key, expires, channel)
         return Session(self, peer)
 
     def revoke(self, peer):

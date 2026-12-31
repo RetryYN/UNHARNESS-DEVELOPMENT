@@ -1080,6 +1080,163 @@ class WorkerDispatch(unittest.TestCase):
                 self.refused("", "reserve")
                 self.assertEqual(self.snapshot_all(), before)
 
+    def test_period94_case1_and_scope94_invalid_epoch_leaves_ledger_clean(self):
+        # Codex period94 Case 1: runs=50 + trailing extra seat with epoch=2**63 must be refused
+        # without writing gui_development, allowance, or gui_peers on new or existing ledgers.
+        bad = deepcopy(self.config)
+        bad["runs"] = 50
+        extra = deepcopy(bad["seats"]["dev"])
+        extra.update(epoch=2 ** 63, thread="thread-extra", model="extra-model")
+        extra["proofs"] = {}
+        bad["seats"]["extra"] = extra
+
+        # (1) New ledger
+        self.write("host.json", bad)
+        before_new = self.snapshot_all()
+        self.refused("invalid epoch of extra", "reserve")
+        self.assertFalse((self.dir / "ledger.sqlite").exists())
+        self.assertEqual(self.snapshot_all(), before_new)
+
+        zero_cfg = deepcopy(self.config)
+        zero_cfg["runs"] = 0
+        self.write("host.json", zero_cfg)
+        res_zero = self.ok("reserve")
+        self.assertEqual(res_zero["assigned"], {})
+        self.assertEqual(res_zero["scheduled"], {})
+
+        # (2) Existing ledger (same project A)
+        self.write("host.json", bad)
+        before_existing = self.snapshot_all()
+        self.refused("invalid epoch of extra", "reserve")
+        self.assertEqual(self.snapshot_all(), before_existing)
+
+        self.write("host.json", zero_cfg)
+        res_zero_again = self.ok("reserve")
+        self.assertEqual(res_zero_again["assigned"], {})
+        self.assertEqual(res_zero_again["scheduled"], {})
+
+        # (3) scope94: different project B sharing ledger, tenant & contract
+        control_b = self.write("control-b.json", json.loads(self.control.read_bytes()))
+        cfg_b = deepcopy(bad)
+        cfg_b["control"] = control_b.name
+        cfg_b["ids"] = ["tenant", "contract", "project-b"]
+        host_b = self.write("host-b.json", cfg_b)
+        before_scope = self.snapshot_all()
+        self.refused("invalid epoch of extra", "reserve", host=host_b)
+        self.assertEqual(self.snapshot_all(), before_scope)
+        res_a = self.ok("reserve")
+        self.assertEqual(res_a["assigned"], {})
+        self.assertEqual(res_a["scheduled"], {})
+
+    def test_period94_case2_expired_window_leaves_ledger_clean(self):
+        # Codex period94 Case 2: expired window=[0, now-1] must be refused without creating or
+        # polluting allowance, so a subsequent valid window=[0, now+7_200_000] succeeds cleanly.
+        expired = deepcopy(self.config)
+        expired["window"] = [0, self.now - 1]
+        expired["runs"] = 50
+
+        # (1) New ledger
+        self.write("host.json", expired)
+        before_new = self.snapshot_all()
+        self.refused("unknown identity or lease", "reserve")
+        self.assertFalse((self.dir / "ledger.sqlite").exists())
+        self.assertEqual(self.snapshot_all(), before_new)
+
+        self.write("host.json", self.config)
+        self.assertEqual(self.ok("reserve")["scheduled"]["dev"]["state"], "reserved")
+
+        # (2) Existing ledger
+        self.write("host.json", expired)
+        before_existing = self.snapshot_all()
+        self.refused("unknown identity or lease", "reserve")
+        self.assertEqual(self.snapshot_all(), before_existing)
+
+        self.write("host.json", self.config)
+        self.assertEqual(self.ok("reserve")["scheduled"]["dev"]["state"], "existing")
+
+    def test_setup_single_transaction_rolls_back_on_error(self):
+        # Layer 2 rollback: errors passing Layer 1 must roll back gui_development, allowance,
+        # gui_peers, and never mutate host._control in memory.
+        dispatch = wd.Dispatch(self.host)
+
+        # (a) Inject failure on 2nd seat bind_in on a fresh ledger -> 0 rows left in all tables.
+        real_bind_in = wd.Supervisor.bind_in
+        calls = {"n": 0}
+        seen_hosts = []
+
+        def flaky_bind_in(sup_self, db, peer, route, family, expires, *, channel="gui"):
+            seen_hosts.append(sup_self)
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("boom on second bind")
+            return real_bind_in(sup_self, db, peer, route, family, expires, channel=channel)
+
+        with patch.object(wd.Supervisor, "bind_in", flaky_bind_in):
+            with self.assertRaisesRegex(RuntimeError, "boom on second bind"):
+                dispatch.setup()
+        self.assertTrue(seen_hosts)
+        self.assertIsNone(seen_hosts[0]._control)
+        snap = self.snapshot_all()
+        self.assertEqual(snap["tables"]["gui_development"], [])
+        self.assertEqual(snap["tables"]["allowance"], [])
+        self.assertEqual(snap["tables"]["gui_peers"], [])
+
+        # (b) Inject failure on 2nd seat configure_in on a fresh ledger -> 0 rows left.
+        real_configure_in = wd.configure_in
+        cfg_calls = {"n": 0}
+        seen_hosts_cfg = []
+
+        def flaky_configure_in(db, w, policy):
+            cfg_calls["n"] += 1
+            if cfg_calls["n"] == 2:
+                raise RuntimeError("boom on second configure")
+            return real_configure_in(db, w, policy)
+
+        with patch.object(wd, "configure_in", flaky_configure_in):
+            with self.assertRaisesRegex(RuntimeError, "boom on second configure"):
+                dispatch.setup()
+        snap = self.snapshot_all()
+        self.assertEqual(snap["tables"]["gui_development"], [])
+        self.assertEqual(snap["tables"]["allowance"], [])
+        self.assertEqual(snap["tables"]["gui_peers"], [])
+
+        # (c) Real overlapping period error on an existing ledger -> full table rollback.
+        self.ok("reserve")
+        overlap = deepcopy(self.config)
+        overlap["window"] = [1000, self.now + 7_200_000]
+        overlap["seats"]["lead"]["epoch"] = 2
+        overlap["seats"]["check"]["epoch"] = 2
+        self.write("host.json", overlap)
+        before_overlap = self.snapshot_all()
+        self.refused("overlapping period or changed unit", "reserve")
+        self.assertEqual(self.snapshot_all(), before_overlap)
+
+    def test_invalid_runs_and_window_bounds_refused_without_writes(self):
+        cases_bad = [
+            ("runs_negative", lambda c: c.update(runs=-1), "invalid allocation"),
+            ("runs_overflow", lambda c: c.update(runs=2 ** 63), "invalid allocation"),
+            ("window_reversed", lambda c: c.update(window=[10, 5]), "unknown identity or lease"),
+        ]
+        # (1) New ledger
+        for label, mutate, expected in cases_bad:
+            with self.subTest(stage="new_ledger", case=label):
+                self.edited(mutate)
+                before = self.snapshot_all()
+                self.refused(expected, "reserve")
+                self.assertFalse((self.dir / "ledger.sqlite").exists())
+                self.assertEqual(self.snapshot_all(), before)
+
+        self.write("host.json", self.config)
+        self.assertEqual(self.ok("reserve")["scheduled"]["dev"]["state"], "reserved")
+
+        # (2) Existing ledger
+        for label, mutate, expected in cases_bad:
+            with self.subTest(stage="existing_ledger", case=label):
+                self.edited(mutate)
+                before = self.snapshot_all()
+                self.refused(expected, "reserve")
+                self.assertEqual(self.snapshot_all(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

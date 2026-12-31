@@ -105,15 +105,14 @@ def record(directory, verdict):
     verdict_row = dict(verdict, family=series(verdict["family"]), revoked=False)
     rows = [records.encode(verdict_row)]
 
-    def settled(lines, *, check_root=directory):
-        return records.reconcile(lines, pr, current, set(), as_of=datetime.now(timezone.utc), root=check_root)[2]
+    def settled(lines):
+        return records.reconcile(lines, pr, current, set(), as_of=datetime.now(timezone.utc), root=directory)[2]
 
-    settled(rows, check_root=None)  # Refuse malformed verdict fields before inspecting findings or creating the journal.
+    settled(rows)  # Refuse malformed verdict fields before inspecting findings or creating the journal.
     confirmed = (verdict["verified"] is True and verdict.get("writers_complete") is True
                  and records.named(writers) is not None)
     # The gate holds on these even when unverified. Never lose one over what only an approval needs.
-    objection = verdict["result"] == "reject" or any(
-        f.get("state") != "resolved" and f["severity"].strip().lower() != "low" for f in verdict.get("findings", []))
+    objection = records.is_objection(verdict_row)
     if not objection:
         require(VERDICT <= set(verdict) <= allowed, "missing fields: " + ", ".join(sorted(VERDICT - set(verdict))))
         require(confirmed, "confirm the original and every writer before recording a pass")
@@ -121,19 +120,18 @@ def record(directory, verdict):
                     for k in ("mission", "component", "composition", "expires")), "empty evidence")
         require(datetime.fromisoformat(verdict["expires"]).tzinfo is not None, "expiry needs a time zone")
     # Validate markdown integrity before locking or creating the journal.
-    records.validate_markdown_row(verdict_row, root=directory, require_sha=not objection, check_format=not objection)
-    if not objection:
-        settled(rows)
+    records.validate_markdown_row(verdict_row, root=directory, writing=True)
     if confirmed:  # An unconfirmed list would unsettle every other declaration for this head.
-        rows.insert(0, records.encode(dict(
+        writers_row = dict(
             pr=pr, id=f"{verdict['id']}:writers", kind="writers", head=verdict["head"], complete=True, verified=True,
-            families=sorted({series(n) for n in writers}), at=verdict["at"], source=verdict["source"])))
+            families=sorted({series(n) for n in writers}), at=verdict["at"], source=verdict["source"])
+        records.validate_markdown_row(writers_row, root=directory, writing=True)
+        rows.insert(0, records.encode(writers_row))
     # One lock covers the check and both lines. A bad line would make the whole journal unreadable.
     with records.journal(directory, pr) as stream:
         lines = stream.readlines()
         new = [line for line in rows if line not in lines]
-        check_root = None if objection else directory
-        require(settled(lines + new, check_root=check_root) or objection or not settled(lines, check_root=check_root),
+        require(settled(lines + new) or objection or not settled(lines),
                 "verdict would unsettle the recorded writers")
         stream.write(b"".join(new))
         stream.flush()

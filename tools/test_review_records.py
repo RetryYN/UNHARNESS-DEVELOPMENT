@@ -539,17 +539,17 @@ class MarkdownIntegrity(unittest.TestCase):
                     lambda: append(self.root, 86, self.md_row(sha, **row_kw)),
                 )
 
-    def test_writers_markdown_requires_head_sha(self):
+    def test_writers_markdown_allows_missing_head_but_checks_hash(self):
         _, sha = self.write_md(raw_bytes=b"Writer list without head sha.\n")
         wrow = dict(
             pr=86, id="w1", kind="writers", head=V86[1], families=["Codex"],
             complete=True, verified=True, at="2020-01-01T00:00:00Z",
             source="claude-review.md", source_sha256=sha,
         )
-        self.assertPlainValueError("review markdown head mismatch", lambda: append(self.root, 86, wrow))
-        path, sha_ok = self.write_md(raw_bytes=f"Writer list for {V86[1]}.\n".encode("utf-8"))
-        self.assertTrue(append(self.root, 86, wrow | {"source_sha256": sha_ok}))
-        # Read-time tamper detection for writers rows.
+        # writers rows do not require head SHA text inside the markdown body.
+        self.assertTrue(append(self.root, 86, wrow))
+        path = self.root / "claude-review.md"
+        # Read-time tamper detection for writers rows with source_sha256 still holds.
         path.write_bytes(path.read_bytes() + b"!")
         self.assertPlainValueError(
             "review markdown hash mismatch",
@@ -676,6 +676,106 @@ class MarkdownIntegrity(unittest.TestCase):
         rej_escape = self.md_row(sha, id="rej3", result="reject", name="../escape.md")
         self.assertPlainValueError("review markdown path escapes ledger", lambda: append(self.root, 86, rej_escape))
         review_records.verify_journal_markdown(self.root, 86)
+
+    def test_html_comment_wrapped_sections_and_metadata_ignored(self):
+        base, head, tree = V86
+        header = (
+            f"# PR #86\n判定: PASS\n査読系列: Claude\n"
+            f"base: {base}\nhead: {head}\ntree: {tree}\n\n"
+        )
+        # Comment-wrapped sections must be completely invisible.
+        commented_sections = (
+            header + "<!--\n## Component\nbody 1\n## Composition\nbody 2\n-->\n"
+        )
+        _, sha = self.write_md(raw_bytes=commented_sections.encode("utf-8"))
+        self.assertPlainValueError(
+            "review markdown section missing or empty",
+            lambda: append(self.root, 86, self.md_row(sha)),
+        )
+        # Comment-wrapped base metadata must be ignored -> missing.
+        commented_base = (
+            f"# PR #86\n判定: PASS\n査読系列: Claude\n"
+            f"<!-- base: {base} -->\nhead: {head}\ntree: {tree}\n\n"
+            "## Component\nbody 1\n## Composition\nbody 2\n"
+        )
+        _, sha = self.write_md(raw_bytes=commented_base.encode("utf-8"))
+        self.assertPlainValueError(
+            "review markdown base missing",
+            lambda: append(self.root, 86, self.md_row(sha)),
+        )
+        # Comment-wrapped verdict metadata must be ignored -> missing.
+        commented_verdict = (
+            f"# PR #86\n<!-- 判定: PASS -->\n査読系列: Claude\n"
+            f"base: {base}\nhead: {head}\ntree: {tree}\n\n"
+            "## Component\nbody 1\n## Composition\nbody 2\n"
+        )
+        _, sha = self.write_md(raw_bytes=commented_verdict.encode("utf-8"))
+        self.assertPlainValueError(
+            "review markdown result missing",
+            lambda: append(self.root, 86, self.md_row(sha)),
+        )
+
+    def test_verdict_parenthetical_note_accepted(self):
+        base, head, tree = V86
+        for verdict_line in ("判定: PASS（前回の指摘は解消）", "判定: PASS (previous resolved)"):
+            with self.subTest(verdict_line=verdict_line):
+                text = (
+                    f"# PR #86\n{verdict_line}\n査読系列: Claude\n"
+                    f"base: {base}\nhead: {head}\ntree: {tree}\n\n"
+                    "## Component\nComp details.\n\n## Composition\nCompo details.\n"
+                )
+                _, sha = self.write_md(raw_bytes=text.encode("utf-8"))
+                row = self.md_row(sha, id=f"ok-{abs(hash(verdict_line))}")
+                self.assertTrue(append(self.root, 86, row))
+
+    def test_single_metadata_field_missing_refused(self):
+        base, head, tree = V86
+        body = "\n## Component\nComp details.\n\n## Composition\nCompo details.\n"
+        cases = [
+            ("missing_pr", f"判定: PASS\n査読系列: Claude\nbase: {base}\nhead: {head}\ntree: {tree}\n" + body,
+             "review markdown pr missing"),
+            ("missing_base", f"# PR #86\n判定: PASS\n査読系列: Claude\nhead: {head}\ntree: {tree}\n" + body,
+             "review markdown base missing"),
+            ("missing_head", f"# PR #86\n判定: PASS\n査読系列: Claude\nbase: {base}\ntree: {tree}\n" + body,
+             "review markdown head missing"),
+            ("missing_tree", f"# PR #86\n判定: PASS\n査読系列: Claude\nbase: {base}\nhead: {head}\n" + body,
+             "review markdown tree missing"),
+            ("missing_verdict", f"# PR #86\n査読系列: Claude\nbase: {base}\nhead: {head}\ntree: {tree}\n" + body,
+             "review markdown result missing"),
+            ("missing_family", f"# PR #86\n判定: PASS\nbase: {base}\nhead: {head}\ntree: {tree}\n" + body,
+             "review markdown family missing"),
+        ]
+        for label, text, expected_err in cases:
+            with self.subTest(label=label):
+                _, sha = self.write_md(raw_bytes=text.encode("utf-8"))
+                self.assertPlainValueError(
+                    expected_err,
+                    lambda: append(self.root, 86, self.md_row(sha)),
+                )
+
+    def test_withdrawn_unformatted_legacy_pass_does_not_block_new_pass(self):
+        # Legacy pass pointing to an unformatted markdown file.
+        self.write_md(name="old-legacy.md", raw_bytes=b"Legacy freeform note without sections.\n")
+        legacy = self.md_row("0" * 64, id="old1", name="old-legacy.md", at="2020-01-01T00:00:00Z")
+        del legacy["source_sha256"]
+        withdrawn = dict(
+            pr=86, id="wd1", base=V86[0], head=V86[1], tree=V86[2],
+            family="Claude", independent=True, kind="external",
+            at="2020-01-01T01:00:00Z", source="example/withdraw/1",
+            verified=True, result="withdrawn", withdraws="old1",
+        )
+        # Valid hashed pass for the same version after withdrawing legacy row.
+        _, sha_ok = self.write_md(name="new-pass.md")
+        new_pass = self.md_row(sha_ok, id="new1", name="new-pass.md", at="2020-01-01T02:00:00Z")
+        journal = self.root / "86.jsonl"
+        journal.write_bytes(
+            review_records.encode(legacy) + review_records.encode(withdrawn) + review_records.encode(new_pass)
+        )
+        review_records.verify_journal_markdown(self.root, 86, current=V86)
+        ev = evidence(self.root, 86, *V86, ["Codex"])
+        verdicts = {v["id"]: v for v in ev["verdicts"]}
+        self.assertFalse(verdicts["old1"]["verified"])
+        self.assertTrue(verdicts["new1"]["verified"])
 
 
 if __name__ == "__main__":

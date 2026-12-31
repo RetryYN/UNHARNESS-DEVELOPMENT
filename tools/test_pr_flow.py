@@ -434,6 +434,99 @@ class Flow(unittest.TestCase):
         self.assertEqual(held["action"], "hold")
         self.assertIn("incomplete writer", held["reason"])
 
+    def test_case_a_reject_without_head_and_writers_complete_then_pass(self):
+        self.ci("completed", "success")
+        rej_name, _ = self._write_md(name="rej-no-head.md", content="Rejection without head sha.\n")
+        rej = self.verdict(
+            id="rej-a", result="reject", writers_complete=True,
+            source=rej_name, component=f"{rej_name}#Missing", composition=f"{rej_name}#Missing",
+            at="2025-01-01T00:00:01Z",
+        )
+        flow.record(self.directory, rej)
+        ev = flow.records.evidence(self.directory, 11, BASE, HEAD, TREE)
+        by_id = {v["id"]: v for v in ev["verdicts"]}
+        self.assertIn("rej-a", by_id)
+        self.assertEqual(by_id["rej-a"]["result"], "reject")
+        self.assertTrue(by_id["rej-a"]["verified"])
+
+        # Follow up with a valid hashed pass from the same family -> verify passes.
+        pass_name, pass_sha = self._write_md(name="pass-after-a.md")
+        ok = self.verdict(
+            id="pass-a", source=pass_name, source_sha256=pass_sha,
+            component=f"{pass_name}#Component", composition=f"{pass_name}#Composition",
+            at="2025-01-01T00:00:02Z",
+        )
+        flow.record(self.directory, ok)
+        ready = self.step()
+        self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
+    def test_case_b_and_c_medium_finding_without_sections_then_new_version_pass(self):
+        self.ci("completed", "success")
+        prev_head = "9" * 40
+        obj_name, _ = self._write_md(
+            name="obj-no-sections.md",
+            content=f"Review for {prev_head} with medium finding, no sections.\n",
+        )
+        # Case (b): pass with unresolved Medium finding and no sections on previous head.
+        obj = self.verdict(
+            id="obj-b", head=prev_head, result="pass", writers_complete=False,
+            findings=[{"severity": "medium", "summary": "needs fix"}],
+            source=obj_name, component=f"{obj_name}#NoSection", composition=f"{obj_name}#NoSection",
+            at="2025-01-01T00:00:01Z",
+        )
+        flow.record(self.directory, obj)
+        ev_b = flow.records.evidence(self.directory, 11, BASE, prev_head, TREE)
+        by_id_b = {v["id"]: v for v in ev_b["verdicts"]}
+        self.assertIn("obj-b", by_id_b)
+        self.assertEqual(by_id_b["obj-b"]["findings"][0]["severity"], "medium")
+
+        # Case (c): recording and verifying a valid hashed pass on current HEAD succeeds.
+        pass_name, pass_sha = self._write_md(name="pass-c.md")
+        ok = self.verdict(
+            id="pass-c", source=pass_name, source_sha256=pass_sha,
+            component=f"{pass_name}#Component", composition=f"{pass_name}#Composition",
+            at="2025-01-01T00:00:02Z",
+        )
+        flow.record(self.directory, ok)
+        ready = self.step()
+        self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
+    def test_case_d_withdrawn_unformatted_legacy_pass_then_hashed_pass(self):
+        self.ci("completed", "success")
+        old_name, _ = self._write_md(name="legacy-bad-format.md", content="Freeform old review.\n")
+        writers = dict(pr=11, id="w-d", kind="writers", head=HEAD, families=["codex"],
+                       complete=True, verified=True, at="2025-01-01T00:00:00Z", source="writers/d")
+        legacy = dict(
+            self.verdict(
+                id="legacy-pass-d", family="antigravity", source=old_name,
+                component=f"{old_name}#Missing", composition=f"{old_name}#Missing",
+                at="2025-01-01T00:00:01Z",
+            ),
+            revoked=False,
+        )
+        (self.directory / "11.jsonl").write_bytes(
+            flow.records.encode(writers) + flow.records.encode(legacy)
+        )
+        withdrawal = dict(
+            legacy, id="wd-d", result="withdrawn", withdraws="legacy-pass-d",
+            at="2025-01-01T00:00:02Z",
+        )
+        flow.records.append(self.directory, 11, withdrawal)
+
+        new_name, new_sha = self._write_md(name="new-pass-d.md")
+        ok = self.verdict(
+            id="new-pass-d", source=new_name, source_sha256=new_sha,
+            component=f"{new_name}#Component", composition=f"{new_name}#Composition",
+            at="2025-01-01T00:00:03Z",
+        )
+        flow.record(self.directory, ok)
+        ev = flow.records.evidence(self.directory, 11, BASE, HEAD, TREE)
+        by_id = {v["id"]: v for v in ev["verdicts"]}
+        self.assertFalse(by_id["legacy-pass-d"]["verified"])
+        self.assertTrue(by_id["new-pass-d"]["verified"])
+        ready = self.step()
+        self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
 
 if __name__ == "__main__":
     unittest.main()

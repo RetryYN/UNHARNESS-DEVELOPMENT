@@ -156,6 +156,19 @@ class Coverage(unittest.TestCase):
                 self.assertEqual(submitted, [node, *longest, *others])
                 self.assertEqual(sorted(ran), python)
 
+    def test_regression_workers_follow_the_cpu_count_within_bounds(self):
+        from unittest.mock import patch
+
+        for cpus, workers in ((None, 2), (1, 2), (3, 3), (4, 4), (64, 4)):
+            with self.subTest(cpus=cpus), patch.object(checks.os, "cpu_count", return_value=cpus), \
+                    patch.object(checks, "ThreadPoolExecutor", wraps=checks.ThreadPoolExecutor) as pool, \
+                    patch.object(checks.subprocess, "check_output", return_value=b""), \
+                    patch.object(checks, "suites", return_value=([], [])), \
+                    patch.object(checks, "SERIAL", set()), patch.object(checks, "node_suite"), \
+                    redirect_stdout(StringIO()):
+                self.assertEqual(checks.main(), 0)
+                pool.assert_called_once_with(max_workers=workers)
+
     def test_output_follows_collection_order_not_completion_order(self):
         from threading import Event
         from unittest.mock import patch

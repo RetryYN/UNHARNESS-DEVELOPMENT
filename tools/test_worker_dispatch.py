@@ -334,7 +334,13 @@ class WorkerDispatch(unittest.TestCase):
         self.assertIn("withdrawn", wd.Dispatch(self.host).problem(dict(job, actor="check")))
         with patch.object(wd, "now_ms", return_value=self.now + 1_800_000):
             self.assertIn("expired", self.ok("status")[0]["next"])
+        # Seal an unstarted sending at the deadline on a saved copy, then verify rollback still refuses.
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+        with patch.object(wd, "now_ms", return_value=self.now + 1_800_000):
             self.refused("expired", "sending", OP)
+        self.refused("expired", "sending", OP)
+        ledger_path.write_bytes(saved_ledger)
         self.ok("sending", OP)
         self.ok("sent", OP, "--message", "m-sent")
         self.write("host.json", dict(self.config, permits={}))
@@ -393,15 +399,26 @@ class WorkerDispatch(unittest.TestCase):
                    grant(operation="A-other"), grant(question="q2"), grant(workers=["check"]), grant(previous="A-old"))
 
         def every_step_refuses(*steps, limit=5):
+            ledger_path = self.dir / "ledger.sqlite"
             for number, change in enumerate(changes[:limit]):
                 with self.subTest(number=number, steps=len(steps)):
+                    saved = ledger_path.read_bytes() if number == 15 else None
+                    before_snap = self.snapshot_all() if number == 15 else None
                     write(change)
                     before = self.records()
                     for step in steps:
-                        self.refused("request changed or stopped", *step)
+                        self.refused("expired" if number == 15 else "request changed or stopped", *step)
                     if number < 5:
                         self.assertIn("request changed or stopped", self.ok("status")[0]["next"])
-                    self.assertEqual(self.records(), before)
+                    if saved is not None:
+                        after_snap = self.snapshot_all()
+                        self.assertEqual(
+                            {k: v for k, v in after_snap["tables"].items() if k != "gui_job_seals"},
+                            {k: v for k, v in before_snap["tables"].items() if k != "gui_job_seals"})
+                        self.assertTrue(after_snap["tables"].get("gui_job_seals"))
+                        ledger_path.write_bytes(saved)
+                    else:
+                        self.assertEqual(self.records(), before)
             write(lambda d: None)
 
         every_step_refuses(("letter", OP), limit=None)
@@ -532,7 +549,17 @@ class WorkerDispatch(unittest.TestCase):
         def at(ms):
             return patch.object(wd, "now_ms", return_value=ms)
 
-        def last_moment(*args):
+        def last_moment(*args, unstarted=True):
+            if unstarted:
+                ledger_path = self.dir / "ledger.sqlite"
+                saved_ledger = ledger_path.read_bytes()
+                with at(until):
+                    self.refused("expired", *args)
+                with at(until - 1):
+                    self.refused("expired", *args)
+                ledger_path.write_bytes(saved_ledger)
+                with at(until - 1):
+                    return self.ok(*args)
             with at(until):
                 self.refused("expired", *args)
             with at(until - 1):
@@ -543,9 +570,9 @@ class WorkerDispatch(unittest.TestCase):
         last_moment("sending", OP)
         self.ok("sent", OP, "--message", "m-sent")
         run = last_moment(*self.reply("start", self.ack(), "m-start"))["run"]
-        last_moment("sending", OP)
+        last_moment("sending", OP, unstarted=False)
         self.ok("sent", OP, "--message", "m-run")
-        last_moment(*self.reply("result", self.done(run, self.commit()), "m-result"))
+        last_moment(*self.reply("result", self.done(run, self.commit()), "m-result"), unstarted=False)
         # An approval of the worker can end before the work. It limits only the start.
         job = dict(phase="offered", expires=self.now, brief=dict(deadline=until))
         dispatch = wd.Dispatch(self.host)
@@ -1236,6 +1263,110 @@ class WorkerDispatch(unittest.TestCase):
                 before = self.snapshot_all()
                 self.refused(expected, "reserve")
                 self.assertEqual(self.snapshot_all(), before)
+
+    def test_live_expires_seals_permanently_even_when_control_board_is_broken(self):
+        data = json.loads(self.control.read_bytes())
+        live_exp = self.now + 10_000
+        data["live"]["A"]["expires"] = live_exp
+        self.write("control.json", data)
+        self.ok("reserve")
+        booked = json.loads(self.control.read_bytes())
+        # (a) Break control.json board so current() raises ValueError, advance to live["expires"]
+        broken = json.loads(self.control.read_bytes())
+        broken.pop("board")
+        self.write("control.json", broken)
+        with patch.object(wd, "now_ms", return_value=live_exp):
+            self.refused("", "sending", OP)
+        # Repair control.json and roll clock back 1ms before live["expires"]
+        self.write("control.json", booked)
+        with patch.object(wd, "now_ms", return_value=live_exp - 1):
+            self.refused("expired", "sending", OP)
+
+    def test_split_clock_in_session_start_cannot_start_at_live_expires(self):
+        data = json.loads(self.control.read_bytes())
+        live_exp = self.now + 600_000
+        data["live"]["A"]["expires"] = live_exp
+        self.write("control.json", data)
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        for notice in session.listen():
+            if (notice["operation"], notice["kind"]) == (OP, "request"):
+                session.ack(notice["seq"])
+        # (b) Split clock checks with live_exp < job["expires"]:
+        # (1) If the clock advances to live_exp right after _freeze_clock pins live_exp - 1,
+        #     commit tx stays pinned to live_exp - 1 so started >= live_exp never happens.
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+        orig_freeze = host._freeze_clock
+        tx_entered = [False]
+
+        @wd.contextmanager
+        def tracking_freeze(fixed=None):
+            with orig_freeze(fixed=fixed) as at:
+                tx_entered[0] = True
+                yield at
+
+        host.clock = lambda: live_exp if tx_entered[0] else live_exp - 1
+        with patch.object(host, "_freeze_clock", tracking_freeze):
+            started = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(started["start"])
+        self.assertEqual(host.status(OP)["started"], live_exp - 1)
+        self.assertLess(host.status(OP)["started"], live_exp)
+
+        # (2) When prep_now is live_exp - 1 and commit tx reads live_exp, start is refused and sealed,
+        #     and rolling the clock back to live_exp - 1 keeps refusing.
+        ledger_path.write_bytes(saved_ledger)
+        tx_entered[0] = False
+        orig_process = host._process
+
+        def process_at_minus_one(operation, **kw):
+            host.clock = lambda: live_exp - 1
+            proc = orig_process(operation, **kw)
+            host.clock = lambda: live_exp
+            return proc
+
+        with patch.object(host, "_process", process_at_minus_one):
+            with self.assertRaises(ValueError):
+                session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertEqual(host.status(OP)["phase"], "acknowledged")
+        host.clock = lambda: live_exp - 1
+        with self.assertRaises(ValueError):
+            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertEqual(host.status(OP)["phase"], "acknowledged")
+
+    def test_lead_expiry_in_precheck_seals_until_next_epoch_reconnect(self):
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        lead_exp = self.now + 500
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        # (c) Expire lead in _precheck, then roll clock back 1ms
+        with patch.object(wd, "now_ms", return_value=lead_exp):
+            self.refused("inactive connection", "sending", OP)
+        # Same lead epoch stays refused even after rollback (both via Dispatch and direct Session.start)
+        with patch.object(wd, "now_ms", return_value=lead_exp - 1):
+            self.refused("inactive connection", "sending", OP)
+        # Also verify Session.start direct bypass is blocked
+        job = host.status(OP)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        host.clock = lambda: lead_exp - 1
+        for notice in session.listen():
+            if (notice["operation"], notice["kind"]) == (OP, "request"):
+                session.ack(notice["seq"])
+        with self.assertRaises(ValueError):
+            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        # Reconnect lead with epoch + 1 -> same reservation succeeds
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET epoch=epoch+1, expires=? WHERE scope=? AND actor=?",
+                       (self.config["window"][1], host.scope, self.config["lead"]))
+        self.edited(lambda c: c["seats"]["lead"].update(epoch=c["seats"]["lead"]["epoch"] + 1))
+        with patch.object(wd, "now_ms", return_value=lead_exp - 1):
+            self.ok("sending", OP)
 
 
 if __name__ == "__main__":

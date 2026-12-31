@@ -149,10 +149,28 @@ class MandateDispatch(Case):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
             self.d.write("host.json", config)
             self.d.control.write_bytes(control)
-        with self.at(self.until):
-            for step in steps:
-                with self.subTest("too late", step=step[0]):
-                    self.unchanged("mandate expired, withdrawn or changed", *step)
+        ledger_path = self.d.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+        unstarted = wd.Dispatch(self.d.host).job(self.op)["phase"] in wd._UNSTARTED
+        before_snap = self.d.snapshot_all() if unstarted else None
+        for step in steps:
+            with self.subTest("too late", step=step[0]):
+                if not unstarted:
+                    with self.at(self.until):
+                        self.unchanged("mandate expired, withdrawn or changed", *step)
+                else:
+                    ledger_path.write_bytes(saved_ledger)
+                    with self.at(self.until):
+                        self.d.refused("expired", *step)
+                    after_snap = self.d.snapshot_all()
+                    self.assertEqual(after_snap["control"], before_snap["control"])
+                    self.assertEqual(
+                        {k: v for k, v in after_snap["tables"].items() if k != "gui_job_seals"},
+                        {k: v for k, v in before_snap["tables"].items() if k != "gui_job_seals"})
+                    self.assertTrue(after_snap["tables"].get("gui_job_seals"))
+                    self.d.refused("expired", *step)
+        if unstarted:
+            ledger_path.write_bytes(saved_ledger)
 
     def test_an_unreadable_control_file_is_not_covered(self):
         dispatch, control = wd.Dispatch(self.d.host), self.d.control

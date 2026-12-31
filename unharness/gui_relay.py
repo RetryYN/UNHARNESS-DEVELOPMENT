@@ -1,12 +1,15 @@
 """Trusted local supervisor for GUI work. A peer can read, acknowledge and submit only its own work."""
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 import json
 import re
 from pathlib import Path
+import sqlite3
+import threading
 import uuid
 
-from allowance import Window, count, inspect, settle_in
+from allowance import Window, _row, count, inspect, settle_in
 from gui_mail import acknowledge, install, pending, post, ref, retire_resume, wait
 from placement import Task, _identity, place_in
 from runtime import now_ms, transaction
@@ -113,6 +116,121 @@ def _current(db, scope, peer, at):
 
 def _portions(db, booking):
     return db.execute("SELECT * FROM portions WHERE op=?", (booking,)).fetchall()
+
+
+def _live_expired(host, job, at):
+    """Read only live[req]['expires'] and snapshot['run'] without validating board/orders."""
+    if not host._control:
+        return False
+    try:
+        raw = json.loads(Path(host._control).read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return False
+        live = raw.get("live")
+        if not isinstance(live, dict):
+            return False
+        entry = live.get(job["brief"]["request"])
+        if not isinstance(entry, dict):
+            return False
+        snapshot = entry.get("snapshot")
+        if not isinstance(snapshot, dict) or snapshot.get("run") != job["brief"]["scope"]:
+            return False
+        exp = entry.get("expires")
+        return count(exp) and at >= exp
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def _is_start_sealed(db, scope, job):
+    return db.execute(
+        "SELECT 1 FROM gui_job_seals WHERE scope=? AND operation=? AND generation=? "
+        "AND kind='start' AND subject=''",
+        (scope, job["operation"], job["generation"])).fetchone() is not None
+
+
+def _upsert_seal(db, scope, job, kind, subject, min_next):
+    db.execute("""INSERT INTO gui_job_seals VALUES(?,?,?,?,?,?)
+        ON CONFLICT(scope,operation,generation,kind,subject)
+        DO UPDATE SET min_next=max(min_next, excluded.min_next)""",
+               (scope, job["operation"], job["generation"], kind, subject, min_next))
+
+
+def seal_job_in(db, host, job, at, *, actors=(), mandate_expires=None):
+    """Persist expiry seals for an unstarted assignment. Never raises on broken control data."""
+    if not job or job.get("phase") not in _UNSTARTED or "run" in job:
+        return
+    scope = host.scope
+    perm = (at >= job["expires"] or at >= job["brief"]["deadline"]
+            or _live_expired(host, job, at)
+            or (mandate_expires is not None and count(mandate_expires) and at >= mandate_expires))
+    if not perm:
+        worker = db.execute("SELECT epoch, expires FROM gui_peers WHERE scope=? AND actor=?",
+                            (scope, job["actor"])).fetchone()
+        if worker and worker["epoch"] == job["epoch"] and at >= worker["expires"]:
+            perm = True
+    for p in _portions(db, job["booking"]):
+        w = Window(*json.loads(p["k"]))
+        if at >= w.end:
+            perm = True
+        try:
+            policy, reading = _row(db, p["k"])
+        except ValueError:
+            continue
+        if policy.protect and reading is not None and at >= reading.fresh_until:
+            _upsert_seal(db, scope, job, "reading", p["k"], reading.checked + 1)
+    if perm:
+        _upsert_seal(db, scope, job, "start", "", 0)
+    for actor in actors:
+        row = db.execute("SELECT epoch, expires FROM gui_peers WHERE scope=? AND actor=?",
+                         (scope, actor)).fetchone()
+        if row and at >= row["expires"]:
+            _upsert_seal(db, scope, job, "peer", actor, row["epoch"] + 1)
+
+
+def job_seal_error(db, host, job, at):
+    """Return a refusal reason if an unstarted assignment is blocked by gui_job_seals, else None."""
+    if not job or job.get("phase") not in _UNSTARTED or "run" in job:
+        return None
+    rows = db.execute(
+        "SELECT kind, subject, min_next FROM gui_job_seals WHERE scope=? AND operation=? AND generation=?",
+        (host.scope, job["operation"], job["generation"])).fetchall()
+    for kind, subject, min_next in rows:
+        if kind == "start":
+            return "expired"
+        if kind == "reading":
+            try:
+                _, cur_r = _row(db, subject)
+            except ValueError:
+                return "expired"
+            if cur_r is None or cur_r.checked < min_next:
+                return "expired"
+        elif kind == "peer":
+            row = db.execute("SELECT epoch, expires FROM gui_peers WHERE scope=? AND actor=?",
+                             (host.scope, subject)).fetchone()
+            if not row or row["epoch"] < min_next or at >= row["expires"]:
+                return f"inactive connection: {subject}"
+    return None
+
+
+@contextmanager
+def _sealed_tx(host, *, seal_fn):
+    """Commit seals even when the body raises a non-SQLite exception inside SAVEPOINT gui_op."""
+    deferred = None
+    with transaction(host.path) as db, host._freeze_clock() as at:
+        seal_fn(db, at)
+        db.execute("SAVEPOINT gui_op")
+        try:
+            yield db, at
+        except BaseException as exc:
+            if isinstance(exc, sqlite3.Error) or not db.in_transaction:
+                raise
+            db.execute("ROLLBACK TO SAVEPOINT gui_op")
+            db.execute("RELEASE SAVEPOINT gui_op")
+            deferred = exc
+        else:
+            db.execute("RELEASE SAVEPOINT gui_op")
+    if deferred is not None:
+        raise deferred
 
 
 def _windows(db, booking, at):
@@ -270,6 +388,7 @@ class Supervisor:
     """Local single authority. Only the bound Session methods belong in an agent adapter."""
     def __init__(self, ledger, tenant, contract, project, *, verify, clock=now_ms, verify_renewal=None,
                  verify_receipt_delegation=None):
+        self._clock_local = threading.local()
         self.ledger, self.path, self.clock = ledger, ledger.path, clock
         self._verify = verify  # Host observes the target, write scope, authority and question again.
         self._verify_renewal = verify_renewal  # Trusted receipt lookup, never a peer assertion.
@@ -284,6 +403,10 @@ class Supervisor:
             db.execute("""CREATE TABLE IF NOT EXISTS gui_jobs(
                 scope TEXT, operation TEXT, generation INTEGER, booking TEXT UNIQUE, data TEXT,
                 PRIMARY KEY(scope,operation,generation))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS gui_job_seals(
+                scope TEXT NOT NULL, operation TEXT NOT NULL, generation INTEGER NOT NULL,
+                kind TEXT NOT NULL, subject TEXT NOT NULL, min_next INTEGER NOT NULL,
+                PRIMARY KEY(scope,operation,generation,kind,subject))""")
             # An older receiver can open this ledger but cannot record receipt under the old source.
             db.execute("""CREATE TRIGGER IF NOT EXISTS gui_delegation_receipt
                 BEFORE UPDATE OF data ON gui_jobs
@@ -306,6 +429,31 @@ class Supervisor:
                 scope TEXT, sha TEXT, evidence TEXT, writers TEXT,
                 PRIMARY KEY(scope,sha,evidence))""")
             self._control = self._bound_path(db)
+
+    @property
+    def clock(self):
+        if hasattr(self._clock_local, "value"):
+            value = self._clock_local.value
+            return lambda: value
+        return self._raw_clock
+
+    @clock.setter
+    def clock(self, fn):
+        self._raw_clock = fn
+
+    @contextmanager
+    def _freeze_clock(self, fixed=None):
+        had = hasattr(self._clock_local, "value")
+        prev = getattr(self._clock_local, "value", None)
+        at = self._raw_clock() if fixed is None else fixed
+        self._clock_local.value = at
+        try:
+            yield at
+        finally:
+            if had:
+                self._clock_local.value = prev
+            else:
+                del self._clock_local.value
 
     def declare_origin(self, sha, evidence, contributors):
         """Host only. Add evidence without replacing earlier declarations."""
@@ -346,12 +494,13 @@ class Supervisor:
 
     def _process(self, operation, *, starting, offers=None, source=None):
         # No Git subprocesses under the shared SQLite write lock.
+        prep_now = self.clock()
         check = None
         reason = "reconcile development assignment"
         if self._control:
             from development import INVALID, prepare
             try:
-                check = prepare(self, operation, self.clock(), starting=starting, offers=offers, source=source)
+                check = prepare(self, operation, prep_now, starting=starting, offers=offers, source=source)
             except INVALID as exc:
                 # Keep the reason for this operation. Receipt lookup and stops remain accessible.
                 reason = f"{reason}: {exc}"
@@ -365,6 +514,7 @@ class Supervisor:
                 except INVALID as exc:
                     raise ValueError(f"changed development assignment: {exc}") from exc
 
+        verify.prep_now = prep_now
         return verify
 
     def verify(self, job):
@@ -452,7 +602,8 @@ class Supervisor:
                     reason = f"{state}: {why}"
                 elif job["phase"] == "stopped":
                     reason = _resume(job, self.clock())
-                elif job["phase"] in _UNSTARTED and self.clock() >= job["expires"]:
+                elif job["phase"] in _UNSTARTED and (
+                        self.clock() >= job["expires"] or _is_start_sealed(db, self.scope, job)):
                     reason = "expired-unsettled"
                 elif job["phase"] in (*_UNSTARTED, "started") and not db.execute(
                         "SELECT 1 FROM gui_peers WHERE scope=? AND actor=? AND epoch=? AND expires>?",
@@ -473,7 +624,8 @@ class Supervisor:
             if job["phase"] == "expired":
                 _expect(job["unused_proof"] == unused_proof, "conflicting expiry")
                 return "expired"
-            _expect(job["phase"] in _UNSTARTED and at >= job["expires"] and "run" not in job,
+            _expect(job["phase"] in _UNSTARTED and (at >= job["expires"] or _is_start_sealed(db, self.scope, job))
+                    and "run" not in job,
                     "not an expired unstarted assignment")
             parts = _portions(db, job["booking"])
             _expect(parts and all(p["settled"] is None for p in parts), "unknown usage")
@@ -893,13 +1045,26 @@ class Session:
     def send(self, operation, generation):
         """The originator can signal only a specific host-prepared assignment."""
         process = self.host._process(operation, starting=True)
-        with transaction(self.host.path) as db:
+        prep_now = getattr(process, "prep_now", None)
+
+        def seal(db, at):
+            if type(generation) is int:
+                try:
+                    job = _load(db, self.host.scope, operation, generation, optional=True)
+                except ValueError:
+                    return
+                if job and job["phase"] == "prepared":
+                    seal_at = max(prep_now, at) if prep_now is not None else at
+                    seal_job_in(db, self.host, job, seal_at)
+
+        with _sealed_tx(self.host, seal_fn=seal) as (db, now):
             job = self._get(db, operation, generation)
             _expect(job["source"] == self.peer.actor, "wrong sender")
             if job["phase"] == "prepared":
+                why = job_seal_error(db, self.host, job, now)
+                _expect(why is None, why)
                 _check_reviewer(db, self.host, job)
                 process(db, job)
-                now = self.host.clock()
                 _expect(_open(job, now), "expired")
                 _current(db, self.host.scope, Peer(job["actor"], job["epoch"]), now)
                 post(db, self.host.scope, operation, generation, self.peer.actor, job["actor"],
@@ -915,7 +1080,8 @@ class Session:
         except _Unavailable:
             return None
         if message["kind"] == "request" and (
-                job["phase"] != "offered" or not _open(job, self.host.clock())):
+                job["phase"] != "offered" or not _open(job, self.host.clock())
+                or _is_start_sealed(db, self.host.scope, job)):
             return None
         if job["phase"] == "stopped" and message["kind"] != _resume(job, self.host.clock()):
             return None
@@ -956,7 +1122,9 @@ class Session:
                 except _Unavailable:
                     continue
                 if job["phase"] == "expired" or (job["phase"] in _UNSTARTED
-                        and job["actor"] == self.peer.actor and not _open(job, self.host.clock())):
+                        and job["actor"] == self.peer.actor
+                        and (not _open(job, self.host.clock())
+                             or _is_start_sealed(db, self.host.scope, job))):
                     continue
                 if job["phase"] == "stopped" and (job.get("successor") or _released(job)
                                                   or job["source"] != self.peer.actor):
@@ -981,17 +1149,31 @@ class Session:
 
     def ack(self, seq):
         """Acknowledge one notice, never mark the work started or accept a result here."""
-        with transaction(self.host.path) as db:
+        def seal(db, at):
+            scope = self.host.scope
+            row = db.execute("SELECT operation, generation, kind, acknowledged FROM gui_mail "
+                             "WHERE seq=? AND scope=? AND recipient=?",
+                             (seq, scope, self.peer.actor)).fetchone()
+            if row and row["kind"] == "request" and row["acknowledged"] is None:
+                try:
+                    job = _load(db, scope, row["operation"], row["generation"], optional=True)
+                except ValueError:
+                    return
+                if job and job["phase"] == "offered":
+                    seal_job_in(db, self.host, job, at)
+
+        with _sealed_tx(self.host, seal_fn=seal) as (db, at):
             scope = self.host.scope
             row = db.execute("SELECT * FROM gui_mail WHERE seq=? AND scope=? AND recipient=?",
                              (seq, scope, self.peer.actor)).fetchone()
             _expect(row, "notice missing")
             job = self._get(db, row["operation"], row["generation"])
-            at = self.host.clock()
             _current(db, scope, self.peer, at)
             if row["kind"] in ("handoff", "renewal-required"):
                 _expect(row["kind"] == _resume(job, at), "superseded notice")
             if row["kind"] == "request" and row["acknowledged"] is None:
+                why = job_seal_error(db, self.host, job, at)
+                _expect(why is None, why)
                 _expect(job["phase"] == "offered" and _open(job, at), "expired request")
                 _check_reviewer(db, self.host, job)
             acknowledge(db, scope, self.peer.actor, seq, at)
@@ -1003,15 +1185,28 @@ class Session:
     def start(self, operation, generation, target, question):
         """Exactly one caller gets a fresh start. On a lost response, reconcile the existing run."""
         process = self.host._process(operation, starting=True)
-        with transaction(self.host.path) as db:
+        prep_now = getattr(process, "prep_now", None)
+
+        def seal(db, at):
+            if type(generation) is int:
+                try:
+                    job = _load(db, self.host.scope, operation, generation, optional=True)
+                except ValueError:
+                    return
+                if job and "run" not in job:
+                    seal_at = max(prep_now, at) if prep_now is not None else at
+                    seal_job_in(db, self.host, job, seal_at)
+
+        with _sealed_tx(self.host, seal_fn=seal) as (db, at):
             job = self._get(db, operation, generation)
             _expect(job["actor"] == self.peer.actor and job["target"] == target and
                     job["brief"]["question"] == question, "wrong actor, target or question")
             if "run" in job:
                 return dict(start=False, run=job["run"], phase=job["phase"])
+            why = job_seal_error(db, self.host, job, at)
+            _expect(why is None, why)
             _check_reviewer(db, self.host, job)
             process(db, job)
-            at = self.host.clock()
             _current(db, self.host.scope, self.peer, at)
             rooms = _windows(db, job["booking"], at)
             _expect(job["phase"] == "acknowledged" and _open(job, at) and

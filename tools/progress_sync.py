@@ -14,7 +14,7 @@ import issue_intake as intake
 import merge_evidence
 import supervisor_plan as supervisor
 from design_views import require
-from process_review import receipt_matches, review, scope
+from process_review import review
 
 
 NEXT = {
@@ -135,49 +135,16 @@ def require_receipt(decision, link, base, merge):
             and decision["commit"] == merge, "receipt does not match original version, recipient or merge")
 
 
-def received_steps(plan, snap, run):
-    """When one run received each step, by the rules of process_review. Not only what the ordered target needs."""
-    ends = {step: review(plan, dict(snap, run=run, target=step), strict_reset=True)["target_received_s"]
-            for step in plan["steps"]}
-    return {step: end for step, end in ends.items() if end is not None}
-
-
-def redone(plan, snap, run, received, step, back, end):
-    """Whether this run received the step again after a return to an earlier one that was received at the given time."""
-    def usable(row):
-        if back in scope(plan, row["step"]):
-            return row["start"] > end
-        # Of the steps before the destination, keep the counted receipt. Attempts it replaced look like duplicates.
-        return dev.reconcile(row, snap["as_of"]).get("received") == received.get(row["step"])
-
-    rows = [row for row in snap["attempts"] if row["plan"] == snap["plan"] and usable(row)]
-    again = review(plan, dict(snap, run=run, target=step, attempts=rows), strict_reset=True)
-    return again["target_received_s"] is not None
-
-
 def returns_settled(plan, snap):
-    """Every recorded return ends with its source received again, which needs all steps before it."""
-    runs = {row["run"] for row in snap["attempts"] if row["plan"] == snap["plan"]} | {snap["run"]}
-    received = {run: received_steps(plan, snap, run) for run in runs}
-    settled = True
-    for row in (row for row in snap["attempts"] if "cause" in row):
-        if row["plan"] == snap["plan"] and row["step"] in received[row["run"]]:
-            continue
-        # A new policy or source version starts a new run, which settles nothing by itself.
-        # It can redo the work, from the destination of the return on, once the return was received.
-        row = dev.reconcile(row, snap["as_of"])
-        end = row.get("received")
-        if end is None or not receipt_matches(row):
-            settled = False
-            continue
-        require(all(type(t) is int for t in (row["start"], row["delivered"], end))
-                and 0 <= row["start"] <= row["delivered"] <= end <= snap["as_of"], "invalid return chronology")
-        back = plan["steps"].get(row["step"], {"back": {}})["back"].get(row["cause"])
-        # The rules of its own run already left it open.
-        others = runs - {row["run"]} if row["plan"] == snap["plan"] else runs
-        if back is None or not any(redone(plan, snap, run, received[run], row["step"], back, end) for run in others):
-            settled = False
-    return settled
+    """Whether process_review counts a receipt for the source of every return, each in its own run.
+
+    Work of another run settles nothing: development.py does not plan on such a mixed record either.
+    The coordinator reconciles it and passes the attempts of the current run alone.
+    """
+    runs = {row["run"] for row in snap["attempts"]} | {snap["run"]}
+    received = {(run, step) for run in runs for step in plan["steps"]  # Not only what the ordered target needs.
+                if review(plan, dict(snap, run=run, target=step), strict_reset=True)["target_received_s"] is not None}
+    return all((row["run"], row["step"]) in received for row in snap["attempts"] if "cause" in row)
 
 
 def received_state(task, host, link):
@@ -190,7 +157,9 @@ def received_state(task, host, link):
         return "received"
     order, snap = host["orders"][task["id"]], live["snapshot"]
     if (live.get("invalid_reason") or snap["target"] != order["target"]
-            or snap["run"] not in (link["run"], dev.identity(task, order)["run"])):
+            or snap["run"] not in (link["run"], dev.identity(task, order)["run"])
+            # The rules of another plan are not at hand, so its returns cannot be read.
+            or any("cause" in row and row["plan"] != snap["plan"] for row in snap["attempts"])):
         return "refresh"
     plan = dev._compile(order["config"])
     settled = returns_settled(plan, snap)  # First, because an unreadable record confirms nothing, even a hold.

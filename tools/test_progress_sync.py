@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import current_state
 import progress_sync as sync
+from process_review import scope
 from test_development import batch, case, receipts
 from test_issue_intake import issue as issue_row
 import test_merge_evidence as api_fixture
@@ -717,98 +718,27 @@ class Progress(unittest.TestCase):
         with patch.dict(row, received_version="v0"):  # The author has not received this version of the return.
             self.expect("reopened")
 
-    def test_new_run_settles_an_earlier_return_only_by_redoing_the_work(self):
+    def test_work_of_another_run_does_not_settle_a_return(self):
         self.renumber_pr()
         self.merge()
         path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        for old in (dict(run="process:first"), dict(plan="older"), dict(run="process:first", plan="older")):
-            with self.subTest(old=old):
+        for running in (False, True):  # An unfinished duplicate changes nothing.
+            with self.subTest(running=running):
                 snap = self.received_pr(True, *path)
                 for row in snap["attempts"]:
-                    row.update(old)
+                    row["run"] = "process:first"
                 self.expect("received")
-                returned = snap["attempts"][-1]
-                returned["cause"] = "実装差"
-                self.expect("reopened")
-                for step in path:
-                    receipts(self.host, step)
-                    self.expect("received" if step == "judge" else "reopened")
-                with patch.dict(returned, cause="対応のない原因"):
-                    if "plan" in old:
-                        self.expect("reopened")
-                    else:
-                        self.assertEqual(self.refresh()["states"]["A"], "unavailable")
-                with patch.dict(returned):
-                    del returned["received"]
-                    if "plan" in old:
-                        self.expect("reopened")
-                    else:
-                        self.assertEqual(self.refresh()["states"]["A"], "unavailable")
-                rebuilt = next(row for row in snap["attempts"][len(path):] if row["step"] == "build")
-                with patch.dict(returned, received=rebuilt["start"]):  # The same second proves no new start.
-                    self.expect("reopened")
-                    # The new run can still do it again later, here after a return of its own.
-                    snap["attempts"][-1]["cause"] = "実装差"
-                    receipts(self.host, "build", "test", "observe", "judge")
-                    self.expect("received")
-
-    def test_rework_of_the_returned_run_does_not_date_an_older_receipt_of_another_run(self):
-        self.renumber_pr()
-        self.merge()
-        path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        for other in (dict(run="process:other"), dict(plan="other")):
-            with self.subTest(other=other):
-                snap = self.received_pr(True, *path, *path, "build")
-                for row in snap["attempts"][len(path):]:
-                    row.update(other)
-                self.expect("received")
-                snap["attempts"][-2]["cause"] = "実装差"
-                self.expect("reopened")
-
-    def test_new_run_redoes_only_a_return_that_was_received(self):
-        self.renumber_pr()
-        self.merge()
-        path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        for old in (dict(run="process:first"), dict(plan="older")):
-            with self.subTest(old=old):
-                snap = self.received_pr(True, *path)
-                for row in snap["attempts"]:
-                    row.update(old)
-                returned = snap["attempts"][-1]
-                returned["cause"] = "実装差"
-                receipts(self.host, *path)
-                self.expect("received")
-                with patch.dict(returned, received_version="v0"):
-                    self.expect("reopened")
-                # The handoff form keeps one receipt per recipient. It is complete with the last of them.
-                event = lambda who, at: dict(recipient=who, received_version="v1", received=at)
-                rebuilt = next(row for row in snap["attempts"][len(path):] if row["step"] == "build")
-                for events, state in (([event("author", 20)], "reopened"),
-                                         ([event("author", 20), event("lead", 20)], "received"),
-                                         ([event("author", 20), event("lead", rebuilt["start"])], "reopened"),
-                                         ([event("author", 20), event("lead", rebuilt["start"]-1)], "received")):
-                    for stale in ({}, dict(received=20, received_version="v1")):
-                        with self.subTest(receipts=events, stale=stale), patch.dict(returned):
-                            del returned["received"], returned["received_version"]
-                            returned.update(stale, recipients=["author", "lead"], receipts=events)
-                            self.expect(state)
-
-    def test_attempt_that_was_not_counted_does_not_date_the_rework(self):
-        self.renumber_pr()
-        self.merge()
-        path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        for other in (dict(run="process:other"), dict(plan="other")):
-            with self.subTest(other=other):
-                snap = self.received_pr(True, *path, *path)
-                for row in snap["attempts"][len(path):]:
-                    row.update(other)
                 snap["attempts"][-1]["cause"] = "実装差"
-                receipts(self.host, "build")
-                # This return names an input that was not used, so it is excluded and resets nothing.
-                snap["attempts"][-1].update(cause="仕様の不足", input_attempts={"red": "other"})
                 self.expect("reopened")
-                receipts(self.host, "test", "observe", "judge")
+                if running:
+                    receipts(self.host, "build")
+                    for key in ("delivered", "received"):
+                        snap["attempts"][-1][key] = None
+                receipts(self.host, *path)
                 self.expect("reopened")
+                # The coordinator reconciled the earlier run and passes the current one alone.
+                del snap["attempts"][:len(path)]
+                self.expect("received")
 
     def test_return_with_ambiguous_inputs_stays_open_in_its_own_run(self):
         self.renumber_pr()
@@ -820,58 +750,6 @@ class Progress(unittest.TestCase):
                 receipts(self.host, "build", "test")
                 self.expect(state)
 
-    def test_run_that_was_ahead_redoes_the_work_from_the_destination(self):
-        self.renumber_pr()
-        self.merge()
-        path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        for other in (dict(run="process:other"), dict(plan="other")):
-            for cause, back in (("実装差", "build"), ("期待の誤り", "spec")):
-                with self.subTest(other=other, cause=cause):
-                    snap = self.received_pr(True, *path, *path)
-                    for row in snap["attempts"][len(path):]:
-                        row.update(other)
-                    snap["attempts"][-1]["cause"] = cause
-                    for step in path[path.index(back):]:
-                        self.expect("reopened")
-                        receipts(self.host, step)
-                    self.expect("received")
-
-    def test_run_that_was_ahead_keeps_the_receipts_before_the_destination(self):
-        self.renumber_pr()
-        self.merge()
-        path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        snap = self.received_pr(True, *path[:3])
-        snap["attempts"][-1]["cause"] = "何をもって失敗とするか不明"  # Its own return was settled, so spec has two attempts.
-        receipts(self.host, *path[1:])
-        spec = snap["attempts"][3]
-        at = spec.pop("received")
-        spec.pop("received_version")
-        spec.update(recipients=["author", "lead"], receipts=[
-            dict(recipient=who, received_version="v1", received=at) for who in ("author", "lead")])
-        self.expect("received")
-        done = len(snap["attempts"])
-        receipts(self.host, *path)
-        for row in snap["attempts"][done:]:
-            row["run"] = "process:other"
-        snap["attempts"][-1]["cause"] = "実装差"
-        for step in path[3:]:
-            self.expect("reopened")
-            receipts(self.host, step)
-        self.expect("received")
-
-    def test_one_redo_settles_the_returns_of_two_runs(self):
-        self.renumber_pr()
-        self.merge()
-        path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        snap = self.received_pr(True, *path, "judge")
-        # The run returned to spec itself. Before it started again, another run returned to build.
-        snap["attempts"][-2]["cause"] = "期待の誤り"
-        snap["attempts"][-1].update(run="process:other", cause="実装差")
-        for step in path[1:]:
-            self.expect("reopened")
-            receipts(self.host, step)
-        self.expect("received")
-
     def test_excluded_return_is_settled_by_a_receipt_of_its_step_alone(self):
         self.renumber_pr()
         self.merge()
@@ -882,38 +760,53 @@ class Progress(unittest.TestCase):
         receipts(self.host, "test", "observe", "judge")
         self.expect("received")
 
-    def test_return_from_a_step_unknown_to_the_current_plan_stays_open(self):
+    def test_return_of_another_plan_needs_a_new_record(self):
         self.renumber_pr()
         self.merge()
         path = ("scope", "spec", "red", "build", "test", "observe", "judge")
         snap = self.received_pr(True, *path)
         for row in snap["attempts"]:
             row["plan"] = "older"
-        snap["attempts"][-1].update(step="audit", cause="実装差")
-        receipts(self.host, *path)
-        self.expect("reopened")
-        # A finished step that the current plan does not know is no objection.
-        snap["attempts"][-len(path)-1].pop("cause")
-        snap["attempts"][-len(path)-2].update(step="judge", cause="実装差")
+        self.expect("received")
+        returned = snap["attempts"][-1]
+        for bad in ({}, dict(step="audit"), dict(id=None), dict(run=None), dict(start=-5), dict(received=9999),
+                    dict(received=None), dict(received_version="v0"), dict(input_attempts="text")):
+            for redone in ((), path):
+                with (self.subTest(bad=bad, redone=redone), patch.dict(returned, bad, cause="実装差"),
+                      patch.dict(snap, attempts=list(snap["attempts"]))):
+                    receipts(self.host, *redone)
+                    held = self.refresh()
+                    self.assertEqual(held["states"], {"A": "refresh"})
+                    self.assertIsNone(held["preview"])
+                    self.assertEqual(held["roadmap"]["assigned"], {"ag": "C"})
+
+    def test_overlapping_rework_keeps_the_return_open(self):
+        self.renumber_pr()
+        self.merge()
+        snap = self.received_pr(True, "scope", "spec", "red", "build", "test", "observe", "judge")
+        snap["attempts"][-1]["cause"] = "実装差"
+        at = snap["attempts"][-1]["received"]
+        receipts(self.host, "build", "build", "test", "observe", "judge")
+        for end in (None, snap["as_of"]):
+            with self.subTest(end=end):
+                snap["attempts"][7].update(start=at, delivered=end, received=None)
+                self.expect("reopened")
+        del snap["attempts"][7]
         self.expect("received")
 
-    def test_unreadable_return_of_another_plan_confirms_nothing(self):
+    def test_return_received_by_all_recipients_is_settled_in_its_own_run(self):
         self.renumber_pr()
         self.merge()
-        path = ("scope", "spec", "red", "build", "test", "observe", "judge")
-        snap = self.received_pr(True, *path)
-        for row in snap["attempts"]:
-            row["plan"] = "older"
+        snap = self.received_pr(True, "scope", "spec", "red", "build", "test", "observe", "judge")
         returned = snap["attempts"][-1]
-        returned["cause"] = "実装差"
-        receipts(self.host, *path)
+        at = returned.pop("received")
+        returned.pop("received_version")
+        event = lambda who: dict(recipient=who, received_version="v1", received=at)
+        returned.update(cause="実装差", recipients=["author", "lead"], receipts=[event("author")])
+        receipts(self.host, "build", "test", "observe", "judge")
+        self.expect("reopened")
+        returned["receipts"].append(event("lead"))
         self.expect("received")
-        for bad in (dict(received=returned["delivered"]-1), dict(received=snap["as_of"]+1), dict(received=returned["received"]+.5),
-                    dict(start=-1), dict(start=returned["received"]), dict(delivered=None)):
-            with self.subTest(bad=bad), patch.dict(returned, bad):
-                held = self.refresh()
-                self.assertEqual(held["states"], {"A": "unavailable"})
-                self.assertIsNone(held["preview"])
 
     def test_every_end_of_a_wider_plan_is_read(self):
         self.renumber_pr()
@@ -933,8 +826,8 @@ class Progress(unittest.TestCase):
                 cause, back = next(iter(plan["steps"][end]["back"].items()))
                 next(row for row in snap["attempts"] if row["step"] == end)["cause"] = cause
                 self.expect("reopened")
-                receipts(self.host, *(step for step in order if step in sync.scope(plan, end)
-                                      and back in sync.scope(plan, step)))
+                receipts(self.host, *(step for step in order if step in scope(plan, end)
+                                      and back in scope(plan, step)))
                 self.expect("received")
 
     def test_return_settled_before_a_revision_stays_settled(self):

@@ -24,6 +24,7 @@ UNREADABLE = (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessErr
 VERDICT = {"repository", "pr", "id", "kind", "source", "at", "verified", "independent", "mission", "result",
            "family", "base", "head", "tree", "writers", "writers_complete", "component", "composition",
            "expires", "findings"}
+OPTIONAL = {"source_sha256"}
 OBJECTION = {"repository", "pr", "id", "kind", "source", "at", "verified", "independent", "result",
              "family", "base", "head", "tree"}  # Enough to record a rejection or a serious finding.
 
@@ -93,39 +94,45 @@ def next_step(repo, number, base, head, directory, get=gate.github):
 
 def record(directory, verdict):
     """Append one reviewer verdict, and its writers once confirmed. Everything given is copied unchanged."""
-    require(isinstance(verdict, dict) and OBJECTION <= set(verdict) <= VERDICT,
-            "missing or unknown fields: " + ", ".join(sorted(OBJECTION - set(verdict) | set(verdict) - VERDICT)))
+    allowed = VERDICT | OPTIONAL
+    require(isinstance(verdict, dict) and OBJECTION <= set(verdict) <= allowed,
+            "missing or unknown fields: " + ", ".join(sorted(OBJECTION - set(verdict) | set(verdict) - allowed)))
     require(verdict["kind"] in ("github", "external") and verdict["result"] in ("pass", "reject"),
             "only a reviewer's pass or reject: use review_records.py for the rest")
     require(isinstance(verdict["repository"], str) and verdict["repository"].strip(), "empty repository")
     pr, writers = verdict["pr"], verdict.get("writers")
     current = records.version(verdict["base"], verdict["head"], verdict["tree"])
-    rows = [records.encode(dict(verdict, family=series(verdict["family"]), revoked=False))]
+    verdict_row = dict(verdict, family=series(verdict["family"]), revoked=False)
+    rows = [records.encode(verdict_row)]
 
     def settled(lines):
-        return records.reconcile(lines, pr, current, set(), as_of=datetime.now(timezone.utc))[2]
+        return records.reconcile(lines, pr, current, set(), as_of=datetime.now(timezone.utc), root=directory)[2]
 
-    settled(rows)  # Opening the journal creates it, so refuse a malformed verdict first.
+    settled(rows)  # Refuse malformed verdict fields before inspecting findings or creating the journal.
     confirmed = (verdict["verified"] is True and verdict.get("writers_complete") is True
                  and records.named(writers) is not None)
     # The gate holds on these even when unverified. Never lose one over what only an approval needs.
-    objection = verdict["result"] == "reject" or any(
-        f.get("state") != "resolved" and f["severity"].strip().lower() != "low" for f in verdict.get("findings", []))
+    objection = records.is_objection(verdict_row)
     if not objection:
-        require(set(verdict) == VERDICT, "missing fields: " + ", ".join(sorted(VERDICT - set(verdict))))
+        require(VERDICT <= set(verdict) <= allowed, "missing fields: " + ", ".join(sorted(VERDICT - set(verdict))))
         require(confirmed, "confirm the original and every writer before recording a pass")
         require(all(isinstance(verdict[k], str) and verdict[k].strip()
                     for k in ("mission", "component", "composition", "expires")), "empty evidence")
         require(datetime.fromisoformat(verdict["expires"]).tzinfo is not None, "expiry needs a time zone")
+    # Validate markdown integrity before locking or creating the journal.
+    records.validate_markdown_row(verdict_row, root=directory, writing=True)
     if confirmed:  # An unconfirmed list would unsettle every other declaration for this head.
-        rows.insert(0, records.encode(dict(
+        writers_row = dict(
             pr=pr, id=f"{verdict['id']}:writers", kind="writers", head=verdict["head"], complete=True, verified=True,
-            families=sorted({series(n) for n in writers}), at=verdict["at"], source=verdict["source"])))
+            families=sorted({series(n) for n in writers}), at=verdict["at"], source=verdict["source"])
+        records.validate_markdown_row(writers_row, root=directory, writing=True)
+        rows.insert(0, records.encode(writers_row))
     # One lock covers the check and both lines. A bad line would make the whole journal unreadable.
     with records.journal(directory, pr) as stream:
         lines = stream.readlines()
         new = [line for line in rows if line not in lines]
-        require(settled(lines + new) or objection or not settled(lines), "verdict would unsettle the recorded writers")
+        require(settled(lines + new) or objection or not settled(lines),
+                "verdict would unsettle the recorded writers")
         stream.write(b"".join(new))
         stream.flush()
         os.fsync(stream.fileno())

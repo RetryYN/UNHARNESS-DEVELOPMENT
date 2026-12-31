@@ -152,18 +152,37 @@ def _read_markdown_file(root, name):
     return raw, decoded.removeprefix("\ufeff")
 
 
+def _comment_open_after(line, in_comment):
+    """Return whether an HTML comment is still open at the end of a line outside code fences."""
+    pos = 0
+    while True:
+        marker = "-->" if in_comment else "<!--"
+        pos = line.find(marker, pos)
+        if pos == -1:
+            return in_comment
+        pos += len(marker)
+        in_comment = not in_comment
+
+
 def _fenced_mask(lines):
-    """Return a list of booleans where True means the line is inside (or is) a code fence."""
+    """Return a list of booleans where True means the line is inside (or is) a code fence.
+
+    A fence marker inside an HTML comment opens no fence, and comment markers inside
+    a fence open or close no comment.
+    """
     mask = [False] * len(lines)
     fence_char = None
     fence_len = 0
+    in_comment = False
     for idx, line in enumerate(lines):
         if fence_char is None:
-            fm = _FENCE_OPEN_RE.match(line)
+            fm = None if in_comment else _FENCE_OPEN_RE.match(line)
             if fm:
                 fence_char = fm.group(1)[0]
                 fence_len = len(fm.group(1))
                 mask[idx] = True
+            else:
+                in_comment = _comment_open_after(line, in_comment)
         else:
             mask[idx] = True
             stripped = line.lstrip(" \t")

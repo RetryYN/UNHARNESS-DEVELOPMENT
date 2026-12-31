@@ -617,6 +617,35 @@ class MarkdownIntegrity(unittest.TestCase):
         _, sha_ok = self.write_md(comp_body="### Subheading\nActual verification details.")
         self.assertTrue(append(self.root, 86, self.md_row(sha_ok)))
 
+    def test_comment_hidden_fences_are_not_section_body(self):
+        for label, body in (
+            ("backticks", "<!--\n```\nhidden\n```\n-->"),
+            ("tildes", "<!--\n~~~text\nhidden\n~~~\n-->"),
+            ("opened_after_closed_comment", "<!-- a --> <!--\n```\nhidden\n```\n-->"),
+            ("fence_never_closed", "<!--\n```\nhidden\n-->"),
+        ):
+            for section in ("comp_body", "compo_body"):
+                with self.subTest(label=label, section=section):
+                    _, sha = self.write_md(**{section: body})
+                    self.assertPlainValueError(
+                        "review markdown section missing or empty",
+                        lambda: append(self.root, 86, self.md_row(sha)),
+                    )
+                    self.assertFalse((self.root / "86.jsonl").exists())
+
+    def test_visible_body_around_comments_and_fences_accepted(self):
+        for n, (label, body) in enumerate((
+            ("fence_only", "```\nvisible\n```"),
+            ("fence_after_comment", "<!--\n```\nhidden\n```\n-->\n```\nvisible\n```"),
+            ("body_after_comment", "<!--\n```\nhidden\n```\n-->\nVisible."),
+            ("body_after_unclosed_hidden_fence", "<!--\n```\n-->\nVisible."),
+            ("comment_open_inside_fence", "```html\n<!--\n```"),
+            ("comment_pair_inside_fence", "~~~\n<!-- shown -->\n~~~"),
+        )):
+            with self.subTest(label=label):
+                _, sha = self.write_md(comp_body=body)
+                self.assertTrue(append(self.root, 86, self.md_row(sha, id=f"ok-{n}")))
+
     def test_md_detection_suffix_variants_refused(self):
         for bad in ("r.md のとおり", "r.md)", "r.md?x", "r.md%23a", "r.md.", "r.md:ads"):
             with self.subTest(bad=bad):

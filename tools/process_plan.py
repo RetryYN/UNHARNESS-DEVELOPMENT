@@ -308,7 +308,7 @@ def compile_plan(config, catalog=None, *, design_dir=None):
         catalog = read(CATALOG)
     elif not isinstance(catalog, dict):
         catalog_path = Path(catalog)
-        if design_dir is None and (catalog_path.parent / "features").is_dir():
+        if design_dir is None:
             design_dir = catalog_path.parent
         catalog = read(catalog_path)
     validate_catalog(catalog)

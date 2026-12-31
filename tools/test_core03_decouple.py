@@ -664,6 +664,42 @@ class Core03DecoupleTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("FEATURES_STANDALONE_OK", proc.stdout)
 
+    def test_external_catalog_path_missing_features_dir_never_falls_back_to_repo(self):
+        # Even when the repo's own docs/design exists, passing an external catalog Path
+        # must stay pinned to that catalog's parent directory and fail closed if features/ is removed.
+        with TemporaryDirectory() as tmp:
+            ext_docs = Path(tmp) / "docs"
+            shutil.copytree(ROOT / "docs/design", ext_docs / "design")
+            shutil.copytree(ROOT / "docs/vmodel", ext_docs / "vmodel")
+            ext_catalog = ext_docs / "design" / "process.json"
+            task = dict(id="A", state="open", priority=1, owners=["alice"], sources=["issue-1"])
+            order = dict(
+                run="r1",
+                reference="issue-1",
+                target="a" * 40,
+                base="a" * 40,
+                head="a" * 40,
+                root=".",
+                paths=["tools/"],
+                config=dict(project="x", reason="y", profile="Micro", risks=[], features=["F-001"]),
+            )
+            # Succeeds while external features/ exists.
+            ok_id = dev.identity(task, order, catalog=ext_catalog)
+            self.assertIn("run", ok_id)
+            # 1. Removing a single external feature file must fail closed.
+            (ext_docs / "design" / "features" / "F-001.json").unlink()
+            with self.assertRaises(ValueError):
+                dev.identity(task, order, catalog=ext_catalog)
+            with self.assertRaises(ValueError):
+                compile_plan(order["config"], catalog=ext_catalog)
+            # 2. Removing the entire external features/ directory must also fail closed,
+            # never falling back to repo docs/design.
+            shutil.rmtree(ext_docs / "design" / "features")
+            with self.assertRaises(ValueError):
+                dev.identity(task, order, catalog=ext_catalog)
+            with self.assertRaises(ValueError):
+                compile_plan(order["config"], catalog=ext_catalog)
+
 
 if __name__ == "__main__":
     unittest.main()

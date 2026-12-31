@@ -87,12 +87,9 @@ def _compile(config, catalog=None, design_dir=None):
         return (compile_plan(config, catalog=catalog) if design_dir is None
                 else compile_plan(config, catalog=catalog, design_dir=design_dir))
     catalog_path = Path(catalog)
-    resolved_dir = design_dir
-    if resolved_dir is None and (catalog_path.parent / "features").is_dir():
-        resolved_dir = catalog_path.parent
+    resolved_dir = catalog_path.parent if design_dir is None else design_dir
     loaded = read(catalog_path)
-    return (compile_plan(config, catalog=loaded) if resolved_dir is None
-            else compile_plan(config, catalog=loaded, design_dir=resolved_dir))
+    return compile_plan(config, catalog=loaded, design_dir=resolved_dir)
 
 
 def _route(plan, snap, *, strict_reset=False, catalog=None):

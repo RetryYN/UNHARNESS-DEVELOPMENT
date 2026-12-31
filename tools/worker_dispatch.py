@@ -4,6 +4,7 @@ Host only. Messages are sent by the supervisor with existing tools, never by thi
 The hand-written configuration and the records stay outside every worktree.
 """
 import argparse
+from copy import deepcopy
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -50,29 +51,44 @@ class Dispatch:
         return "permit:" + sha256(fixed.encode()).hexdigest()
 
     def problem(self, job):
-        """Permit and request must still be the booked ones, and the time must not have run out."""
+        """What the configuration alone decides. The supervisor asks again inside its own transactions."""
         permit = self.config["permits"].get(job["operation"])
-        if (permit is None or job["actor"] != permit["worker"]
-                or self.terms(job["operation"], permit) not in job["brief"]["evidence"]):
-            return "permit withdrawn or changed: restore it, or stop the work with the supervisor"
         try:
-            _, live = self.order(job)
-        except dev.INVALID as exc:
-            return f"request changed: restore it, or stop the work with the supervisor ({exc})"
+            seat = self.seats[job["actor"]]
+            # A handoff or transfer appends its permit, so only the last one is in force.
+            booked = [e for e in job["brief"]["evidence"] if e.startswith("permit:")][-1:]
+            same = (job["actor"] == permit["worker"] and booked == [self.terms(job["operation"], permit)]
+                    and (job["actor"], job["family"]) == _identity((job["actor"], seat["family"]))
+                    and job["route"] == self.route(job["actor"]).key())
+        except dev.INVALID:
+            same = False
+        if not same:
+            return "permit withdrawn or changed: restore it, or stop the work with the supervisor"
         # A result handed in on time may still be confirmed after an interruption.
         if job["phase"] in ("submitted", "confirmed", "received"):
             return None
-        grant = live.get("grants", {}).get("build", {})
-        if (live["enabled"] is not True or now_ms() >= live["expires"]
-                or live["snapshot"]["run"] != job["brief"]["scope"] or grant.get("operation") != job["operation"]
-                or grant.get("question") != job["brief"]["question"] or job["actor"] not in grant.get("workers", ())):
-            return "request stopped or its grant changed: do not send, stop the work with the supervisor"
         if now_ms() >= (job["expires"] if job["phase"] in _UNSTARTED else job["brief"]["deadline"]):
             return "expired: not handled by this command, close the work with the supervisor"
         return None
 
-    def blocked(self, db, job):
-        """The same, and both ends must be connected. Otherwise a step could stop halfway."""
+    def observe(self, job, *, unsent=False):
+        """The supervisor's own judgement of the request, for blocked(). It reads Git, so never under the lock."""
+        operation, why = job["operation"], None
+        try:
+            if job["phase"] in _UNSTARTED or unsent:  # Nothing was handed over yet, so check as if starting.
+                return self.host._process(operation, starting=job["phase"] in _UNSTARTED)
+            state, reason = dev.judge(self.host)[1].get(operation, ("usable", None))
+            why = None if state == "usable" else reason
+        except (*dev.INVALID, subprocess.SubprocessError) as exc:
+            why = str(exc)
+
+        def check(db, job):
+            dev.require(why is None, why)
+
+        return check
+
+    def blocked(self, db, job, check):
+        """Permit, connection of both ends and request, in one transaction with the record that follows."""
         why = self.problem(job)
         if why:
             return why
@@ -84,11 +100,16 @@ class Dispatch:
                 _current(db, self.host.scope, self.peer(actor), now_ms())
         except ValueError as exc:
             return f"{exc}: {actor}"
+        try:
+            check(db, deepcopy(job))
+        except ValueError as exc:
+            return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 
     def ready(self, job):
+        check = self.observe(job)
         with transaction(self.host.path) as db:
-            why = self.blocked(db, job)
+            why = self.blocked(db, job, check)
         dev.require(why is None, why)
 
     def verify(self, job):
@@ -139,15 +160,24 @@ class Dispatch:
     def setup(self):
         """Every step can be repeated after an interruption."""
         with transaction(self.host.path) as db:
-            bound = dict(db.execute("SELECT actor,epoch FROM gui_peers WHERE scope=?", (self.host.scope,)).fetchall())
+            bound = {r["actor"]: dict(r) for r in db.execute("SELECT * FROM gui_peers WHERE scope=?",
+                                                             (self.host.scope,))}
             jobs = [json.loads(r[0]) for r in db.execute("SELECT data FROM gui_jobs WHERE scope=?",
                                                          (self.host.scope,))]
         for job in jobs:  # A new connection would leave this booking with nobody who can use it.
             if job["phase"] in (*_UNSTARTED, *_RUNNING) and job["actor"] in self.seats:
-                dev.require(self.seats[job["actor"]]["epoch"] <= max(job["epoch"], bound[job["actor"]]),
+                dev.require(self.seats[job["actor"]]["epoch"] <= max(job["epoch"], bound[job["actor"]]["epoch"]),
                             f"{job['operation']} still uses epoch {job['epoch']} of {job['actor']}: keep it")
+        fresh = [actor for actor, seat in self.seats.items() if actor not in bound
+                 or bound[actor]["epoch"] < seat["epoch"]]
+        for actor, seat in self.seats.items():  # An earlier attempt may have bound a seat that was wrong.
+            identity = _identity((actor, seat["family"]))
+            dev.require(identity, f"unknown family of {actor}")
+            dev.require(actor in fresh or [bound[actor][k] for k in ("epoch", "family", "route", "channel")]
+                        == [seat["epoch"], identity[1], self.route(actor).key(), "gui"],
+                        f"the seat of {actor} changed: raise its epoch")
         for actor, seat in self.seats.items():
-            if bound.get(actor, 0) < seat["epoch"]:
+            if actor in fresh:
                 self.host.ledger.configure(self.window(actor), Policy(cap=self.config["runs"]))
                 self.host.bind(self.peer(actor), self.route(actor), seat["family"], self.config["window"][1])
         try:
@@ -192,17 +222,18 @@ class Dispatch:
         return self.host.status(operation)
 
     def order(self, job):
-        """The booked order and its live state from one reading. The run ID covers task, scope, place and policy."""
+        """The order as booked, for the letter and the scope check. The run ID covers all of it."""
         data, key = dev.read(self.control), job["brief"]["request"]
-        order, live = data["orders"][key], data["live"].get(key, dict(enabled=False))
+        order = data["orders"][key]
         task = dev.validate(dev.isolate(data["board"])[0])[key]
         dev.require(dev.identity(task, order)["run"] == job["brief"]["scope"], "not the booked order")
-        return order, live
+        return order
 
     def letter(self, operation):
         job = self.job(operation)
+        dev.require(self.part(job) == "letter", "the letter was already accepted")
         self.ready(job)
-        brief, (order, _), generation = job["brief"], self.order(job), job["generation"]
+        brief, order, generation = job["brief"], self.order(job), job["generation"]
 
         def at(ms):
             return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -248,9 +279,10 @@ class Dispatch:
         return f"【開始確認 {job['operation']}】run: {job['run']}"
 
     def sending(self, operation, undelivered=None, attempt=None):
+        check = self.observe(self.job(operation), unsent=True)
         with transaction(self.host.path) as db:
             job = _load(db, self.host.scope, operation)
-            part, why = self.part(job), self.blocked(db, job)
+            part, why = self.part(job), self.blocked(db, job, check)
             dev.require(why is None, why)
             sends = self.sends(db, job, part)
             dev.require(part + " sent" not in sends, "already sent")
@@ -333,14 +365,12 @@ class Dispatch:
         if job["phase"] == "received":
             return dict(phase="received", decision=job["decision"])
         self.ready(job)
-        order, _ = self.order(job)
+        order = self.order(job)
         dev.require(head != job["target"], "no new commit")
         outside, dirty = dev.inspect_worktree(order["root"], job["target"], head, order["paths"],
                                               require_ancestor=True)
         dev.require(not outside, "changes outside the permitted paths: " + repr(outside))
         dev.require(not dirty, "uncommitted changes remain")
-        state, why = dev.judge(self.host)[1][operation]
-        dev.require(state == "usable", why)
         worker, lead = self.session(job["actor"]), self.session(self.config["lead"])
         generation, run = job["generation"], job["run"]
         request, output = job["brief"]["request"], dict(operation=operation, head=head)
@@ -385,7 +415,9 @@ class Dispatch:
                 continue
             with transaction(self.host.path) as db:
                 sends = {part: self.sends(db, job, part) for part in ("letter", "run")}
-                why = self.blocked(db, job)
+            check = self.observe(job, unsent=phase == "started" and not sends["run"])
+            with transaction(self.host.path) as db:
+                why = self.blocked(db, job, check)
             row = dict(operation=operation, generation=job["generation"], phase=phase)
 
             def after(part, step):

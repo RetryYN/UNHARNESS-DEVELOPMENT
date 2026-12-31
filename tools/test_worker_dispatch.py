@@ -141,18 +141,22 @@ class WorkerDispatch(unittest.TestCase):
         first, again = self.ok(*start), self.ok(*start)
         self.assertEqual((first["start"], again["start"], again["run"]), (True, False, first["run"]))
         # The start confirmation can be recovered and is recorded like the letter.
+        self.refused("already accepted", "letter", OP)
         row, = self.ok("status")
         self.assertEqual((row["next"], first["run"] in row["text"]), ("sending, for the start confirmation", True))
-        head = self.commit()
-        result = self.reply("result", self.done(first["run"], head), "m-result")
-        self.refused("record the sent run", *result)
+        early = self.commit()  # Before the confirmation nothing may change, whoever did it.
+        self.refused("record the sent run", *self.reply("result", self.done(first["run"], early), "m-early"))
+        self.refused("HEAD changed", "sending", OP)
+        self.repo.git("checkout", "-q", "--detach", self.repo.base)
         self.assertEqual(self.ok("sending", OP)["text"], row["text"])
         self.refused("unknown send result", "sending", OP)
         self.refused("message ID already used", "sent", OP, "--message", "m-sent")  # That was the letter.
         for _ in range(2):
             self.ok("sent", OP, "--message", "m-run")
         self.refused("already sent", "sending", OP)
+        head = self.commit()
         self.assertEqual(self.ok("status")[0]["next"], "result")
+        result = self.reply("result", self.done(first["run"], head), "m-result")
         with patch.object(wd.Supervisor, "confirm", side_effect=OSError("stopped here")):
             self.refused("stopped here", *result)
         self.assertEqual((self.phase(), self.ok("status")[0]["next"]), ("submitted", "result again"))
@@ -247,7 +251,7 @@ class WorkerDispatch(unittest.TestCase):
         data = json.loads(before[1])
         data["live"]["A"]["enabled"] = False
         disabled = self.write("control.json", data).read_bytes()
-        self.refused("request stopped", *self.reply("result", self.done(run, head), "m-real"))
+        self.refused("request disabled", *self.reply("result", self.done(run, head), "m-real"))
         self.assertEqual(self.control.read_bytes(), disabled)
         data["live"]["A"]["enabled"] = True
         data["live"]["A"]["snapshot"]["plan"] = "other"
@@ -326,33 +330,50 @@ class WorkerDispatch(unittest.TestCase):
         def order(**changes):
             return lambda d: d["orders"]["A"].update(changes)
 
-        changed = (order(paths=["outside/"]), order(root=str(self.repo.root / "area")), order(reference="issue-2"),
-                   order(head=self.parent), order(base=self.parent), order(target="release"),
-                   lambda d: d["orders"].pop("A"), lambda d: d["board"]["tasks"][0].update(title="other work"),
-                   lambda d: d["board"]["tasks"].clear())
-        stopped = (lambda d: d["live"]["A"].update(enabled=False), lambda d: d["live"]["A"].update(enabled=1),
-                   lambda d: d["live"]["A"].update(expires=self.now - 1), lambda d: d["live"].pop("A"),
-                   lambda d: d["live"]["A"]["snapshot"].update(run="process:other"), lambda d: d["live"]["A"].pop("grants"),
-                   lambda d: d["live"]["A"]["grants"].pop("build"),
-                   *(lambda d, change=change: d["live"]["A"]["grants"]["build"].update(change)
-                     for change in (dict(operation="A-other"), dict(question="q2"), dict(workers=["check"]))))
+        def live(**changes):
+            return lambda d: d["live"]["A"].update(changes)
 
-        def every_step_refuses(*steps, limit=1):
-            for reason, changes in (("request changed", changed), ("request stopped", stopped)):
-                for number, change in enumerate(changes[:limit]):
-                    with self.subTest(reason, number=number, steps=len(steps)):
-                        write(change)
-                        before = self.records()
-                        for step in steps:
-                            self.refused(reason, *step)
-                        self.assertIn(reason, self.ok("status")[0]["next"])
-                        self.assertEqual(self.records(), before)
+        def snapshot(**changes):
+            return lambda d: d["live"]["A"]["snapshot"].update(changes)
+
+        def grant(**changes):
+            return lambda d: d["live"]["A"]["grants"]["build"].update(changes)
+
+        def board(**changes):
+            return lambda d: d["board"]["tasks"][0].update(changes)
+
+        # The first ones are repeated at every step.
+        changes = (snapshot(holds={"build": "security"}), order(paths=["outside/"]), live(enabled=False),
+                   grant(remaining="less"), lambda d: d["live"]["A"]["grants"].update(build=None),
+                   order(root=str(self.repo.root / "area")), order(reference="issue-2"),
+                   order(head=self.parent), order(base=self.parent), order(target="release"),
+                   lambda d: d["orders"].pop("A"), board(title="other work"), board(state="done"),
+                   lambda d: d["board"]["tasks"].clear(), live(enabled=1), live(expires=self.now - 1),
+                   lambda d: d["live"].pop("A"), snapshot(run="process:other"), snapshot(plan="other"),
+                   snapshot(target="other"), lambda d: d["live"]["A"].pop("grants"),
+                   lambda d: d["live"]["A"]["grants"].pop("build"),
+                   lambda d: d["live"]["A"]["snapshot"]["attempts"][1].update(cause="目的と期待が不一致"),
+                   grant(operation="A-other"), grant(question="q2"), grant(workers=["check"]), grant(previous="A-old"))
+
+        def every_step_refuses(*steps, limit=5):
+            for number, change in enumerate(changes[:limit]):
+                with self.subTest(number=number, steps=len(steps)):
+                    write(change)
+                    before = self.records()
+                    for step in steps:
+                        self.refused("request changed or stopped", *step)
+                    if number < 5:
+                        self.assertIn("request changed or stopped", self.ok("status")[0]["next"])
+                    self.assertEqual(self.records(), before)
             write(lambda d: None)
 
-        every_step_refuses(("letter", OP), limit=None)  # Later steps share the check, so one change each will do.
+        every_step_refuses(("letter", OP), limit=None)
+        write(order(paths=["outside/"]))  # Changed after the check: the letter still never shows another scope.
+        with patch.object(wd.Dispatch, "ready"):
+            self.refused("not the booked order", "letter", OP)
         every_step_refuses(("sending", OP))
         self.ok("sending", OP)
-        write(changed[0])
+        write(changes[0])
         self.ok("sent", OP, "--message", "m-sent")  # What already happened is still recorded.
         every_step_refuses(("letter", OP), self.reply("start", self.ack(), "m-start"))
         run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
@@ -360,11 +381,18 @@ class WorkerDispatch(unittest.TestCase):
         self.ok("sending", OP)
         self.ok("sent", OP, "--message", "m-run")
         result = self.reply("result", self.done(run, self.commit()), "m-result")
-        every_step_refuses(result)
+        every_step_refuses(result, limit=0)
+        write(live(enabled=False))
+        self.refused("request changed or stopped", *result)
         write(lambda d: d["board"]["tasks"][0].update(priority=1))  # The order of work is not part of the request.
         with patch.object(wd.Supervisor, "confirm", side_effect=OSError("stopped here")):
             self.refused("stopped here", *result)
         self.assertEqual(self.phase(), "submitted")
+        submitted = json.loads(self.control.read_bytes())
+        self.write("control.json", dict(submitted, live=dict(A=dict(submitted["live"]["A"], enabled=False))))
+        self.assertIn("request disabled", self.ok("status")[0]["next"])
+        self.refused("request disabled", *result)
+        self.write("control.json", submitted)
         self.assertEqual(self.ok("status")[0]["next"], "result again")
         self.assertEqual(self.ok(*result)["phase"], "received")
 
@@ -411,10 +439,39 @@ class WorkerDispatch(unittest.TestCase):
         self.ok("reserve")
         dispatch = wd.Dispatch(self.host)
         job, permit = dispatch.job(OP), self.config["permits"][OP]
-        carried = dict(job, operation="A-build-2",
-                       brief=dict(job["brief"], evidence=[dispatch.terms(OP, permit), "stop", "permit:new"]))
-        self.edited(lambda c: c["permits"].update({"A-build-2": permit}))
-        self.assertIn("permit withdrawn", wd.Dispatch(self.host).problem(carried))
+        own, other = dispatch.terms(OP, permit), "permit:other"
+
+        def problem(operation, *evidence):
+            return dispatch.problem(dict(job, operation=operation, brief=dict(job["brief"], evidence=evidence)))
+
+        dispatch.config["permits"]["A-build-2"] = permit
+        self.assertIsNone(problem(OP, other, "stop", own))
+        for operation, evidence in ((OP, (own, "stop", other)), ("A-build-2", (own,)), (OP, ())):
+            self.assertIn("permit withdrawn", problem(operation, *evidence))
+        reviewer = dict(actor="check", family="gemini", route=dispatch.route("check").key())
+        for wrong in (dict(family="gpt"), dict(route="other"), reviewer):
+            self.assertIn("permit withdrawn", dispatch.problem(dict(job, **wrong)))
+
+    def test_a_seat_bound_by_mistake_is_not_kept(self):
+        def mistaken(config):
+            config["seats"]["dev"]["family"] = "gpt"
+            config["permits"][OP]["step"] = "test"
+
+        self.edited(mistaken)
+        self.refused("only the build step", "reserve")
+        self.write("host.json", self.config)
+        self.refused("the seat of dev changed", "reserve")
+        self.edited(lambda c: c["seats"]["dev"].update(model="other", family="gpt"))
+        self.refused("the seat of dev changed", "reserve")
+        self.edited(lambda c: c["seats"]["dev"].update(epoch=0))
+        self.refused("the seat of dev changed", "reserve")
+        self.edited(lambda c: c["seats"]["dev"].update(epoch=2, family="unknown"))
+        self.refused("unknown family of dev", "reserve")
+        self.edited(lambda c: c["seats"]["dev"].update(epoch=2))
+        self.assertEqual(self.ok("reserve")["scheduled"]["dev"]["state"], "reserved")
+        self.assertEqual(wd.Dispatch(self.host).job(OP)["family"], "claude")
+        self.edited(lambda c: (c["seats"]["dev"].update(epoch=2), c["seats"].pop("check")))
+        self.assertIn("permit withdrawn", self.ok("status")[0]["next"])  # A broken entry does not hide the state.
 
     def test_the_deadline_itself_is_too_late(self):
         until = self.config["permits"][OP]["deadline"]
@@ -482,10 +539,12 @@ class WorkerDispatch(unittest.TestCase):
                 self.assertIn(reason, json.dumps(out["held"]))
 
     def test_earlier_contributors_leave_no_independent_reviewer(self):
-        for change in (lambda c: c["permits"][OP].update(contributors=[["someone", "gemini"]]),
-                       lambda c: c["seats"]["check"].update(family="claude")):
-            self.edited(change)
-            self.assertIn("no-review-route", json.dumps(self.ok("reserve")["held"]))
+        self.edited(lambda c: c["permits"][OP].update(contributors=[["someone", "gemini"]]))
+        self.assertIn("no-review-route", json.dumps(self.ok("reserve")["held"]))
+        # The reviewer is of the family of the worker, who is not yet in the ledger.
+        self.edited(lambda c: c["seats"]["check"].update(family="claude", epoch=2))
+        self.assertIn("no-review-route", json.dumps(self.ok("reserve")["held"]))
+        self.config["seats"]["check"]["epoch"] = 3
         self.edited(lambda c: c["permits"][OP].pop("contributors"))
         self.refused("contributors", "reserve")  # Unknown is not the same as none.
         self.write("host.json", self.config)

@@ -66,8 +66,8 @@ class Progress(unittest.TestCase):
         self.decide("received")
         self.link["decision"]["request"] = self.link["request"]
 
-    def refresh(self, *, previous=None, body=CURRENT_BODY):
-        """Exercise the real paginated inventory and PR detail reads."""
+    def reader(self, body=CURRENT_BODY):
+        """Answer the real paginated inventory and PR detail reads."""
         prefix = f"repos/{REPO}/"
         issue = issue_row(1)
         issue["body"] = body
@@ -88,6 +88,10 @@ class Progress(unittest.TestCase):
                 return issue
             return self.read(prefix + path)
 
+        return get
+
+    def refresh(self, *, previous=None, body=CURRENT_BODY):
+        get = self.reader(body)
         if previous is None:
             return sync.refresh(self.host, REPO, self.links, get)
         return sync.refresh(self.host, REPO, self.links, get, previous=previous)

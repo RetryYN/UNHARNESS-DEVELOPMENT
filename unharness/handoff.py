@@ -7,7 +7,10 @@ import platform
 
 import runtime as rt
 from continuation import _current, _context
-from review import reconcile
+try:
+    from process_review import reconcile
+except ImportError:
+    from review import reconcile
 
 
 @dataclass(frozen=True)

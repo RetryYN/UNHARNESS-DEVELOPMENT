@@ -11,14 +11,18 @@ import requirement_order as roadmap
 from design_views import ROOT, load, read, require
 
 
-def plan(board, free, phase=2):
+def plan(board, free, phase=2, *, roadmap_path=None, design_dir=None):
     """Keep explicit board priorities and assignments separate from missing work."""
-    document = (ROOT / "ROADMAP.md").read_text(encoding="utf-8")
-    data = load()
-    goals = roadmap.report(document, data, order="build", phase=phase)
-    features = {row["id"]: row for row in roadmap.report(document, data, order="build")}
+    document = (ROOT / "ROADMAP.md" if roadmap_path is None else Path(roadmap_path)).read_text(encoding="utf-8")
+    data = load() if design_dir is None else load(design_dir=design_dir)
+    if design_dir is None:
+        goals = roadmap.report(document, data, order="build", phase=phase)
+        features = {row["id"]: row for row in roadmap.report(document, data, order="build")}
+    else:
+        goals = roadmap.report(document, data, order="build", phase=phase, design_dir=design_dir)
+        features = {row["id"]: row for row in roadmap.report(document, data, order="build", design_dir=design_dir)}
     clean, faults = next_work.isolate(board)
-    result = next_work.select(clean, free)
+    result = next_work.select(clean, free) if design_dir is None else next_work.select(clean, free, design_dir=design_dir)
     if clean["tasks"] is None:
         return dict(result, remaining=None, unplanned=None, proposals=[], faults=faults)
     states = {}

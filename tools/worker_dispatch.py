@@ -22,9 +22,16 @@ sys.path.insert(0, str(dev.ROOT / "unharness"))
 from allowance import Ledger, Policy, Window
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
-from gui_relay import _RUNNING, _UNSTARTED, Peer, Session, Supervisor, _current, _load
+from gui_relay import Peer, Session, Supervisor, _current, _load
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
+
+# Every phase of gui_relay.py: what still limits it here, and the next step to show.
+PHASES = dict(prepared=("offer", "not handled by this command"), offered=("offer", "start"),
+              acknowledged=("offer", "start"), started=("work", "result"),
+              submitted=("handed in", "result again"), confirmed=("handed in", "result again"),
+              received=("closed", None), stopped=("closed", None), expired=("closed", None),
+              transferred=("closed", None))
 
 
 class Dispatch:
@@ -36,12 +43,21 @@ class Dispatch:
         for private in (path, ledger):
             dev.require(dev.ROOT not in private.parents, "configuration and records must be outside the checkout")
             dev.check_roots(dev.read(control), private)
-        self.control, self.seats = control, self.config["seats"]
+        self.configured, self.seats = control, self.config["seats"]
         self.host = Supervisor(Ledger(ledger), *self.config["ids"], verify=self.verify, clock=lambda: now_ms())
         with transaction(ledger) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS dispatch_log(
                 scope TEXT, operation TEXT, generation INTEGER, kind TEXT, message TEXT, body TEXT,
                 UNIQUE(scope,message))""")
+            used = db.execute("SELECT 1 FROM gui_jobs WHERE scope=?", (self.host.scope,)).fetchone()
+        if used or self.host._control is not None:
+            self.control  # Refuse every command on another control file, also those which only read.
+
+    @property
+    def control(self):
+        """The one control file for every reading and writing here: the file the ledger was opened with."""
+        dev.require(self.host.development_path() == self.configured, "changed control path")
+        return self.configured
 
     def terms(self, operation, permit):
         """Fingerprint of everything the booking relied on. A handoff keeps the one of the former operation."""
@@ -52,6 +68,13 @@ class Dispatch:
 
     def problem(self, job):
         """What the configuration alone decides. The supervisor asks again inside its own transactions."""
+        limit = PHASES.get(job["phase"], ("unknown phase",))[0]
+        try:
+            self.control
+        except ValueError as exc:
+            return f"{exc}: restore it"
+        if limit == "closed":  # The supervisor checks how it ends. Closing work needs no live permit.
+            return None
         permit = self.config["permits"].get(job["operation"])
         try:
             seat = self.seats[job["actor"]]
@@ -65,18 +88,21 @@ class Dispatch:
         if not same:
             return "permit withdrawn or changed: restore it, or stop the work with the supervisor"
         # A result handed in on time may still be confirmed after an interruption.
-        if job["phase"] in ("submitted", "confirmed", "received"):
+        if limit == "handed in":
             return None
-        if now_ms() >= (job["expires"] if job["phase"] in _UNSTARTED else job["brief"]["deadline"]):
+        if limit not in ("offer", "work"):
+            return limit
+        if now_ms() >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
             return "expired: not handled by this command, close the work with the supervisor"
         return None
 
     def observe(self, job, *, unsent=False):
         """The supervisor's own judgement of the request, for blocked(). It reads Git, so never under the lock."""
         operation, why = job["operation"], None
+        offer = PHASES[job["phase"]][0] == "offer"
         try:
-            if job["phase"] in _UNSTARTED or unsent:  # Nothing was handed over yet, so check as if starting.
-                return self.host._process(operation, starting=job["phase"] in _UNSTARTED)
+            if offer or unsent:  # Nothing was handed over yet, so check as if starting.
+                return self.host._process(operation, starting=offer)
             state, reason = dev.judge(self.host)[1].get(operation, ("usable", None))
             why = None if state == "usable" else reason
         except (*dev.INVALID, subprocess.SubprocessError) as exc:
@@ -92,6 +118,8 @@ class Dispatch:
         why = self.problem(job)
         if why:
             return why
+        if PHASES[job["phase"]][0] == "closed":
+            return "already closed: " + job["phase"]
         if self.seats[job["actor"]].get("epoch") != job["epoch"]:
             return (f"connection changed: put epoch {job['epoch']} back, or reconnect the started work "
                     "with the supervisor first")
@@ -165,7 +193,7 @@ class Dispatch:
             jobs = [json.loads(r[0]) for r in db.execute("SELECT data FROM gui_jobs WHERE scope=?",
                                                          (self.host.scope,))]
         for job in jobs:  # A new connection would leave this booking with nobody who can use it.
-            if job["phase"] in (*_UNSTARTED, *_RUNNING) and job["actor"] in self.seats:
+            if PHASES[job["phase"]][0] != "closed" and job["actor"] in self.seats:
                 dev.require(self.seats[job["actor"]]["epoch"] <= max(job["epoch"], bound[job["actor"]]["epoch"]),
                             f"{job['operation']} still uses epoch {job['epoch']} of {job['actor']}: keep it")
         fresh = [actor for actor, seat in self.seats.items() if actor not in bound
@@ -180,12 +208,9 @@ class Dispatch:
             if actor in fresh:
                 self.host.ledger.configure(self.window(actor), Policy(cap=self.config["runs"]))
                 self.host.bind(self.peer(actor), self.route(actor), seat["family"], self.config["window"][1])
-        try:
-            dev.require(self.host.development_path() == self.control, "changed control path")
-        except ValueError as exc:
-            if str(exc) != "development scope not enabled":
-                raise
-            self.host.use_development(self.control)
+        if self.host._control is None:
+            self.host.use_development(self.configured)
+        self.control
 
     def permits(self):
         data = dev.snapshot(self.host)
@@ -219,6 +244,7 @@ class Dispatch:
         return {k: result[k] for k in ("outcome", "assigned", "scheduled", "held", "reason") if k in result}
 
     def job(self, operation):
+        self.control  # Every command on booked work starts here, sent() excepted.
         return self.host.status(operation)
 
     def order(self, job):
@@ -297,6 +323,7 @@ class Dispatch:
 
     def sent(self, operation, message):
         dev.require(dev.text(message), "no message ID")
+        self.control
         with transaction(self.host.path) as db:
             job = _load(db, self.host.scope, operation)
             part = self.part(job)
@@ -411,7 +438,7 @@ class Dispatch:
         for operation in booked:
             job = self.job(operation)
             phase = job["phase"]
-            if phase == "received":
+            if PHASES[phase][0] == "closed":
                 continue
             with transaction(self.host.path) as db:
                 sends = {part: self.sends(db, job, part) for part in ("letter", "run")}
@@ -429,9 +456,9 @@ class Dispatch:
 
             if phase == "started":  # Repeating this text is harmless, a second run is not.
                 row["text"] = self.confirmation(job)
-            step = dict(acknowledged="start", started=after("run", "result"), submitted="result again",
-                        confirmed="result again", offered=after("letter", "start")).get(
-                            phase, "not handled by this command")
+            step = PHASES[phase][1]
+            if phase in ("offered", "started"):
+                step = after("letter" if phase == "offered" else "run", step)
             rows.append(dict(row, next=why or step))
         return rows
 

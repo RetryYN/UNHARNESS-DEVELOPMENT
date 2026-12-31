@@ -5,6 +5,7 @@ from copy import deepcopy
 import io
 import json
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -12,6 +13,7 @@ from unittest.mock import patch
 import test_development as cases
 import test_work_scope
 import worker_dispatch as wd
+from gui_relay import _RUNNING, _UNSTARTED
 
 OP = "A-build"
 
@@ -563,6 +565,7 @@ class WorkerDispatch(unittest.TestCase):
         data = json.loads(self.control.read_bytes())
         data["live"]["B"] = deepcopy(data["live"]["A"])
         self.write("control.json", data)
+        wd.Dispatch(self.host).host.use_development(self.control)
         outputs = {key: dict(operation=key + "-build", head=key * 40) for key in ("A", "B")}
         sides = [wd.Dispatch(self.host) for _ in outputs]
         with ThreadPoolExecutor(2) as pool:
@@ -597,8 +600,114 @@ class WorkerDispatch(unittest.TestCase):
     def test_the_ledger_stays_with_its_control_file(self):
         self.ok("reserve")
         self.write("other.json", json.loads(self.control.read_bytes()))
+        elsewhere = dict(self.config, control="other.json")
+        steps = (("status",), ("reserve",), ("letter", OP), ("sending", OP), ("sent", OP, "--message", "m-sent"),
+                 self.reply("start", self.ack(), "m-start"), self.reply("result", self.done("r", self.repo.base), "m-r"))
+
+        def switched():
+            before = self.records()
+            self.write("host.json", elsewhere)
+            for step in steps:
+                with self.subTest(step[0]):
+                    self.refused("changed control path", *step)
+            self.write("host.json", self.config)
+            self.assertEqual(self.records(), before)
+
+        switched()
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-sent")
+        switched()
+        self.ok(*self.reply("start", self.ack(), "m-start"))
+        switched()
+        # An object opened before the switch reads the same file for its own checks and those of the supervisor.
+        dispatch = wd.Dispatch(self.host)
+        dispatch.configured = self.dir / "other.json"
+        self.assertIn("changed control path", dispatch.problem(dispatch.host.status(OP)))
+        for step in (lambda: dispatch.sending(OP), lambda: dispatch.order(dispatch.host.status(OP)),
+                     lambda: dispatch.sent(OP, "m"), lambda: dispatch.register("A", None), dispatch.status,
+                     dispatch.reserve):
+            with self.assertRaisesRegex(ValueError, "changed control path"):
+                step()
+
+    def test_a_registered_control_file_stays_before_any_booking(self):
+        wd.Dispatch(self.host).host.use_development(self.control)
+        self.write("other.json", json.loads(self.control.read_bytes()))
         self.write("host.json", dict(self.config, control="other.json"))
-        self.refused("changed control path", "reserve")
+        for step in ("status", "reserve"):
+            self.refused("changed control path", step)
+
+    def test_a_ledger_without_a_control_file_is_refused(self):
+        early = wd.Dispatch(self.host)
+        self.assertEqual(early.status()[0]["phase"], "unreserved")
+        self.ok("reserve")
+        # Opened before the first booking, so this one never saw the control file of the ledger.
+        self.assertIn("not enabled", early.problem(early.host.status(OP)))
+        for step in (lambda: early.letter(OP), lambda: early.sending(OP), lambda: early.sent(OP, "m"), early.status):
+            with self.assertRaisesRegex(ValueError, "development scope not enabled"):
+                step()
+        with wd.transaction(self.dir / "ledger.sqlite") as db:
+            db.execute("DELETE FROM gui_development")
+        for step in (("status",), ("reserve",), ("letter", OP), ("sending", OP), ("sent", OP, "--message", "m-sent"),
+                     self.reply("start", self.ack(), "m-start")):
+            with self.subTest(step[0]):
+                self.refused("development scope not enabled", *step)
+
+    def test_every_phase_of_the_ledger_is_classified(self):
+        source = (wd.dev.ROOT / "unharness" / "gui_relay.py").read_text(encoding="utf-8")
+        written = set(re.findall(r'phase="([a-z]+)"', source))
+        self.assertEqual(set(wd.PHASES), written)
+        groups = {}
+        for phase, (limit, _) in wd.PHASES.items():
+            groups.setdefault(limit, set()).add(phase)
+        self.assertEqual(groups["offer"], set(_UNSTARTED))
+        self.assertEqual((groups["work"], groups["handed in"]), ({"started"}, set(_RUNNING) - {"started"}))
+        self.assertEqual(groups["closed"], written - wd.dev.ACTIVE)
+        self.ok("reserve")
+        dispatch = wd.Dispatch(self.host)
+        job, late = dispatch.job(OP), self.now + 3_000_000
+        dispatch.config["permits"] = {}
+        for phase, (limit, _) in wd.PHASES.items():
+            with self.subTest(phase):
+                why = dispatch.problem(dict(job, phase=phase))
+                self.assertEqual(why is None, limit == "closed", why)
+        dispatch.config["permits"] = self.config["permits"]
+        with patch.object(wd, "now_ms", return_value=late):
+            for phase, (limit, _) in wd.PHASES.items():
+                with self.subTest(phase, late=True):
+                    why = dispatch.problem(dict(job, phase=phase))
+                    self.assertEqual("expired" in (why or ""), limit in ("offer", "work"), why)
+        self.assertEqual(dispatch.problem(dict(job, phase="new")), "unknown phase")
+
+    def test_the_supervisor_can_close_late_or_withdrawn_work(self):
+        self.ok("reserve")
+        late = patch.object(wd, "now_ms", return_value=self.now + 1_800_000)
+        with late:
+            self.assertIn("expired", self.ok("status")[0]["next"])
+            wd.Dispatch(self.host).host.expire(OP, 1, unused_proof="unused")
+        for change in (lambda c: None, lambda c: c.update(permits={}), lambda c: c["seats"]["dev"].update(epoch=2)):
+            self.edited(change)
+            self.assertEqual(self.ok("status"), [])  # No advice to restore or to stop it again.
+        self.write("host.json", self.config)
+        for step in (("letter", OP), ("sending", OP), self.reply("start", self.ack(), "m-late")):
+            self.refused("", *step)
+        self.assertEqual(self.phase(), "expired")
+
+    def test_stopped_work_stays_closed(self):
+        run = self.begin()
+        self.write("host.json", dict(self.config, permits={}))
+        host = wd.Dispatch(self.host).host
+        head = self.commit()
+        with patch.object(wd, "now_ms", return_value=self.now + 1_800_000):
+            host.record_stop(OP, 1, target=self.repo.base, run=run, observed=("dev", "claude"), reason="revoked",
+                             evidence="stop-1", checkpoint=head, remaining="rest", contributors=(),
+                             actuals={wd.Dispatch(self.host).window("dev"): 1}, terminated=True,
+                             children_terminated=True, edits_saved=True)
+        self.assertEqual(self.ok("status"), [])
+        self.write("host.json", self.config)
+        self.assertEqual(self.ok("status"), [])
+        before = self.records()
+        self.refused("already closed: stopped", *self.reply("result", self.done(run, head), "m-late"))
+        self.assertEqual(self.records(), before)
 
 
 if __name__ == "__main__":

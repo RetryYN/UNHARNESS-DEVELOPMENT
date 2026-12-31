@@ -292,7 +292,7 @@ class Recovery(unittest.TestCase):
     def change(self, n, second, **values):
         self.rows.setdefault(n, issue(n)).update(values, updated_at=f"2026-12-28T02:00:{second:02}Z")
 
-    def patrol(self, fail=None, cut=(), served=None):
+    def patrol(self, fail=None, cut=(), served=None, no_pulls=False):
         """fail and cut name the capture whose Issue pages break off with an error or end early."""
         rows, turns = served or self.rows, []
 
@@ -301,6 +301,8 @@ class Recovery(unittest.TestCase):
             if "/git/ref/" in path:
                 data = {"object": {"sha": BASE}}
             elif "/pulls?" in path:
+                if no_pulls:
+                    raise subprocess.CalledProcessError(1, argv)
                 data = [[]]
             elif "--paginate" not in argv:
                 data = [rows[max(rows)]]
@@ -320,7 +322,8 @@ class Recovery(unittest.TestCase):
                 feed.main()
             except SystemExit as stop:
                 code = stop.code
-        result = json.loads(output.getvalue())
+        self.output = output.getvalue()
+        result = json.loads(self.output)
         if code == 0:
             self.saved.write_text(output.getvalue(), encoding="utf-8")
             for row in result["detected"]:
@@ -400,6 +403,43 @@ class Recovery(unittest.TestCase):
         self.assertEqual(pickup(url, self.rows[2], [first, second], seen=seen)["unread"], missed)
         edited = pickup(url, self.rows[2], [dict(first, body="edited"), second], seen={**seen, **missed})
         self.assertEqual(list(edited["unread"]), [first["html_url"]])
+
+
+    def refused(self, previous):
+        """Offer an output as the position: nothing may be detected from it or saved."""
+        self.saved.write_text(previous, encoding="utf-8")
+        code, result = self.patrol()
+        self.assertEqual((code, result["status"], result.get("reason")),
+                         (1, feed.UNKNOWN, "previous output did not succeed"))
+        self.assertFalse({"checkpoint", "detected", "watch_args"} & result.keys())
+        self.assertEqual(self.saved.read_text(encoding="utf-8"), previous)
+
+    def test_failed_intake_output_is_not_a_position(self):
+        self.events()
+        success = self.saved.read_text(encoding="utf-8")
+        self.change(1, 9, body="edited")
+        code, result = self.patrol(served={**self.rows, 2: dict(issue(2), updated_at="2026-12-28T01:11:08Z")})
+        self.assertEqual((code, result["invalid_issues"], [r["number"] for r in result["detected"]]), (1, [2], [1]))
+        failed = self.output
+        self.refused(failed)
+        self.refused(self.output)  # The refusal itself is not a position either.
+        self.saved.write_text(success, encoding="utf-8")
+        self.assertEqual(self.events(), [(1, "updated")])
+
+    def test_failed_pull_reconciliation_output_is_not_a_position(self):
+        self.events()
+        success = self.saved.read_text(encoding="utf-8")
+        self.change(1, 9, body="edited")
+        code, result = self.patrol(no_pulls=True)
+        self.assertEqual((code, result["status"], [r["number"] for r in result["detected"]]), (1, "ok", [1]))
+        self.refused(self.output)
+        for field in ("missing_pulls", "invalid_rows"):
+            with self.subTest(field=field):
+                output = json.loads(success)
+                output["integration"][field] = [3]
+                self.refused(json.dumps(output))
+        self.saved.write_text(success, encoding="utf-8")
+        self.assertEqual(self.events(), [(1, "updated")])
 
 
 class Integration(unittest.TestCase):

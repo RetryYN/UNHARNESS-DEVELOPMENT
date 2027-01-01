@@ -158,6 +158,7 @@ def snapshot(path, tenant, contract, projects, environment, *, pending=(), viewe
             "expected distinct projects")
     _expect(isinstance(environment, str) and environment and environment == environment.strip(),
             "expected an environment name")
+    _expect(type(stale) is int and stale >= 0, "expected whole seconds")
     _check_files(path)
     _expect(viewer is None or isinstance(viewer, str) and viewer and viewer == viewer.strip()
             and viewer.isprintable(), "expected a viewer name")

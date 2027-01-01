@@ -12,5 +12,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (!input || !output || resolve(input) === resolve(output)) {
     console.error("usage: node view.mjs snapshot.json output.html");
     process.exitCode = 2;
-  } else writeFileSync(output, render(readBoard(JSON.parse(readFileSync(input, "utf8")))));
+  } else {
+    // Windows PowerShell 5.1 saves UTF-8 with a byte order mark, which JSON.parse rejects.
+    const text = readFileSync(input, "utf8").replace(/^\uFEFF/, "");
+    writeFileSync(output, render(readBoard(JSON.parse(text))));
+  }
 }

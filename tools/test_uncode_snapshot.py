@@ -105,12 +105,12 @@ class Work(Page):
         self.assertEqual({k: (r["state"], r["next"]) for k, r in rows.items()}, {
             "prepared": ("queued", None), "offered": ("queued", None), "acknowledged": ("assigned", None),
             "started": ("running", None), "submitted": ("reconciling", None), "confirmed": ("completed", None),
-            "received": ("completed", None), "stopped": ("stopped", dict(assigned=False))})
-        for op in rows.keys() - {"stopped"}:
+            "received": ("completed", None), "stopped": ("stopped", None)})
+        self.assertNotIn("担当なし", text)
+        for op in rows:
             self.assertIn('次の担当 <span class="badge missing">不明<', shown[op])
         for op, label in (("offered", "待機中"), ("started", "実行中"), ("stopped", "停止済み")):
             self.assertIn(label, shown[op])
-        self.assertIn("担当なし", shown["stopped"])
         self.assertEqual(rows["confirmed"]["run"], run)
         self.assertEqual(rows["stopped"]["stop"], dict(reason="limit", resume="handoff", confirmed=True))
         self.assertTrue(all(r["fresh"] and r["worker"] == "ag" for r in rows.values()))
@@ -153,25 +153,48 @@ class Work(Page):
         run = self.confirm(phase)
         return "codex", lambda who: who.receive(phase, 1, run, "proof")
 
-    def test_next_is_unassigned_only_if_nobody_can_really_act(self):
+    def test_lost_connection_is_shown_and_never_read_as_nobody(self):
         for phase in ("prepared", "offered", "acknowledged", "started", "confirmed"):
-            for actor, change in (("codex", "same"), *((a, c) for a in ("codex", "ag") for c in ("revoked", "replaced"))):
-                with self.subTest(phase, actor=actor, change=change):
-                    self.g = g = self.relay()
-                    name, act = self.reach(phase)
-                    if change == "revoked":
-                        g.host.revoke(g.ui[actor].peer)
-                    elif change == "replaced":
-                        g.ui[actor] = g.host.bind(gui.Peer(actor, 2), gui.candidate(actor, gui.TASK).route,
-                                                  gui.ACTORS[actor][1], 610)
-                    row, = self.snap(g)["sessions"]
-                    try:
-                        act(g.ui[name])
-                        able = True
-                    except ValueError:
-                        able = False
-                    self.assertEqual(row["next"], None if able else dict(assigned=False))
-                    self.assertEqual(row["connection"], "disconnected" if actor == "ag" else "connected")
+            for actor in ("codex", "ag"):
+                for change in ("same", "revoked", "replaced"):
+                    with self.subTest(phase, actor=actor, change=change):
+                        self.g = g = self.relay()
+                        name, act = self.reach(phase)
+                        if change == "revoked":
+                            g.host.revoke(g.ui[actor].peer)
+                        elif change == "replaced":
+                            g.ui[actor] = g.host.bind(gui.Peer(actor, 2), gui.candidate(actor, gui.TASK).route,
+                                                      gui.ACTORS[actor][1], 610)
+                        row, = self.snap(g)["sessions"]
+                        lost = actor == "ag" and change != "same"
+                        self.assertEqual((row["next"], row["connection"]),
+                                         (None, "disconnected" if lost else "connected"))
+                        if lost and name == "ag":
+                            with self.assertRaisesRegex(ValueError, "inactive connection|not assigned"):
+                                act(g.ui[name])
+
+    def test_work_without_its_worker_can_go_on_by_a_switch_or_a_new_connection(self):
+        """Why a lost connection is no proof that nobody can act."""
+        for phase in ("prepared", "offered", "acknowledged"):
+            with self.subTest(phase):
+                self.g = g = self.relay()
+                self.reach(phase)
+                g.host.revoke(g.ui["ag"].peer)
+                self.assertIsNone(self.who())
+                self.assertNotIn("担当なし", self.page(g)[2])
+                g.offer(gui.task_for(phase), "claude", replace(gui.BRIEF, request=phase, remaining=phase),
+                        switch=Transfer(1, "limit", "unused", "rest"))
+                row, = self.snap(g)["sessions"]
+                self.assertEqual((row["worker"], row["connection"]), ("claude", "connected"))
+        self.g = g = self.relay()
+        run = g.take("ag", self.offer("started"))
+        g.host.revoke(g.ui["ag"].peer)
+        self.assertIsNone(self.who())
+        again = gui.Peer("ag", 2)
+        g.host.bind(again, gui.candidate("ag", gui.TASK).route, gui.ACTORS["ag"][1], 610)
+        g.host.reconnect(again, "started", 1, run, evidence="same-run")
+        self.assertEqual(self.snap(g)["sessions"][0]["connection"], "connected")
+        Session(g.host, again).report("started", 1, run, "done", "proof")
 
     def test_next_is_unknown_when_the_evidence_no_longer_holds(self):
         """Nothing in the ledger changes, so neither a name nor "unassigned" would be right."""
@@ -240,7 +263,7 @@ class Work(Page):
                     else:
                         act()
 
-    def test_next_ends_with_the_lease(self):
+    def test_connection_ends_with_the_lease(self):
         for actor in ("codex", "ag"):  # Here the lease ends before the deadline of the work.
             self.g.host.bind(gui.Peer(actor, 2), gui.candidate(actor, gui.TASK).route, gui.ACTORS[actor][1], 300)
             self.g.ui[actor] = Session(self.g.host, gui.Peer(actor, 2))
@@ -250,7 +273,7 @@ class Work(Page):
         for now, live in ((299, True), (300, False)):
             for row in self.snap(self.g, now=now)["sessions"]:
                 self.assertEqual((row["next"], row["connection"]),
-                                 (None, "connected") if live else (dict(assigned=False), "disconnected"), row["title"])
+                                 (None, "connected" if live else "disconnected"), row["title"])
 
     def test_connection_is_the_workers_in_every_phase(self):
         for phase in ("prepared", "offered", "acknowledged", "started", "confirmed"):
@@ -266,16 +289,15 @@ class Work(Page):
         rows, shown, text = self.page(self.g)
         self.assertEqual((len(rows), {r["connection"] for r in rows.values()}), (9, {"disconnected"}))
         # Once the work has ended, it no longer depends on that connection. Until then no value counts as current.
-        self.assertIn("次の担当 <span class=\"badge idle\">担当なし<", shown["stopped"])
         self.assertIn("検収 <span class=\"badge idle\">未検収<", shown["confirmed"])
-        self.assertIn("次の担当 <span class=\"badge missing\">不明（最終観測時は「担当なし」）", shown["offered"])
+        self.assertIn("検収 <span class=\"badge missing\">不明（最終観測時は「未検収」）", shown["offered"])
+        self.assertNotIn("担当なし", text)
         self.assertEqual(text.count("<dt>接続</dt><dd><span class=\"badge wait\">切断<"), 9)
         with closing(sqlite3.connect(self.g.path)) as db, db:
             db.execute("DELETE FROM gui_peers WHERE actor='ag'")
         rows, _, text = self.page(self.g)
         self.assertEqual({r["connection"] for r in rows.values()}, {None})
-        self.assertEqual({k for k, r in rows.items() if r["next"]},
-                         {"prepared", "offered", "acknowledged", "started", "stopped", "expired"})
+        self.assertEqual({r["next"] for r in rows.values()}, {None})
         self.assertEqual(text.count("<dt>接続</dt><dd><span class=\"badge missing\">未取得<"), 9)
 
     def test_unstarted_work_past_its_deadline(self):
@@ -295,12 +317,12 @@ class Work(Page):
         self.assertEqual([r["next"] for r in self.snap(self.g)["sessions"]], [None] * 3)
         self.g.host.expire("one", 1, unused_proof="unused")
         rows, shown, text = self.page(self.g)
-        self.assertEqual((rows["one"]["worker"], rows["one"]["next"]), (None, dict(assigned=False)))
+        self.assertEqual((rows["one"]["worker"], rows["one"]["next"]), (None, None))
         detail = text.split(f'id="run-{rows["one"]["key"]}"')[1].split("</article>")[0]
         for part in (shown["one"], detail):
             self.assertIn('badge wait">期限切れ・未着手<', part)
             self.assertNotIn("未対応の値", part)
-        self.assertIn("担当なし", shown["one"])
+        self.assertNotIn("担当なし", text)
 
     def seal(self, *rows):
         """Records of refusals, as a relay that keeps them across a clock change writes them."""
@@ -325,11 +347,11 @@ class Work(Page):
             with self.subTest(other):
                 self.seal(*((s, op, *rest) for op in ops for s, *rest in other))
                 self.assertEqual(rows(), plain)
-        for subject, ended in (("expires", unstarted), ("worker", unstarted), ("window", ("acknowledged",))):
+        for subject, ended in (("expires", unstarted), ("worker", ops), ("window", ())):
             with self.subTest(subject):
                 self.seal(*((scope, op, 1, "start", subject) for op in ops))
                 late = dict(state="reconciling", stop=dict(reason="expired-unsettled", resume=None))
-                changed = late if subject == "expires" else dict(next=dict(assigned=False))
+                changed = late if subject == "expires" else dict(connection="disconnected")
                 self.assertEqual(rows(), {op: {**r, **changed} if op in ended else r for op, r in plain.items()})
                 self.seal((scope, "offered", 1, "start", subject))  # It says nothing about its neighbours.
                 self.assertEqual({k: r for k, r in rows().items() if k != "offered"},
@@ -338,14 +360,23 @@ class Work(Page):
         _, shown, _ = self.page(self.g)
         self.assertIn("照合中", shown["offered"])
         self.assertIn("待機中", shown["prepared"])
+        self.seal((scope, "offered", 1, "start", "worker"))
+        _, _, text = self.page(self.g)
+        self.assertEqual((text.count('<dt>接続</dt><dd><span class="badge wait">切断<'),
+                          text.count('<dt>接続</dt><dd><span class="badge idle">接続中<')), (1, 4))
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("DELETE FROM gui_peers WHERE actor='ag'")  # The record of its end is still there.
+        self.assertEqual({op: r["connection"] for op, r in rows().items()},
+                         {op: "disconnected" if op == "offered" else None for op in ops})
 
     def test_refusal_of_an_earlier_assignment_does_not_count(self):
         self.offer("one")
-        self.seal((self.g.host.scope, "one", 1, "start", "expires"))
+        self.seal(*((self.g.host.scope, "one", 1, "start", subject) for subject in ("expires", "worker")))
         self.g.offer(gui.task_for("one"), "claude", replace(gui.BRIEF, request="one", remaining="one"),
                      switch=Transfer(1, "limit", "unused", "rest"))
         row, = self.snap(self.g)["sessions"]
-        self.assertEqual((row["worker"], row["state"], row["stop"]), ("claude", "queued", None))
+        self.assertEqual((row["worker"], row["state"], row["stop"], row["connection"]),
+                         ("claude", "queued", None, "connected"))
 
     def test_switch_shows_only_the_current_assignment(self):
         self.offer("one")
@@ -423,27 +454,22 @@ class Work(Page):
         self.assertIsNone(self.who(now=89))
         self.assertEqual(receive(), "done")  # So "unassigned" would have been wrong too.
 
-    def test_delegated_receipt_that_cannot_happen_is_unassigned(self):
+    def test_receipt_that_cannot_happen_now_may_still_be_delegated(self):
         host, grant, valid, receive = self.delegated()
-        self.assertEqual(self.who(now=90), dict(assigned=False))  # Never back to the former receiver.
+        host.revoke(grant.recipient)
+        host.revoke(self.g.source.peer)
+        host.revoke(self.g.ui["ag"].peer)
+        with self.assertRaises(ValueError):
+            receive()
+        rows, shown, text = self.page(self.g)
+        self.assertIsNone(rows["one"]["next"])
+        self.assertNotIn("担当なし", text)
         host.bind(gui.Peer("claude", 2), gui.candidate("claude", gui.TASK).route, "claude", 610)
-        for peer in (grant.recipient, gui.Peer("claude", 2)):  # The new connection cannot use the old grant.
-            with self.assertRaises(ValueError):
-                receive(peer)
-        self.assertEqual(self.who(), dict(assigned=False))
         again = replace(grant, recipient=gui.Peer("claude", 2), approval="approval-2", expires=900)
         valid.add(again)
         host.delegate_receipt(again)
-        self.assertIsNone(self.who(now=609))
-        self.assertEqual(self.who(now=610), dict(assigned=False))  # The lease ends before the grant.
-        host.revoke_receipt(again)
-        self.assertEqual(self.who(), dict(assigned=False))
-        last = replace(again, approval="approval-3")
-        valid.add(last)
-        host.delegate_receipt(last)
-        self.assertIsNone(self.who())
-        host.revoke(last.recipient)
-        self.assertEqual(self.who(), dict(assigned=False))
+        self.assertEqual([self.who(now=at) for at in (609, 610, 900)], [None] * 3)
+        self.assertEqual(receive(again.recipient), "done")
 
     def test_outside_the_scope_leaves_no_trace(self):
         self.offer("one")
@@ -542,7 +568,6 @@ class Work(Page):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual([s["title"] for s in json.loads(output.read_text())["sessions"]], ["one"])
         html = output.with_suffix(".html")
-        html.write_text("earlier page")  # As the README says, only the page is replaced.
         node("uncode/view.mjs", str(output), str(html))
         self.assertIn("1件　回答待ち", html.read_text(encoding="utf-8"))
         refused(ledger)  # An earlier page input is kept, not silently replaced.
@@ -657,10 +682,17 @@ class Work(Page):
             self.assertEqual(self.titles(), ["four"])
 
     def test_unfinished_change_is_waited_for_and_never_read(self):
+        for mode in ("DELETE", "PERSIST", "TRUNCATE"):
+            with self.subTest(mode):
+                self.g = self.relay()
+                self.unfinished(mode)
+
+    def unfinished(self, mode):
         self.offer("one")
         before, time, waits = self.g.path.read_bytes(), [100.0], []
         writer = sqlite3.connect(self.g.path, isolation_level=None)
         self.addCleanup(writer.close)
+        writer.execute(f"PRAGMA journal_mode={mode}")
         def begin():
             writer.execute("PRAGMA cache_size=1")  # It writes pages long before it commits.
             writer.execute("BEGIN IMMEDIATE")
@@ -691,6 +723,10 @@ class Work(Page):
             self.assertEqual(self.files(), files)
             writer.execute("ROLLBACK")
             self.assertEqual(self.titles(), ["two"])
+            writer.execute("BEGIN IMMEDIATE")  # Nothing is in the ledger itself yet, so this is the moment before.
+            writer.execute("UPDATE gui_jobs SET operation='three'")
+            self.assertEqual(self.titles(), ["two"])
+            writer.execute("ROLLBACK")
 
     def test_change_cut_off_by_a_crash_is_refused_until_it_is_undone(self):
         self.offer("one")
@@ -714,15 +750,56 @@ os._exit(17)"""
             pass  # The host opens it, and SQLite undoes the change.
         self.assertEqual(self.titles(), ["one"])
 
-    def test_empty_journal_is_no_unfinished_change(self):
+    def test_journal_without_a_valid_header_is_no_unfinished_change(self):
+        """SQLite commits by deleting, emptying or overwriting it, and ignores one without its first eight bytes."""
         self.offer("one")
-        self.g.path.with_name("ledger-journal").touch()
-        with patch.object(bridge, "sleep", side_effect=AssertionError("waited")):
+        journal, magic = self.g.path.with_name("ledger-journal"), bytes.fromhex("d9d505f920a163d7")
+        for content in (b"", bytes(4616), b"\0" + magic[1:] + bytes(504), magic[:7], b"x" * 600):
+            with self.subTest(content[:9]), patch.object(bridge, "sleep", side_effect=AssertionError("waited")):
+                journal.write_bytes(content)
+                self.assertEqual(self.titles(), ["one"])
+                self.assertEqual(journal.read_bytes(), content)
+        journal.write_bytes(magic)
+        with patch.object(bridge, "sleep", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.titles()
+
+    def test_committed_journal_that_is_kept_does_not_hide_the_ledger(self):
+        for mode, size in (("PERSIST", 4616), ("TRUNCATE", 0)):
+            with self.subTest(mode):
+                self.g = g = self.relay()
+                self.offer("offered")
+                with closing(sqlite3.connect(g.path)) as db:
+                    db.execute(f"PRAGMA journal_mode={mode}")
+                    db.execute("PRAGMA user_version=7")
+                    db.commit()
+                kept = g.path.with_name("ledger-journal").read_bytes()
+                self.assertEqual((len(kept), any(kept[:28])), (size, False))
+                before = self.files()
+                with patch.object(bridge, "sleep", side_effect=AssertionError("waited")):
+                    code, error, output = self.run_main(g.path)
+                self.assertEqual((code, error), (0, ""))
+                self.assertEqual(json.loads(output.read_text())["sessions"][0]["title"], "offered")
+                output.unlink()
+                self.assertEqual(self.snap(g)["sessions"][0]["state"], "queued")
+                self.assertEqual(self.files(), before)
+                g.ui["ag"].ack(g.ui["ag"].listen()[0]["seq"])
+
+    def test_journal_that_is_being_deleted_is_waited_for(self):
+        """Windows refuses to open it at that moment."""
+        self.offer("one")
+        real, refused = open, []
+        def opened(path, *args, **kw):
+            if str(path).endswith("-journal") and not refused:
+                refused.append(path)
+                raise PermissionError(13, "secret-path")
+            return real(path, *args, **kw)
+        with patch.object(bridge, "open", opened, create=True), patch.object(bridge, "sleep") as wait:
             self.assertEqual(self.titles(), ["one"])
+        self.assertEqual((len(refused), wait.call_count), (1, 1))
 
     def test_ledger_that_gets_a_second_one_while_waiting_is_refused(self):
         self.offer("one")
-        self.g.path.with_name("ledger-journal").write_bytes(b"x")
+        self.g.path.with_name("ledger-journal").write_bytes(bytes.fromhex("d9d505f920a163d7"))
         with patch.object(bridge, "sleep", lambda _: self.g.path.with_name("ledger.watch").touch()), \
                 self.assertRaisesRegex(ValueError, "paired ledger"):
             self.titles()

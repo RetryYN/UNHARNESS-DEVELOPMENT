@@ -1052,9 +1052,10 @@ class Session:
             job = _load(db, self.host.scope, operation, generation)
             if job["phase"] not in ("offered", "acknowledged") or "run" in job:
                 return True
-            _expect(job["actor"] == self.peer.actor and job["epoch"] == self.peer.epoch
-                    and job["target"] == target and job["brief"]["question"] == question,
-                    "wrong actor, target or question")
+            # Leave unrelated requests to the original connection and assignment checks.
+            if (job["actor"] != self.peer.actor or job["epoch"] != self.peer.epoch
+                    or job["target"] != target or job["brief"]["question"] != question):
+                return True
             return self._start_ready(db, job, self.host.clock())
 
     def start(self, operation, generation, target, question):

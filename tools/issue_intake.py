@@ -500,6 +500,12 @@ def measure_ready(repo, integration, report, previous, now):
     return result
 
 
+def incomplete(result):
+    """A run that exits 1. Its differences may never have been taken up, so its checkpoint is not a position."""
+    return (result["status"] != "ok" or "pulls" not in result["integration"]
+            or bool(result["integration"]["missing_pulls"] or result["integration"]["invalid_rows"]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", type=Path, help="versioned classification and holds")
@@ -528,8 +534,11 @@ def main():
     prior, report = {}, {}
     try:
         prior = read(args.previous) if args.previous else {}
-        previous = prior["checkpoint"] if args.previous else {}
-        result.update(intake(snapshot, previous, policy.get("known_gaps")))
+        if args.previous and incomplete(prior):
+            result.update(status=UNKNOWN, reason="previous output did not succeed")
+        else:
+            previous = prior["checkpoint"] if args.previous else {}
+            result.update(intake(snapshot, previous, policy.get("known_gaps")))
     except INVALID as error:
         result.update(status=UNKNOWN, reason=type(error).__name__)
     try:
@@ -543,8 +552,7 @@ def main():
     except INVALID:
         result["timing"] = dict(status=UNKNOWN)
     print(json.dumps(dict(result, gh_calls=calls, api_pages=requests), ensure_ascii=False, indent=2))
-    if (result["status"] == UNKNOWN or "pulls" not in result["integration"]
-            or result["integration"]["missing_pulls"] or result["integration"]["invalid_rows"]):
+    if incomplete(result):
         raise SystemExit(1)
 
 

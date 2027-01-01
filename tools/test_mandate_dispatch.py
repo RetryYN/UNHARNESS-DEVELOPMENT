@@ -62,8 +62,8 @@ class Case(unittest.TestCase):
         return self.d.reply("result", self.d.done(run, head, operation=self.op), message, operation=self.op)
 
     def sent(self, message):
-        self.d.ok("sending", self.op)
-        self.d.ok("sent", self.op, "--message", message)
+        send = self.d.ok("sending", self.op)
+        self.d.ok("sent", self.op, "--ticket", send["ticket"], "--message", message)
 
     def begin(self):
         self.reserve()
@@ -250,9 +250,12 @@ class MandateDispatch(Case):
         self.d.ok("letter", self.op)
         self.sent("m-sent")
         every_check(*self.ack())
-        self.d.ok("sending", self.op)
-        every_check("sending", self.op, "--undelivered", "checked", "--attempt", "1")
-        self.d.ok("sent", self.op, "--message", "m-run")
+        send = self.d.ok("sending", self.op)
+        every_check("sending", self.op, "--undelivered", "checked", "--attempt", "1", "--ticket", send["ticket"])
+        # The last pass of every_check actually retried the send.
+        retry, = self.d.ok("status")
+        self.assertNotEqual(retry["ticket"], send["ticket"])
+        self.d.ok("sent", self.op, "--ticket", retry["ticket"], "--message", "m-run")
         every_check(*self.result(wd.Dispatch(self.d.host).job(self.op)["run"], self.d.commit()))
 
     def test_an_open_handle_sees_every_later_change(self):

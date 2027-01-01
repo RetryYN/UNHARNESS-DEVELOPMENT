@@ -591,18 +591,25 @@ class Dispatch:
     def confirmation(job):
         return f"【開始確認 {job['operation']}】run: {job['run']}"
 
-    def sending(self, operation, undelivered=None, attempt=None):
+    def ticket(self, job, part, attempt):
+        """Correlate a transport callback with its original send across restarts."""
+        key = self._scope, job["operation"], job["generation"], part, attempt
+        return sha256(_encode(key).encode()).hexdigest()
+
+    def sending(self, operation, undelivered=None, attempt=None, ticket=None):
         host, configured = self._open()
         with self._tx(host, configured, seal_operation=operation) as (db, host, _):
             job = _load(db, self._scope, operation)
             part = self.part(job)
             why = self._precheck(db, job, host=host)
             dev.require(why is None, why)
+        generation = job["generation"]
         check = self.observe(job, unsent=True, host=host)
         with self._tx(host, configured, seal_operation=operation,
                       prep_now=getattr(check, "prep_now", None)) as (db, host, _):
             job = _load(db, self._scope, operation)
-            part, why = self.part(job), self.blocked(db, job, check, host=host)
+            dev.require(job["generation"] == generation and self.part(job) == part, "send target changed")
+            why = self.blocked(db, job, check, host=host)
             dev.require(why is None, why)
             sends = self.sends(db, job, part)
             dev.require(part + " sent" not in sends, "already sent")
@@ -610,23 +617,35 @@ class Dispatch:
             dev.require(not sends or (dev.text(undelivered) and attempt == len(sends)),
                         "unknown send result: record sent, or --undelivered with what was checked and "
                         f"--attempt {len(sends)}")
+            if sends:
+                dev.require(ticket == self.ticket(job, part, len(sends)), "stale send ticket")
+            else:
+                dev.require(undelivered is None and attempt is None and ticket is None, "no send to retry")
             self.log(db, operation, job["generation"], part + " sending", body=undelivered)
         text = {} if part == "letter" else dict(text=self.confirmation(job))
         return dict(text, send=self.seats[job["actor"]]["thread"], attempt=len(sends) + 1,
-                    next=f"send the {part} once, then record sent")
+                    ticket=self.ticket(job, part, len(sends) + 1),
+                    next=f"send the {part} once, then record sent with --ticket")
 
-    def sent(self, operation, message):
+    def sent(self, operation, message, ticket=None):
         dev.require(dev.text(message), "no message ID")
-        with self._tx() as (db, _, _):
+        host, configured = self._open()
+        with self._tx(host, configured, seal_operation=operation) as (db, _, _):
             job = _load(db, self._scope, operation)
             part = self.part(job)
             old = (db.execute("SELECT operation,generation,kind FROM dispatch_log WHERE scope=? AND message=?",
                               (self._scope, message)).fetchone()
                    if _has_table(db, "dispatch_log") else None)
+            sends = self.sends(db, job, part)
             if old:
                 dev.require(tuple(old) == (operation, job["generation"], part + " sent"), "message ID already used")
+            else:
+                dev.require(sends[-1:] == [part + " sending"], "no open send")
+            # A completed send adds a final sent row, not another attempt.
+            attempt = sends.count(part + " sending")
+            dev.require(ticket == self.ticket(job, part, attempt), "stale send ticket")
+            if old:
                 return dict(recorded="existing")
-            dev.require(self.sends(db, job, part)[-1:] == [part + " sending"], "no open send")
             self.log(db, operation, job["generation"], part + " sent", message)
         return dict(recorded=part + " sent")
 
@@ -822,7 +841,8 @@ class Dispatch:
                 if part + " sent" in sends[part]:
                     return step
                 if sends[part]:
-                    return f"check the thread: sent, or sending --undelivered --attempt {len(sends[part])}"
+                    row["ticket"] = self.ticket(job, part, len(sends[part]))
+                    return f"check the thread: sent, or sending --undelivered --attempt {len(sends[part])}, both with --ticket"
                 return "letter, then sending" if part == "letter" else "sending, for the start confirmation"
 
             if phase == "started":  # Repeating this text is harmless, a second run is not.
@@ -849,6 +869,8 @@ def main(argv=None):
         sub = commands.add_parser(name)
         if name not in ("reserve", "status"):
             sub.add_argument("operation")
+        if name in ("sending", "sent"):
+            sub.add_argument("--ticket", help="ticket returned by sending, required for sent and retries")
         if name == "sending":
             sub.add_argument("--undelivered", help="how non-delivery was confirmed")
             sub.add_argument("--attempt", type=int, help="the attempt that was not delivered")

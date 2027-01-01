@@ -64,6 +64,9 @@ class WorkerDispatch(unittest.TestCase):
         self.config = dict(ledger="ledger.sqlite", control="control.json", ids=["tenant", "contract", "project"],
                            window=[0, now + 7_200_000], runs=5, lead="lead", seats=seats, suites=suites, permits={OP: permit})
         self.host = self.write("host.json", self.config)
+        dispatch = wd.Dispatch(self.host)
+        self.letter_ticket = dispatch.ticket(self.ack(), "letter", 1)
+        self.run_ticket = dispatch.ticket(self.ack(), "run", 1)
 
     def write(self, name, value):
         path = self.dir / name
@@ -125,13 +128,13 @@ class WorkerDispatch(unittest.TestCase):
     def send(self):
         self.ok("reserve")
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
 
     def begin(self):
         self.send()
         run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-run")
+        self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
         return run
 
     def edited(self, change):
@@ -174,7 +177,7 @@ class WorkerDispatch(unittest.TestCase):
         self.assertEqual(self.ok("sending", OP)["send"], "thread-dev")
         self.assertIn("--undelivered --attempt 1", self.ok("status")[0]["next"])
         for _ in range(2):
-            self.ok("sent", OP, "--message", "m-sent")
+            self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         start = self.reply("start", self.ack(), "m-start")
         first, again = self.ok(*start), self.ok(*start)
         self.assertEqual((first["start"], again["start"], again["run"]), (True, False, first["run"]))
@@ -188,9 +191,9 @@ class WorkerDispatch(unittest.TestCase):
         self.repo.git("checkout", "-q", "--detach", self.repo.base)
         self.assertEqual(self.ok("sending", OP)["text"], row["text"])
         self.refused("unknown send result", "sending", OP)
-        self.refused("message ID already used", "sent", OP, "--message", "m-sent")  # That was the letter.
+        self.refused("message ID already used", "sent", OP, "--ticket", self.run_ticket, "--message", "m-sent")  # That was the letter.
         for _ in range(2):
-            self.ok("sent", OP, "--message", "m-run")
+            self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
         self.refused("already sent", "sending", OP)
         head = self.commit()
         self.assertEqual(self.ok("status")[0]["next"], "result")
@@ -208,19 +211,83 @@ class WorkerDispatch(unittest.TestCase):
             self.assertEqual([r[0] for r in db.execute("SELECT kind FROM dispatch_log ORDER BY rowid")],
                              ["letter sending", "letter sent", "start", "run sending", "run sent", "result"])
 
+    def test_letter_check_cannot_open_run_after_concurrent_start(self):
+        self.ok("reserve")
+        dispatch = wd.Dispatch(self.host)
+        observe = dispatch.observe
+
+        def concurrent_start(job, **options):
+            check = observe(job, **options)
+            ticket = self.ok("sending", OP)["ticket"]
+            self.ok("sent", OP, "--ticket", ticket, "--message", "letter")
+            self.ok(*self.reply("start", self.ack(), "ack"))
+            return check
+
+        with patch.object(dispatch, "observe", concurrent_start):
+            with self.assertRaisesRegex(ValueError, "send target changed"):
+                dispatch.sending(OP)
+        self.assertEqual(self.ok("sending", OP)["ticket"], self.run_ticket)
+
+    def test_delivery_during_retry_check_prevents_second_send(self):
+        self.ok("reserve")
+        first = self.ok("sending", OP)["ticket"]
+        retry, callback = wd.Dispatch(self.host), wd.Dispatch(self.host)
+        observe = retry.observe
+
+        def delivery_between_transactions(job, **options):
+            check = observe(job, **options)
+            callback.sent(OP, "delivered", first)
+            return check
+
+        with patch.object(retry, "observe", delivery_between_transactions):
+            with self.assertRaisesRegex(ValueError, "already sent"):
+                retry.sending(OP, undelivered="checked the thread", attempt=1, ticket=first)
+        log, _ = self.records()
+        self.assertEqual([(row[3], row[4]) for row in log],
+                         [("letter sending", None), ("letter sent", "delivered")])
+        self.assertNotIn("ticket", self.ok("status")[0])
+
+    def test_late_completion_cannot_claim_a_retry_or_start_confirmation(self):
+        self.ok("reserve")
+        first = self.ok("sending", OP)["ticket"]
+        retry = ("sending", OP, "--undelivered", "checked the thread", "--attempt", "1")
+        self.refused("stale send ticket", *retry, "--ticket", wd.Dispatch(self.host).ticket(self.ack(generation=2), "letter", 1))
+        second = self.ok(*retry, "--ticket", first)["ticket"]
+        self.assertEqual(self.ok("status")[0]["ticket"], second)
+        before = self.snapshot_all()
+        self.refused("stale send ticket", "sent", OP, "--message", "late")
+        self.refused("stale send ticket", "sent", OP, "--message", "late", "--ticket", first)
+        self.assertEqual(before, self.snapshot_all())
+        self.ok("sent", OP, "--message", "letter2", "--ticket", second)
+        self.refused("stale send ticket", "sent", OP, "--message", "letter2", "--ticket", first)
+        self.ok(*self.reply("start", self.ack(), "ack"))
+        run = self.ok("sending", OP)["ticket"]
+        before = self.snapshot_all()
+        dispatch = wd.Dispatch(self.host)
+        other = wd.Dispatch(self.host)
+        other._scope = "other"
+        for stale in (first, second, dispatch.ticket(self.ack(generation=2), "run", 1),
+                      dispatch.ticket(self.ack(operation="other"), "run", 1),
+                      other.ticket(self.ack(), "run", 1)):
+            self.refused("stale send ticket", "sent", OP, "--message", "late", "--ticket", stale)
+        self.assertEqual(before, self.snapshot_all())
+        self.ok("sent", OP, "--message", "run1", "--ticket", run)
+        self.assertEqual(self.ok("sent", OP, "--message", "run1", "--ticket", run)["recorded"], "existing")
+
     def test_no_resend_while_the_result_is_unknown(self):
         self.ok("reserve")
-        self.refused("no open send", "sent", OP, "--message", "m-early")
+        self.refused("no open send", "sent", OP, "--ticket", self.letter_ticket, "--message", "m-early")
         self.refused("not started", *self.reply("result", self.done("none", self.repo.base), "m-early"))
         self.ok("sending", OP)
         again = ("sending", OP, "--undelivered", "read the thread, no such message")
         for args in (("sending", OP), again, (*again, "--attempt", "2"), ("sending", OP, "--attempt", "1")):
             self.refused("unknown send result", *args)
         self.refused("record the sent letter", *self.reply("start", self.ack(), "m-start"))
-        self.assertEqual(self.ok(*again, "--attempt", "1")["attempt"], 2)
+        second = self.ok(*again, "--attempt", "1", "--ticket", self.letter_ticket)
+        self.assertEqual(second["attempt"], 2)
         self.refused("unknown send result", *again, "--attempt", "1")  # A second caller checked the same attempt.
-        self.refused("no message ID", "sent", OP, "--message", " ")
-        self.ok("sent", OP, "--message", "m-sent")
+        self.refused("no message ID", "sent", OP, "--ticket", second["ticket"], "--message", " ")
+        self.ok("sent", OP, "--ticket", second["ticket"], "--message", "m-sent")
         self.refused("already sent", *again, "--attempt", "2")
         self.ok(*self.reply("start", self.ack(), "m-start"))
         with patch.object(wd.Dispatch, "part", return_value="letter"):
@@ -234,7 +301,7 @@ class WorkerDispatch(unittest.TestCase):
         self.ok("reserve")
         self.refused("record the sent letter", *self.reply("start", self.ack(), "m-unsent"))
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         for reason, value, message, sender in (
                 ("another operation", self.ack(operation="A-test"), "m-1", "thread-dev"),
                 ("another generation", self.ack(generation=2), "m-2", "thread-dev"),
@@ -247,7 +314,7 @@ class WorkerDispatch(unittest.TestCase):
         self.assertEqual(self.phase(), "offered")
         self.ok(*self.reply("start", self.ack(), "m-start"))
         self.refused("different content", *self.reply("start", self.ack(note="changed"), "m-start"))
-        self.refused("message ID already used", "sent", OP, "--message", "m-start")
+        self.refused("message ID already used", "sent", OP, "--ticket", self.run_ticket, "--message", "m-start")
 
     def test_result_is_checked_against_git_and_the_run(self):
         run = self.begin()
@@ -342,7 +409,7 @@ class WorkerDispatch(unittest.TestCase):
         self.refused("expired", "sending", OP)
         ledger_path.write_bytes(saved_ledger)
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         self.write("host.json", dict(self.config, permits={}))
         before = self.records()
         self.refused("permit withdrawn", *self.reply("start", self.ack(), "m-start"))
@@ -350,7 +417,7 @@ class WorkerDispatch(unittest.TestCase):
         self.write("host.json", self.config)
         run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-run")
+        self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
         result = self.reply("result", self.done(run, self.commit()), "m-result")
         late = patch.object(wd, "now_ms", return_value=self.now + 2_400_000)  # The request itself is still open.
         with late:
@@ -428,12 +495,12 @@ class WorkerDispatch(unittest.TestCase):
         every_step_refuses(("sending", OP))
         self.ok("sending", OP)
         write(changes[0])
-        self.ok("sent", OP, "--message", "m-sent")  # What already happened is still recorded.
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")  # What already happened is still recorded.
         every_step_refuses(("letter", OP), self.reply("start", self.ack(), "m-start"))
         run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
         every_step_refuses(("sending", OP))  # The confirmation lets the worker change files.
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-run")
+        self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
         result = self.reply("result", self.done(run, self.commit()), "m-result")
         every_step_refuses(result, limit=0)
         write(live(enabled=False))
@@ -568,10 +635,10 @@ class WorkerDispatch(unittest.TestCase):
         self.ok("reserve")
         last_moment("letter", OP)
         last_moment("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         run = last_moment(*self.reply("start", self.ack(), "m-start"))["run"]
         last_moment("sending", OP, unstarted=False)
-        self.ok("sent", OP, "--message", "m-run")
+        self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
         last_moment(*self.reply("result", self.done(run, self.commit()), "m-result"), unstarted=False)
         # An approval of the worker can end before the work. It limits only the start.
         job = dict(phase="offered", expires=self.now, brief=dict(deadline=until))
@@ -674,7 +741,7 @@ class WorkerDispatch(unittest.TestCase):
         self.ok("reserve")
         self.write("other.json", json.loads(self.control.read_bytes()))
         elsewhere = dict(self.config, control="other.json")
-        steps = (("status",), ("reserve",), ("letter", OP), ("sending", OP), ("sent", OP, "--message", "m-sent"),
+        steps = (("status",), ("reserve",), ("letter", OP), ("sending", OP), ("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent"),
                  self.reply("start", self.ack(), "m-start"), self.reply("result", self.done("r", self.repo.base), "m-r"))
 
         def switched():
@@ -688,7 +755,7 @@ class WorkerDispatch(unittest.TestCase):
 
         switched()
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         switched()
         self.ok(*self.reply("start", self.ack(), "m-start"))
         switched()
@@ -724,7 +791,7 @@ class WorkerDispatch(unittest.TestCase):
                      lambda: early.observe(job), early.status):
             with self.assertRaisesRegex(ValueError, "development scope not enabled"):
                 step()
-        for step in (("status",), ("reserve",), ("letter", OP), ("sending", OP), ("sent", OP, "--message", "m-sent"),
+        for step in (("status",), ("reserve",), ("letter", OP), ("sending", OP), ("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent"),
                      self.reply("start", self.ack(), "m-start")):
             with self.subTest(step[0]):
                 self.refused("development scope not enabled", *step)
@@ -899,7 +966,7 @@ class WorkerDispatch(unittest.TestCase):
         self.assertEqual(self.ok("status"), [dict(operation=OP, phase="unreserved", next="reserve")])
         self.assertFalse((self.dir / "ledger.sqlite").exists())
         for step in (
-                ("letter", OP), ("sending", OP), ("sent", OP, "--message", "m-sent"),
+                ("letter", OP), ("sending", OP), ("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent"),
                 self.reply("start", self.ack(), "m-start"),
                 self.reply("result", self.done("r", self.repo.base), "m-result")):
             with self.subTest(stage="no_db", step=step[0]):
@@ -924,7 +991,7 @@ class WorkerDispatch(unittest.TestCase):
         before = self.snapshot_all()
         for step in (
                 ("status",), ("reserve",), ("letter", OP), ("sending", OP),
-                ("sent", OP, "--message", "m-sent"),
+                ("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent"),
                 self.reply("start", self.ack(), "m-start"),
                 self.reply("result", self.done("r", self.repo.base), "m-result")):
             with self.subTest(stage="missing_dev", step=step[0]):
@@ -938,7 +1005,7 @@ class WorkerDispatch(unittest.TestCase):
         (self.dir / "ledger.sqlite").unlink()
         self.ok("reserve")
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
         early_head = self.commit("area/early")
         job_started = wd.Dispatch(self.host).job(OP)
@@ -952,7 +1019,7 @@ class WorkerDispatch(unittest.TestCase):
         before = self.snapshot_all()
         for step in (
                 ("status",), ("reserve",), ("letter", OP), ("sending", OP),
-                ("sent", OP, "--message", "m-run"),
+                ("sent", OP, "--ticket", self.run_ticket, "--message", "m-run"),
                 self.reply("start", self.ack(), "m-start"),
                 self.reply("result", self.done(run, early_head), "m-result")):
             with self.subTest(stage="switched_control", step=step[0]):
@@ -977,7 +1044,7 @@ class WorkerDispatch(unittest.TestCase):
 
         self.repo.git("checkout", "-q", "--detach", self.repo.base)
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-run")
+        self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
         self.repo.git("checkout", "-q", "--detach", early_head)
         # enabled=False during result
         self.write("control.json", disabled)
@@ -1289,7 +1356,7 @@ class WorkerDispatch(unittest.TestCase):
         self.write("control.json", data)
         self.ok("reserve")
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         host, _ = wd.Dispatch(self.host)._open()
         job = host.status(OP)
         session = wd.Dispatch(self.host).session(host, job["actor"])
@@ -1344,7 +1411,7 @@ class WorkerDispatch(unittest.TestCase):
     def test_kth_read_in_session_start_cannot_bypass_seal_via_verify(self):
         self.ok("reserve")
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         host, _ = wd.Dispatch(self.host)._open()
         job = host.status(OP)
         deadline = job["expires"]
@@ -1393,7 +1460,7 @@ class WorkerDispatch(unittest.TestCase):
     def test_kth_read_in_dispatch_start_seals_job_and_lead_expiry(self):
         self.ok("reserve")
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         host, _ = wd.Dispatch(self.host)._open()
         job = host.status(OP)
         ack_args = self.reply("start", self.ack(), "m-start")
@@ -1502,7 +1569,7 @@ class WorkerDispatch(unittest.TestCase):
         # Medium 1: live.expires must not refuse Session.ack on normal clock
         self.ok("reserve")
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         host, _ = wd.Dispatch(self.host)._open()
         job = host.status(OP)
         booked = json.loads(self.control.read_bytes())
@@ -1557,7 +1624,7 @@ class WorkerDispatch(unittest.TestCase):
         # Medium 4 & Low 9: shorten live.A.expires < job["expires"] after reserve
         self.ok("reserve")
         self.ok("sending", OP)
-        self.ok("sent", OP, "--message", "m-sent")
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         host, _ = wd.Dispatch(self.host)._open()
         job = host.status(OP)
         booked = json.loads(self.control.read_bytes())
@@ -1593,6 +1660,56 @@ class WorkerDispatch(unittest.TestCase):
         host.clock = lambda: deadline - 1
         self.assertFalse(any(n["operation"] == OP for n in session.listen()))
         self.assertFalse(any(a["operation"] == OP for a in session.active()))
+
+    def test_ticket_retry_and_sent_seal_expiry_before_ticket_check(self):
+        # Expiry must seal before ticket / undelivered / attempt checks, even when they fail.
+        self.ok("reserve")
+        first = self.ok("sending", OP)["ticket"]
+        host, _ = wd.Dispatch(self.host)._open()
+        deadline = host.status(OP)["expires"]
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+
+        # 1) Retry sending with wrong ticket at expiry: rejected as expired, sealed against rollback.
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", "wrong")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", first)
+
+        # 2) Retry sending when expiry is reached only between the first tx and observe():
+        #    second _tx seals and rejects as expired before ticket check runs.
+        ledger_path.write_bytes(saved_ledger)
+        dispatch = wd.Dispatch(self.host)
+        orig_observe = dispatch.observe
+        clock_now = [deadline - 1]
+
+        def expire_during_observe(job, **options):
+            check = orig_observe(job, **options)
+            clock_now[0] = deadline
+            return check
+
+        with patch.object(wd, "now_ms", side_effect=lambda: clock_now[0]):
+            with patch.object(dispatch, "observe", expire_during_observe):
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    dispatch.sending(OP, undelivered="checked", attempt=1, ticket="wrong")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", first)
+
+        # 3) sent() with wrong ticket at expiry: preserves "stale send ticket" error,
+        #    but still records the seal so subsequent rollback sending/start is rejected.
+        ledger_path.write_bytes(saved_ledger)
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.refused("stale send ticket", "sent", OP, "--ticket", "wrong", "--message", "m-bad")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", first)
+
+        # 4) sent() with valid ticket at expiry: preserves normal-clock behavior (records sent),
+        #    and still records the seal so subsequent rollback start is rejected.
+        ledger_path.write_bytes(saved_ledger)
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.assertEqual(self.ok("sent", OP, "--ticket", first, "--message", "m-sent")["recorded"], "letter sent")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", *self.reply("start", self.ack(), "m-start"))
 
 
 if __name__ == "__main__":

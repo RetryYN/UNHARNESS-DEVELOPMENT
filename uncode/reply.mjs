@@ -8,6 +8,13 @@ const same = (fields,a,b) => fields.every(field => a[field] === b[field]);
 
 export function createReplies({current,respondToUserInput,lookup}) {
   const operations = new Map();
+  // Views learn only of a confirmed acceptance. A pending or unknown send
+  // proves nothing, so it never reaches into another view through this path.
+  const listeners = new Set();
+  function watch(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
   function grant(target) {
     let q;
     try { q = current(target); } catch { return null; }
@@ -32,7 +39,13 @@ export function createReplies({current,respondToUserInput,lookup}) {
     function observe(record, receipt) {
       if (!permitted(false)) return "denied";
       if (receipt?.accepted === true && receipt.commandId === record.commandId &&
-          same(["environmentId","threadId","requestId"],receipt,pinned)) record.accepted = true;
+          same(["environmentId","threadId","requestId"],receipt,pinned) && !record.accepted) {
+        record.accepted = true;
+        for (const listener of listeners) {
+          // A broken view cannot change the outcome of the send.
+          try { listener(); } catch { /* It rechecks on its next refresh. */ }
+        }
+      }
       return record.accepted ? "accepted" : "unknown";
     }
     async function check() {
@@ -70,5 +83,5 @@ export function createReplies({current,respondToUserInput,lookup}) {
       question:{open:true,id:pinned.questionId,version:pinned.version,text:pinned.text},
       state:prior ? (prior.accepted ? "accepted" : prior.pending ? "pending" : "unknown") : "ready",submit,check};
   }
-  return {open};
+  return {open,watch};
 }

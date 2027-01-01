@@ -5,6 +5,7 @@ from dataclasses import replace
 from io import BytesIO, StringIO
 import json
 import sqlite3
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -446,6 +447,40 @@ class Receipt(Case):
             self.d.write("host.json", dict(self.config, mandates={"m1": ended}))
             code, out = self.receive(self.d.ok("state", self.op), self.d.ok(*self.link()), get)
             self.assertEqual(code, 0, out)
+
+    def test_returned_operation_cannot_use_a_new_receipt_for_the_same_commit(self):
+        self.rule["max_operations"] = 2
+        self.d.write("host.json", self.config)
+        head = self.built()
+        old, new = self.op, "A-build-2"
+        control = json.loads(self.d.control.read_bytes())
+        live = control["live"]["A"]
+        live["returns"] = {old: "意図外の差分"}
+        live["grants"] = {"build": dict(self.written["build"], operation=new, remaining="revision-2",
+                                        previous=old)}
+        self.d.write("control.json", control)
+        self.config["permits"] = {new: dict(self.by_hand["A-build"], run=live["snapshot"]["run"],
+                                            deadline=self.until)}
+        self.d.write("host.json", self.config)
+        self.d.repo.git("checkout", "-q", "--detach", self.base)
+        dispatch = wd.Dispatch(self.d.host)
+        host = dispatch.setup()
+        permits = {key: replace(value, remaining="revision-2", previous=old)
+                   for key, value in dispatch._permits(host).items()}
+        out = next(ds.serve(host, dispatch.peer(dispatch.config["lead"]), permits, Event(), interval=1))
+        self.assertIn("dev", out["scheduled"], out.get("held"))
+        self.op = new
+        self.sent("m2-sent")
+        run = self.d.ok(*self.ack("m2-start"))["run"]
+        self.sent("m2-run")
+        self.d.repo.git("checkout", "-q", "--detach", head)
+        self.assertEqual(self.d.ok(*self.result(run, head, "m2-result"))["phase"], "received")
+
+        for args in (("state", old), ("link", old, *self.link()[2:])):
+            with self.subTest(command=args[0]):
+                self.unchanged("returned or replaced", *args)
+        self.assertEqual(self.d.ok("state", new)["live"]["A"]["accepted_head"], head)
+        self.assertEqual(self.d.ok(*self.link())["A"]["head"], head)
 
     def test_only_the_current_received_build_is_handed_on(self):
         run = self.begin()

@@ -303,7 +303,7 @@ test("a damaged record blocks its question only", async t => {
   const f = setup(t);
   await (await f.page()).open().submit("answer");
   const [[slot,value]] = f.rows();
-  for (const damaged of [null,undefined,1,true,false,{},[value],[value,value],"","{",value.slice(0,-1)]) {
+  for (const damaged of [null,undefined,1,true,false,{},[],[value],[value,value],[value,value,value],"","{",value.slice(0,-1)]) {
     f.disk.tables.operations.delete(slot);
     const stale = (await f.page()).open();
     f.disk.tables.operations.set(slot,damaged);

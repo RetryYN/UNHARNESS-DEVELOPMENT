@@ -1248,38 +1248,54 @@ test("a failed save waits neither for another principal nor after a lost grant",
   }
 });
 
+// Each pair is two questions, however a looser comparison would read it.
+const rewordings = [
+  ["Which branch?","Another wording"],
+  ["Which branch?","Which commit?"], // the same length
+  ["Which branch?","Which branch!"],
+  ["Release?","release?"],
+  ["Which branch?"," Which branch?"],
+  ["Which branch?","Which branch? "],
+  ["Which branch?","Which  branch?"],
+  ["Caf\u00e9?","Cafe\u0301?"], // equal after NFC
+  ["Plan \uff12?","Plan 2?"], // equal after NFKC only
+];
 test("a question reworded under one version is not the question that was answered", async () => {
-  for (const settled of [false,true]) for (const wording of ["Another wording",pages().grant.text.replace(/.$/,"!")]) {
-    const f = pages(), original = f.grant.text;
-    assert.notEqual(wording,original);
+  for (const settled of [false,true]) for (const [original,wording] of rewordings) {
+    const f = pages(), label = JSON.stringify([settled,original,wording]);
+    f.grant.text = original;
     const answered = f.replies.open(target);
     f.grant.text = wording;
     const reworded = f.replies.open(target);
     f.grant.text = original;
     if (!settled) f.store.claim = () => new Promise(() => {});
     const sending = answered.submit("same");
-    if (settled) assert.equal(await sending,"accepted");
+    if (settled) assert.equal(await sending,"accepted",label);
     f.grant.text = wording;
     const late = new Promise(resolve => setImmediate(resolve,"still waiting"));
-    const [sent,checked] = [f.sent.length,f.checked.length];
     for (const act of [() => reworded.submit("same"),() => reworded.check()])
-      assert.equal(await Promise.race([act(),late]),"denied");
-    assert.equal(f.replies.open(target,{includeAccepted:true}),null);
-    assert.deepEqual([f.sent.length,f.checked.length],[sent,checked]);
+      assert.equal(await Promise.race([act(),late]),"denied",label);
+    assert.equal(f.replies.open(target,{includeAccepted:true}),null,label);
+    // Only the answer to the original wording was sent, and nothing was looked up.
+    assert.deepEqual([f.sent.length,f.checked.length],[settled ? 1 : 0,0],label);
   }
 });
 
 test("a question reworded during the save is not answered", async () => {
-  const f = pages(), view = f.replies.open(target), claim = f.store.claim;
-  let release;
-  const held = new Promise(resolve => { release = resolve; });
-  f.store.claim = async (...args) => { await held; return claim(...args); };
-  const sending = view.submit("same");
-  f.grant.text = f.grant.text.replace(/.$/,"!");
-  release();
-  assert.equal(await sending,"denied");
-  assert.equal(view.claimed(),false);
-  assert.equal(f.sent.length,0);
+  for (const [original,wording] of rewordings) {
+    const f = pages(), held = Promise.withResolvers(), {claim} = f.store;
+    const label = JSON.stringify([original,wording]);
+    f.grant.text = original;
+    const view = f.replies.open(target);
+    f.store.claim = async (...args) => { await held.promise; return claim(...args); };
+    const sending = view.submit("same");
+    f.grant.text = wording;
+    held.resolve();
+    assert.equal(await sending,"denied",label);
+    assert.equal(view.claimed(),false,label);
+    assert.equal(f.saved.size,1,label);
+    assert.equal(f.sent.length,0,label);
+  }
 });
 
 test("a lost grant neither reads the store nor waits for a save", async () => {

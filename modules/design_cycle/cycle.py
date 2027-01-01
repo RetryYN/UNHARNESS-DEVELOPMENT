@@ -3,6 +3,7 @@ import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
+import secrets
 import sys
 
 import engine
@@ -345,13 +346,16 @@ def main():
     if focused:
         import focus_results
         try:
-            key = focus_results.read_key(args.key, create=args.assign)
-            seals = {item["id"]: focus_results.seal(packs[item["id"]], key) for item in rows["items"] if item["focus"]}
+            fresh = args.assign and not args.key.exists()
+            key = secrets.token_bytes(32) if fresh else focus_results.read_key(args.key)
             if args.assign:
-                print(json.dumps(focus_results.assignments(rows["items"], args.target, seals), ensure_ascii=False))
+                tasks = focus_results.assignments(rows["items"], args.target, packs, key)
+                if fresh and tasks:  # Nothing but printing is left, so a refused input leaves no key behind.
+                    focus_results.write_key(args.key, key)
+                print(json.dumps(tasks, ensure_ascii=False))
                 report_errors(rows)
                 return 2 if rows["errors"] else 0
-            rows["ignored"] = focus_results.settle(rows["items"], read(args.observations), args.target, seals)
+            rows["ignored"] = focus_results.settle(rows["items"], read(args.observations), args.target, packs, key)
         except (OSError, ValueError, RecursionError) as exc:
             parser.error(str(exc))
     if args.html or args.json:

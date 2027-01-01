@@ -7,50 +7,55 @@ import hmac
 import json
 import os
 import re
-import secrets
 
 from engine import require, text
 
-TASK = {"id", "target", "definition", "tag", "action", "observe"}
-ROW = TASK | {"run", "state", "observed", "match", "expect"}
+WORDING = ("id", "tag", "action", "observe")
+ROW = {*WORDING, "target", "definition", "run", "state", "observed", "match", "expect"}
 
 
-def read_key(path, create=False):
-    """The caller keeps this secret from the observer. Only --assign may start a new one."""
-    if create and not path.exists():
-        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as stream:
-            stream.write(secrets.token_hex(32))
+def hex64(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+
+def read_key(path):
+    """The caller keeps this secret from the observer."""
     key = path.read_text(encoding="utf-8").strip()
-    require(re.fullmatch("[0-9a-f]{64}", key), "results: expected a key file made by --assign")
+    require(hex64(key), "results: expected a key file made by --assign")
     return bytes.fromhex(key)
 
 
-def seal(pack, key):
-    """Identify the whole definition except the wording of each question's expectation.
+def write_key(path, key):
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as stream:
+        stream.write(key.hex())
+
+
+def seal(pack, test, key):
+    """Identify one test: its own wording and the whole definition except the wording of each expectation.
 
     A plain digest would let an observer confirm a guessed expectation that another field repeats. Without the key
     nobody can. The order of fields counts because routes are listed by priority.
     """
     review = pack["review"]
     questions = [q | {"expect": ""} for q in review["questions"]]
-    raw = json.dumps(pack | {"review": review | {"questions": questions}})
+    raw = json.dumps([pack | {"review": review | {"questions": questions}}, *(test[k] for k in WORDING)])
     return hmac.digest(key, raw.encode(), "sha256").hex()
 
 
-def assignments(items, target, seals):
+def assignments(items, target, packs, key):
     """Only tests with a fixed expectation can be observed. An undecided one goes back to the requirement."""
     require(text(target), "results: expected a target")
-    return [dict(id=t["id"], target=target, definition=seals[item["id"]], tag=t["tag"], action=t["action"],
-                 observe=t["observe"]) for item in items for t in item["focus"] if t["expect"]]
+    return [dict(id=t["id"], target=target, definition=seal(packs[item["id"]], t, key), tag=t["tag"],
+                 action=t["action"], observe=t["observe"]) for item in items for t in item["focus"] if t["expect"]]
 
 
-def check(row, n):
-    require(row.keys() == ROW and text(row["run"])
+def sound(row, task):
+    """A row about a current test repeats its assignment and reports one possible stage."""
+    return (row.keys() == ROW and task.items() <= row.items() and text(row["run"])
             and (row["state"] == "running" and row["observed"] is None and row["match"] is None
                  or row["state"] == "observed" and isinstance(row["observed"], str) and row["observed"].strip()
                  and type(row["match"]) in (bool, type(None)))
-            and (row["expect"] is None if row["match"] is None else text(row["expect"])),
-            f"results: malformed row {n}")
+            and (row["expect"] is None if row["match"] is None else text(row["expect"])))
 
 
 def status(rows):
@@ -66,30 +71,30 @@ def status(rows):
     return {True: "matched", False: "mismatch"}[verdicts.pop()] if verdicts else "observed"
 
 
-def settle(items, rows, target, seals):
-    """Set execution of every proposed test, carry open ones to the next step and count what was not used."""
+def settle(items, rows, target, packs, key):
+    """Set execution of every proposed test, carry open ones to the next step and count what was not used.
+
+    Only a row that names another target or another definition is left out. Every other defect refuses the input,
+    because the row may be the one that contradicts the rest.
+    """
     require(isinstance(rows, list), "results: expected rows")
-    tasks = {task["id"]: task for task in assignments(items, target, seals)}
+    tasks = {task["definition"]: task for task in assignments(items, target, packs, key)}
     expect = {t["id"]: t["expect"] for item in items for t in item["focus"]}
     found, ignored = {}, {}
     for n, row in enumerate(rows, 1):
-        require(isinstance(row, dict) and text(row.get("id")) and text(row.get("target")),
+        require(isinstance(row, dict) and text(row.get("target")) and hex64(row.get("definition")),
                 f"results: malformed row {n}")
-        key, reason, content = row["id"], None, json.dumps(row, sort_keys=True)
+        reason, content = None, json.dumps(row, sort_keys=True)
         if row["target"] != target:
             reason = "other-target"
-        elif key not in expect:
-            reason = "unknown-test"
-        elif not expect[key]:
-            reason = "undecided-test"
-        elif any(row.get(k) != v for k, v in tasks[key].items()):
-            reason = "changed-test"
-        else:  # Only a row about the current test has to be well formed.
-            check(row, n)
-            if row["match"] is not None and row["expect"] != expect[key]:
+        elif row["definition"] not in tasks:
+            reason = "other-test"
+        else:
+            require(sound(row, tasks[row["definition"]]), f"results: malformed row {n}")
+            if row["match"] is not None and row["expect"] != expect[row["id"]]:
                 reason = "changed-expectation"  # The judgment is void. The observation still happened.
                 row = row | {"match": None, "expect": None}
-            found.setdefault(key, []).append(row)
+            found.setdefault(row["id"], []).append(row)
         if reason:
             ignored.setdefault(reason, set()).add(content)  # A resent row is the same row.
     for item in items:
@@ -97,6 +102,9 @@ def settle(items, rows, target, seals):
             t["execution"] = status(found.get(t["id"], [])) if t["expect"] else "undecided"
             if t["execution"] not in ("matched", "undecided"):  # The requirement already has the undecided ones.
                 item["feedback"].append(dict(step="observe", reason=t["id"] + " " + t["execution"], action=t["action"]))
+        # A matched test leaves nothing to do, so its proposal is no longer carried either.
+        done = tuple(t["id"] + " " for t in item["focus"] if t["execution"] == "matched")
+        item["feedback"] = [row for row in item["feedback"] if not row["reason"].startswith(done)]
         states = {t["execution"] for t in item["focus"]}
         if "mismatch" in states:
             item["state"] = "difference"

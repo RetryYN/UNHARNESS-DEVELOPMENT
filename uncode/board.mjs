@@ -2,7 +2,8 @@
 // A trusted host supplies the snapshot and the caller's current scope. null means "not observed".
 const RUN = {queued: ["待機中", "idle"], assigned: ["割当済み", "active"], running: ["実行中", "active"],
   waiting_reply: ["回答待ち", "wait"], stopping: ["停止要求済み・停止確認中", "wait"], reconciling: ["照合中", "wait"],
-  completed: ["完了", "idle"], failed: ["実行失敗", "bad"], stopped: ["停止済み", "idle"]};
+  completed: ["完了", "idle"], failed: ["実行失敗", "bad"], stopped: ["停止済み", "idle"],
+  expired: ["期限切れ・未着手", "wait"]};
 const VERDICT = {pass: ["合格", "good"], fail: ["不合格", "bad"], pending: ["判定保留", "wait"]};
 const CONNECTION = {connected: ["接続中", "idle"], disconnected: ["切断", "wait"]};
 const SOURCE = {official: "公式値", estimate: "推計"};

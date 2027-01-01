@@ -93,6 +93,14 @@ test("Execution and verdict are separate, and an unknown code is not a pass", ()
   }
 });
 
+test("Work that expired before its start is neither done nor an unknown value", () => {
+  const s = change("run-101", {state: "expired"}), {row, detail} = section(page(s), "run-101", s);
+  for (const shown of [row, detail]) {
+    assert.match(shown, /badge wait">期限切れ・未着手</);
+    assert.doesNotMatch(shown, /未対応の値|badge \w+">(完了|停止済み|実行失敗)/);
+  }
+});
+
 test("Question version is shown and a conflicting state is flagged", () => {
   const question = part(section(page(sample()), "run-102").detail, "質問");
   assert.match(question, /質問の版<\/dt><dd><code>3</);

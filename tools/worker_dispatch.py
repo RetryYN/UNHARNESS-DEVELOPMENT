@@ -402,16 +402,17 @@ class Dispatch:
                 return sealed
         return None
 
-    def ready(self, job, *, seal=False, host=None, configured=None):
+    def ready(self, job, *, seal=False, check_budget=False, host=None, configured=None):
+        """A spent budget is only recorded here. The start itself refuses it, after the receipt of the request."""
         seal_op = job["operation"] if seal else None
         if host is None or configured is None:
             host, configured = self._open()
-        with self._tx(host, configured, seal_operation=seal_op) as (db, host, _):
+        with self._tx(host, configured, seal_operation=seal_op, check_budget=check_budget) as (db, host, _):
             why = self._precheck(db, job, host=host)
         dev.require(why is None, why)
         check = self.observe(job, host=host)
         with self._tx(host, configured, seal_operation=seal_op,
-                      prep_now=getattr(check, "prep_now", None)) as (db, host, _):
+                      prep_now=getattr(check, "prep_now", None), check_budget=check_budget) as (db, host, _):
             why = self.blocked(db, job, check, host=host)
         dev.require(why is None, why)
 
@@ -691,7 +692,7 @@ class Dispatch:
         host, configured = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job, seal=True, host=host, configured=configured)  # Session.start refuses and seals a spent budget.
+        self.ready(job, seal=True, check_budget=True, host=host, configured=configured)
         session = self.session(host, job["actor"])
         with host._freeze_clock() as listen_at:
             try:

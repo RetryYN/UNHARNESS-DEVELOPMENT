@@ -574,6 +574,51 @@ class Recovery(unittest.TestCase):
         self.assertNotEqual(mark, first)
         self.assertEqual((rows, feed.Position(state, REPO).load()[0]), ([], mark))
 
+    def test_position_moving_alone_withdraws_an_unused_offer(self):
+        state = self.saved.with_name("position.sqlite3")
+        first, _ = self.offered(state)
+        self.accept(state, first)
+        before = deepcopy(self.rows)
+        self.change(1, 9, body="edited")
+        stale, rows = self.offered(state)
+        self.assertEqual(rows, [(1, "updated")])
+        code, result = self.patrol(state=state, served=before)  # The edit was taken back.
+        self.assertEqual((code, result["receipt"], result["detected"]), (0, first, []))
+        self.assertEqual(self.accept(state, stale)[0], 1)
+        self.assertEqual(feed.Position(state, REPO).load()[0], first)
+
+    def test_failed_first_run_and_empty_receipt_create_nothing(self):
+        state = self.saved.with_name("position.sqlite3")
+        for faults in (dict(fail=0), dict(no_pulls=True)):
+            code, _ = self.patrol(state=state, **faults)
+            self.assertEqual((code, state.exists()), (1, False))
+        code, result = self.accept(state, "")  # accept() fails on any network call.
+        self.assertEqual((code, result["reason"], state.exists()), (1, "no saved position", False))
+        self.offered(state)
+        self.assertEqual(self.accept(state, "")[0], 1)
+
+    def test_a_file_of_another_kind_is_never_changed(self):
+        state = self.saved.with_name("position.sqlite3")
+        data = json.dumps(dict(checkpoint=dict(repo=REPO, issues={}, last=0, gaps=[]), timing={}))
+        mark = feed.receipt(json.loads(data)["checkpoint"])
+        table = "create table position(slot text, receipt text, data text)"
+        for script, rows in ((["create table other(x)"], []), ([table, "create table other(x)"], []),
+                             ([table], [("unexpected", mark, data)]),
+                             ([table], [("offered", mark, data), ("offered", mark, data)])):
+            state.unlink(missing_ok=True)
+            with closing(sqlite3.connect(state)) as db, db:
+                for line in script:
+                    db.execute(line)
+                db.executemany("insert into position values(?,?,?)", rows) if rows else None
+            content = state.read_bytes()
+            with self.subTest(script=script, rows=len(rows)):
+                code, result = self.patrol(state=state)
+                self.assertEqual((code, "detected" in result, "receipt" in result), (1, False, False))
+                self.assertEqual(self.accept(state, mark)[0], 1)
+                self.assertEqual(state.read_bytes(), content)
+        state.write_bytes(b"")  # An empty file, as made by a temporary file helper, is a new position.
+        self.assertEqual(len(self.offered(state)[1]), 101)
+
     def test_interrupted_change_leaves_the_position(self):
         position = feed.Position(self.saved.with_name("position.sqlite3"), REPO)
         mark = position.offer(None, dict(repo=REPO, issues={}, last=0, gaps=[]), {}, True)

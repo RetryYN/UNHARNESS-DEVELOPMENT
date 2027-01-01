@@ -105,6 +105,11 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     root.querySelector("#prompt").textContent = !next ? "" : next.state === "accepted" ? "受理済みの返信"
       : `質問（版 ${next.question.version}） ${next.question.text}`;
     editor.hidden = !detail || !next;
+    // A refusal of this view's own answer no longer applies once the question is settled.
+    if (next?.state === "accepted" && !changed) {
+      notice.hidden = true;
+      notice.textContent = "";
+    }
     showResult(next?.state ?? "ready");
   }
   if (editor) send.onclick = async () => {

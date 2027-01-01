@@ -72,7 +72,9 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   optional(r.question, q => {
     requireValue(typeof q.open === "boolean", `${id} question: expected open`);
     fields(q, q.open ? ["open", "id", "version", "text"] : ["open"], `${id} question`);
-    if (q.open) for (const k of ["id", "version", "text"]) text(q[k], `${id} question ${k}`);
+    // These strings belong to the asker. Show them unchanged, as the reply side also accepts outer spaces.
+    if (q.open) for (const k of ["id", "version", "text"])
+      requireValue(typeof q[k] === "string" && q[k].trim(), `${id} question ${k}: expected text`);
   });
   optional(r.stop, s => {
     const names = ["reason", "resume"];

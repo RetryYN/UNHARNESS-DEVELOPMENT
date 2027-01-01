@@ -257,7 +257,7 @@ def run(pack, *, risks=(), probes=False):
     return result
 
 
-def collect(names=(), *, directory=PACKS, inputs=(), risks=(), probes=False, precedents=False):
+def collect(names=(), *, directory=PACKS, inputs=(), risks=(), probes=False, precedents=False, packs=None):
     if not names and not inputs:
         names = sorted(p.stem for p in directory.glob("*.json"))
     rows = {"items": [], "errors": {}}
@@ -267,6 +267,8 @@ def collect(names=(), *, directory=PACKS, inputs=(), risks=(), probes=False, pre
             pack = read(key) if isinstance(key, Path) else engine.load_cartridge(key, directory)
             engine.validate(pack)
             require(pack["id"] not in seen, "duplicate model id")
+            if packs is not None:  # The definition as written, for callers that must identify it.
+                packs[pack["id"]] = deepcopy(pack)
             if precedents:
                 pack["plan"]["precedents"] = True
             result = run(pack, risks=risks, probes=probes)
@@ -284,6 +286,11 @@ def outcome(rows):
     return 2 if rows["errors"] or not states or "incomplete" in states else 0
 
 
+def report_errors(rows):
+    for key, err in rows["errors"].items():
+        print(key + "  " + err, file=sys.stderr)
+
+
 def summary(rows):
     for item in rows["items"]:
         tests, look = item["derived"], item["incident"]
@@ -298,11 +305,18 @@ def summary(rows):
                   f"代表例で検出 {tests['red']['examplesDetected']}　重点試験案 {len(item['focus'])}件")
         for row in item["feedback"]:
             print("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"])
+        done = [t["execution"] for t in item["focus"]]
+        if "ignored" in rows and done:
+            print("  重点試験 " + "　".join(f"{k} {done.count(k)}件" for k in sorted(set(done))))
         if item["requestedProbe"]:
             print("  隔離照合 " + item["probe"]["status"])
-    for key, err in rows["errors"].items():
-        print(key + "  " + err, file=sys.stderr)
-    print("この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
+    report_errors(rows)
+    if "ignored" in rows:
+        for reason, count in sorted(rows["ignored"].items()):
+            print(f"使わなかった結果 {reason} {count}件")
+        print("この判定は選択したモデルと、渡された重点試験の結果の範囲です。製品の受入と配備は未実施です。")
+    else:
+        print("この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
 
 
 def main():
@@ -312,11 +326,34 @@ def main():
     parser.add_argument("--risk", action="append", default=[])
     parser.add_argument("--precedents", action="store_true", help="compare scoped published design leads")
     parser.add_argument("--probes", action="store_true", help="also run registered isolated integrations")
+    # New names must not start like --input, --risk, --json, --html or --p*, whose abbreviations are in use.
+    parser.add_argument("--target", help="version under test, for --assign or --observations")
+    parser.add_argument("--key", type=Path, help="file with a secret that the caller made and keeps from the observer")
+    parser.add_argument("--assign", action="store_true", help="print the focused tests without their expectation")
+    parser.add_argument("--observations", type=Path, help="JSON list of observations of the focused tests")
     parser.add_argument("--json", action="store_true", help="including all derived inputs, expectations and results")
     parser.add_argument("--html", type=Path, help="create an offline report at a new path")
     args = parser.parse_args()
+    if args.assign and (args.observations or args.json or args.html):
+        parser.error("--assign prints only assignments. Run --observations, --json or --html separately")
+    focused = bool(args.assign or args.observations)
+    if any((value is not None) != focused for value in (args.target, args.key)):
+        parser.error("--assign and --observations need --target and --key, which have no other use")
+    packs = {} if focused else None
     rows = collect(args.pack, inputs=args.input, risks=args.risk, probes=args.probes,
-                   precedents=args.precedents)
+                   precedents=args.precedents, packs=packs)
+    if focused:
+        import focus_results
+        try:
+            key = focus_results.read_key(args.key)
+            if args.assign:
+                tasks = focus_results.assignments(rows["items"], args.target, packs, key)
+                print(json.dumps(tasks, ensure_ascii=False))
+                report_errors(rows)
+                return 2 if rows["errors"] else 0
+            rows["ignored"] = focus_results.settle(rows["items"], read(args.observations), args.target, packs, key)
+        except (OSError, ValueError, RecursionError) as exc:
+            parser.error(str(exc))
     if args.html or args.json:
         raw = json.dumps(rows, ensure_ascii=False, allow_nan=False)
     if args.html:

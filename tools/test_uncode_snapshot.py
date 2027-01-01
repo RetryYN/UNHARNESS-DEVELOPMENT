@@ -195,8 +195,8 @@ class Work(Page):
         self.g.host.revoke(self.g.ui["ag"].peer)
         rows, shown, text = self.page(self.g)
         self.assertEqual((len(rows), {r["connection"] for r in rows.values()}), (9, {"disconnected"}))
-        # The page takes no value from a cut connection as current, but still tells who it was.
-        self.assertIn("次の担当 <span class=\"badge missing\">不明（最終観測時は「codex」）", shown["confirmed"])
+        # Once the work has ended, it no longer depends on that connection. Until then no value counts as current.
+        self.assertIn("次の担当 <span class=\"badge idle\">codex<", shown["confirmed"])
         self.assertIn("次の担当 <span class=\"badge missing\">不明（最終観測時は「担当なし」）", shown["offered"])
         self.assertEqual(text.count("<dt>接続</dt><dd><span class=\"badge wait\">切断<"), 9)
         with closing(sqlite3.connect(self.g.path)) as db, db:

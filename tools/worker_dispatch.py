@@ -200,20 +200,6 @@ class Dispatch:
         dev.require(host.development_path() == configured, "changed control path")
         return host, configured
 
-    def _mandate_expires(self, job):
-        operation = job.get("operation", "")
-        if not operation.startswith(MANDATED):
-            return None
-        try:
-            rule = self.config["mandates"][operation.split(":")[1]]
-            booked = [e for e in job["brief"]["evidence"] if e.startswith("permit:")][-1:]
-            if booked != [self.terms(operation, rule)]:
-                return None
-            exp = rule.get("expires")
-            return exp if count(exp) else None
-        except (KeyError, TypeError, ValueError):
-            return None
-
     @contextmanager
     def _tx(self, host=None, configured=None, *, seal_operation=None, prep_now=None):
         if host is None or configured is None:
@@ -226,10 +212,9 @@ class Dispatch:
                     return
                 if job and job.get("phase") in _UNSTARTED and "run" not in job:
                     lead = self.config.get("lead")
-                    actors = (lead,) if isinstance(lead, str) else ()
+                    check_peers = (lead,) if isinstance(lead, str) else ()
                     seal_at = max(prep_now, at) if prep_now is not None else at
-                    seal_job_in(db, host, job, seal_at, actors=actors,
-                                mandate_expires=self._mandate_expires(job))
+                    seal_job_in(db, host, job, seal_at, check_live=True, check_peers=check_peers)
 
             with _sealed_tx(host, seal_fn=seal) as (db, _):
                 bound = host._bound_path(db)
@@ -382,7 +367,9 @@ class Dispatch:
         except dev.INVALID as exc:  # A missing seat must not hide the state of the other work.
             return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
         if host is not None and _has_table(db, "gui_job_seals"):
-            sealed = job_seal_error(db, host, job, at)
+            lead = self.config.get("lead")
+            check_peers = (lead,) if isinstance(lead, str) else ()
+            sealed = job_seal_error(db, host, job, at, check_live=False, check_peers=check_peers)
             if sealed:
                 return (f"{sealed}: not handled by this command, close the work with the supervisor"
                         if sealed == "expired" else sealed)
@@ -397,6 +384,10 @@ class Dispatch:
             check(db, deepcopy(job))
         except ValueError as exc:
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
+        if host is not None and _has_table(db, "gui_job_seals"):
+            sealed = job_seal_error(db, host, job, host.clock(), check_live=True)
+            if sealed:
+                return sealed
         return None
 
     def ready(self, job, *, seal=False, host=None, configured=None):
@@ -682,14 +673,9 @@ class Dispatch:
                 with self._tx(host, configured, seal_operation=operation, prep_now=listen_at):
                     pass
                 raise
-        found = False
         for notice in notices:
             if (notice["operation"], notice["kind"]) == (operation, "request"):
-                found = True
                 session.ack(notice["seq"])
-        if not found and job["phase"] == "offered":
-            with self._tx(host, configured, seal_operation=operation, prep_now=listen_at):
-                pass
         max_at = [listen_at]
         orig_clock = host._raw_clock
 

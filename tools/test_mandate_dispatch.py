@@ -161,7 +161,7 @@ class MandateDispatch(Case):
                 else:
                     ledger_path.write_bytes(saved_ledger)
                     with self.at(self.until):
-                        self.d.refused("expired", *step)
+                        self.d.refused("mandate expired, withdrawn or changed", *step)
                     after_snap = self.d.snapshot_all()
                     self.assertEqual(after_snap["control"], before_snap["control"])
                     self.assertEqual(

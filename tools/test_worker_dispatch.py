@@ -407,7 +407,7 @@ class WorkerDispatch(unittest.TestCase):
                     write(change)
                     before = self.records()
                     for step in steps:
-                        self.refused("expired" if number == 15 else "request changed or stopped", *step)
+                        self.refused("request changed or stopped", *step)
                     if number < 5:
                         self.assertIn("request changed or stopped", self.ok("status")[0]["next"])
                     if saved is not None:
@@ -1456,27 +1456,70 @@ class WorkerDispatch(unittest.TestCase):
         with wd.transaction(host.path) as db:
             db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
                        (lead_exp, host.scope, self.config["lead"]))
-        # (c) Expire lead in _precheck, then roll clock back 1ms
+        # Expire lead in _precheck, then roll clock back 1ms
         with patch.object(wd, "now_ms", return_value=lead_exp):
             self.refused("inactive connection", "sending", OP)
-        # Same lead epoch stays refused even after rollback (via Dispatch, direct Session.ack and Session.start)
+        # Same lead expires stays refused via Dispatch even after rollback
         with patch.object(wd, "now_ms", return_value=lead_exp - 1):
             self.refused("inactive connection", "sending", OP)
-        session = wd.Dispatch(self.host).session(host, job["actor"])
-        host.clock = lambda: lead_exp - 1
-        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
-        self.assertEqual(len(notices), 1)
-        with self.assertRaisesRegex(ValueError, "inactive connection: lead"):
-            session.ack(notices[0]["seq"])
-        with self.assertRaisesRegex(ValueError, "not ready"):
-            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
-        # Reconnect lead with epoch + 1 -> same reservation succeeds
+        # Low 4: epoch + 1 with the SAME expires stays refused on rollback
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET epoch=epoch+1, expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        self.edited(lambda c: c["seats"]["lead"].update(epoch=c["seats"]["lead"]["epoch"] + 1))
+        with patch.object(wd, "now_ms", return_value=lead_exp - 1):
+            self.refused("inactive connection", "sending", OP)
+        # Reconnect lead with epoch + 2 AND extended expires > lead_exp -> succeeds
         with wd.transaction(host.path) as db:
             db.execute("UPDATE gui_peers SET epoch=epoch+1, expires=? WHERE scope=? AND actor=?",
                        (self.config["window"][1], host.scope, self.config["lead"]))
-        self.edited(lambda c: c["seats"]["lead"].update(epoch=c["seats"]["lead"]["epoch"] + 1))
+        self.edited(lambda c: c["seats"]["lead"].update(epoch=c["seats"]["lead"]["epoch"] + 2))
         with patch.object(wd, "now_ms", return_value=lead_exp - 1):
             self.ok("sending", OP)
+
+    def test_direct_session_ack_and_start_succeed_after_dispatch_lead_refusal_on_normal_clock(self):
+        # Medium 2: prior Dispatch.sending refusal on lead expiry must not block direct Session.ack/start
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        lead_exp = job["issued"] + 600_000
+        self.assertLess(lead_exp, job["expires"])
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        with patch.object(wd, "now_ms", return_value=lead_exp):
+            self.refused("inactive connection: lead", "sending", OP)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        host.clock = lambda: lead_exp + 1
+        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(session.ack(notices[0]["seq"]), "acknowledged")
+        host.clock = lambda: lead_exp + 2
+        out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(out["start"])
+
+    def test_live_expires_allows_normal_clock_session_ack_and_extend_start(self):
+        # Medium 1: live.expires must not refuse Session.ack on normal clock
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        booked = json.loads(self.control.read_bytes())
+        short_exp = job["issued"] + 600_000
+        self.assertLess(short_exp, job["expires"])
+        shortened = deepcopy(booked)
+        shortened["live"]["A"]["expires"] = short_exp
+        self.write("control.json", shortened)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        host.clock = lambda: short_exp + 1
+        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(session.ack(notices[0]["seq"]), "acknowledged")
+        self.write("control.json", booked)
+        host.clock = lambda: short_exp + 2
+        out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(out["start"])
 
     def test_stale_reading_does_not_block_letter_or_sending(self):
         # Medium 1: protect=True stale reading must not stop Dispatch.letter or Dispatch.sending

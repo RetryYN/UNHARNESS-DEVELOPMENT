@@ -1353,8 +1353,12 @@ class ExpirySeals(unittest.TestCase):
         self.now = 99
         with self.assertRaises(ValueError):
             self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
-        # Observing checked >= 11 unblocks the same reservation
-        self.host.ledger.observe(w, Reading(11, 200, 60))
+        # Low 4: newer checked with the SAME fresh_until=100 stays refused on rollback
+        self.host.ledger.observe(w, Reading(11, 100, 60))
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Extending fresh_until > 100 unblocks the same reservation
+        self.host.ledger.observe(w, Reading(12, 200, 60))
         self.assertTrue(self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)["start"])
 
     def test_worker_peer_expiry_seals_permanently(self):
@@ -1462,7 +1466,51 @@ class ExpirySeals(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "inactive connection"):
             self.source.send(t.operation, 1)
         rows = [tuple(r) for r in self.seal_rows() if r[0] == t.operation]
-        self.assertIn(("max-epoch-send", 1, "peer", "codex", max_epoch), rows)
+        self.assertIn(("max-epoch-send", 1, "peer", "codex", 150), rows)
+
+    def test_peer_expiry_same_expires_next_epoch_stays_sealed_on_rollback(self):
+        # Low 4: peer seal stores row["expires"]; next epoch with same expires stays refused on rollback
+        src_c = candidate("codex", TASK)
+        self.source = self.host.bind(Peer("codex", 2), src_c.route, "openai", 150)
+        t = task_for("peer-same-exp-send")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rpse", deadline=300),
+                           t, [candidate("ag", t)], defer=True)
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t.operation, 1)
+        self.now = 149
+        self.source = self.host.bind(Peer("codex", 3), src_c.route, "openai", 150)
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t.operation, 1)
+        self.source = self.host.bind(Peer("codex", 4), src_c.route, "openai", 250)
+        self.assertEqual(self.source.send(t.operation, 1), "offered")
+
+    def test_window_end_refusal_keeps_active_and_listen_visible_before_deadline(self):
+        # Medium 3: window end must not hide unstarted job from active()/listen() before job expires
+        w_end = WEEK.end  # 700
+        c = candidate("ag", TASK)
+        w = c.needs[0].window
+        self.host.ledger.configure(w, Policy(cap=60, protect=False))
+        self.ui["ag"] = self.host.bind(Peer("ag", 2), c.route, "gemini", w_end + 100)
+        # (a) acknowledged
+        t_ack = self.offer_and_ack("wend-ack", brief=replace(BRIEF, remaining="rwa", deadline=w_end + 50))
+        self.now = w_end
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t_ack.operation, 1, t_ack.target, BRIEF.question)
+        self.now = w_end + 1
+        self.assertTrue(any(a["operation"] == t_ack.operation for a in self.ui["ag"].active()))
+        # (b) offered
+        self.now = 11
+        t_off = task_for("wend-off")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rwo", deadline=w_end + 50),
+                           t_off, [candidate("ag", t_off)])
+        self.now = w_end
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t_off.operation, 1, t_off.target, BRIEF.question)
+        self.now = w_end + 1
+        self.assertTrue(any(a["operation"] == t_off.operation for a in self.ui["ag"].active()))
+        self.assertTrue(any(n["operation"] == t_off.operation and n["kind"] == "request"
+                            for n in self.ui["ag"].listen()))
 
     def test_send_expiry_and_worker_peer_expiry_block_rollback(self):
         # Low 8: send refused by job expires or worker peer expires must stay refused on rollback

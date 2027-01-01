@@ -148,13 +148,6 @@ def _live_expired(host, job, at):
     return (req, exp) if exp is not None and at >= exp else None
 
 
-def _is_start_sealed(db, scope, job):
-    return db.execute(
-        "SELECT 1 FROM gui_job_seals WHERE scope=? AND operation=? AND generation=? "
-        "AND kind='start'",
-        (scope, job["operation"], job["generation"])).fetchone() is not None
-
-
 def _is_expired_sealed(db, scope, job):
     return db.execute(
         "SELECT 1 FROM gui_job_seals WHERE scope=? AND operation=? AND generation=? "
@@ -169,22 +162,21 @@ def _upsert_seal(db, scope, job, kind, subject, val):
                (scope, job["operation"], job["generation"], kind, subject, val))
 
 
-def seal_job_in(db, host, job, at, *, actors=(), mandate_expires=None, check_budget=False):
+def seal_job_in(db, host, job, at, *, check_budget=False, check_live=False, check_peers=()):
     """Persist expiry seals for an unstarted assignment. Never raises on broken control data."""
     if not job or job.get("phase") not in _UNSTARTED or "run" in job:
         return
     scope = host.scope
     if at >= job["expires"] or at >= job["brief"]["deadline"]:
         _upsert_seal(db, scope, job, "start", "expires", 0)
-    if mandate_expires is not None and count(mandate_expires) and at >= mandate_expires:
-        _upsert_seal(db, scope, job, "start", "mandate", 0)
-    live_hit = _live_expired(host, job, at)
-    if live_hit is not None:
-        _upsert_seal(db, scope, job, "live", live_hit[0], live_hit[1])
     worker = db.execute("SELECT epoch, expires FROM gui_peers WHERE scope=? AND actor=?",
                         (scope, job["actor"])).fetchone()
     if worker and worker["epoch"] == job["epoch"] and at >= worker["expires"]:
         _upsert_seal(db, scope, job, "start", "worker", 0)
+    if check_live:
+        live_hit = _live_expired(host, job, at)
+        if live_hit is not None:
+            _upsert_seal(db, scope, job, "live", live_hit[0], live_hit[1])
     if check_budget:
         for p in _portions(db, job["booking"]):
             w = Window(*json.loads(p["k"]))
@@ -195,15 +187,15 @@ def seal_job_in(db, host, job, at, *, actors=(), mandate_expires=None, check_bud
             except ValueError:
                 continue
             if policy.protect and reading is not None and at >= reading.fresh_until:
-                _upsert_seal(db, scope, job, "reading", p["k"], reading.checked)
-    for actor in actors:
+                _upsert_seal(db, scope, job, "reading", p["k"], reading.fresh_until)
+    for actor in check_peers:
         row = db.execute("SELECT epoch, expires FROM gui_peers WHERE scope=? AND actor=?",
                          (scope, actor)).fetchone()
         if row and at >= row["expires"]:
-            _upsert_seal(db, scope, job, "peer", actor, row["epoch"])
+            _upsert_seal(db, scope, job, "peer", actor, row["expires"])
 
 
-def job_seal_error(db, host, job, at, *, check_budget=False, op=None):
+def job_seal_error(db, host, job, at, *, check_budget=False, check_live=False, check_peers=(), op=None):
     """Return a refusal reason if an unstarted assignment is blocked by gui_job_seals, else None."""
     if not job or job.get("phase") not in _UNSTARTED or "run" in job:
         return None
@@ -217,8 +209,6 @@ def job_seal_error(db, host, job, at, *, check_budget=False, op=None):
         if op == "start":
             return "not ready"
         return "expired"
-    if "mandate" in start_subjects:
-        return "expired"
     if "worker" in start_subjects:
         return "inactive connection"
     if check_budget and "window" in start_subjects:
@@ -231,16 +221,16 @@ def job_seal_error(db, host, job, at, *, check_budget=False, op=None):
                 return "not ready: stale balance reading (update allowance observation)"
             if not policy.protect:
                 continue
-            if cur_r is None or cur_r.checked <= val:
+            if cur_r is None or cur_r.fresh_until <= val:
                 return "not ready: stale balance reading (update allowance observation)"
-        elif kind == "live":
+        elif kind == "live" and check_live:
             cur_exp = _live_expires_value(host, subject, job["brief"]["scope"])
             if cur_exp is None or cur_exp <= val:
                 return "request expired: update live expires"
-        elif kind == "peer":
+        elif kind == "peer" and subject in check_peers:
             row = db.execute("SELECT epoch, expires FROM gui_peers WHERE scope=? AND actor=?",
                              (host.scope, subject)).fetchone()
-            if not row or row["epoch"] <= val or at >= row["expires"]:
+            if not row or row["expires"] <= val or at >= row["expires"]:
                 return f"inactive connection: {subject}"
     return None
 
@@ -1088,7 +1078,7 @@ class Session:
                     return
                 if job and job["phase"] == "prepared":
                     seal_at = max(prep_now, at) if prep_now is not None else at
-                    seal_job_in(db, self.host, job, seal_at, actors=(job["source"],))
+                    seal_job_in(db, self.host, job, seal_at, check_live=True, check_peers=(job["source"],))
 
         with _sealed_tx(self.host, seal_fn=seal) as (db, now):
             job = self._get(db, operation, generation)
@@ -1098,7 +1088,8 @@ class Session:
                 process(db, job)
                 _expect(_open(job, now), "expired")
                 _current(db, self.host.scope, Peer(job["actor"], job["epoch"]), now)
-                why = job_seal_error(db, self.host, job, now, op="send")
+                why = job_seal_error(db, self.host, job, now, check_live=True,
+                                     check_peers=(self.peer.actor,), op="send")
                 _expect(why is None, why)
                 post(db, self.host.scope, operation, generation, self.peer.actor, job["actor"],
                      "request", job["brief"]["reference"])
@@ -1114,7 +1105,7 @@ class Session:
             return None
         if message["kind"] == "request" and (
                 job["phase"] != "offered" or not _open(job, self.host.clock())
-                or _is_start_sealed(db, self.host.scope, job)):
+                or _is_expired_sealed(db, self.host.scope, job)):
             return None
         if job["phase"] == "stopped" and message["kind"] != _resume(job, self.host.clock()):
             return None
@@ -1157,7 +1148,7 @@ class Session:
                 if job["phase"] == "expired" or (job["phase"] in _UNSTARTED
                         and job["actor"] == self.peer.actor
                         and (not _open(job, self.host.clock())
-                             or _is_start_sealed(db, self.host.scope, job))):
+                             or _is_expired_sealed(db, self.host.scope, job))):
                     continue
                 if job["phase"] == "stopped" and (job.get("successor") or _released(job)
                                                   or job["source"] != self.peer.actor):
@@ -1228,7 +1219,7 @@ class Session:
                     return
                 if job and "run" not in job:
                     seal_at = max(prep_now, at) if prep_now is not None else at
-                    seal_job_in(db, self.host, job, seal_at, actors=(), check_budget=True)
+                    seal_job_in(db, self.host, job, seal_at, check_budget=True, check_live=True)
 
         with _sealed_tx(self.host, seal_fn=seal) as (db, at):
             job = self._get(db, operation, generation)
@@ -1244,7 +1235,7 @@ class Session:
                     rooms and not any(r["blocked"] for r in rooms), "not ready")
             _expect(at >= job.get("process_origin", at),
                     "host clock is before origin_ms: retry once it has passed, or correct a wrong origin_ms")
-            why = job_seal_error(db, self.host, job, at, check_budget=True, op="start")
+            why = job_seal_error(db, self.host, job, at, check_budget=True, check_live=True, op="start")
             _expect(why is None, why)
             job.update(phase="started", run=uuid.uuid4().hex, started=at)
             _save(db, self.host.scope, job)

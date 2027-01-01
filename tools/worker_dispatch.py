@@ -646,7 +646,8 @@ class Dispatch:
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
         session = self.session(host, job["actor"])
-        session.check_start(operation, job["generation"], job["target"], job["brief"]["question"])
+        dev.require(session.start_ready(operation, job["generation"], job["target"], job["brief"]["question"]),
+                    "expired or not ready")
         self.ready(job)
         for notice in session.listen():
             if (notice["operation"], notice["kind"]) == (operation, "request"):

@@ -1046,22 +1046,20 @@ class Session:
             db.execute("INSERT OR REPLACE INTO gui_start_checks VALUES (?,?,?)", (*key, at))
         return False
 
-    def check_start(self, operation, generation, target, question):
+    def start_ready(self, operation, generation, target, question):
         """Check before worker readiness, acknowledgement or development projection."""
         with transaction(self.host.path) as db:
             job = _load(db, self.host.scope, operation, generation)
             if job["phase"] not in ("offered", "acknowledged") or "run" in job:
-                return
+                return True
             _expect(job["actor"] == self.peer.actor and job["epoch"] == self.peer.epoch
                     and job["target"] == target and job["brief"]["question"] == question,
                     "wrong actor, target or question")
-            if self._start_ready(db, job, self.host.clock()):
-                return
-        raise ValueError("expired or not ready")
+            return self._start_ready(db, job, self.host.clock())
 
     def start(self, operation, generation, target, question):
         """Exactly one caller gets a fresh start. On a lost response, reconcile the existing run."""
-        self.check_start(operation, generation, target, question)
+        _expect(self.start_ready(operation, generation, target, question), "not ready")
         process = self.host._process(operation, starting=True)
         with transaction(self.host.path) as db:
             job = self._get(db, operation, generation)

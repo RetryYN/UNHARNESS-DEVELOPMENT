@@ -166,7 +166,7 @@ class Relay(unittest.TestCase):
         old = ag.listen()[0]["seq"]
         ag.ack(old)
         self.host.ledger.observe(replace(WEEK, source="ag"), Reading(11, 650, 0, blocked=True))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "^not ready$"):
             ag.start("one", 1, "tree1", "q1")
         change = Transfer(1, "limit", "no-start", "next-part", ("checkpoint",))
         self.assertEqual(self.offer(actor="claude", switch=change)["generation"], 2)

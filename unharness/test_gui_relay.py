@@ -79,6 +79,28 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.host.confirm(op, generation, **final), "received")
         return run
 
+    def test_expiry_while_waiting_to_bind_keeps_the_current_peer(self):
+        import runtime
+
+        waiting = Event()
+        lock = runtime.lock_step
+
+        def traced(db, *args, **kwargs):
+            db.set_trace_callback(lambda sql: waiting.set() if sql == "BEGIN IMMEDIATE" else None)
+            return lock(db, *args, **kwargs)
+
+        peer = Peer("ag", 2)
+        route = candidate("ag", TASK).route
+        with ThreadPoolExecutor(1) as pool:
+            with transaction(self.path), patch.object(runtime, "lock_step", traced):
+                pending = pool.submit(self.host.bind, peer, route, "gemini", 20)
+                self.assertTrue(waiting.wait(5))
+                self.now = 20
+            with self.assertRaisesRegex(ValueError, "unknown identity or lease"):
+                pending.result(timeout=5)
+        self.assertEqual(self.ui["ag"].listen(), [])
+        self.host.bind(peer, route, "gemini", 610)
+
     def test_six_directions_including_response_and_host_receipt(self):
         for i, (sender, dest) in enumerate(permutations(ACTORS, 2)):
             t = task_for("op"+str(i))

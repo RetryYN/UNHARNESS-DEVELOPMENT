@@ -116,13 +116,16 @@ def _plain(value):
 def _pending(pending, projects):
     """What each record holds, by project. Read before the clock, so that nothing in it can be later."""
     _expect(isinstance(pending, (list, tuple)) and all(isinstance(pair, (list, tuple)) and len(pair) == 2
-            and isinstance(pair[0], str) for pair in pending), "expected a project and its record for each")
+            and isinstance(pair[0], str) and isinstance(pair[1], (str, os.PathLike)) for pair in pending),
+            "expected a project and its record for each")
     if not pending:
         return []
     names, paths = zip(*((name, Path(path).resolve()) for name, path in pending))
     # Without the names: a record of another project must leave no trace.
     _expect(set(names) <= set(projects), "pending record for a project that was not requested")
-    _expect(len(set(names)) == len(names) == len(set(paths)), "expected one pending record for each project")
+    # A hard link is another name of the same record, and only the file itself tells.
+    files = {(found.st_dev, found.st_ino) for found in map(os.stat, paths)}
+    _expect(len(set(names)) == len(names) == len(files), "expected one pending record for each project")
     tools = str(Path(__file__).resolve().parents[1] / "tools")
     if tools not in sys.path:
         sys.path.append(tools)

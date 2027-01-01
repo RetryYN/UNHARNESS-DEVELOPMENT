@@ -962,7 +962,7 @@ test("a damaged record blocks the question instead of allowing a second send", a
   const record = JSON.parse(value);
   for (const damaged of ["","{","null","1","{}",value.slice(0,-1),undefined,Promise.resolve(null),
     ...Object.keys(record).map(field => JSON.stringify({...record,[field]:undefined})),
-    [value],
+    [value],false,true,0,1n,{},record,new String(value),new TextEncoder().encode(value),"\ufeff"+value,JSON.stringify(value),
     ...["text",[record.commandId],record.commandId+"-extra","0"+record.commandId,record.commandId.slice(0,-1)+"A",
       record.commandId.replace(/-[^-]+/,""),record.commandId.replace(/-[^-]+/,"$&$&"),
       // One character too few or too many in each group.
@@ -1126,12 +1126,17 @@ test("a check also waits for a save that starts as soon as another one failed", 
 
 test("a failed save reports blocked only once no other answer holds the question", async () => {
   // The record of another page, unlike one of this view, or a damaged one, still holds it.
-  for (const patch of [{},{device:"two"},{generation:2},{actor:"second",owner:"second"},"{damaged"]) {
+  for (const thrown of [false,true])
+  for (const patch of [{},{device:"two"},{generation:2},{actor:"second",owner:"second"},"{damaged",false]) {
     const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
-    f.store.claim = async (...args) => { await gate.promise; return claim(...args); };
+    f.store.claim = async (...args) => {
+      await gate.promise;
+      if (thrown) throw Error("private");
+      return claim(...args);
+    };
     const views = [0,1].map(() => f.replies.open(target));
     const sending = views.map(view => view.submit("mine"));
-    if (typeof patch === "string") f.saved.set(JSON.stringify(
+    if (typeof patch !== "object") f.saved.set(JSON.stringify(
       ["contract","environmentId","projectId","threadId","runId","requestId","questionId","version"]
         .map(field => f.grant[field])),patch);
     else {
@@ -1143,7 +1148,7 @@ test("a failed save reports blocked only once no other answer holds the question
     }
     const sent = f.sent.length;
     gate.resolve();
-    assert.deepEqual(await Promise.all(sending),["denied","denied"],JSON.stringify(patch));
+    assert.deepEqual(await Promise.all(sending),["denied","denied"],JSON.stringify([thrown,patch]));
     assert.ok(views.every(view => !view.claimed()));
     assert.equal(f.sent.length,sent);
   }
@@ -1355,6 +1360,25 @@ test("a reloaded screen offers the lookup only, and another page's answer keeps 
   assert.match(here.result.textContent,/受理しました/);
   assert.equal(here.input.value,"");
   assert.equal(shared.sent.length,1);
+});
+
+test("an answer that was saved but never sent is not reported as sent", async t => {
+  for (const samePage of [true,false]) {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    const replies = f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }});
+    const view = screen(t,samePage ? replies : f.load());
+    const saving = replies.open(target).submit("first");
+    f.grant.open = false;
+    gate.resolve();
+    assert.equal(await saving,"blocked");
+    f.grant.open = true;
+    view.input.value = "second";
+    await view.send.onclick();
+    assert.equal(view.result.textContent,"別の画面の回答の受理が未確認のため、この内容は送れません。下書きは残しています。");
+    assert.equal(view.input.value,"second");
+    assert.equal(view.send.textContent,"受理を照会");
+    assert.equal(f.sent.length,0);
+  }
 });
 
 test("text that another page kept from being saved is a draft again", async t => {

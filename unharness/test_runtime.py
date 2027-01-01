@@ -748,6 +748,155 @@ class RunCase(unittest.TestCase):
                 "unresolved": [],
             }, label)
 
+    def damaged(self, *statements, launch=(1, 2, 7), hide=True):
+        """List a copy with one finished operation, one waiting and one hidden, after the damage."""
+        self.copies = getattr(self, "copies", 0) + 1
+        path = self.path.with_name(f"damaged-{self.copies}.sqlite")
+        ctrl = r.Control(path)
+        for name in ("done", "wait", "secret"):
+            ctrl.register(replace(self.t, operation=name, reservation=f"lease-{name}"))
+        if hide:
+            ctrl.set_history(replace(self.t, operation="secret", reservation="lease-secret"), readable=False)
+        with r.closing(r.sqlite3.connect(path)) as db:
+            db.execute("INSERT INTO launches VALUES(?,?,'done','weekly','lease-done','finished',?,?,?)",
+                       (self.t.namespace, self.t.actor, *launch))
+            for statement in statements:
+                db.execute(statement)
+            db.commit()
+        return r.Receiver(path, *self.ids, verify=lambda: self.t.target).operations()
+
+    def summary(self, listed):
+        return {group: [(x["operation"], x["state"]) for x in listed[group]]
+                for group in ("unprocessed", "confirmed", "unresolved")}
+
+    def test_operations_reconciles_receipts_that_do_not_fit_the_registration(self):
+        healthy = {"unprocessed": [("wait", "unprocessed")], "confirmed": [("done", "finished")], "unresolved": []}
+        uncertain = {"unprocessed": [("wait", "unprocessed")], "confirmed": [], "unresolved": [("done", "reconcile")]}
+        self.assertEqual(self.summary(self.damaged()), healthy)
+        for change in ("pool='x'", "pool=NULL", "reservation='x'", "reservation=NULL",
+                       "started=-5", "started=-5,finished=-1", "finished=9000000000000000000",
+                       "ns='other'", "ns=x'00ff'", "ns=NULL", "actor='other'", "actor=x'00ff'", "actor=NULL",
+                       "op='other'", "op=x'00ff'", "op=NULL", "op=CAST('done' AS BLOB)"):
+            listed = self.damaged(f"UPDATE launches SET {change}")
+            self.assertEqual(self.summary(listed), uncertain, change)
+            self.assertNotIn("code", listed["unresolved"][0], change)
+        # A receipt moved onto another registered operation proves neither.
+        moved = self.summary(self.damaged("UPDATE launches SET op='wait'"))
+        self.assertEqual(moved, {"unprocessed": [], "confirmed": [],
+                                 "unresolved": [("done", "reconcile"), ("wait", "reconcile")]})
+        # An intact holder of the same reservation, here or in another project, is no damage.
+        sharing = replace(self.t, operation="sharing", reservation="lease-done")
+        peer = replace(self.t, project="other", operation="peer", reservation="lease-wait")
+        shared = self.damaged(
+            *(f"INSERT INTO tasks VALUES('{t.namespace}','{t.actor}','{t.operation}','{t.encode()}')"
+              for t in (sharing, peer)),
+            f"INSERT INTO launches VALUES('{peer.namespace}','worker','lost','weekly','lease-wait','finished',1,2,0)")
+        self.assertEqual(self.summary(shared), dict(healthy, unprocessed=[("sharing", "unprocessed"),
+                                                                          ("wait", "unprocessed")]))
+        # A released reservation has no pool, and still fits its registration.
+        released = self.damaged("UPDATE launches SET state='unused',pool=NULL,started=NULL,finished=NULL,code=NULL")
+        self.assertEqual(self.summary(released)["unresolved"], [("done", "unused")])
+        now = r.now_ms()
+        with patch.object(r, "now_ms", return_value=now):
+            self.assertEqual(self.summary(self.damaged(launch=(0, now, 0))), healthy)
+            self.assertEqual(self.summary(self.damaged(launch=(0, now + 1, 0))), uncertain)
+
+    def test_operations_reports_registrations_with_a_damaged_scope(self):
+        for column in ("ns", "actor"):
+            for value in ("'other'", "x'00ff'", "NULL"):
+                change = f"UPDATE tasks SET {column}={value} WHERE op="
+                listed = self.damaged(change + "'wait'")
+                self.assertEqual(self.summary(listed), {"unprocessed": [], "confirmed": [("done", "finished")],
+                                                        "unresolved": [(None, "reconcile")]}, change)
+                self.assertEqual(self.summary(self.damaged(change + "'secret'")), self.summary(self.damaged()), change)
+
+    def test_operations_never_shows_hidden_work_when_visibility_is_uncertain(self):
+        receipt = ("INSERT INTO launches SELECT ns,actor,'secret','weekly','lease-secret','finished',1,2,86 "
+                   "FROM tasks WHERE op='secret'")
+        for column in ("ns", "actor", "op"):
+            for value in ("'other'", "x'00ff'", "NULL", "CAST(x'ff' AS TEXT)"):
+                for extra in ((), (receipt,)):
+                    listed = self.damaged(*extra, f"UPDATE hidden_history SET {column}={value}")
+                    self.assertEqual(listed, {"state": "reconcile"}, (column, value))
+        self.assertEqual(self.damaged("UPDATE hidden_history SET ns='x',actor='y',op='z'"), {"state": "reconcile"})
+        self.assertEqual(self.damaged("DELETE FROM tasks WHERE op='secret'"), {"state": "reconcile"})
+        # A receipt claimed by an intact registration cannot confirm another identity.
+        both = [f"UPDATE {table} SET op='zz' WHERE op='secret'" for table in ("launches", "hidden_history")]
+        self.assertEqual(self.damaged(receipt, *both), {"state": "reconcile"})
+        # Same bytes of another type still hide the operation.
+        self.assertEqual(self.damaged(receipt, "UPDATE hidden_history SET op=CAST(op AS BLOB)"), self.damaged())
+        # A receipt confirms which identity was hidden. Only a row that may be its registration is omitted.
+        lost = receipt, "UPDATE tasks SET op='zz',ticket='{' WHERE op='secret'"
+        self.assertEqual(self.damaged(*lost), self.damaged())
+        named = self.damaged(*lost, "UPDATE tasks SET ticket=ticket||' ' WHERE op='wait'")
+        self.assertEqual(self.summary(named)["unresolved"], [("wait", "reconcile")])
+        foreign = "UPDATE {} SET actor='peer' WHERE op='secret'"
+        moved = self.damaged(receipt, foreign.format("launches"), foreign.format("hidden_history"),
+                             "UPDATE tasks SET ticket='{' WHERE op='secret'")
+        self.assertEqual(moved, self.damaged())
+
+    def test_operations_keeps_visible_damage_beside_hidden_work(self):
+        broken = "UPDATE tasks SET ticket='{broken' WHERE op='wait'"
+        expected = {"unprocessed": [], "confirmed": [("done", "finished")], "unresolved": [("wait", "reconcile")]}
+        self.assertEqual(self.summary(self.damaged(broken)), expected)
+        self.assertEqual(self.summary(self.damaged(broken, "UPDATE tasks SET op='zz' WHERE op='secret'")), expected)
+        # Another worker's hidden operation does not hide this worker's operation of the same name.
+        peer = replace(self.t, actor="peer", operation="wait", reservation="lease-peer")
+        listed = self.damaged(
+            f"INSERT INTO tasks VALUES('{peer.namespace}','peer','wait','{peer.encode()}')",
+            "INSERT INTO hidden_history SELECT ns,actor,op FROM tasks WHERE actor='peer'")
+        self.assertEqual(listed, self.damaged())
+        for value in (5, None, ["wait"]):
+            fields = dict(json.loads(self.t.encode()), operation=value)
+            listed = self.damaged(f"UPDATE tasks SET ticket='{json.dumps(fields)}' WHERE op='wait'")
+            self.assertEqual(self.summary(listed), expected, value)
+
+    def test_operations_pins_scope_to_the_supplied_verifier(self):
+        import handoff as ho
+        scope = ho.Scope("p", "r", "sub", "dep", ho.platform.python_version(), r.COMMANDS["test"], ("alice",))
+        scoped = replace(self.t, operation="scoped", reservation="lease-scoped", target=ho.pin(scope, 1, "host-base"))
+        self.ctrl.register(scoped)
+        ho.observe(self.path, scoped, scope, 1)
+        for base, current in (("host-base", True), ("other-base", False)):
+            listed = r.Receiver(self.path, *self.ids, verify=lambda: base).operations()
+            self.assertEqual({x["operation"]: x["current"] for x in listed["unprocessed"]},
+                             {"op": False, "scoped": current})
+
+    def test_operations_reconciles_any_verifier_failure_or_unusable_ledger(self):
+        for error in (IndexError, LookupError, ZeroDivisionError, OverflowError, AssertionError, ImportError, MemoryError):
+            with self.subTest(error=error.__name__):
+                def verify():
+                    raise error("unavailable")
+                self.assertEqual(r.Receiver(self.path, *self.ids, verify=verify).operations(), {"state": "reconcile"})
+        nobody = r.Receiver(self.path, *self.ids[:3], "nobody")
+        self.assertEqual(nobody.operations(), {"state": "listed", "unprocessed": [], "confirmed": [], "unresolved": []})
+        with r.closing(r.sqlite3.connect(self.path)) as db:
+            db.execute("ALTER TABLE launches DROP COLUMN code")
+        self.assertEqual(nobody.operations(), {"state": "reconcile"})
+        # The ledger disappears between the check and the connection.
+        gone = self.path.with_name("gone.sqlite")
+        with patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(r.Receiver(gone, *self.ids).operations(), {"state": "reconcile"})
+        self.assertFalse(gone.exists())
+
+    def test_operations_opens_any_file_name_and_recovers_an_interrupted_write(self):
+        path = self.path.with_name("a b%20#é.sqlite")
+        path.write_bytes(self.path.read_bytes())
+        expected = self.rec.operations()
+        self.assertEqual([x["operation"] for x in expected["unprocessed"]], ["op"])
+        self.assertEqual(r.Receiver(path, *self.ids).operations(), expected)
+        # A killed writer leaves changed pages and a journal. Listing must still roll them back.
+        subprocess.run([sys.executable, "-c", """import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("DELETE FROM tasks")
+for i in range(300):
+    db.execute("INSERT INTO plans VALUES(?,'r',?,'')", (str(i), "x" * 2000))
+os._exit(0)""", str(path)], check=True)
+        self.assertTrue(path.with_name(path.name + "-journal").exists())
+        self.assertEqual(r.Receiver(path, *self.ids).operations(), expected)
+
     def test_operations_rejects_incomplete_or_inconsistent_launches_and_reads_snapshot(self):
         self.ctrl.limit(self.t, 10)
         bad_launches = {

@@ -88,7 +88,7 @@ Windows では登録済みの検査子へ `SystemRoot` だけを渡します。�
 
 - 単一端末の信頼済みホストがSQLite台帳、実行するコードと入力を所有し、実行中はチェックアウトを書込不能に保つ前提です。台帳とホストの起動引数、Pythonモジュール、作業木をAIに変更させない配置で使います。プロセスをまたぐ認証、OS全体の隔離、別のシェルや外部サービスへの直接操作の遮断は提供しません。
 - 管理側が `Control` で対象を固定します。`register` は主体・契約・案件・担当者・操作IDを不変の内容に対応付けます。`publish` は計画と受領記録を保存し、同じ実行の時点を巻き戻しません。`grant` は実行・工程に対する現行の担当世代、予約、操作、対象版、期限を更新し、`limit` は消費を含む総起動回数を設定します。共用する場合は同じ契約・案件・枠IDを使います。予算の単位は起動回数です。
-- ホストは信頼する本人確認の結果から接続先の領域と担当者を固定します。MCPで公開するのは `dispatch(operation)` と `status(operation)` のみです。CLIは管理側が同じ領域を指定するローカルアダプターです。利用者が起動引数を自由に変えられる配置でのテナント分離は保証しません。
+- ホストは信頼する本人確認の結果から接続先の領域と担当者を固定します。この受付がMCPで公開するのは `dispatch(operation)` と `status(operation)` のみです。操作の一覧 `operations` は管理側のCLIだけで使えます。CLIは管理側が同じ領域を指定するローカルアダプターです。利用者が起動引数を自由に変えられる配置でのテナント分離は保証しません。
 
 ## 起動・重複・停止
 
@@ -123,8 +123,19 @@ python3 -B experiments/runtime_history/measure.py --benchmark
 ~~~sh
 python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker dispatch operation-id
 python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker status operation-id
+python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker operations
 python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker stdio
 ~~~
+
+### 操作の一覧
+
+`operations` は操作IDを取らず、その担当者が閲覧できる操作を `unprocessed`（未処理）、`confirmed`（終了を確認済み）、`unresolved`（結果が未確定、または照合が必要）に分けて返します。起動、予約、記録の変更は行いません。`confirmed` でも `code` が0以外なら検査失敗です。`current` は対象版が現在の入力と一致するかを示します。
+
+- 登録と合わない予約・枠・識別、負や未来の時刻、終了が開始より前の記録は `unresolved` の `reconcile` になります。実行中や終了後に時計が戻った場合も同じです。`status` は保存された記録をそのまま返すため、両者の答えが異なることがあります。その場合は元の実行と照合してください。
+- 領域か担当者の列が登録内容と食い違い、どの担当者の登録か決められないものは、`operation` を `null` にして `reconcile` とします。
+- 台帳を読めない場合、`verify` が例外を出した場合、非開示の記録に対応する登録も、ほかの登録と予約が重ならない起動記録も見つからない場合は、一覧全体が `{"state":"reconcile"}` になります。最後の条件は台帳全体で判定するため、ほかの担当者の記録が原因のこともあります。
+- 一覧に無いことは、操作が無いことの証明ではありません。非開示の操作は欠落も知らせません。非開示の登録が壊れて起動記録だけで識別できる場合や、登録内容が非開示の操作と同じになった場合は、閲覧できる壊れた登録も知らせずに省きます。登録内容と識別列が両方壊れた場合も出ません。
+- 非開示の記録が消えた場合や、実在する別の操作を指す値に変わった場合は検出できず、その操作が表示され得ます。台帳の書込みを管理側に限る前提は変わりません。
 
 ## 宛先別の受領を照合する場合
 

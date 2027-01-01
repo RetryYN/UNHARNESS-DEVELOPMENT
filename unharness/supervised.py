@@ -197,7 +197,7 @@ def receive(owner):
 
 def supervise(args):
     if sys.platform != "linux" or len(args) < 6:
-        raise SystemExit("Linux: supervised.py DB TENANT CONTRACT PROJECT ACTOR dispatch|status|stdio|stdio-v2 [OP]")
+        raise SystemExit("Linux: supervised.py DB TENANT CONTRACT PROJECT ACTOR dispatch|status|operations|stdio|stdio-v2 [OP]")
     # Only this dedicated launcher is a Linux subreaper. The receiver gets
     # its own session. Never signal a PID or group obtained from a database.
     prctl = ctypes.CDLL(None, use_errno=True).prctl

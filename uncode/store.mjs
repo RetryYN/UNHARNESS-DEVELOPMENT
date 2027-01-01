@@ -75,8 +75,8 @@ export async function openReplyStore({timeout = 5000} = {}) {
       if (status !== "ready") throw Error("reply store: "+status);
       if (!records.has(slot)) return null;
       const value = records.get(slot);
-      if (typeof value !== "string") throw Error("reply store: damaged record");
-      return value;
+      // No record is empty text, so createReplies refuses it like any other damaged one.
+      return typeof value === "string" ? value : "";
     },
     async claim(slot, value) {
       if (status !== "ready") return false;

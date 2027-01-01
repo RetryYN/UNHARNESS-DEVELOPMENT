@@ -416,11 +416,22 @@ def _check_reviewer(db, host, job):
         _expect(all(a != job["actor"] and f != job["family"] for a, f in authors), "reviewer not independent")
 
 
+class _Frozen:
+    """A clock read while time is frozen. Assigning it back restores the real clock."""
+    def __init__(self, at, source):
+        self.at, self.source = at, source
+
+    def __call__(self):
+        return self.at
+
+
+_FROZEN = threading.local()  # Values per supervisor, kept outside so that a supervisor can still be copied.
+
+
 class Supervisor:
     """Local single authority. Only the bound Session methods belong in an agent adapter."""
     def __init__(self, ledger, tenant, contract, project, *, verify, clock=now_ms, verify_renewal=None,
                  verify_receipt_delegation=None):
-        self._clock_local = threading.local()
         self.ledger, self.path, self.clock = ledger, ledger.path, clock
         self._verify = verify  # Host observes the target, write scope, authority and question again.
         self._verify_renewal = verify_renewal  # Trusted receipt lookup, never a peer assertion.
@@ -464,26 +475,23 @@ class Supervisor:
 
     def __getattribute__(self, name):
         if name == "clock":
-            local = object.__getattribute__(self, "_clock_local")
-            if hasattr(local, "value"):
-                value = local.value
-                return lambda: value
+            frozen = getattr(_FROZEN, "values", {})
+            if id(self) in frozen:
+                return _Frozen(frozen[id(self)], object.__getattribute__(self, "clock"))
         return object.__getattribute__(self, name)
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value.source if name == "clock" and isinstance(value, _Frozen) else value)
 
     @contextmanager
     def _freeze_clock(self, fixed=None):
-        local = object.__getattribute__(self, "_clock_local")
-        had = hasattr(local, "value")
-        prev = getattr(local, "value", None)
         at = object.__getattribute__(self, "clock")() if fixed is None else fixed
-        local.value = at
+        before = getattr(_FROZEN, "values", {})
+        _FROZEN.values = before | {id(self): at}
         try:
             yield at
         finally:
-            if had:
-                local.value = prev
-            else:
-                del local.value
+            _FROZEN.values = before
 
     def declare_origin(self, sha, evidence, contributors):
         """Host only. Add evidence without replacing earlier declarations."""

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import permutations
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -9,6 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import gui_relay
 from allowance import Ledger, Policy, Reading
 from gui_relay import Brief, Peer, Renewal, Session, Supervisor, Transfer
 from placement import ReviewPlan, place
@@ -1671,6 +1673,64 @@ class ExpirySeals(unittest.TestCase):
             self.assertEqual(
                 job_seal_error(db, self.host, job, 200, check_peers=("codex",)),
                 "inactive connection: codex")
+
+    def test_frozen_clock_nests_and_survives_saving_and_copying(self):
+        from copy import deepcopy
+        with self.host._freeze_clock(11):
+            with self.host._freeze_clock(50):
+                self.assertEqual(self.host.clock(), 50)
+                saved = self.host.clock
+                self.host.clock = lambda: 99
+                self.host.clock = saved
+            self.assertEqual(self.host.clock(), 11)
+            other = Supervisor(self.host.ledger, TASK.tenant, TASK.contract, "other", verify=bool, clock=lambda: 7)
+            self.assertEqual(other.clock(), 7)
+        self.now = 60
+        self.assertEqual(self.host.clock(), 60)
+        self.assertEqual(deepcopy(self.host).clock(), 60)
+
+    def test_an_approval_that_ends_before_the_deadline_seals_at_its_end(self):
+        t = task_for("approval")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="ra", deadline=400), t,
+                           [replace(candidate("ag", t), approved_until=200)])
+        self.ui["ag"].ack(self.ui["ag"].listen()[0]["seq"])
+        for self.now in (200, 199):
+            with self.assertRaisesRegex(ValueError, "not ready"):
+                self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+
+    def test_live_expiry_seals_send_and_start_until_it_is_extended(self):
+        control = self.path.with_name("control.json")
+
+        def live(expires):
+            control.write_text(json.dumps({"live": {BRIEF.request: {
+                "snapshot": {"run": BRIEF.scope}, "expires": expires}}}), encoding="utf-8")
+
+        def process(operation, **_):  # Like the development check, without a repository.
+            at, expires = self.host.clock(), gui_relay._live_expires_value(self.host, BRIEF.request, BRIEF.scope)
+
+            def verify(db, job):
+                if at >= expires:
+                    raise ValueError("request expired")
+            verify.prep_now = at
+            return verify
+
+        sent = task_for("live-send")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rl1", deadline=400), sent,
+                           [candidate("ag", sent)], defer=True)
+        started = self.offer_and_ack("live-start", brief=replace(BRIEF, remaining="rl2", deadline=400))
+        live(150)
+        with patch.object(self.host, "_control", control), patch.object(self.host, "_process", process):
+            for act in (lambda: self.source.send(sent.operation, 1),
+                        lambda: self.ui["ag"].start(started.operation, 1, started.target, BRIEF.question)["start"]):
+                live(150)
+                self.now = 150
+                with self.assertRaisesRegex(ValueError, "request expired"):
+                    act()
+                self.now = 149
+                with self.assertRaisesRegex(ValueError, "update live expires"):
+                    act()
+                live(151)
+                self.assertTrue(act())
 
     def test_live_expires_ignores_mismatched_snapshot_run(self):
         import json

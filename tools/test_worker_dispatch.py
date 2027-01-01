@@ -1804,6 +1804,29 @@ class WorkerDispatch(unittest.TestCase):
             self.ok("letter", OP)
             self.ok("sending", OP)
 
+    def test_a_start_refused_for_a_stale_reading_still_records_the_receipt(self):
+        from allowance import Reading
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job, w = host.status(OP), wd.Dispatch(self.host).window("dev")
+        stale = self.now + 600_000
+        host.ledger.configure(w, wd.Policy(cap=self.config["runs"], protect=True))
+        host.ledger.observe(w, Reading(1, stale, self.config["runs"]))
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        args = self.reply("start", self.ack(), "m-start")
+        with patch.object(wd, "now_ms", return_value=stale):
+            self.refused("not ready", *args)
+            self.assertEqual(host.status(OP)["phase"], "acknowledged")
+            self.assertEqual([row["phase"] for row in session.active()], ["acknowledged"])
+            self.assertEqual(session.listen(), [])
+        with patch.object(wd, "now_ms", return_value=stale - 1):  # The clock went back: the same reading stays spent.
+            self.refused("stale balance reading", *args)
+        with patch.object(wd, "now_ms", return_value=stale + 1):
+            host.ledger.observe(w, Reading(stale + 1, stale + 600_000, self.config["runs"]))
+            self.assertTrue(session.start(OP, job["generation"], job["target"], job["brief"]["question"])["start"])
+
     def test_direct_session_start_succeeds_after_lead_expiry_on_normal_clock(self):
         # Medium 2: Session.start must not seal lead itself on a normal clock
         self.ok("reserve")

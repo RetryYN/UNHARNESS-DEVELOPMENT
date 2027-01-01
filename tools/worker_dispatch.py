@@ -387,7 +387,7 @@ class Dispatch:
                         if sealed == "expired" else sealed)
         return None
 
-    def blocked(self, db, job, check, host=None, *, check_budget=False):
+    def blocked(self, db, job, check, host=None):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
         why = self._precheck(db, job, host=host)
         if why:
@@ -397,22 +397,22 @@ class Dispatch:
         except ValueError as exc:
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         if host is not None and _has_table(db, "gui_job_seals"):
-            sealed = job_seal_error(db, host, job, host.clock(), check_budget=check_budget, check_live=True)
+            sealed = job_seal_error(db, host, job, host.clock(), check_live=True)
             if sealed:
                 return sealed
         return None
 
-    def ready(self, job, *, seal=False, check_budget=False, host=None, configured=None):
+    def ready(self, job, *, seal=False, host=None, configured=None):
         seal_op = job["operation"] if seal else None
         if host is None or configured is None:
             host, configured = self._open()
-        with self._tx(host, configured, seal_operation=seal_op, check_budget=check_budget) as (db, host, _):
+        with self._tx(host, configured, seal_operation=seal_op) as (db, host, _):
             why = self._precheck(db, job, host=host)
         dev.require(why is None, why)
         check = self.observe(job, host=host)
         with self._tx(host, configured, seal_operation=seal_op,
-                      prep_now=getattr(check, "prep_now", None), check_budget=check_budget) as (db, host, _):
-            why = self.blocked(db, job, check, host=host, check_budget=check_budget)
+                      prep_now=getattr(check, "prep_now", None)) as (db, host, _):
+            why = self.blocked(db, job, check, host=host)
         dev.require(why is None, why)
 
     def verify(self, job, *, now=None):
@@ -691,7 +691,7 @@ class Dispatch:
         host, configured = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job, seal=True, check_budget=True, host=host, configured=configured)
+        self.ready(job, seal=True, host=host, configured=configured)  # Session.start refuses and seals a spent budget.
         session = self.session(host, job["actor"])
         with host._freeze_clock() as listen_at:
             try:

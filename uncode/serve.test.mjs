@@ -128,6 +128,24 @@ test("An unusable input is neither empty nor the previous list, and recovers", a
   }
 });
 
+test("The size limit counts bytes, and an input over it shows no list", async t => {
+  const s = await start(t), limit = 4 * 1024 * 1024;
+  const sized = size => Buffer.concat([Buffer.from(SAMPLE), Buffer.alloc(size - Buffer.byteLength(SAMPLE), " ")]);
+  s.put(sized(limit));
+  assert.equal((await s.ask()).status, 200);
+  const title = "長".repeat(limit / 3);
+  for (const content of [sized(limit + 1), sample({sessions: [{...sample().sessions[0], title}]})]) {
+    s.logs.length = 0;
+    s.put(content);
+    const {status, body} = await s.ask();
+    assert.equal(status, 503);
+    assert.ok(body.includes(FAILED) && body.length < 20_000);
+    assert.deepEqual(s.logs, ["一覧を取得できませんでした: ファイルが大きすぎます"]);
+  }
+  s.put(SAMPLE);
+  assert.equal((await s.ask()).status, 200);
+});
+
 test("A clock behind the input is reported, not rounded", async t => {
   const s = await start(t, sample({sessions: []}));
   s.time = START - 1;
@@ -181,13 +199,19 @@ test("Only loopback, the exact Host and read methods reach the list", async t =>
     [`GET / HTTP/1.1\r\nHost: example.invalid\r\nHost: ${own}\r\n${close}`, 403],
     [`GET / HTTP/1.1\r\nHost: ${own}\r\nHost: ${own}\r\n${close}`, 403],
     [`GET / HTTP/1.1\r\nHost: example.invalid\r\nExpect: other\r\n${close}`, 403],
+    [`GET / HTTP/1.1\r\nHost: ${own}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`, 400],
+    [`POST / HTTP/1.1\r\nHost: ${own}\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n`, 405],
+    [`GET / HTTP/1.1\r\nHost: example.invalid\r\nExpect: 100-continue\r\n\r\n`, 403],
     [`GET / HTTP/9.9\r\nHost: ${own}\r\n${close}`, 400], ["not a request\r\n\r\n", 400],
     [`GET /${"x".repeat(20000)} HTTP/1.1\r\nHost: ${own}\r\n${close}`, 400]]) {
     const reply = await raw(text), name = text.slice(0, 60);
     assert.match(reply, new RegExp(`^HTTP/1\\.1 ${status} [^]*Cache-Control: no-store\r\n`), name);
     assert.ok(reply.endsWith("\r\n\r\n"), name);
   }
-  assert.match(await raw(`GET / HTTP/1.1\r\nHost: ${own}\r\nExpect: other\r\n${close}`), /^HTTP\/1\.1 200 [^]*Cache-Control: no-store/);
+  const unread = await raw(`POST / HTTP/1.1\r\nHost: ${own}\r\nExpect: 100-continue\r\nContent-Length: 4\r\n\r\n`);
+  assert.match(unread, /\r\nConnection: close\r\n/, "the missing body must not be taken for the next request");
+  for (const expected of ["other", "100-continue"])
+    assert.match(await raw(`GET / HTTP/1.1\r\nHost: ${own}\r\nExpect: ${expected}\r\n${close}`), /^HTTP\/1\.1 200 [^]*Cache-Control: no-store/);
   assert.equal((await s.ask()).status, 200, "a broken request does not stop the server");
 });
 

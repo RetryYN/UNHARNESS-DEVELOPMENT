@@ -17,7 +17,8 @@ function fixture() {
   const sent = [], checked = [], accepted = new Map();
   const f = {grant,sent,checked,accepted};
   f.replies = createReplies({
-    current:() => grant,
+    // A real host answers for the asked target. perThread models one question per thread.
+    current:asked => f.perThread ? {...grant,threadId:asked.threadId} : grant,
     async respondToUserInput(command) {
       sent.push(command);
       const {environmentId,input:{threadId,requestId,commandId}} = command;
@@ -390,4 +391,128 @@ test("stop request removes reply controls and only verified termination changes 
   f.proof = {...target,terminated:true,childrenTerminated:true,editsSaved:true,evidence:"proof"};
   f.panel.update([stopping],true);
   assert.equal(f.content.innerHTML.match(/停止済み/g)?.length,2);
+});
+
+// No shell frame and no manual update: acceptance alone has to reach the other screen.
+for (const lost of [false,true]) test("acceptance reaches the other screen without a shell update, lost="+lost, async t => {
+  const f = screen(t), peer = screen(t,f.replies), unrelated = screen(t);
+  unrelated.input.value = "unrelated draft";
+  peer.input.value = "peer draft";
+  f.input.value = "main";
+  const gate = Promise.withResolvers();
+  f.pending = gate.promise;
+  f.lost = f.offline = lost;
+  const sending = f.send.onclick();
+  assert.equal(peer.input.value,"peer draft","nothing is accepted yet");
+  gate.resolve();
+  await sending;
+  if (lost) {
+    assert.equal(peer.input.value,"peer draft","a lost response proves nothing");
+    f.offline = false;
+    await f.send.onclick();
+  }
+  for (const view of [f,peer]) {
+    assert.match(view.result.textContent,/受理しました/);
+    assert.equal(view.input.value,"");
+    assert.equal(view.input.disabled,true);
+    assert.equal(view.send.disabled,true);
+  }
+  await peer.send.onclick();
+  assert.equal(f.sent.length,1);
+  assert.equal(unrelated.input.value,"unrelated draft");
+  assert.equal(unrelated.send.disabled,false);
+});
+
+test("an acceptance notice leaves another question's draft, disconnected and revoked screens alone", async t => {
+  const f = screen(t), other = screen(t,f.replies), away = screen(t,f.replies), gone = screen(t,f.replies);
+  f.perThread = true;
+  // A second question on the same shared host: only its thread differs.
+  const second = f.replies.open({...target,threadId:"second"});
+  other.input.value = "kept";
+  away.panel.update([],false);
+  gone.panel.revoke();
+  assert.equal(await second.submit("elsewhere"),"accepted");
+  assert.equal(other.input.value,"kept");
+  assert.equal(other.send.disabled,false);
+  assert.equal(await f.replies.open(target).submit("main"),"accepted");
+  assert.equal(other.input.value,"");
+  assert.equal(away.content.innerHTML,"");
+  assert.equal(away.elements["#reply"].hidden,true);
+  assert.equal(gone.content.innerHTML,"");
+  away.panel.update([row],true);
+  assert.match(away.result.textContent,/受理しました/);
+  assert.equal(away.input.value,"");
+  assert.equal(away.send.disabled,true);
+  assert.equal(f.sent.length,2);
+});
+
+test("a failing listener cannot turn an accepted reply into an unknown one", async () => {
+  const f = fixture();
+  let calls = 0, later = 0, stopped = 0, shared = 0;
+  f.replies.watch(() => { calls++; throw Error("private"); });
+  f.replies.watch(() => { later++; });
+  f.replies.watch(() => { stopped++; })();
+  const both = () => { shared++; };
+  f.replies.watch(both);
+  f.replies.watch(both)();
+  const view = f.replies.open(target);
+  assert.equal(await view.submit("answer"),"accepted");
+  assert.equal(await view.check(),"accepted");
+  assert.deepEqual({calls,later,stopped,shared},{calls:1,later:1,stopped:0,shared:1});
+});
+
+test("a revoked screen leaves no subscription behind", async t => {
+  const f = fixture(), live = new Set();
+  const replies = {...f.replies, watch(listener) {
+    const stop = f.replies.watch(listener);
+    live.add(listener);
+    return () => { live.delete(listener); stop(); };
+  }};
+  const kept = screen(t,replies), gone = screen(t,replies);
+  assert.equal(live.size,2);
+  gone.panel.revoke();
+  assert.equal(live.size,1);
+  kept.panel.revoke();
+  assert.equal(live.size,0);
+});
+
+for (const lost of [false,true]) test("acceptance clears the refusal of a different answer, lost="+lost, async t => {
+  const f = screen(t), peer = screen(t,f.replies);
+  const notice = peer.elements["#notice"];
+  f.input.value = "main";
+  const gate = Promise.withResolvers();
+  f.pending = gate.promise;
+  f.lost = f.offline = lost;
+  const sending = f.send.onclick();
+  peer.input.value = "different";
+  await peer.send.onclick();
+  assert.match(notice.textContent,/返信できません/);
+  assert.equal(notice.hidden,false);
+  gate.resolve();
+  await sending;
+  if (lost) {
+    f.perThread = true;
+    f.offline = false;
+    // Another question's acceptance makes this view recheck, but settles nothing here.
+    f.lost = false;
+    assert.equal(await f.replies.open({...target,threadId:"second"}).submit("elsewhere"),"accepted");
+    assert.equal(notice.hidden,false,"this question is not accepted yet");
+    f.sent.pop();
+    f.offline = false;
+    await f.send.onclick();
+  }
+  assert.match(peer.result.textContent,/受理しました/);
+  assert.equal(notice.hidden,true);
+  assert.equal(notice.textContent,"");
+  assert.equal(f.sent.length,1);
+});
+
+test("acceptance keeps the notice that the run was switched", async t => {
+  const f = screen(t), notice = f.elements["#notice"];
+  f.grant.runId = "next";
+  f.panel.update([{...row,latestRun:{...row.latestRun,runId:"next"}}],true);
+  assert.match(notice.textContent,/実行が切り替わりました/);
+  assert.equal(await f.replies.open({...target,runId:"next"}).submit("elsewhere"),"accepted");
+  assert.equal(notice.hidden,false);
+  assert.match(notice.textContent,/実行が切り替わりました/);
 });

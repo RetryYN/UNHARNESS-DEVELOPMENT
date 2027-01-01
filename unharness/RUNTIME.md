@@ -88,7 +88,7 @@ Windows では登録済みの検査子へ `SystemRoot` だけを渡します。�
 
 - 単一端末の信頼済みホストがSQLite台帳、実行するコードと入力を所有し、実行中はチェックアウトを書込不能に保つ前提です。台帳とホストの起動引数、Pythonモジュール、作業木をAIに変更させない配置で使います。プロセスをまたぐ認証、OS全体の隔離、別のシェルや外部サービスへの直接操作の遮断は提供しません。
 - 管理側が `Control` で対象を固定します。`register` は主体・契約・案件・担当者・操作IDを不変の内容に対応付けます。`publish` は計画と受領記録を保存し、同じ実行の時点を巻き戻しません。`grant` は実行・工程に対する現行の担当世代、予約、操作、対象版、期限を更新し、`limit` は消費を含む総起動回数を設定します。共用する場合は同じ契約・案件・枠IDを使います。予算の単位は起動回数です。
-- ホストは信頼する本人確認の結果から接続先の領域と担当者を固定します。MCPで公開するのは `dispatch(operation)` と `status(operation)` のみです。CLIは管理側が同じ領域を指定するローカルアダプターです。利用者が起動引数を自由に変えられる配置でのテナント分離は保証しません。
+- ホストは信頼する本人確認の結果から接続先の領域と担当者を固定します。この受付がMCPで公開するのは `dispatch(operation)` と `status(operation)` のみです。操作の一覧 `operations` は管理側のCLIだけで使えます。CLIは管理側が同じ領域を指定するローカルアダプターです。利用者が起動引数を自由に変えられる配置でのテナント分離は保証しません。
 
 ## 起動・重複・停止
 
@@ -123,8 +123,17 @@ python3 -B experiments/runtime_history/measure.py --benchmark
 ~~~sh
 python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker dispatch operation-id
 python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker status operation-id
+python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker operations
 python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project worker stdio
 ~~~
+
+### 操作の一覧
+
+`operations` は操作IDを取らず、その担当者が閲覧できる操作を `unprocessed`（未処理）、`confirmed`（終了を確認済み）、`unresolved`（結果が未確定、または照合が必要）に分けて返します。起動、予約、記録の変更は行いません。`confirmed` でも `code` が0以外なら検査失敗です。`current` は対象版が現在の入力と一致するかを示します。
+
+- 登録・起動記録・非開示の記録の識別は、一覧の前に台帳全体で照合します。1件でも識別が壊れているか、対応する登録や予約と食い違えば、対応先を推測せず、どの担当者にも `{"state":"reconcile"}` だけを返します。台帳を読めない場合や `verify` が例外を出した場合も同じです。
+- 識別がすべて一致する台帳では、状態・時刻・終了値・枠の組合せがあり得ない記録だけを、その操作の `reconcile` として `unresolved` に入れます。時計が戻って時刻が逆転した記録や、現在より先になった記録も含みます。`status` は保存された値をそのまま返すため、答えが異なることがあります。元の実行と照合してください。
+- 非開示の操作は、有無も知らせません。記録が消えた場合や、実在する別の登録と矛盾しない値に変わった場合は検出できません。台帳の書込みは管理側に限ります。
 
 ## 宛先別の受領を照合する場合
 

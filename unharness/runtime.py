@@ -1,4 +1,5 @@
-"""Local receiver. Only dispatch/status are agent-facing. The host owns the ledger and grants."""
+"""Local receiver. Only dispatch/status are agent-facing. The host runs the read-only operations list
+from the CLI, and owns the ledger and grants."""
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import time
 from threading import Thread
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 if (ROOT / "experiments/process_review").is_dir():
@@ -380,6 +382,44 @@ def existing(db, key):
     return dict(row) if row else None
 
 
+def _ledger(db):
+    """Read all registrations, hidden identities and receipts, or raise unless every identity agrees.
+
+    Matching a damaged identity by its remains could reveal hidden work or call a started operation unprocessed.
+    """
+    tasks = {}
+    for *key, ticket in db.execute("SELECT ns,actor,op,ticket FROM tasks ORDER BY op"):
+        t = Ticket(**json.loads(ticket))
+        if key != [t.namespace, t.actor, t.operation] or ticket != t.encode():
+            raise ValueError("damaged registration")
+        tasks[tuple(key)] = t
+    hidden = {tuple(row) for row in db.execute("SELECT ns,actor,op FROM hidden_history")}
+    # Undecodable text in a receipt concerns only its own operation. It never equals an identity.
+    db.text_factory = lambda raw: raw.decode("utf-8", "surrogateescape")
+    receipts = {}
+    for *key, reservation, pool, state, started, finished, code in db.execute(
+            "SELECT ns,actor,op,reservation,pool,state,started,finished,code FROM launches"):
+        if reservation != tasks[tuple(key)].reservation:
+            raise ValueError("receipt of another reservation")
+        receipts[tuple(key)] = pool, state, started, finished, code
+    if not hidden <= tasks.keys():
+        raise ValueError("hidden identity without registration")
+    return tasks, hidden, receipts
+
+
+def _receipt(t, row, now):
+    """Repeat a receipt only if this state can hold these values. Otherwise it needs reconciliation."""
+    pool, state, *values = row
+    started, finished, code = values
+    filled = {"claimed": 0, "unused": 0, "running": 1, "finished": 3, "historical": 3, "stopped": 3, "timeout": 3}
+    count = filled.get(state)
+    if (count is None or pool != (None if state == "unused" else t.pool)
+            or any(type(v) is not int for v in values[:count]) or any(v is not None for v in values[count:])
+            or count and not 0 <= started <= (finished if count == 3 else now) <= now):
+        return {"state": "reconcile"}
+    return {"state": state, "started": started, "finished": finished, "code": code}
+
+
 def _consume_start(db, t, stamp):
     """Match the exact committed claim. A stamp alone never proves non-execution."""
     if not db.execute("""DELETE FROM pending_starts WHERE ns=? AND reservation=? AND stamp=?
@@ -421,84 +461,32 @@ class Receiver:
     def operations(self):
         """List this actor's visible operations without starting, claiming or settling anything."""
         groups = {"unprocessed": [], "confirmed": [], "unresolved": []}
-        states = ("claimed", "running", "finished", "stopped", "timeout", "historical", "unused")
         try:
             if not Path(self.path).is_file():
                 return {"state": "reconcile"}
             base = baseline() if self.verify is None else self.verify()
-            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+            # Never create a missing ledger. mode=ro could not recover an interrupted journal.
+            uri = "file:" + quote(os.fsencode(self.path), safe="") + "?mode=rw"
+            with closing(sqlite3.connect(uri, timeout=3, uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
                 if db.execute("PRAGMA encoding").fetchone()[0].upper() != "UTF-8":
                     return {"state": "reconcile"}
                 check_pair(db)
-                for table in ("hidden_history", "launches"):
-                    db.execute(f"SELECT 1 FROM {table} LIMIT 0")
-                hidden_raw = {r[0] for r in db.execute(
-                    "SELECT CAST(op AS BLOB) FROM hidden_history WHERE ns=? AND actor=?", self.identity)}
-                rows = db.execute("SELECT typeof(op),CAST(op AS BLOB),typeof(ticket),CAST(ticket AS BLOB) "
-                                  "FROM tasks WHERE ns=? AND actor=? ORDER BY op", self.identity).fetchall()
-                orphan_hidden = hidden_raw - {r[1] for r in rows}
-                for op_type, op_raw, ticket_type, ticket_raw in rows:
-                    if op_raw in hidden_raw:
+                tasks, hidden, receipts = _ledger(db)
+                now = now_ms()
+                for key, t in tasks.items():
+                    if key[:2] != self.identity or key in hidden:
                         continue
                     try:
-                        if op_type != "text":
-                            raise ValueError("invalid op")
-                        op = op_raw.decode("utf-8")
-                    except (UnicodeDecodeError, ValueError):
-                        if not orphan_hidden:
-                            groups["unresolved"].append({"state": "reconcile", "operation": None,
-                                                         "target": None, "current": False})
-                        continue
-                    key = (*self.identity, op)
-                    try:
-                        if ticket_type != "text":
-                            raise ValueError("invalid ticket")
-                        raw_ticket = ticket_raw.decode("utf-8")
-                        t = Ticket(**json.loads(raw_ticket))
-                        if isinstance(t.operation, str) and t.operation.encode("utf-8") in hidden_raw:
-                            continue
-                        if (t.namespace, t.actor, t.operation) != key or t.encode() != raw_ticket:
-                            raise ValueError("registration mismatch")
-                        target = t.target
-                    except (TypeError, ValueError, KeyError, UnicodeDecodeError, RecursionError):
-                        if not orphan_hidden:
-                            groups["unresolved"].append({"state": "reconcile", "operation": op,
-                                                         "target": None, "current": False})
-                        continue
-                    try:
-                        latest = current_target(db, t, verify=lambda: base) if target.startswith("scope-v1:") else base
-                        current = target == latest
+                        latest = current_target(db, t, verify=lambda: base) if t.target.startswith("scope-v1:") else base
+                        current = t.target == latest
                     except (sqlite3.Error, TypeError, ValueError, KeyError, RecursionError):
                         current = False
-                    lrow = db.execute("SELECT typeof(state),CAST(state AS BLOB),"
-                                      "typeof(started),CASE WHEN typeof(started)='integer' THEN started END,"
-                                      "typeof(finished),CASE WHEN typeof(finished)='integer' THEN finished END,"
-                                      "typeof(code),CASE WHEN typeof(code)='integer' THEN code END "
-                                      "FROM launches WHERE ns=? AND actor=? AND op=?", key).fetchone()
-                    if lrow is None:
-                        group, receipt = "unprocessed", {"state": "unprocessed"}
-                    else:
-                        st_type, st_raw, *fields = lrow
-                        try:
-                            if st_type != "text":
-                                raise ValueError("invalid state")
-                            state = st_raw.decode("utf-8")
-                            vals = fields[1::2]
-                            if (state not in states
-                                    or any(ft not in ("null", "integer") or (v is not None and type(v) is not int)
-                                           for ft, v in zip(fields[0::2], vals))
-                                    or (state == "finished" and (
-                                        any(type(v) is not int for v in vals) or vals[1] < vals[0]))):
-                                raise ValueError("invalid receipt")
-                            receipt = dict(zip(("state", "started", "finished", "code"), (state, *vals)))
-                        except (UnicodeDecodeError, ValueError):
-                            receipt = {"state": "reconcile"}
-                        group = "confirmed" if receipt["state"] == "finished" else "unresolved"
-                    groups[group].append(dict(receipt, operation=op, target=target, current=current))
-        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError,
-                subprocess.SubprocessError):
+                    receipt = _receipt(t, receipts[key], now) if key in receipts else {"state": "unprocessed"}
+                    group = {"unprocessed": "unprocessed", "finished": "confirmed"}.get(receipt["state"], "unresolved")
+                    groups[group].append(dict(receipt, operation=t.operation, target=t.target, current=current))
+        except Exception:  # Includes any failure of the host's verifier.
             return {"state": "reconcile"}
         return dict(groups, state="listed")
 

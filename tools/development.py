@@ -462,8 +462,11 @@ def mandate_done_overlay(host, db, control, *, policy_path=None, catalog=None, d
     return dict(board, tasks=new_tasks) if changed else board
 
 
-def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=None):
-    """Project host-confirmed GUI receipts without letting workers advance their own steps."""
+def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=None, rows=None):
+    """Project host-confirmed GUI receipts without letting workers advance their own steps.
+
+    Only a display may pass other rows, to go on without damaged ones. Any decision reads them all or fails.
+    """
     path = host.development_path()
     require(control_path(path) == path, "changed control path")
     data = read(path)
@@ -508,14 +511,14 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=
             data["live"][key] = dict(live if isinstance(live, dict) else {}, invalid_reason=str(exc))
     for key in data["_faults"].keys() & data["live"].keys():
         data["live"][key].setdefault("invalid_reason", data["_faults"][key])
-    rows = db.execute("SELECT data FROM gui_jobs WHERE scope=? ORDER BY rowid", (host.scope,))
+    jobs = rows(db) if rows else (json.loads(raw) for raw, in db.execute(
+        "SELECT data FROM gui_jobs WHERE scope=? ORDER BY rowid", (host.scope,)))
     data["_origins"] = [(sha, json.loads(writers)) for sha, writers in db.execute(
         "SELECT sha,writers FROM gui_origins WHERE scope=? ORDER BY rowid", (host.scope,))]
     # A returned build can be received again under a different operation with the same Git head.
     data["_accepted_builds"] = {}
     data["_jobs"] = []
-    for raw, in rows:
-        job = json.loads(raw)
+    for job in jobs:
         data["_jobs"].append(job)
         brief = job["brief"]
         live = data["live"].get(brief["request"])
@@ -604,10 +607,12 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=
     return data
 
 
-def snapshot(host, *, policy_path=None, catalog=None, design_dir=None):
+def snapshot(host, *, policy_path=None, catalog=None, design_dir=None, save=True):
+    """A display must not write: it gets the new observations beside the revision of what is saved."""
     from runtime import transaction
     with transaction(host.path) as db:
         data = current(host, db, **_ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir))
+    saved_revision = None if save else revision(data)
     # Recheck newly linked worktrees and new orders outside the SQLite write lock.
     path = control_path(host.development_path())
     data["_unavailable"] = check_roots(data, path)
@@ -632,6 +637,11 @@ def snapshot(host, *, policy_path=None, catalog=None, design_dir=None):
             extra = set(found).difference(job.get("discovered", ()))
             found = sorted(extra.union(job.get(field, ())))
         if found != job.get(field, [] if stopped else None):
+            if not save:
+                job[field] = found
+                if not stopped or "discovered_authors" not in job:
+                    job["discovered_authors"] = sorted(lineage(data["_jobs"], key))
+                continue
             with transaction(host.path) as db:
                 from gui_relay import _load, _save
                 saved = _load(db, host.scope, job["operation"], job["generation"])
@@ -640,6 +650,8 @@ def snapshot(host, *, policy_path=None, catalog=None, design_dir=None):
                 if not stopped or "discovered_authors" not in job:
                     job["discovered_authors"] = sorted(lineage(data["_jobs"], key))
                 _save(db, host.scope, job)
+    if not save:
+        data["_saved"] = saved_revision
     return data
 
 
@@ -703,15 +715,27 @@ def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
     return "usable", "its result still counts"
 
 
-def judge(host, *, policy_path=None, catalog=None, design_dir=None):
-    """Judge the started operations outside the GUI transaction, since the authors of a review need Git."""
+CERTAIN = ("request removed", "superseded by a newer order", "request disabled", "request expired",
+           "grant removed or replaced")
+
+
+def judge(host, *, policy_path=None, catalog=None, design_dir=None, rows=None):
+    """Judge the started operations outside the GUI transaction, since the authors of a review need Git.
+
+    Only a display passes rows, to leave out damaged ones. The rest proves no worker's result lost
+    except by what the control file alone shows.
+    """
     from runtime import transaction
     ext = _ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)
     with transaction(host.path) as db:
-        data = current(host, db, **ext)
+        data = current(host, db, rows=rows, **ext)
     now = host.clock()
-    return data, {j["operation"]: verdict(data, j, now, **ext)
-                  for j in data["_jobs"] if j["phase"] in ACTIVE and "started" in j}
+    states = {j["operation"]: verdict(data, j, now, **ext)
+              for j in data["_jobs"] if j["phase"] in ACTIVE and "started" in j}
+    if rows:
+        states = {op: (state, why) if state == "usable" or why in CERTAIN else
+                  ("held", f"{why}, or an unreadable assignment explains it") for op, (state, why) in states.items()}
+    return data, states
 
 
 def stopped_commits(host, operation, generation):
@@ -889,10 +913,12 @@ def granted(data):
             for step, grant in live["grants"].items() if isinstance(grant, dict)]
 
 
-def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None, design_dir=None):
+def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None,
+            design_dir=None, save=True):
     """Perform slow Git observations before the GUI transaction. Verify the input again inside."""
     ext = _ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)
-    data = snapshot(host, **ext)
+    data = snapshot(host, **ext, **({} if save else {"save": False}))
+    saved_revision = data.pop("_saved", None)
     active = next((j for j in data["_jobs"] if j["operation"] == operation and j["phase"] in ACTIVE), None)
     if not starting and active and "started" in active:
         state, why = verdict(data, active, now, **ext)
@@ -983,7 +1009,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
 
     def verify(db, job, clock):
         brief = job["brief"]
-        require(revision(current(host, db, **ext)) == revision(data)
+        require(revision(current(host, db, **ext)) == (saved_revision or revision(data))
                 and now <= clock() < live["expires"],
                 "changed or expired assignment")
         try:

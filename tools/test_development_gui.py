@@ -2304,5 +2304,145 @@ class DevelopmentGUI(unittest.TestCase):
     def test_second_round_resumed_build_returns_to_build(self):
         self.redo_after_resume(2, self.failed_round(), "意図外の差分")
 
+    def damage(self, operation, raw, generation=1):
+        """Replace a saved record. Return its bytes, and the whole ledger for a later comparison."""
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            key = operation, generation
+            old, = db.execute("""SELECT CAST(data AS BLOB) FROM gui_jobs
+                WHERE operation=? AND generation=?""", key).fetchone()
+            db.execute("DROP TRIGGER IF EXISTS gui_delegation_receipt")  # It cannot parse the old record either.
+            db.execute("UPDATE gui_jobs SET data=CAST(? AS TEXT) WHERE operation=? AND generation=?", (raw, *key))
+        return old, self.dump()
+
+    def dump(self):
+        with closing(sqlite3.connect(self.g.path)) as db:
+            db.text_factory = bytes
+            return [db.execute(f"SELECT * FROM {name}").fetchall() for name in ("gui_jobs", "gui_mail", "gui_subjects")]
+
+    def unread(self, operation, generation=1):
+        return dict(operation=operation, generation=generation, reason="unreadable: reconcile the saved assignment")
+
+    def send(self, offers, key, actor):
+        """Send the scope of one request to this worker, before any other request."""
+        self.data["free"] = [actor]
+        for row in self.data["board"]["tasks"]:
+            row["priority"] = int(row["id"] != key)
+        self.save()
+        offer = offers[key + "-scope"]
+        self.g.offer(offer["task"], actor, offer["brief"])
+        return offer["task"]
+
+    def test_one_damaged_assignment_hides_no_other_diagnosis(self):
+        offers = self.queue([], "ABC")
+        self.g.complete("ag", self.send(offers, "A", "ag"), "done")
+        self.g.take("claude", self.send(offers, "B", "claude"))
+        run = self.g.take("ag", self.send(offers, "C", "ag"))
+        self.g.host.revoke(self.g.ui["claude"].peer)
+        self.data["live"]["C"]["expires"] = self.g.now
+        self.save()
+        others = [dict(operation="B-scope", generation=1, reason="disconnected"),
+                  dict(operation="C-scope", generation=1, reason="dead: request expired")]
+        self.assertEqual(self.g.host.holds(), others)
+        good = json.loads(self.damage("A-scope", "{")[0])
+        opened = {k: v for k, v in dict(good, phase="confirmed").items() if k != "received"}
+        for raw in ("{", "[]", "", b'{"operation":"\xff"}', *(
+                json.dumps({k: v for k, v in job.items() if k != field})
+                for job in (good, opened) for field in ("brief", "phase"))):
+            with self.subTest(raw=raw):
+                before = self.damage("A-scope", raw)[1]
+                self.assertEqual(self.g.host.holds(), [self.unread("A-scope"), *others])
+                self.assertEqual(self.dump(), before)
+                # The same record still stops every decision.
+                for decide in (dev.snapshot, dev.judge):
+                    with self.assertRaises((*dev.INVALID, sqlite3.OperationalError)):
+                        decide(self.g.host)
+                with self.assertRaisesRegex(ValueError, "reconcile development") if isinstance(raw, str) else (
+                        self.assertRaises(sqlite3.OperationalError)):
+                    self.worker.report("C-scope", 1, run, "done", "proof")
+                self.assertEqual(self.dump(), before)
+        usage = dict(target=self.repo.base, run=run, observed=("ag", "gemini"))
+        with self.assertRaises(sqlite3.OperationalError):
+            self.damage("A-scope", b"\xff")
+            self.release(usage, "C-scope")
+        # A broken control file is no damaged record, and a broken table is no damaged record either.
+        self.damage("A-scope", json.dumps(good))
+        self.assertEqual(self.g.host.holds(), others)
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("ALTER TABLE gui_origins RENAME TO gone")
+        for raw in (json.dumps(good), "{", b"\xff"):
+            self.damage("A-scope", raw)
+            with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+                self.g.host.holds()
+
+    def test_work_resting_on_a_damaged_build_is_never_called_lost(self):
+        self.first_build({})
+        self.start_check()
+        self.assertEqual(self.g.host.holds(), [])
+        good, _ = self.damage("build.1", "{")
+        held, unread = sorted(self.g.host.holds(), key=lambda row: row["operation"] == "build.1")
+        self.assertEqual(unread, self.unread("build.1"))
+        self.assertRegex(held["reason"], "^held: .*, or an unreadable assignment explains it$")
+        self.damage("build.1", good)
+        self.assertEqual(self.g.host.holds(), [])
+        self.live["grants"]["observe"]["operation"] = "other"  # The control file alone shows this one.
+        self.save()
+        self.damage("red.1", "{")
+        self.assertEqual(self.g.host.holds(), [
+            dict(operation="observe.1", generation=1, reason="dead: grant removed or replaced"), self.unread("red.1")])
+
+    def test_a_damaged_older_generation_is_named(self):
+        self.first_inputs({})
+        self.round_step("build", "build.1", content=b"first", via="claude")
+        self.assertEqual(self.g.host.holds(), [])
+        self.damage("build.1", "{")
+        self.assertEqual(self.g.host.holds(), [self.unread("build.1")])
+
+    def test_a_display_saves_no_observation(self):
+        offers = self.queue([], "AB")
+        task = self.send(offers, "A", "ag")
+        run = self.g.take("ag", task)
+        self.worker.report("A-scope", 1, run, "done", "proof")
+        self.g.host.confirm("A-scope", 1, target=task.target, run=run, evidence="proof", decision="done",
+                            observed=("ag", "gemini"), actuals={replace(gui.WEEK, source="ag"): 1})
+        self.g.take("claude", self.send(offers, "B", "claude"))
+        self.data["live"]["B"]["enabled"] = False
+        self.save()
+        root = Path(self.data["orders"]["B"]["root"])
+        (root / "area/owned").write_bytes(b"unseen")
+        self.repo.git("-C", str(root), "commit", "-qam", "unseen")
+        before = self.dump()
+        self.assertEqual(self.g.host.holds(), [
+            dict(operation="B-scope", generation=1, reason="dead: request disabled")])
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.g.source.receive("A-scope", 1, run, "proof"), "done")
+        self.assertIn("discovered", self.g.host.status("B-scope"))  # A receipt does save the new commit.
+
+    def test_a_confirmed_build_that_cannot_be_received_is_held(self):
+        """The same preparation as for a receipt, but without saving what it observed."""
+        self.first_inputs({})
+        with patch.object(self.g.source, "receive") as receive:
+            self.round_step("build", "build.1", content=b"first")
+        args = receive.call_args.args
+        before = self.dump()
+        self.assertEqual(self.g.host.holds(), [])
+        self.assertEqual(self.dump(), before)
+        (self.repo.root / "area/owned").write_bytes(b"late")
+        self.repo.commit()
+        row, = self.g.host.holds()
+        self.assertRegex(row["reason"], "^no-receiver: reconcile development assignment: HEAD changed")
+        self.assertEqual(self.dump(), before)
+        with self.assertRaises(ValueError) as caught:
+            self.g.source.receive(*args)
+        self.assertEqual(row["reason"], f"no-receiver: {caught.exception}")
+        self.repo.git("reset", "-q", "--hard", self.head)
+        self.assertEqual(self.g.host.holds(), [])
+        for raw in ("{", b"\xff"):
+            with self.subTest(raw=raw):
+                before = self.damage("red.1", raw)[1]
+                row, unread = self.g.host.holds()
+                self.assertEqual(unread, self.unread("red.1"))
+                self.assertRegex(row["reason"], "^no-receiver: reconcile development assignment: .")
+                self.assertEqual(self.dump(), before)
+
 
 load_tests = in_workers(globals())

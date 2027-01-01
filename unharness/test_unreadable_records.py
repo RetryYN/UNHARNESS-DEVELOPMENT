@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from gui_relay import Peer, ReceiptDelegation, Session
 from gui_stdio import attach, binding
@@ -53,6 +53,16 @@ class Case(unittest.TestCase):
         self.approved.add(grant)
         self.host.delegate_receipt(grant)
         return grant
+
+    def put(self, raw, op="b"):
+        """Damage a record that the public operations saved."""
+        with closing(sqlite3.connect(self.relay.path)) as db, db:
+            db.execute("DROP TRIGGER IF EXISTS gui_delegation_receipt")
+            self.assertEqual(db.execute("UPDATE gui_jobs SET data=? WHERE operation=?", (raw, op)).rowcount, 1)
+
+    def raw(self, op="b"):
+        with closing(sqlite3.connect(self.relay.path)) as db:
+            return db.execute("SELECT data FROM gui_jobs WHERE operation=?", (op,)).fetchone()[0]
 
     def dump(self):
         with closing(sqlite3.connect(self.relay.path)) as db:
@@ -151,22 +161,95 @@ class Uncollectable(Case):
                 outcomes.append(bool(received))
         self.assertEqual((outcomes.count(True), outcomes.count(False)), (30, 78))
 
+    def refused(self, *args):
+        """What `receive` tells every connection. Empty if one of them is served."""
+        reasons = {}
+        for name, session in self.relay.ui.items():
+            try:
+                session.receive(*args)
+            except ValueError as exc:
+                reasons[name] = str(exc)
+            else:
+                return {}
+        return reasons
+
+    def review(self, op):
+        """`claude` passes the work of `ag`, and the source has not collected the verdict."""
+        task = gui.task_for(op, "review", "tree-work")
+        authors = dict(contributors=(("ag", "gemini"),))
+        self.relay.offer(task, "claude", replace(gui.BRIEF, request="ask-review", remaining=op), **authors)
+        run = self.relay.take("claude", task)
+        self.other.report(op, 1, run, "pass", "proof-" + op)
+        self.host.confirm(op, 1, target=task.target, run=run, evidence="proof-" + op, decision="pass", blind=True,
+                          observed=("claude", "claude"), actuals={replace(gui.WEEK, source="claude"): 2}, **authors)
+        return op, 1, run, "proof-" + op
+
+    def test_a_review_that_lost_its_independence_is_held(self):
+        self.source.receive(*self.confirm("work"))
+        reviews = [self.review(op) for op in ("first", "second")]
+        self.assertEqual(self.host.holds(), [])
+        late = gui.task_for("late", target="tree-late")  # Only the request connects it to both reviews.
+        self.relay.offer(late, "claude", replace(gui.BRIEF, request="ask-review", remaining="late"))
+        run = self.relay.take("claude", late)
+        before = self.dump()
+        self.assertEqual([row["reason"] for row in self.host.holds()], ["no-receiver: unconfirmed-authors"] * 2)
+        self.assertEqual(self.dump(), before)
+        self.other.report("late", 1, run, "done", "proof-late")
+        self.host.confirm("late", 1, target=late.target, run=run, evidence="proof-late", decision="done",
+                          observed=("claude", "claude"), actuals={replace(gui.WEEK, source="claude"): 2})
+        self.source.receive("late", 1, run, "proof-late")
+        before = self.dump()
+        self.assertEqual(self.host.holds(), [
+            dict(operation=op, generation=1, reason="no-receiver: reviewer not independent")
+            for op in ("first", "second")])
+        self.assertEqual(self.dump(), before)
+        for args in reviews:
+            self.assertEqual(self.refused(*args)["codex"], "reviewer not independent")
+
+    def test_a_review_is_held_while_another_damaged_record_hides_its_authors(self):
+        self.source.receive(*self.confirm("work"))
+        args = self.review("check")
+        good = self.raw("work")
+        for raw in ("{", "{}", b"\xff", None):
+            with self.subTest(raw=raw):
+                self.put(raw or "{}", "work")
+                if raw is None:  # Text that SQLite itself cannot decode.
+                    with closing(sqlite3.connect(self.relay.path)) as db, db:
+                        db.execute("UPDATE gui_jobs SET data=CAST(x'22ff22' AS TEXT) WHERE operation='work'")
+                row, = [row for row in self.host.holds() if row["operation"] == "check"]
+                self.assertRegex(row["reason"], "^no-receiver: .")
+                with self.assertRaises((ValueError, KeyError)):
+                    self.source.receive(*args)
+        self.put(good, "work")
+        self.assertEqual(self.host.holds(), [])
+
+    def test_a_broken_delegation_check_is_no_refusal(self):
+        """Its exception reaches the host as the same one that `receive` raises. A refusal stays a refusal."""
+        args = self.confirm("one")
+        self.grant(args, self.other.peer, "approval-1")
+        for error in (ValueError("bug"), TypeError("bug"), KeyError("bug"), AttributeError("bug"),
+                      RecursionError("bug"), RuntimeError("bug"), sqlite3.OperationalError("bug")):
+            def broken(grant):
+                raise error
+            with self.subTest(error=error), patch.object(self.host, "_verify_receipt_delegation", broken):
+                for read in (self.host.holds, lambda: self.other.receive(*args)):
+                    with self.assertRaises(type(error)) as caught:
+                        read()
+                    self.assertIs(caught.exception, error)
+
+        def unavailable(grant):
+            raise OSError("evidence store")
+        for check in (unavailable, lambda grant: False, lambda grant: 1, None):
+            with self.subTest(check=check), patch.object(self.host, "_verify_receipt_delegation", check):
+                self.assertEqual([row["reason"] for row in self.host.holds()],
+                                 ["no-receiver: unverified receipt delegation"])
+
 
 class Unreadable(Case):
     def setUp(self):
         super().setUp()
         for op in ("a", "c"):
             self.offer(op)
-
-    def put(self, raw, op="b"):
-        """Damage a record that the public operations saved."""
-        with closing(sqlite3.connect(self.relay.path)) as db, db:
-            db.execute("DROP TRIGGER IF EXISTS gui_delegation_receipt")
-            self.assertEqual(db.execute("UPDATE gui_jobs SET data=? WHERE operation=?", (raw, op)).rowcount, 1)
-
-    def raw(self, op="b"):
-        with closing(sqlite3.connect(self.relay.path)) as db:
-            return db.execute("SELECT data FROM gui_jobs WHERE operation=?", (op,)).fetchone()[0]
 
     def check(self, sessions, *, held=None):
         """Nobody loses `a` and `c`, and only the host may learn that anything is wrong with `b`."""
@@ -237,6 +320,54 @@ class Unreadable(Case):
         with patch.object(self.host, "_verify", lambda job: job["brief"].get("question") == gui.BRIEF.question):
             self.check((self.source, self.worker), held=True)
 
+    def test_a_damaged_delegation_or_decision_is_named(self):
+        args = self.confirm("b")
+        plain = json.loads(self.raw())
+        self.grant(args, self.other.peer, "approval-b")
+        good = json.loads(self.raw())
+        self.check((self.source,), held=False)
+        rows = [dict(good, receipt_delegations=value) for value in ({}, [], None, "x", 7, [7], [{}], [None])]
+
+        def damage(path, *values):
+            for value in values:
+                job = json.loads(json.dumps(good))
+                *parents, last = path
+                place = job
+                for name in parents:
+                    place = place[name]
+                if value is ...:
+                    del place[last]
+                else:
+                    place[last] = value
+                rows.append(job)
+
+        entry = "receipt_delegations", 0
+        for name in good["receipt_delegations"][0]["grant"]:
+            damage((*entry, "grant", name), ..., None, [], {}, True)
+        damage((*entry, "grant", "scope"), "abc", ["a", 7, "c"])
+        damage((*entry, "grant", "extra"), "x")
+        for name, values in (("actor", (..., None, [], 7)), ("epoch", (..., None, "1", True, 2**70)),
+                             ("extra", ("x",))):
+            damage((*entry, "grant", "recipient", name), *values)
+        damage((*entry, "granted"), ..., None, "1", [], -1, True)
+        damage((*entry, "revoked"), None, "1", [])
+        for name in ("confirmed", "submitted", "started", "acknowledged"):
+            damage((name,), ..., None, "1", [], True, -1)
+        for name in ("declared", "withdrawn", "successor"):  # Optional, but not of any type.
+            damage((name,), 7, None)
+        rows += [{k: v for k, v in job.items() if k != "confirmed"} for job in (plain, good)]
+        for job in rows:
+            with self.subTest(job={k: v for k, v in job.items() if good.get(k) != v}):
+                self.put(json.dumps(job))
+                self.check((self.source, self.worker), held=True)
+
+    def test_an_older_record_without_optional_fields_is_not_damaged(self):
+        self.confirm("b")
+        job = json.loads(self.raw())
+        del job["declared"], job["auxiliary"], job["brief"]["evidence"], job["brief"]["previous"]
+        self.put(json.dumps(job))
+        self.check((self.source, self.worker), held=False)
+
     def test_a_recipient_or_epoch_that_sqlite_cannot_bind_is_a_damaged_record(self):
         self.offer("b")
         started = json.loads(self.raw())
@@ -263,10 +394,10 @@ class Unreadable(Case):
         self.source.receive(*args)
         good = json.loads(self.raw())
         self.host._control = "control"
-        stub = SimpleNamespace(INVALID=(KeyError,), judge=lambda host: (None, {}))
+        stub = SimpleNamespace(INVALID=(KeyError,), judge=lambda host, **rows: (None, {}))
         with patch.dict(sys.modules, development=stub):
-            for judge, field, held in ((stub.judge, "brief", False), (lambda host: {}["brief"], "brief", True),
-                                       (lambda host: {}["live"], None, False)):
+            for judge, field, held in ((stub.judge, "brief", False), (lambda host, **rows: {}["brief"], "brief", True),
+                                       (lambda host, **rows: {}["live"], None, False)):
                 with self.subTest(field=field, held=held):
                     stub.judge = judge
                     self.put(json.dumps({k: v for k, v in good.items() if k != field}))
@@ -329,6 +460,31 @@ class Unreadable(Case):
                     for read in (self.host.holds, self.source.active):
                         with self.assertRaisesRegex(error, "decoder bug"):
                             read()
+
+    def test_a_broken_verifier_shows_through_a_damaged_record(self):
+        """The list goes on only if the damage alone made the check fail."""
+        self.offer("b")
+        good = json.loads(self.raw())
+        for field in ("expires", "target", "brief", "source", "phase", "writers"):
+            self.put(json.dumps({k: v for k, v in good.items() if k != field}))
+            for error in (ValueError, TypeError, KeyError, AttributeError, RecursionError, RuntimeError):
+                def broken(job):
+                    if job["operation"] == "b":
+                        raise error("decoder bug")
+                    return True
+                with self.subTest(field=field, error=error), patch.object(self.host, "_verify", broken):
+                    with self.assertRaisesRegex(error, "decoder bug"):
+                        self.host.holds()
+                    if field != "source":  # Otherwise nobody can tell that the work is theirs.
+                        with self.assertRaisesRegex(error, "decoder bug") as caught:
+                            self.source.active()
+                        self.assertIsNone(caught.exception.__context__)
+                    self.assertEqual(self.other.active(), [])
+            for check in (lambda job: job["brief"]["question"] and job["target"] and job["expires"] > 0,
+                          lambda job: False, Mock(side_effect=OSError)):
+                with self.subTest(field=field, check=check), patch.object(
+                        self.host, "_verify", lambda job: job["operation"] != "b" or check(job)):
+                    self.check((self.source, self.worker), held=True)
 
     def test_a_failing_database_is_never_taken_for_a_damaged_record(self):
         self.offer("b")

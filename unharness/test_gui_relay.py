@@ -1310,8 +1310,9 @@ class ExpirySeals(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
         holds = [h for h in self.host.holds() if h["operation"] == t.operation]
-        self.assertEqual([h["reason"] for h in holds], ["expired-unsettled"])
-        self.assertEqual(self.host.expire(t.operation, 1, unused_proof="unused-wend"), "expired")
+        self.assertEqual(holds, [])
+        with self.assertRaisesRegex(ValueError, "not an expired unstarted assignment"):
+            self.host.expire(t.operation, 1, unused_proof="unused-wend")
 
     def test_job_expires_seals_permanently_and_read_only_ops_do_not_write(self):
         deadline = 200
@@ -1367,7 +1368,9 @@ class ExpirySeals(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
         holds = [h for h in self.host.holds() if h["operation"] == t.operation]
-        self.assertEqual([h["reason"] for h in holds], ["expired-unsettled"])
+        self.assertEqual(holds, [])
+        with self.assertRaisesRegex(ValueError, "not an expired unstarted assignment"):
+            self.host.expire(t.operation, 1, unused_proof="unused-peer")
 
     def test_started_timestamp_uses_actual_time_after_transient_future_failure(self):
         t = self.offer_and_ack("clock-sep", brief=replace(BRIEF, remaining="rc", deadline=400))
@@ -1423,3 +1426,66 @@ class ExpirySeals(unittest.TestCase):
         # Separate unexpired job still starts normally
         self.assertTrue(self.ui["ag"].start(other.operation, 1, other.target, BRIEF.question)["start"])
         self.assertEqual(self.seal_rows(), [])
+
+    def test_stale_reading_does_not_block_send_or_ack_and_unprotect_unblocks_start(self):
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 100, 60))
+        t = task_for("stale-send-ack")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rsa", deadline=300),
+                           t, [candidate("ag", t)], defer=True)
+        # Medium 1: stale reading must not block send or ack on normal clock
+        self.now = 100
+        self.assertEqual(self.source.send(t.operation, 1), "offered")
+        notice, = [n for n in self.ui["ag"].listen() if n["operation"] == t.operation and n["kind"] == "request"]
+        self.assertEqual(self.ui["ag"].ack(notice["seq"]), "acknowledged")
+        # start refuses while reading is stale and protect=True
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Rollback with protect=True still refuses with clear reason
+        self.now = 99
+        with self.assertRaisesRegex(ValueError, "stale balance reading"):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Medium 3: disabling protect unblocks the same reservation without a new reading
+        self.host.ledger.configure(w, Policy(cap=60, protect=False))
+        self.now = 101
+        self.assertTrue(self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)["start"])
+
+    def test_send_epoch_int64_max_refuses_with_value_error_not_overflow(self):
+        # Low 7: epoch = 2**63 - 1 must raise ValueError, never OverflowError, and still seal
+        max_epoch = 2 ** 63 - 1
+        src_c = candidate("codex", TASK)
+        self.source = self.host.bind(Peer("codex", max_epoch), src_c.route, "openai", 150)
+        t = task_for("max-epoch-send")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rme", deadline=300),
+                           t, [candidate("ag", t)], defer=True)
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t.operation, 1)
+        rows = [tuple(r) for r in self.seal_rows() if r[0] == t.operation]
+        self.assertIn(("max-epoch-send", 1, "peer", "codex", max_epoch), rows)
+
+    def test_send_expiry_and_worker_peer_expiry_block_rollback(self):
+        # Low 8: send refused by job expires or worker peer expires must stay refused on rollback
+        deadline = 200
+        t1 = task_for("send-exp")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rse1", deadline=deadline),
+                           t1, [candidate("ag", t1)], defer=True)
+        self.now = deadline
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.source.send(t1.operation, 1)
+        self.now = deadline - 1
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.source.send(t1.operation, 1)
+
+        self.now = 11
+        c = candidate("ag", TASK)
+        self.ui["ag"] = self.host.bind(Peer("ag", 2), c.route, "gemini", 150)
+        t2 = task_for("send-worker-exp")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rse2", deadline=300),
+                           t2, [candidate("ag", t2)], defer=True)
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t2.operation, 1)
+        self.now = 149
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t2.operation, 1)

@@ -368,11 +368,6 @@ class Dispatch:
 
     def _precheck(self, db, job, host=None):
         at = host.clock() if host is not None else self._now()
-        if host is not None and _has_table(db, "gui_job_seals"):
-            sealed = job_seal_error(db, host, job, at)
-            if sealed:
-                return (f"{sealed}: not handled by this command, close the work with the supervisor"
-                        if sealed == "expired" else sealed)
         why = self.problem(job, _db=db, now=at)
         if why:
             return why
@@ -386,6 +381,11 @@ class Dispatch:
                 _current(db, self._scope, self.peer(actor), at)
         except dev.INVALID as exc:  # A missing seat must not hide the state of the other work.
             return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
+        if host is not None and _has_table(db, "gui_job_seals"):
+            sealed = job_seal_error(db, host, job, at)
+            if sealed:
+                return (f"{sealed}: not handled by this command, close the work with the supervisor"
+                        if sealed == "expired" else sealed)
         return None
 
     def blocked(self, db, job, check, host=None):
@@ -690,7 +690,25 @@ class Dispatch:
         if not found and job["phase"] == "offered":
             with self._tx(host, configured, seal_operation=operation, prep_now=listen_at):
                 pass
-        out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
+        max_at = [listen_at]
+        orig_clock = host._raw_clock
+
+        def tracking_clock():
+            val = orig_clock()
+            if val > max_at[0]:
+                max_at[0] = val
+            return val
+
+        host._raw_clock = tracking_clock
+        try:
+            out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
+        except ValueError:
+            host._raw_clock = orig_clock
+            with self._tx(host, configured, seal_operation=operation, prep_now=max_at[0]):
+                pass
+            raise
+        finally:
+            host._raw_clock = orig_clock
         self.keep(job, "start", message, body)  # Only an accepted reply uses up its message ID.
         return dict(out, next="sending, for the start confirmation")
 

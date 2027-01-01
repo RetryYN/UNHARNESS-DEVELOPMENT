@@ -1400,15 +1400,20 @@ class WorkerDispatch(unittest.TestCase):
         ledger_path = self.dir / "ledger.sqlite"
         base_ledger = ledger_path.read_bytes()
 
-        for axis in ("job_expires", "lead_peer"):
+        for axis in ("job_expires", "lead_peer", "worker_peer"):
             ledger_path.write_bytes(base_ledger)
             if axis == "job_expires":
                 deadline = job["expires"]
-            else:
+            elif axis == "lead_peer":
                 deadline = self.now + 600_000
                 with wd.transaction(host.path) as db:
                     db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
                                (deadline, host.scope, self.config["lead"]))
+            else:
+                deadline = self.now + 600_000
+                with wd.transaction(host.path) as db:
+                    db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                               (deadline, host.scope, job["actor"]))
             saved_ledger = ledger_path.read_bytes()
 
             reads = [0]
@@ -1463,7 +1468,7 @@ class WorkerDispatch(unittest.TestCase):
         self.assertEqual(len(notices), 1)
         with self.assertRaisesRegex(ValueError, "inactive connection: lead"):
             session.ack(notices[0]["seq"])
-        with self.assertRaisesRegex(ValueError, "inactive connection: lead"):
+        with self.assertRaisesRegex(ValueError, "not ready"):
             session.start(OP, job["generation"], job["target"], job["brief"]["question"])
         # Reconnect lead with epoch + 1 -> same reservation succeeds
         with wd.transaction(host.path) as db:
@@ -1472,6 +1477,79 @@ class WorkerDispatch(unittest.TestCase):
         self.edited(lambda c: c["seats"]["lead"].update(epoch=c["seats"]["lead"]["epoch"] + 1))
         with patch.object(wd, "now_ms", return_value=lead_exp - 1):
             self.ok("sending", OP)
+
+    def test_stale_reading_does_not_block_letter_or_sending(self):
+        # Medium 1: protect=True stale reading must not stop Dispatch.letter or Dispatch.sending
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        w = wd.Dispatch(self.host).window(job["actor"])
+        host.ledger.configure(w, wd.Policy(cap=self.config["runs"], protect=True))
+        from allowance import Reading
+        stale_at = self.now + 100
+        host.ledger.observe(w, Reading(1, stale_at, 60))
+        with patch.object(wd, "now_ms", return_value=stale_at):
+            self.ok("letter", OP)
+            self.ok("sending", OP)
+
+    def test_direct_session_start_succeeds_after_lead_expiry_on_normal_clock(self):
+        # Medium 2: Session.start must not seal lead itself on a normal clock
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        lead_exp = job["issued"] + 100
+        self.assertLess(lead_exp, job["expires"])
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        host.clock = lambda: lead_exp + 1
+        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(session.ack(notices[0]["seq"]), "acknowledged")
+        out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(out["start"])
+
+    def test_shortened_live_expires_seals_rollback_and_recovers_when_extended(self):
+        # Medium 4 & Low 9: shorten live.A.expires < job["expires"] after reserve
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        booked = json.loads(self.control.read_bytes())
+        orig_exp = booked["live"]["A"]["expires"]
+        short_exp = job["issued"] + 600_000
+        self.assertLess(short_exp, job["expires"])
+        self.assertLess(short_exp, orig_exp)
+        shortened = deepcopy(booked)
+        shortened["live"]["A"]["expires"] = short_exp
+        self.write("control.json", shortened)
+        ack_args = self.reply("start", self.ack(), "m-start")
+        # Exact boundary refuses and seals ('live', 'A', short_exp)
+        with patch.object(wd, "now_ms", return_value=short_exp):
+            self.refused("", *ack_args)
+        # 1ms rollback still refuses while live.A.expires == short_exp
+        with patch.object(wd, "now_ms", return_value=short_exp - 1):
+            self.refused("live expires", *ack_args)
+        # Restoring original live.A.expires > short_exp lets start succeed
+        self.write("control.json", booked)
+        with patch.object(wd, "now_ms", return_value=short_exp + 1):
+            out = self.ok(*ack_args)
+        self.assertTrue(out["start"])
+
+    def test_sealed_assignment_hidden_from_listen_and_active_after_rollback(self):
+        # Low 10: permanently sealed job must not reappear in listen()/active() after clock rollback
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        deadline = job["expires"]
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.refused("expired", "sending", OP)
+        host.clock = lambda: deadline - 1
+        self.assertFalse(any(n["operation"] == OP for n in session.listen()))
+        self.assertFalse(any(a["operation"] == OP for a in session.active()))
 
 
 if __name__ == "__main__":

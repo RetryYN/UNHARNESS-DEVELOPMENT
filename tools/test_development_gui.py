@@ -1816,6 +1816,29 @@ class DevelopmentGUI(unittest.TestCase):
                     terminated=True, children_terminated=True, edits_saved=True)
         return self.g.host.record_stop(operation, 1, **(data | changed))
 
+    def test_review_expires_between_judgment_and_ledger_entry(self):
+        self.first_build({"test.1": "test"})
+        held = self.start_check()
+        with self.assertRaisesRegex(ValueError, "unrelated stop"):
+            self.release(held)
+        judge = dev.judge
+
+        def delayed(host):
+            result = judge(host)
+            self.assertEqual(result[1]["observe.1"][0], "usable")
+            self.g.now += 1
+            return result
+
+        with patch.object(dev, "judge", delayed):
+            self.live["expires"] = self.g.now + 1
+            self.save()
+            reasons = {r["operation"]: r["reason"] for r in self.g.host.holds()}
+            self.assertEqual(reasons["observe.1"], "dead: request expired")
+            self.live["expires"] = self.g.now + 1
+            self.save()
+            self.assertEqual(self.release(held), "stopped")
+        self.assertEqual(self.release(held), "stopped")
+
     def returned_review(self, phase="started"):
         """The test returns build.1 while observe.1 is still open."""
         self.first_build({"test.1": "実装差"})

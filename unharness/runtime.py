@@ -1,7 +1,7 @@
 """Local receiver. Only dispatch/status are agent-facing. The host runs the read-only operations list
 from the CLI, and owns the ledger and grants."""
 from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -107,11 +107,12 @@ class Ticket:
         return json.dumps([self.tenant, self.contract, self.project])
 
     def encode(self):
-        if any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in asdict(self).values()):
+        fields = vars(self)  # All values are plain strings, so no deep copy is needed.
+        if any(not isinstance(x, str) or not x.strip() or x != x.strip() for x in fields.values()):
             raise ValueError("incomplete binding")
         if self.step not in COMMANDS or self.unit != "launch":
             raise ValueError("unsupported task or unit")
-        return json.dumps(asdict(self), sort_keys=True)
+        return json.dumps(fields, sort_keys=True)
 
 
 SCHEMA = """
@@ -387,60 +388,136 @@ def existing(db, key):
     return dict(row) if row else None
 
 
-def _rows(db, ns):
-    """Load what the list needs and decide nothing, because writers wait until this transaction ends."""
-    def read(columns, table):
-        return db.execute(f"SELECT {columns} FROM {table}").fetchall()
+def _unrepeated(rows, schema, table, *columns):
+    """Whether the key constraint still holds, or no row repeats the key that lost it."""
+    return rows("""SELECT 1 FROM pragma_index_list(?2,?1) i WHERE "unique" AND NOT partial AND (
+                       SELECT group_concat(coalesce(name,'')) FROM pragma_index_info(i.name,?1))=?3""",
+                schema, table, ",".join(columns)) or not rows(
+        f"SELECT 1 FROM {schema}.{table} GROUP BY {','.join(columns)} HAVING count(*)>1 LIMIT 1")
 
+
+def _rows(db, me):
+    """Load this actor's visible rows and every row whose identity SQL cannot prove. Parse after writers may continue.
+
+    Every row gets the same scan, and only visible rows cost more, so the time does not count hidden operations.
+    """
+    def rows(sql, *values):
+        return db.execute(sql, values).fetchall()
+
+    def same(a, b):
+        return " AND ".join(f"{a}.{column}={b}.{column}" for column in ("ns", "actor", "op"))
+
+    def quoted(condition):
+        """Ticket.encode() also escapes non-ASCII text. SQLite does not, but is faster for the rest.
+
+        Only a condition after WHEN stops at the first match. Elsewhere SQLite may call both functions.
+        """
+        return f"({condition.format(quote='json_quote')} OR {condition.format(quote='dumps')})"
+
+    db.create_function("dumps", 1, json.dumps, deterministic=True)
     paired = check_pair(db, uri=True)
-    tables = {name for name, in read("name", "main.sqlite_schema WHERE type='table'")}
+    tables = {name for name, in rows("SELECT name FROM main.sqlite_schema WHERE type='table'")}
     if "watch_record" in tables and not paired:
         raise ValueError("supervision record without its pair")
-    tasks, hidden = read("ns,actor,op,ticket", "tasks"), read("ns,actor,op", "hidden_history")
+    sides = ("main", "observer") if paired else ()
+    # Repeated hidden rows are counted below. Two launches of one operation differ in their reservation, so one is a stray.
+    operation, claim = ("ns", "actor", "op"), ("ns", "reservation")
+    keys = [("main", "tasks", *operation), ("main", "launches", *claim),
+            *((side, "watch_record", *operation) for side in sides)]
+    # Nobody can tell whom these rows concern. They name their owner once or belong to a pair that disagrees.
+    detached = []
+    pending = "0"  # Ledgers predating this optional table have no start evidence to compare.
+    if "pending_starts" in tables:
+        keys.append(("main", "pending_starts", *claim))
+        link = "p.ns=l.ns AND p.reservation=l.reservation"
+        detached.append(f"pending_starts p WHERE NOT EXISTS (SELECT 1 FROM launches l WHERE {link})")
+        pending = f"EXISTS (SELECT 1 FROM pending_starts p WHERE {link})"
+    for side, other in zip(sides, reversed(sides)):
+        detached.append(f"""{side}.watch_record w WHERE NOT EXISTS (
+            SELECT 1 FROM tasks t, launches l, {other}.watch_record o
+            WHERE {same('t', 'w')} AND {same('l', 'w')} AND {same('o', 'w')}
+            AND t.ticket=w.ticket AND l.reservation=w.reservation)""")
+    hidden = {number for number, in rows(f"SELECT t.rowid FROM hidden_history h CROSS JOIN tasks t ON {same('t', 'h')}")}
+    if (not all(_unrepeated(rows, *key) for key in keys)
+            or len(hidden) != rows("SELECT count(*) FROM hidden_history")[0][0]
+            or any(rows(f"SELECT 1 FROM {source} LIMIT 1") for source in detached)):
+        raise ValueError("records of different launches")
+
+    # Ticket.encode() escapes quotes inside a value, so a fragment that starts with one is never part of a value.
+    tasks, unproven = [], []
+    spaces = rows("SELECT DISTINCT ns FROM tasks")
+    only = "+" if len(spaces) == 1 else ""  # An index that selects every row is slower than none. "+" avoids it.
+    for ns, in spaces:
+        names = json.loads(ns)
+        if json.dumps(names) != ns:
+            raise ValueError("damaged namespace")
+        tenant, contract, project = map(json.dumps, names)
+        end = f'", "tenant": {tenant}, "unit": "launch"}}'.encode()
+        actor = quoted("""instr(ticket,'{{"actor": '||{quote}(actor)||', "assignment": "')=1""")
+        op = quoted("""instr(ticket,?6||{quote}(op)||', "plan": "')""")
+        # CASE also fixes the order. Looking for hidden rows of this actor only would reveal how many there are.
+        for number, *owner, op, ticket in rows(f"""SELECT rowid,ns,actor,op,ticket FROM tasks WHERE {only}ns=?3 AND (
+                CASE WHEN rowid IN (SELECT value FROM json_each(?8)) THEN 0 ELSE actor=?2 AND ns=?1 END OR CASE
+                WHEN typeof(ticket)='text' AND typeof(actor)='text' AND typeof(op)='text'
+                AND substr(CAST(ticket AS BLOB),?4)=?5 AND {actor} AND {op} AND instr(ticket,?7) THEN 0 ELSE 1 END)""",
+                *me, ns, -len(end), end, f'", "contract": {contract}, "operation": ', f'", "project": {project}, "res',
+                json.dumps([*hidden])):
+            if (*owner,) == me and number not in hidden:
+                tasks.append((number, op, ticket))
+            else:
+                unproven.append((*owner, ticket))
     # Undecodable text in a receipt concerns only its own operation. It never equals an identity.
     db.text_factory = lambda raw: raw.decode("utf-8", "surrogateescape")
-    launches = read("ns,actor,op,reservation,pool,state,started,finished,code", "launches")
-    # Ledgers predating this optional table have no start evidence to compare.
-    pending = read("ns,reservation", "pending_starts") if "pending_starts" in tables else []
-    records = [read("ns,actor,op,reservation,ticket,phase,child,started,ended,code,outcome,reaped,owner,receiver,expires",
-                    f"{schema}.watch_record") if paired else [] for schema in ("main", "observer")]
+    claimed = quoted("""instr(ticket,'", "reservation": '||{quote}(l.reservation)||', "run": "')""")
+    strays = [tuple(row) for row in rows(f"""SELECT l.ns,l.actor,l.reservation
+        FROM launches l LEFT JOIN tasks t ON {same('t', 'l')}
+        WHERE CASE WHEN typeof(l.reservation)='text' AND {claimed} THEN 0 ELSE 1 END""")]
+    holders = rows("SELECT ns,actor,ticket FROM tasks") if strays else []
+    shown, numbers = "json_each(?1) n CROSS JOIN tasks t ON t.rowid=n.value", json.dumps([row[0] for row in tasks])
+    launches = rows(f"""SELECT t.rowid,l.pool,l.state,l.started,l.finished,l.code,{pending}
+        FROM {shown} CROSS JOIN launches l ON {same('l', 't')}""", numbers)
+    records = [rows(f"""SELECT t.rowid,phase,child,started,ended,code,outcome,reaped,owner,receiver,expires
+        FROM {shown} CROSS JOIN {side}.watch_record l ON {same('l', 't')}""", numbers) for side in sides]
     try:
-        observed = db.execute("SELECT run,step,seq,data FROM observed WHERE ns=?", (ns,)).fetchall()
+        observed = rows(f"""SELECT run,step,seq,data FROM observed WHERE ns=?2 AND (run,step) IN (
+            SELECT json_extract(ticket,'$.run'),json_extract(ticket,'$.step') FROM {shown}
+            WHERE instr(ticket,'"target": "scope-v1:'))""", numbers, me[0])
     except sqlite3.Error:
         observed = []  # Only the comparison with the current target depends on it.
-    return (tasks, hidden, launches, pending, records), observed
+    return (unproven, strays, holders), (tasks, launches, records), observed
 
 
-def _unique(rows, width):
-    """Index rows by identity. A lost key constraint must not let the last row win."""
-    found = {tuple(row[:width]): row for row in rows}
-    if len(found) != len(rows):
-        raise ValueError("repeated identity")
-    return found
+def _elsewhere(me, unproven, strays, holders):
+    """Raise unless each damaged row is provably another actor's: both copies of its owner name the same one.
 
-
-def _ledger(tasks, hidden, launches, pending, records):
-    """Join every record to the one launch it describes, or raise unless all identities agree.
-
-    Matching a damaged identity by its remains could reveal hidden work or call a started operation unprocessed.
+    Guessing from fewer remains could reveal hidden work or call a started operation unprocessed.
     """
-    tasks, hidden, receipts = _unique(tasks, 3), _unique(hidden, 3), _unique(launches, 3)
-    tickets = {}
-    for key, (*_, encoded) in tasks.items():
-        t = tickets[key] = Ticket(**json.loads(encoded))
-        if key != (t.namespace, t.actor, t.operation) or encoded != t.encode():
+    def named(ticket):
+        t = json.loads(ticket)
+        return json.dumps([t[name] for name in ("tenant", "contract", "project")]), t["actor"], t["reservation"]
+
+    held = {}
+    for ns, actor, ticket in holders:
+        held.setdefault((ns, named(ticket)[2]), set()).add((ns, actor))
+    owners = [((ns, actor), {named(ticket)[:2]}) for ns, actor, ticket in unproven]
+    owners += [((ns, actor), held.get((ns, reservation))) for ns, actor, reservation in strays]
+    if any(owner == me or copies != {owner} for owner, copies in owners):
+        raise ValueError("damaged identity")
+
+
+def _ledger(me, tasks, launches, records):
+    """Join this actor's records to the one launch that each registration describes."""
+    records = [{number: tuple(values) for number, *values in side} for side in records]
+    receipts = {number: (values, pending, [side[number] for side in records if number in side])
+                for number, *values, pending in launches}
+    names, actor = json.loads(me[0]), me[1]
+    listed = []
+    for number, op, encoded in tasks:
+        t = Ticket(**json.loads(encoded))
+        if [t.tenant, t.contract, t.project, t.actor, t.operation] != [*names, actor, op] or encoded != t.encode():
             raise ValueError("damaged registration")
-    claims = _unique([(key[0], row[3]) for key, row in receipts.items()], 2)
-    pending, (left, right) = _unique(pending, 2), (_unique(rows, 3) for rows in records)
-    if (not hidden.keys() <= tickets.keys() or not pending.keys() <= claims.keys()
-            or left.keys() != right.keys() or not left.keys() <= receipts.keys()
-            or any(row[3] != tickets[key].reservation for key, row in receipts.items())
-            or any(tuple(row[3:5]) != (tickets[key].reservation, tasks[key][3])
-                   for side in (left, right) for key, row in side.items())):
-        raise ValueError("records of different launches")
-    return tickets, hidden, {
-        key: (row[4:], (key[0], row[3]) in pending, [tuple(side[key][5:]) for side in (left, right) if key in side])
-        for key, row in receipts.items()}
+        listed.append((op, t, receipts.get(number)))
+    return sorted(listed, key=lambda row: row[0])
 
 
 def _receipt(t, evidence, now):
@@ -530,22 +607,23 @@ class Receiver:
                 db.execute("BEGIN")
                 if db.execute("PRAGMA encoding").fetchone()[0].upper() != "UTF-8":
                     return {"state": "reconcile"}
-                rows, observed = _rows(db, self.identity[0])
+                damaged, mine, observed = _rows(db, self.identity)
                 now = now_ms()
-            tasks, hidden, receipts = _ledger(*rows)
-            observed = _unique(observed, 2)
-            for key, t in sorted(tasks.items()):
-                if key[:2] != self.identity or key in hidden:
-                    continue
+            _elsewhere(self.identity, *damaged)
+            listed = _ledger(self.identity, *mine)
+            seen = {tuple(row[:2]): row for row in observed}
+            if len(seen) != len(observed):
+                raise ValueError("repeated identity")
+            for op, t, evidence in listed:
                 try:
                     if t.target.startswith("scope-v1:"):
                         from handoff import bound
-                        current = t.target == bound(observed.get((t.run, t.step)), t, base)[0]
+                        current = t.target == bound(seen.get((t.run, t.step)), t, base)[0]
                     else:
                         current = t.target == base
                 except (TypeError, ValueError, KeyError, RecursionError):
                     current = False
-                receipt = _receipt(t, receipts[key], now) if key in receipts else {"state": "unprocessed"}
+                receipt = _receipt(t, evidence, now) if evidence else {"state": "unprocessed"}
                 group = {"unprocessed": "unprocessed", "finished": "confirmed"}.get(receipt["state"], "unresolved")
                 groups[group].append(dict(receipt, operation=t.operation, target=t.target, current=current))
         except Exception:  # Includes any failure of the host's verifier.

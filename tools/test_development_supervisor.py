@@ -483,6 +483,37 @@ class HostLoop(unittest.TestCase):
         self.assertEqual([peer.actor for peer, _ in permit.routes], ["claude"])
 
         # (f) max_operations cap across restart (separate fixture to avoid double use_development).
+    def test_mandate_lost_at_grant_lock_leaves_no_permit_or_row(self):
+        import runtime
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        lock = runtime.lock_step
+        for change in ("expiry", "revocation"):
+            lost = False
+            mandate = self.make_mandate(is_revoked=lambda: lost and change == "revocation")
+
+            def acquire(db, *args, **kw):
+                nonlocal lost
+                result = lock(db, *args, **kw)
+                if candidate.called:
+                    lost = True
+                return result
+
+            def clock():
+                return mandate.expires if lost and change == "expiry" else 11
+
+            with self.subTest(change=change), patch.object(host, "clock", clock), \
+                    patch.object(supervisor, "Permit", wraps=supervisor.Permit) as candidate, \
+                    patch.object(runtime, "lock_step", acquire):
+                result = supervisor.materialize_permits(host, (mandate,))
+                self.assertTrue(lost)
+                self.assertEqual(result, ({}, {}))
+                with runtime.transaction(host.path) as db:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='gui_mandate_grants'").fetchone():
+                        self.assertEqual(db.execute("SELECT count(*) FROM gui_mandate_grants WHERE scope=?",
+                                                    (host.scope,)).fetchone()[0], 0)
+
     def test_mandate_max_operations_cap_across_restart(self):
         self._setup_roadmap_five_tasks()
         before_bytes = self.case.path.read_bytes()

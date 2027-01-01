@@ -601,8 +601,11 @@ def materialize_permits(host, mandates, *, permits=None):
                     fresh_live = raw_live_map.get(key)
                     fresh_snap = fresh_live.get("snapshot") if isinstance(fresh_live, dict) else None
                     fresh_grants = fresh_live.get("grants") if isinstance(fresh_live, dict) else None
+                    # Selection precedes the write lock. A mandate may lapse or be withdrawn while waiting.
                     if (
-                        not isinstance(fresh_live, dict)
+                        not _mandate_active(m, host.clock())
+                        or not now <= host.clock() < generated[op].deadline
+                        or not isinstance(fresh_live, dict)
                         or not isinstance(fresh_snap, dict)
                         or fresh_snap.get("run") != run
                         or not isinstance(fresh_grants, dict)

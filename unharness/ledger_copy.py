@@ -60,7 +60,7 @@ def backup(source, output):
     for db in (source.resolve(), Path(str(source.resolve()) + ".watch")):
         for suffix in ("", "-journal", "-wal", "-shm"):
             require(output.resolve() != Path(str(db) + suffix))
-    with TemporaryDirectory(dir=output.parent) as tmp:
+    with TemporaryDirectory(dir=output.parent, prefix=".uh-copy-") as tmp:
         folder = Path(tmp)
         archive = folder / "archive"
         with runtime.transaction(source) as lock:
@@ -68,8 +68,17 @@ def backup(source, output):
             for name in names:
                 path = source if name == "ledger" else Path(str(source) + ".watch")
                 with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
-                    with closing(sqlite3.connect(folder / name)) as writer:
+                    with closing(sqlite3.connect(":memory:")) as writer:
                         reader.backup(writer)
+                        if name == "ledger":
+                            hidden = list(writer.execute("SELECT ns,actor,op FROM hidden_history ORDER BY ns,actor,op"))
+                            (folder / "hidden").write_text(json.dumps(hidden), encoding="ascii")
+                            writer.execute("UPDATE live SET enabled=0")
+                            writer.execute("INSERT OR IGNORE INTO hidden_history SELECT ns,actor,op FROM tasks")
+                            writer.commit()
+                        with closing(sqlite3.connect(folder / name)) as target:
+                            writer.backup(target)
+        names.append("hidden")
         with zipfile.ZipFile(archive, "x") as bundle:
             for name in names:
                 bundle.write(folder / name, name)
@@ -84,11 +93,11 @@ def restore(source, output):
     for target in (output, side):
         for suffix in ("", "-journal", "-shm", "-wal"):
             require(not os.path.lexists(str(target) + suffix))
-    with TemporaryDirectory(dir=output.parent) as tmp:
+    with TemporaryDirectory(dir=output.parent, prefix=".uh-copy-") as tmp:
         folder = Path(tmp)
         with zipfile.ZipFile(source) as bundle:
             names = bundle.namelist()
-            require(names in (["ledger"], ["ledger", "ledger.watch"]))
+            require(names in (["ledger", "hidden"], ["ledger", "ledger.watch", "hidden"]))
             for name in names:
                 bundle.extract(name, folder)
                 (folder / name).chmod(0o600)
@@ -96,19 +105,18 @@ def restore(source, output):
         main = folder / "ledger"
         with runtime.transaction(main) as db:
             paired = validate(db)
-            require(paired == (len(names) == 2))
+            require(paired == (len(names) == 3))
             report = {"possibly_started_after_backup_reconcile": [], "previously_hidden": []}
             for ns, actor, op, hidden, launched in db.execute("""
                 SELECT t.ns,t.actor,t.op,h.op IS NOT NULL,l.op IS NOT NULL FROM tasks t
                 LEFT JOIN hidden_history h USING(ns,actor,op)
                 LEFT JOIN launches l USING(ns,actor,op) ORDER BY t.ns,t.actor,t.op"""):
                 require(all(isinstance(v, str) for v in (ns, actor, op)))
-                if hidden:
-                    report["previously_hidden"].append([ns, actor, op])
+                require(hidden)
                 if not launched:
                     report["possibly_started_after_backup_reconcile"].append([ns, actor, op])
-            db.execute("UPDATE live SET enabled=0")
-            db.execute("INSERT OR IGNORE INTO hidden_history SELECT ns,actor,op FROM tasks")
+            report["previously_hidden"] = json.loads((folder / "hidden").read_text(encoding="ascii"))
+            require(not db.execute("SELECT 1 FROM live WHERE enabled IS NOT 0").fetchone())
         if paired:
             os.link(folder / "ledger.watch", side)
         try:

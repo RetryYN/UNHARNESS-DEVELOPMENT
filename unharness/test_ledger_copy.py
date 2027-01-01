@@ -134,9 +134,11 @@ class Copies(unittest.TestCase):
         self.reject("backup", self.db, self.new)
         with zipfile.ZipFile(self.archive) as z:
             data = z.read("ledger")
+            hidden = z.read("hidden")
             comment = z.comment
         with zipfile.ZipFile(self.archive, "w") as z:
             z.writestr("ledger", data)
+            z.writestr("hidden", hidden)
             z.comment = comment
         self.reject("restore", self.archive, self.new)
         self.archive.write_bytes(b"broken")
@@ -162,11 +164,13 @@ class Copies(unittest.TestCase):
             db.execute("UPDATE tasks SET ticket='{}'")
         self.reject("backup", self.db, self.new)
         with zipfile.ZipFile(self.archive) as z:
+            hidden = z.read("hidden")
             comment = z.comment
             data = bytearray(z.read("ledger"))
         data[-1] ^= 1
         with zipfile.ZipFile(self.archive, "w") as z:
             z.writestr("ledger", data)
+            z.writestr("hidden", hidden)
             z.comment = comment
         self.reject("restore", self.archive, self.new)
 
@@ -181,6 +185,40 @@ class Copies(unittest.TestCase):
             side.execute("UPDATE watch_pair SET id='stale'")
         side.close()
         self.reject("backup", self.db, self.archive)
+
+    def test_abrupt_exit_never_leaves_active_staging_database(self):
+        self.pair()
+        copy.backup(self.db, self.archive)
+        child = """
+import ledger_copy as c
+import os, sys
+def crash(*args):
+    os._exit(77)
+if sys.argv[1] == "extract":
+    c.runtime.transaction = crash
+else:
+    link = os.link
+    def publish(src, dst):
+        link(src, dst)
+        if str(dst).endswith(".watch"):
+            crash()
+    os.link = publish
+c.restore(sys.argv[2], sys.argv[3])
+"""
+        for stage in ("extract", "publish"):
+            folder = self.db.parent / stage
+            folder.mkdir()
+            out = folder / "new"
+            result = subprocess.run([sys.executable, "-B", "-c", child, stage, self.archive, out],
+                                    cwd=Path(copy.__file__).parent)
+            self.assertEqual(result.returncode, 77)
+            self.assertFalse(out.exists())
+            self.assertEqual(Path(str(out) + ".watch").exists(), stage == "publish")
+            staged, = folder.glob(".uh-copy-*/ledger")
+            with rt.transaction(staged) as db:
+                self.assertFalse(db.execute("SELECT 1 FROM live WHERE enabled").fetchone())
+                self.assertEqual(db.execute("SELECT count(*) FROM hidden_history").fetchone()[0], 1)
+            self.assertEqual(rt.Receiver(staged, *self.run_case.ids).dispatch("op")["state"], "not_found")
 
     def test_failed_publication_removes_side(self):
         self.pair()

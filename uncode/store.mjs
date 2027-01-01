@@ -9,8 +9,9 @@ export async function openReplyStore({timeout = 5000} = {}) {
   // decides what to show. The add() in claim() alone decides who may send.
   const records = new Map();
   let db, status = "opening";
+  // The first reason stays. A connection event may still arrive after it.
   function stop(reason) {
-    status = reason;
+    if (status === "opening" || status === "ready") status = reason;
     db?.close();
   }
   await new Promise(resolve => {
@@ -38,7 +39,6 @@ export async function openReplyStore({timeout = 5000} = {}) {
           const keys = rows.getAllKeys(), values = rows.getAll();
           tx.onabort = () => settle("unavailable");
           tx.oncomplete = () => {
-            if (status !== "opening") return;
             keys.result.forEach((slot,i) => records.set(slot,values.result[i]));
             settle("ready");
           };
@@ -50,7 +50,9 @@ export async function openReplyStore({timeout = 5000} = {}) {
   // Resolves to true only once the transaction is on disk. work() receives the table.
   function write(work, done) {
     return new Promise(resolve => {
-      const tx = db.transaction(table,"readwrite",{durability:"strict"});
+      let tx;
+      try { tx = db.transaction(table,"readwrite",{durability:"strict"}); }
+      catch { return resolve(false); /* The connection is already closing. */ }
       const timer = setTimeout(() => {
         resolve(false);
         // Too late to abort: the record may stay, and then blocks the question.
@@ -95,12 +97,14 @@ export async function openReplyStore({timeout = 5000} = {}) {
     // Deletes the records of one run, damaged ones included, and returns their number.
     // Call it only after the run has ended: a deleted question could be sent again.
     async forget(target) {
-      if (!run.every(field => typeof target?.[field] === "string" && target[field]))
+      // Fix the run now. The caller may reuse its object before the deletion starts.
+      const wanted = run.map(field => target?.[field]);
+      if (!wanted.every(value => typeof value === "string" && value.trim()))
         throw TypeError("reply store: a complete run is required");
       if (status !== "ready") throw Error("reply store: "+status);
       // reply.mjs builds a slot as [contract, environment, project, thread, run, ...].
       function belongs(slot) {
-        try { return run.every((field,i) => JSON.parse(slot)[i+1] === target[field]); }
+        try { return wanted.every((value,i) => JSON.parse(slot)[i+1] === value); }
         catch { return false; }
       }
       let slots = [];

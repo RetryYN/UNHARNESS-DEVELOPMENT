@@ -235,6 +235,52 @@ test("a save confirmed too late is not sent, and then blocks the question", asyn
   assert.equal(f.sent.length,0);
 });
 
+test("a first read that ends after the deadline leaves the store unused", async t => {
+  const f = setup(t);
+  await (await f.page()).open().submit("answer");
+  const gate = Promise.withResolvers();
+  f.disk.committing = gate.promise;
+  const page = await f.page({timeout:30});
+  assert.equal(page.store.status(),"timeout");
+  gate.resolve();
+  await new Promise(resolve => setTimeout(resolve,20));
+  assert.equal(page.store.status(),"timeout");
+  assert.equal(page.open(),null);
+  assert.equal(f.sent.length,1);
+});
+
+test("the first reason for stopping stays", async t => {
+  for (const event of ["onclose","onversionchange"]) {
+    const f = setup(t), page = await f.page(), [connection] = f.disk.connections;
+    page.store.close();
+    connection[event]();
+    assert.equal(page.store.status(),"closed",event);
+  }
+  const f = setup(t), page = await f.page(), [connection] = f.disk.connections;
+  connection.onversionchange();
+  connection.onclose();
+  assert.equal(page.store.status(),"version");
+});
+
+test("a connection that is already closing refuses without an error", async t => {
+  const f = setup(t), page = await f.page();
+  [...f.disk.connections][0].closed = true; // Its close event has not arrived yet.
+  assert.equal(page.store.status(),"ready");
+  assert.equal(await page.store.claim("slot","value"),false);
+  await assert.rejects(page.store.forget(target),/not deleted/);
+  assert.equal(await page.open().submit("answer"),"denied");
+  assert.equal(f.sent.length+f.rows().length,0);
+});
+
+test("a deletion keeps to the run it was called with", async t => {
+  const f = setup(t), page = await f.page();
+  for (const runId of ["ended","active"]) await page.open({runId}).submit("answer");
+  const asked = {...target,runId:"ended"}, deleting = page.store.forget(asked);
+  asked.runId = "active";
+  assert.equal(await deleting,1);
+  assert.deepEqual(f.rows().map(([slot]) => JSON.parse(slot)[4]),["active"]);
+});
+
 test("a damaged record blocks its question only", async t => {
   const f = setup(t);
   await (await f.page()).open().submit("answer");
@@ -282,7 +328,7 @@ test("only the host deletes records, for one complete run", async t => {
   // A damaged value is still deleted with its run.
   f.disk.tables.operations.set(f.rows()[0][0],"{");
   f.disk.tables.operations.set("not a slot","{");
-  for (const bad of [undefined,{},{...target,runId:undefined},{...target,runId:""}])
+  for (const bad of [undefined,{},{...target,runId:undefined},{...target,runId:""},{...target,runId:"  "}])
     await assert.rejects(page.store.forget(bad),TypeError);
   assert.equal(f.rows().length,6);
   f.disk.full = "commit";

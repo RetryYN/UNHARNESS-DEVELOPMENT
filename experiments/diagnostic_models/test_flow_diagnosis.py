@@ -1,9 +1,52 @@
-"""Regression for the synthetic capacity experiment, F-017 / AT-22."""
+"""Regression for the synthetic capacity experiment, legacy F-017 / AT-22."""
 import json
+import re
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 from diagnosis import diagnose
 from flow_diagnosis import report
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+BASELINE_PREDICTIONS = {
+    "healthy": {"timeline_mb": [[2.0, 2.0, 0.0, 0.0], [4.0, 4.0, 0.0, 0.0], [6.0, 6.0, 0.0, 0.0],
+                                [8.0, 8.0, 0.0, 0.0], [8.0, 8.0, 0.0, 0.0], [8.0, 8.0, 0.0, 0.0]],
+                "sender_drop_mb": 0.0, "receiver_drop_mb": 0.0, "link_trial_drop_mb": 0.0},
+    "link": {"timeline_mb": [[2.0, 1.0, 0.0, 1.0], [4.0, 2.0, 0.0, 2.0], [6.0, 3.0, 1.0, 2.0],
+                             [8.0, 4.0, 2.0, 2.0], [8.0, 5.0, 2.0, 1.0], [8.0, 6.0, 2.0, 0.0]],
+             "sender_drop_mb": 2.0, "receiver_drop_mb": 0.0, "link_trial_drop_mb": 0.0},
+    "receiver": {"timeline_mb": [[2.0, 1.0, 0.0, 1.0], [4.0, 2.0, 0.0, 2.0], [6.0, 3.0, 1.0, 2.0],
+                                 [8.0, 4.0, 2.0, 2.0], [8.0, 5.0, 2.0, 1.0], [8.0, 6.0, 2.0, 0.0]],
+                 "sender_drop_mb": 0.0, "receiver_drop_mb": 2.0, "link_trial_drop_mb": 2.0},
+    "both": {"timeline_mb": [[2.0, 1.0, 0.0, 1.0], [4.0, 2.0, 0.0, 2.0], [6.0, 3.0, 1.0, 2.0],
+                             [8.0, 4.0, 2.0, 2.0], [8.0, 5.0, 2.0, 1.0], [8.0, 6.0, 2.0, 0.0]],
+             "sender_drop_mb": 2.0, "receiver_drop_mb": 0.0, "link_trial_drop_mb": 2.0},
+}
+BASELINE_CHANGES = {
+    "healthy": {k: (2, 2, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0)
+                for k in ("none", "link", "receiver", "both", "rollback")},
+    "link": {"none": (1, 2, 2.0, 0.0, 2.0, 0.0, 6.0, 2.0, 0.0, 2.0, 2),
+             "link": (2, 2, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0),
+             "receiver": (1, 2, 2.0, 0.0, 2.0, 0.0, 6.0, 2.0, 0.0, 2.0, 2),
+             "both": (2, 2, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0),
+             "rollback": (1, 2, 2.0, 0.0, 2.0, 0.0, 6.0, 2.0, 0.0, 2.0, 2)},
+    "receiver": {"none": (2, 1, 0.0, 2.0, 0.0, 2.0, 6.0, 2.0, 0.0, 2.0, 2),
+                 "link": (2, 1, 0.0, 2.0, 0.0, 2.0, 6.0, 2.0, 0.0, 2.0, 2),
+                 "receiver": (2, 2, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0),
+                 "both": (2, 2, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0),
+                 "rollback": (2, 1, 0.0, 2.0, 0.0, 2.0, 6.0, 2.0, 0.0, 2.0, 2)},
+    "both": {"none": (1, 1, 2.0, 0.0, 2.0, 0.0, 6.0, 2.0, 0.0, 2.0, 2),
+             "link": (2, 1, 0.0, 2.0, 0.0, 2.0, 6.0, 2.0, 0.0, 2.0, 2),
+             "receiver": (1, 2, 2.0, 0.0, 2.0, 0.0, 6.0, 2.0, 0.0, 2.0, 2),
+             "both": (2, 2, 0.0, 0.0, 0.0, 0.0, 8.0, 0.0, 0.0, 0.0, 0),
+             "rollback": (1, 1, 2.0, 0.0, 2.0, 0.0, 6.0, 2.0, 0.0, 2.0, 2)},
+}
+CHANGE_FIELDS = ("link_mb_s", "receiver_mb_s", "sender_peak_mb", "receiver_peak_mb",
+                 "sender_drop_mb", "receiver_drop_mb", "delivered_mb", "dropped_mb",
+                 "pending_mb", "peak_mb", "max_delivered_wait_s")
 
 
 class FlowDiagnosis(unittest.TestCase):
@@ -68,3 +111,77 @@ class FlowDiagnosis(unittest.TestCase):
             rates = {k: (v["link_mb_s"], v["receiver_mb_s"]) for k, v in plans.items()}
             self.assertEqual(rates, {"none": (link, receiver), "link": (2, receiver),
                                      "receiver": (link, 2), "both": (2, 2), "rollback": (link, receiver)})
+
+    def test_scope_text_and_no_pass_claim_in_actual_output(self):
+        proc = subprocess.run([sys.executable, "-B", str(HERE / "flow_diagnosis.py")],
+                              capture_output=True, text=True, encoding="utf-8", check=True)
+        cli_data = json.loads(proc.stdout)
+        self.assertEqual(cli_data, self.run_data)
+        scope = cli_data["scope"]
+        for phrase in ("合成例", "受入の合格ではない", "旧 F-017 / AT-22",
+                       "UH-32〜35", "F-032〜035", "AT-41〜44"):
+            self.assertIn(phrase, scope)
+
+        def walk(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    yield key, value
+                    yield from walk(value)
+            elif isinstance(node, list):
+                for item in node:
+                    yield from walk(item)
+
+        for _, value in walk(cli_data):
+            self.assertNotIsInstance(value, bool)
+        serialized = json.dumps(cli_data, ensure_ascii=False, allow_nan=False)
+        self.assertEqual(
+            re.findall(r"\b(pass|passed|passing|accepted|qualified|approved|verified|certified|success)\b",
+                       serialized, re.IGNORECASE),
+            [],
+        )
+        self.assertEqual(serialized.replace("受入の合格ではない", "").count("合格"), 0)
+
+    def test_numeric_values_match_baseline_commit(self):
+        self.assertEqual(self.run_data["demand_mb_per_second"], [2, 2, 2, 2, 0, 0])
+        self.assertEqual(self.run_data["buffer_mb_per_queue"], 2)
+        self.assertEqual(self.run_data["predictions"], BASELINE_PREDICTIONS)
+        actual_changes = {
+            case: {plan: tuple(values[f] for f in CHANGE_FIELDS) for plan, values in plans.items()}
+            for case, plans in self.run_data["changes"].items()
+        }
+        self.assertEqual(actual_changes, BASELINE_CHANGES)
+
+    def test_readme_mapping_ids_exist_in_feature_definitions(self):
+        readme = (HERE / "README.md").read_text(encoding="utf-8")
+        rows = [
+            [cell.strip() for cell in line.strip().strip("|").split("|")]
+            for line in readme.splitlines()
+            if line.strip().startswith("|")
+        ]
+        mapping_rows = [
+            row for row in rows
+            if len(row) == 4 + 1 and re.search(r"F-\d{3}", row[1])
+        ]
+        self.assertEqual(len(mapping_rows), 4)
+        features_dir = REPO_ROOT / "docs" / "design" / "features"
+        seen = set()
+        for row in mapping_rows:
+            uh_ids = re.findall(r"UH-\d+", row[1])
+            f_ids = re.findall(r"F-\d{3}", row[1])
+            at_ids = re.findall(r"AT-\d+", row[1])
+            self.assertEqual((len(uh_ids), len(f_ids), len(at_ids)), (1, 1, 1))
+            uh_id, f_id, at_id = uh_ids[0], f_ids[0], at_ids[0]
+            feature_path = features_dir / f"{f_id}.json"
+            self.assertTrue(feature_path.is_file(), f"missing {feature_path}")
+            feature = json.loads(feature_path.read_text(encoding="utf-8"))
+            self.assertEqual(feature["id"], f_id)
+            self.assertEqual(feature["source"], uh_id)
+            case_ids = {case["id"] for case in feature["cases"]}
+            self.assertIn(at_id, case_ids)
+            seen.add((uh_id, f_id, at_id))
+        self.assertEqual(seen, {
+            ("UH-32", "F-032", "AT-41"),
+            ("UH-33", "F-033", "AT-42"),
+            ("UH-34", "F-034", "AT-43"),
+            ("UH-35", "F-035", "AT-44"),
+        })

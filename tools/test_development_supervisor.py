@@ -503,10 +503,34 @@ class HostLoop(unittest.TestCase):
         unused = self.make_mandate(id="unused", features=("F-999",),
                                    is_revoked=lambda: checks.append("unused") or False)
         selected = self.make_mandate(is_revoked=lambda: checks.append("selected") or False)
-        permits, _ = supervisor.materialize_permits(self.g.host, [unused, selected])
+        permits, _ = supervisor.materialize_permits(self.g.host, [None, replace(unused, id=[]), unused, selected])
         self.assertTrue(permits)
         self.assertEqual(checks.count("unused"), 1)
         self.assertEqual(checks.count("selected"), 2)
+
+    def test_selected_mandate_replaced_during_another_recheck(self):
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        calls = []
+
+        def check_first():
+            calls.append(True)
+            if len(calls) == 2:
+                mandates[1] = replace(mandates[1], question="changed")
+            return False
+
+        mandates = [self.make_mandate(is_revoked=check_first),
+                    self.make_mandate(id="m2", features=("F-019",))]
+        permits, _ = supervisor.materialize_permits(host, mandates)
+        self.assertEqual(len(calls), 2)
+        with transaction(host.path) as db:
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall()
+        self.assertEqual([row[0] for row in rows], ["A"])
+        self.assertEqual(len(permits), 1)
 
     def test_mandate_withdrawn_revoked_or_shortened_at_grant_lock_leaves_no_permit_or_row(self):
         import runtime

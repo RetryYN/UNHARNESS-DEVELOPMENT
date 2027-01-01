@@ -96,6 +96,7 @@ class _Unavailable(ValueError):
     """An individual old or unverified assignment, never a dead session or a decoder error."""
 
 
+_DAMAGED = ValueError, TypeError, KeyError, AttributeError, RecursionError  # Never a database error.
 _UNSTARTED = ("prepared", "offered", "acknowledged")
 _RUNNING = ("started", "submitted", "confirmed")
 
@@ -137,7 +138,8 @@ def _windows(db, booking, at):
 
 
 def _load(db, scope, operation, generation=None, *, optional=False):
-    row = db.execute("""SELECT data,generation FROM gui_jobs WHERE scope=? AND operation=?
+    # Read bytes: SQLite reports undecodable text as its own failure.
+    row = db.execute("""SELECT CAST(data AS BLOB),generation FROM gui_jobs WHERE scope=? AND operation=?
         ORDER BY generation DESC LIMIT 1""", (scope, ref(operation))).fetchone()
     if optional and not row:
         return None
@@ -149,6 +151,33 @@ def _load(db, scope, operation, generation=None, *, optional=False):
     if generation is not None and (type(generation) is not int or job["generation"] != generation):
         raise _Unavailable("superseded assignment")
     return job
+
+
+def _intact(db, scope, operation):
+    """Blame the saved record for a failure only if it is incomplete. Otherwise a check of the host is broken."""
+    try:
+        job = _load(db, scope, operation)
+        brief, phase = Brief(**job["brief"]), job["phase"]
+        names = [job[k] for k in ("source", "actor", "family", "target")]
+        names += brief.request, brief.reference, brief.remaining, brief.scope, brief.question
+        if phase not in (*_UNSTARTED, "expired"):
+            names.append(job["run"])
+        if phase in ("submitted", "confirmed", "received"):
+            names += job["submission"], job["report"]
+        if phase in ("confirmed", "received"):
+            names.append(job["decision"])
+        if phase == "stopped":
+            names += (job["stop"][k] for k in ("reason", "evidence", "checkpoint", "remaining"))
+        times = [job["epoch"], job["issued"], job["expires"], brief.deadline]
+        for entry in job.get("receipt_delegations", ()):
+            grant = ReceiptDelegation.from_record(entry["grant"])
+            names += grant.recipient.actor, grant.authority, grant.approval
+            times += grant.recipient.epoch, grant.expires, entry["granted"]
+        return (all(map(ref, names)) and all(map(count, times)) and isinstance(job["writers"], list)
+                and all(isinstance(job[k], str) for k in ("channel", "route", "booking", "purpose", "stage", "fixed"))
+                and phase in (*_UNSTARTED, *_RUNNING, "stopped", "received", "expired"))
+    except _DAMAGED:
+        return False
 
 
 def _save(db, scope, job):
@@ -440,40 +469,64 @@ class Supervisor:
             job = _load(db, self.scope, operation)
             return dict(job, windows=_windows(db, job["booking"], self.clock()))
 
+    def _no_receiver(self, db, job):
+        """Why `receive` would refuse every connection. A delegation shuts out the source, even once revoked."""
+        history = job.get("receipt_delegations")
+        if history:
+            peer = ReceiptDelegation.from_record(history[-1]["grant"]).recipient
+        else:
+            row = db.execute("SELECT epoch FROM gui_peers WHERE scope=? AND actor=?",
+                             (self.scope, job["source"])).fetchone()
+            peer = Peer(job["source"], row and row[0])
+        try:
+            Session(self, peer)._recipient(db, job["operation"], job["generation"])
+        except ValueError as exc:
+            return str(exc) or "refused"
+
     def holds(self):
         """Host diagnostics only. Leave unverified work out of mail without losing its reason."""
-        data, states = None, {}
+        data, states, judged = None, {}, True
         if self._control:
             from development import INVALID, judge
             try:
                 data, states = judge(self)
             except INVALID:
-                pass  # The other reasons do not need the control file.
+                judged = False  # The other reasons do not need the control file.
         with transaction(self.path) as db:
             result = []
-            for (op,) in db.execute("SELECT DISTINCT operation FROM gui_jobs WHERE scope=? ORDER BY operation",
-                                    (self.scope,)):
-                job = _load(db, self.scope, op)
-                if job["phase"] in ("received", "expired") or job.get("successor") or _released(job):
-                    continue
-                state, why = "usable", ""
-                if op in states and job["phase"] in _RUNNING:
-                    state, why = _expiry_verdict(data, job, states[op], self.clock)
-                if not self.verify(job):
-                    reason = "unverified"
-                elif state != "usable":
-                    reason = f"{state}: {why}"
-                elif job["phase"] == "stopped":
-                    reason = _resume(job, self.clock())
-                elif job["phase"] in _UNSTARTED and self.clock() >= job["expires"]:
-                    reason = "expired-unsettled"
-                elif job["phase"] in (*_UNSTARTED, "started") and not db.execute(
-                        "SELECT 1 FROM gui_peers WHERE scope=? AND actor=? AND epoch=? AND expires>?",
-                        (self.scope, job["actor"], job["epoch"], self.clock())).fetchone():
-                    reason = "disconnected"
-                else:
-                    continue
-                result.append(dict(operation=op, generation=job["generation"], reason=reason))
+            for op, gen in db.execute("""SELECT operation,max(generation) FROM gui_jobs
+                WHERE scope=? GROUP BY operation ORDER BY operation""", (self.scope,)):
+                try:
+                    job = _load(db, self.scope, op)
+                    done = job["phase"] in ("received", "expired") or job.get("successor") or _released(job)
+                    # Name whatever `active` leaves out, and a finished record that kept work from being judged.
+                    _expect(done and judged or _intact(db, self.scope, op), "inconsistent assignment")
+                    if done:
+                        continue
+                    state, why = "usable", ""
+                    if op in states and job["phase"] in _RUNNING:
+                        state, why = _expiry_verdict(data, job, states[op], self.clock)
+                    if not self.verify(job):
+                        reason = "unverified"
+                    elif state != "usable":
+                        reason = f"{state}: {why}"
+                    elif job["phase"] == "stopped":
+                        reason = _resume(job, self.clock())
+                    elif job["phase"] in _UNSTARTED and self.clock() >= job["expires"]:
+                        reason = "expired-unsettled"
+                    elif job["phase"] in (*_UNSTARTED, "started") and not db.execute(
+                            "SELECT 1 FROM gui_peers WHERE scope=? AND actor=? AND epoch=? AND expires>?",
+                            (self.scope, job["actor"], job["epoch"], self.clock())).fetchone():
+                        reason = "disconnected"
+                    elif job["phase"] == "confirmed" and (why := self._no_receiver(db, job)):
+                        reason = f"no-receiver: {why}"
+                    else:
+                        continue
+                except _DAMAGED:
+                    if _intact(db, self.scope, op):
+                        raise
+                    reason = "unreadable: reconcile the saved assignment"
+                result.append(dict(operation=op, generation=gen, reason=reason))
             return result
 
     def expire(self, operation, generation, *, unused_proof):
@@ -967,18 +1020,26 @@ class Session:
                 WHERE scope=? GROUP BY operation""", (self.host.scope,)):
                 try:
                     job = self._get(db, op, gen)
+                    if job["phase"] == "expired" or (job["phase"] in _UNSTARTED
+                            and job["actor"] == self.peer.actor and not _open(job, self.host.clock())):
+                        continue
+                    if job["phase"] == "stopped" and (job.get("successor") or _released(job)
+                                                      or job["source"] != self.peer.actor):
+                        continue
+                    if job["phase"] != "received":
+                        row = dict(operation=op, generation=gen, phase=job["phase"])
+                        if job["phase"] == "stopped":
+                            row["resume"] = _resume(job, self.host.clock())
+                        result.append(row)
                 except _Unavailable:
                     continue
-                if job["phase"] == "expired" or (job["phase"] in _UNSTARTED
-                        and job["actor"] == self.peer.actor and not _open(job, self.host.clock())):
+                except _DAMAGED:
+                    if _intact(db, self.host.scope, op):
+                        raise
+                else:
                     continue
-                if job["phase"] == "stopped" and (job.get("successor") or _released(job)
-                                                  or job["source"] != self.peer.actor):
-                    continue
-                if job["phase"] != "received":
-                    result.append(dict(operation=op, generation=gen, phase=job["phase"]))
-                    if job["phase"] == "stopped":
-                        result[-1]["resume"] = _resume(job, self.host.clock())
+                # Refuse a lost connection as before, but never hint at a damaged record.
+                _current(db, self.host.scope, self.peer, self.host.clock())
             return result
 
     def view(self, operation, generation):

@@ -511,6 +511,8 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None):
     rows = db.execute("SELECT data FROM gui_jobs WHERE scope=? ORDER BY rowid", (host.scope,))
     data["_origins"] = [(sha, json.loads(writers)) for sha, writers in db.execute(
         "SELECT sha,writers FROM gui_origins WHERE scope=? ORDER BY rowid", (host.scope,))]
+    # A returned build can be received again under a different operation with the same Git head.
+    data["_accepted_builds"] = {}
     data["_jobs"] = []
     for raw, in rows:
         job = json.loads(raw)
@@ -537,6 +539,7 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None):
             if stopped:
                 require(job["target"] == target(data["orders"][brief["request"]], live),
                         "disconnected build checkpoint")
+                data["_accepted_builds"].pop(brief["request"], None)
                 live["resume_from"] = job
                 live["output_base"] = job.get("output_base", job["target"])
                 live["accepted_head"] = job["stop"]["checkpoint"]
@@ -561,6 +564,7 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None):
                 live.pop("output_base", None)
                 if live.get("received_head", data["orders"][brief["request"]]["head"]) != job["output_head"]:
                     live["accepted_at"] = attempt["received"]
+                data["_accepted_builds"][brief["request"]] = (job["operation"], job["generation"])
                 live["accepted_head"] = live["received_head"] = job["output_head"]
             snap["as_of"] = max(snap["as_of"], attempt["received"])
         except INVALID as exc:

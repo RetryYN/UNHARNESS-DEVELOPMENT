@@ -509,8 +509,7 @@ class Metrics(unittest.TestCase):
             with self.subTest(n=n):
                 self.assertEqual(states[1:], ["prerequisite-unknown", "autonomous"])
                 self.assertNotIn(states[0], ("autonomous", "assisted"))
-                self.assertEqual(report["parallel_use"], "unknown")
-                self.assertGreaterEqual(report["undecided_ms"], 26)  # Waiting and running B. A may be unobserved besides.
+                self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("unknown", 100))
 
     def test_an_early_start_needs_a_prerequisite(self):
         plan, records = example()
@@ -524,7 +523,8 @@ class Metrics(unittest.TestCase):
         for item, needs in zip(plan["changes"], ([], [], ["A"])):
             item["after"] = needs
         records["receipts"] = "judged"
-        records["changes"]["A"]["complete"] = False
+        records["changes"]["A"].update(complete=False, events=[])  # A cannot be judged, and C never starts.
+        records["changes"]["C"]["events"] = records["changes"]["C"]["events"][:1]
         def rows(**extra):  # B keeps to its own start and completion.
             return [dict(begin=begin, end=end, eligible=dict.fromkeys(running or idle, "w2"), running=running,
                          blocked={"A": "worker"}) | extra
@@ -554,8 +554,43 @@ class Metrics(unittest.TestCase):
                     if valid:
                         self.assertEqual(metrics.measure(plan, records)["changes"][key]["active_ms"], 16)
                     else:
-                        self.assertRaisesRegex(ValueError, "before its start or after its completion",
+                        self.assertRaisesRegex(ValueError, "before its start or was left after its completion",
                                                metrics.measure, plan, records)
+
+    def test_every_mention_of_work_fits_its_start_and_completion(self):
+        """A is complete from 18 on, B waits for A until 24 and has no start, C runs from 62 to 78."""
+        mentions = dict(running=lambda key: dict(eligible={key: "w"}, running=[key]), eligible=lambda key: dict(eligible={key: "w"}),
+                        worker=lambda key: dict(blocked={key: "worker"}), dependency=lambda key: dict(blocked={key: "dependency"}))
+        for key, name, begin, end, valid in (
+                ("A", "running", 2, 18, True), ("A", "eligible", 0, 2, True), ("A", "worker", 0, 2, True),
+                *(("A", name, 18, 19, False) for name in mentions), *(("A", name, 17, 19, False) for name in mentions),
+                ("B", "dependency", 0, 24, True), ("B", "eligible", 24, 100, True), ("B", "worker", 24, 100, True),
+                ("B", "running", 24, 30, False), ("B", "running", 0, 24, False),
+                ("C", "eligible", 0, 62, True), ("C", "eligible", 78, 100, False), ("C", "worker", 78, 100, False)):
+            plan, records = example()
+            for item, needs in zip(plan["changes"], ([], ["A"], [])):
+                item["after"] = needs
+            records["changes"]["B"]["events"] = records["changes"]["B"]["events"][:1]
+            row = dict(begin=begin, end=end, eligible={}, running=[]) | mentions[name](key)
+            records.update(receipts="judged", windows=[row])
+            with self.subTest(key=key, name=name, begin=begin, end=end):
+                if valid:
+                    self.assertEqual(metrics.measure(plan, records)["changes"]["B"]["state"], "not-started")
+                else:
+                    self.assertRaisesRegex(ValueError, "completion|contradicts", metrics.measure, plan, records)
+
+    def test_a_held_record_without_a_start_can_still_show_work(self):
+        for events, state in (((), "unobserved"), ((2,), "not-started")):  # A failure before any start ends the trace.
+            plan, records = example()
+            for item, needs in zip(plan["changes"], ([], ["A"], [])):
+                item["after"] = needs
+            run = records["changes"]["C"]
+            run.update(complete=False, events=[run["events"][n] for n in events])
+            records.update(receipts="judged", windows=[dict(begin=30, end=40, eligible={"C": "w"}, running=["C"])])
+            with self.subTest(state=state):
+                self.assertEqual(metrics.measure(plan, records)["changes"]["C"]["state"], state)
+                run["complete"] = True
+                self.assertRaisesRegex(ValueError, "before its start", metrics.measure, plan, records)
 
     def test_a_plan_without_prerequisites_ignores_the_unsure_field(self):
         for declared in (False, True):

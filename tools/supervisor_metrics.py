@@ -74,13 +74,22 @@ def received(results, needs):
     return float("inf") if None in known else max(known, default=0), len(known) < len(needs)
 
 
-def opportunities(windows, after, results, completions):
+def lifespans(results, completions, runs):
+    """When each change started and was completed, as far as its record shows it."""
+    never = float("inf")
+    return {key: (never if row["state"] == "not-started" and runs[key]["complete"] is True  # A held one may have run.
+                  else row.get("started_ms") or 0, completions[key][0] if key in completions else never)
+            for key, row in results.items()}
+
+
+def opportunities(windows, after, results, spans):
     """Work before the receipt of a prerequisite is no parallel opportunity, even if it was running.
 
     Such work is blocked. If the receipt is unknown, the work is unsure instead: neither an
     opportunity nor proof that there was none. Unsure maps it to whether it was running.
     The recorder judged the same receipts to name idle work, so only running work is corrected.
-    A window where work ran outside its own start and completion contradicts the record and is refused.
+    Work runs only after its start, and no window names it after its completion. Anything else is refused.
+    What happened in between, such as a wait for CI, is not compared. The recorder answers for that.
     """
     rows, ordered = [], any(after.values())
     for row in windows:
@@ -96,9 +105,10 @@ def opportunities(windows, after, results, completions):
         for key in idle:  # The others were received, so only the unknown receipt leaves the order open.
             last, unknown = received(results, after.get(key, []))
             require(unknown and last <= row["begin"], "idle work contradicts the receipts")
-        for key in running if ordered else ():
-            start, stop = results[key].get("started_ms"), completions[key][0] if key in completions else row["end"]
-            require((start is None or start <= row["begin"]) and row["end"] <= stop, "work ran before its start or after its completion")
+        for key in {*row["eligible"], *blocked, *running, *idle} if ordered else ():
+            start, stop = spans.get(key, (0, float("inf")))
+            require((key not in running or start <= row["begin"]) and row["end"] <= stop,
+                    "work ran before its start or was left after its completion")
         ready = {key: received(results, after.get(key, [])) for key in running}
         edges = sorted({row["begin"], row["end"],
                         *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
@@ -431,7 +441,7 @@ def measure(plan, observations, *, timelines=None, corrected=None):
     results, completions, claims = judge(plan, runs, end, timelines)
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
-    rows = opportunities(observations["windows"], after, results, completions)
+    rows = opportunities(observations["windows"], after, results, lifespans(results, completions, runs))
     if corrected is not None:
         corrected.extend(rows)
     windows = capacity(rows, begin, end)

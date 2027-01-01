@@ -4,7 +4,7 @@ Host only. Messages are sent by the supervisor with existing tools, never by thi
 The hand-written configuration and the records stay outside every worktree.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -63,36 +63,39 @@ class Dispatch:
     def _connect_ro(self):
         return sqlite3.connect(self._ledger_path.as_uri() + "?mode=ro", uri=True)
 
-    def _inspect_ro(self) -> tuple[Path | None, bool]:
-        if not self._ledger_path.exists():
-            return None, False
-        db = self._connect_ro()
-        try:
-            bound = None
-            if _has_table(db, "gui_development"):
-                row = db.execute("SELECT control FROM gui_development WHERE scope=?", (self._scope,)).fetchone()
-                bound = Path(row[0]) if row else None
-            has_jobs = False
-            if _has_table(db, "gui_jobs"):
-                has_jobs = db.execute("SELECT 1 FROM gui_jobs WHERE scope=? LIMIT 1",
-                                      (self._scope,)).fetchone() is not None
-            return bound, has_jobs
-        finally:
-            db.close()
+    def _inspect_ro(self, db=None) -> tuple[Path | None, bool]:
+        if db is None:
+            if not self._ledger_path.exists():
+                return None, False
+            with closing(self._connect_ro()) as db:
+                return self._inspect_ro(db)
+        bound = None
+        if _has_table(db, "gui_development"):
+            row = db.execute("SELECT control FROM gui_development WHERE scope=?", (self._scope,)).fetchone()
+            bound = Path(row[0]) if row else None
+        has_jobs = False
+        if _has_table(db, "gui_jobs"):
+            has_jobs = db.execute("SELECT 1 FROM gui_jobs WHERE scope=? LIMIT 1",
+                                  (self._scope,)).fetchone() is not None
+        return bound, has_jobs
 
-    def _inspect_ro_state(self):
-        if not self._ledger_path.exists():
-            return {}, []
-        db = self._connect_ro()
-        db.row_factory = sqlite3.Row
-        try:
-            bound = ({r["actor"]: dict(r) for r in db.execute("SELECT * FROM gui_peers WHERE scope=?", (self._scope,))}
-                     if _has_table(db, "gui_peers") else {})
-            jobs = ([json.loads(r[0]) for r in db.execute("SELECT data FROM gui_jobs WHERE scope=?", (self._scope,))]
-                    if _has_table(db, "gui_jobs") else [])
-            return bound, jobs
-        finally:
-            db.close()
+    def _check_registration(self, configured):
+        """Refuse a wrong registration before anything is written. setup() asks again under the write lock."""
+        peers, jobs = {}, []
+        if self._ledger_path.exists():
+            with closing(self._connect_ro()) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")  # One state for all reads: another first reserve may commit meanwhile.
+                bound, has_jobs = self._inspect_ro(db)
+                dev.require(bound is None or bound == configured, "changed control path")
+                dev.require(bound is not None or not has_jobs, "development scope not enabled")
+                if _has_table(db, "gui_peers"):
+                    peers = {r["actor"]: dict(r) for r in db.execute(
+                        "SELECT * FROM gui_peers WHERE scope=?", (self._scope,))}
+                if has_jobs:
+                    jobs = [json.loads(r[0]) for r in db.execute(
+                        "SELECT data FROM gui_jobs WHERE scope=?", (self._scope,))]
+        self._check_seat_conflicts(peers, jobs)
 
     def _check_control(self):
         configured = dev.check_location(Path(self.configured))
@@ -165,16 +168,13 @@ class Dispatch:
 
     def _open(self, *, allow_register=False) -> tuple[Supervisor, Path]:
         configured = self._check_control()
-        bound, has_jobs = self._inspect_ro()
         if not allow_register:
+            bound, _ = self._inspect_ro()
             dev.require(bound is not None, "development scope not enabled")
             dev.require(bound == configured, "changed control path")
         else:
             self._validate_config(configured)
-            dev.require(bound is None or bound == configured, "changed control path")
-            dev.require(bound is not None or not has_jobs, "development scope not enabled")
-            peers, jobs = self._inspect_ro_state()
-            self._check_seat_conflicts(peers, jobs)
+            self._check_registration(configured)
         ledger = Ledger(self._ledger_path)
         host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
         if allow_register and host._control is None:
@@ -399,11 +399,7 @@ class Dispatch:
         """Register control path, policies and seats in one atomic transaction."""
         configured = self._check_control()
         self._validate_config(configured)
-        bound, has_jobs = self._inspect_ro()
-        dev.require(bound is None or bound == configured, "changed control path")
-        dev.require(bound is not None or not has_jobs, "development scope not enabled")
-        peers, jobs = self._inspect_ro_state()
-        self._check_seat_conflicts(peers, jobs)
+        self._check_registration(configured)
         ledger = Ledger(self._ledger_path)
         host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
         with transaction(host.path) as db:

@@ -21,12 +21,12 @@ node --test unharness/review.test.ts
 
 ~~~sh
 python3 -B tools/issue_intake.py docs/design/examples/ordering.json --snapshot docs/design/examples/ordering.json
-python3 -B -m unittest discover -s tools -p 'test_development_gui.py' -k test_loop_reads_confirmed_receipts
+python3 -B -m unittest discover -s tools -p 'test_development_gui.py'
 node --test experiments/independent/pr_replay.test.ts
 node --test uncode/*.test.mjs
 ~~~
 
-最初のコマンドは架空の変更の一覧を読みます。実行時のGit履歴や判定の入力が不足する場合にその操作を保留できることも確認します。2つ目は受領から次工程への進行を1件で試します。同じファイルの全件は Windows では長時間かかることがあります。3つ目は対象版や検査が足りない場合と正常な場合を比べます。最後は[UNCODE](uncode/README.md)の専用試験です。
+最初のコマンドは架空の変更の一覧を読みます。実行時のGit履歴や判定の入力が不足する場合にその操作を保留できることも確認します。次の2つでは、担当者、依頼、対象版、検査が足りない場合と正常な場合を比べます。最後は[UNCODE](uncode/README.md)の専用試験です。
 
 ## 実行環境ごとに補う検査
 

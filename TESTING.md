@@ -17,7 +17,7 @@ python3 -B tools/pr_regression.py
 - [回帰試験](.github/workflows/pr-regression.yml)は PR と main の更新ごとに別の実験や実装を実行します。同じ PR の古い実行だけを取り消し、main の実行は更新ごとに残します。テストが空の場合や、登録していない理由でスキップされた場合は失敗します。
 - Python の OS 固有機能、MCP SDK、通信障害の模擬、FFmpeg などには[許容する理由と上限](tools/pr_regression.py)があります。スキップは未検証です。外部の実行環境を要する比較試験も同じファイルの `EXTERNAL` に列挙しています。
 - [展開結果の照合](.github/workflows/platform-export.yml)は、[展開処理](tools/snapshot.py)と[照合処理](tools/snapshot_check.py)、その試験を変更したときに、同じ版を Linux と Windows で各2回展開して比べます。必須チェックではありません。Windows では各ファイルの実行属性を確認できないため、`modes_unverified` に未確認のファイル数を示します。
-- Windows では `python` を使い、`python -X utf8` で UTF-8 を有効にして実行してください。Linux の回帰試験にはプロセスやファイル属性に関する OS 固有の検査があります。
+- Windows では `python` を使い、UTF-8 を有効にして実行してください。Linux の回帰試験にはプロセスやファイル属性に関する OS 固有の検査があります。
 
 main 合流後の標準の全回帰には design と regression の両方が必要です。別環境を要する EXTERNAL と許容スキップは未検証の範囲に残します。Python の失敗番号は、該当版の `tools/pr_regression.py`（`--tools` を含む）が集めた Python ファイルをパス順で 1 から数えた番号です。実行の終了順には依存しません。
 
@@ -99,13 +99,13 @@ git config --local user.useConfigOnly true
 git config --local push.default nothing
 ```
 
-Windows PowerShell 5.1 では空の引数が渡らず、メール欄が未設定のまま残ります。代わりに `python -c "import subprocess; subprocess.run(['git','config','--local','user.email',''],check=True)"` を使います。環境変数やクライアントが設定を上書きすることがあるため、コミット後は必ず `git log -1 --format="%an <%ae> / %cn <%ce>"` で両方のメール欄が空か確認します。新しいリポジトリの最初のコミットでは、次も実行します。
+Windows PowerShell で空の引数が渡らない場合は、代わりに `python -c "import subprocess; subprocess.run(['git','config','--local','user.email',''],check=True)"` を使えます。環境変数やクライアントが設定を上書きすることがあります。コミット後は必ず実物も確認します。
 
 ```sh
 python3 -B tools/check_public.py --initial
 ```
 
-この検査は main に親のないコミットが一つだけ存在し、作成者と記録者の名前が UNHARNESS、両方のメール欄が空、他の参照がなく、コミット・ステージ・配布ファイルが一致する初回専用で、既存の履歴を持つクローンでは停止します。ZIP の中に Git の設定や履歴は含まれません。
+この追加検査は main に親のないコミットが一つだけ存在し、作成者と記録者の名前が UNHARNESS、両方のメール欄が空、他の参照がなく、コミット・ステージ・配布ファイルが一致する初回専用です。ZIP の中に Git の設定や履歴は含まれません。
 
 開発を続けるときは、送信前に全履歴を持つ作業先で次を実行します。
 

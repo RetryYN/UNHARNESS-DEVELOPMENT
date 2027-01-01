@@ -322,6 +322,17 @@ class Dispatch:
 
         def check(db, job):
             dev.require(why is None, why)
+            if job["phase"] in dev.ACTIVE and "started" in job:
+                # Git stays outside the transaction. A deadline can change while waiting.
+                try:
+                    brief = job["brief"]
+                    live = dev.read(host.development_path())["live"][brief["request"]]
+                    expires = live["expires"]
+                    current = live["enabled"] is True and live["snapshot"]["run"] == brief["scope"]
+                except dev.INVALID as exc:
+                    raise ValueError("invalid live request") from exc
+                dev.require(current and type(expires) is int, "changed live request")
+                dev.require(host.clock() < expires, "request expired")
 
         return check
 

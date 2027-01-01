@@ -464,6 +464,19 @@ test("a failing listener cannot turn an accepted reply into an unknown one", asy
   assert.deepEqual({calls,later,stopped,shared},{calls:1,later:1,stopped:0,shared:1});
 });
 
+test("two lookups in flight announce one acceptance", async () => {
+  const f = fixture();
+  let calls = 0;
+  f.replies.watch(() => { calls++; });
+  const first = f.replies.open(target), second = f.replies.open(target);
+  f.lost = f.offline = true;
+  assert.equal(await first.submit("answer"),"unknown");
+  f.offline = false;
+  assert.deepEqual(await Promise.all([first.check(),second.check()]),["accepted","accepted"]);
+  assert.equal(calls,1);
+  assert.equal(f.sent.length,1);
+});
+
 test("a revoked screen leaves no subscription behind", async t => {
   const f = fixture(), live = new Set();
   const replies = {...f.replies, watch(listener) {

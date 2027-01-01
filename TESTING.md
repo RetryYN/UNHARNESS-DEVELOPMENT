@@ -16,7 +16,7 @@ python3 -B tools/pr_regression.py
 - [設計のワークフロー](.github/workflows/design.yml)は PR と main の更新時に、提出内容の検査と文書、ツール、TypeScript の試験を実行します。実験ファイルだけの変更も対象です。
 - [回帰試験](.github/workflows/pr-regression.yml)は PR と main の更新ごとに別の実験や実装を実行します。同じ PR の古い実行だけを取り消し、main の実行は更新ごとに残します。テストが空の場合や、登録していない理由でスキップされた場合は失敗します。
 - Python の OS 固有機能、MCP SDK、通信障害の模擬、FFmpeg などには[許容する理由と上限](tools/pr_regression.py)があります。スキップは未検証です。外部の実行環境を要する比較試験も同じファイルの `EXTERNAL` に列挙しています。
-- [展開結果の照合](.github/workflows/platform-export.yml)は、[展開処理](tools/snapshot.py)と[照合処理](tools/snapshot_check.py)、その試験を変更したときに、同じ版を Linux と Windows で各2回展開して比べます。必須チェックではありません。Windows では各ファイルの実行属性を確認できないため、`modes_unverified` に未確認のファイル数を示します。
+- [展開結果の照合](.github/workflows/platform-export.yml)は、[展開処理](tools/snapshot.py)と[照合処理](tools/snapshot_check.py)、その試験を変更したときに、同じ版を Linux と Windows で各2回展開して比べます。必須チェックではありません。Windows では各ファイルの実行属性を確認できないため、`modes_unverified` に未確認のファイル数を示します。`python -B tools/snapshot.py --repo <repo> --sha <sha> --out <out> --manifest <manifest.json>` で属性と未確認項目を記録した `snapshot-manifest/v1` を併せて出力でき、`problems` が空でなければ終了コード 1 を返します。`tools/snapshot_check.py` の `unverified`（理由ごとの件数とパス一覧）および `environment_differences` は比較試験へそのまま引き渡して環境差を確認します（既存の `snapshot-check/v1` 項目とは後方互換です）。
 - Windows では `python` を使い、`python -X utf8` で UTF-8 を有効にして実行してください。Linux の回帰試験にはプロセスやファイル属性に関する OS 固有の検査があります。
 
 main 合流後の標準の全回帰には design と regression の両方が必要です。別環境を要する EXTERNAL と許容スキップは未検証の範囲に残します。Python の失敗番号は、該当版の `tools/pr_regression.py`（`--tools` を含む）が集めた Python ファイルをパス順で 1 から数えた番号です。実行の終了順には依存しません。

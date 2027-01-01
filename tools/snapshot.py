@@ -3,13 +3,12 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 import re
 import shutil
 import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unicodedata
 
 
@@ -33,27 +32,6 @@ class OutputOverlap(ValueError):
     """A protected path is not isolated from the repository."""
 
 
-def is_symlink_outside(rel, target):
-    """Return True if a symlink target escapes the export root or is unsafe."""
-    if not target or "\x00" in target:
-        return True
-    if (target.startswith(("/", "\\"))
-            or re.match(r"^[A-Za-z]:", target)
-            or PureWindowsPath(target).is_absolute()):
-        return True
-    depth = len(PurePosixPath(rel).parent.parts)
-    for part in target.replace("\\", "/").split("/"):
-        if part in ("", "."):
-            continue
-        if part == "..":
-            depth -= 1
-            if depth < 0:
-                return True
-        else:
-            depth += 1
-    return False
-
-
 def entry_kind(info):
     """A Windows junction reports itself as a directory, so test the reparse attribute first."""
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
@@ -61,36 +39,13 @@ def entry_kind(info):
     return "dir" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else "other"
 
 
-def probe_symlink_support():
-    """Probe whether the current platform/privilege level can create symlinks."""
-    with TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        target = root / "target"
-        target.write_bytes(b"")
-        link = root / "link"
-        try:
-            link.symlink_to(target)
-            return {"supported": True, "reason": None}
-        except (OSError, NotImplementedError) as error:
-            code = getattr(error, "winerror", None)
-            if code is None:
-                code = getattr(error, "errno", None)
-            detail = f"{type(error).__name__} ({code})" if code is not None else type(error).__name__
-            return {"supported": False, "reason": detail}
-
-
-def environment_info(symlink_probe=None):
+def environment_info():
     """Describe platform capabilities relevant to snapshot export and parity."""
-    posix = os.name == "posix"
-    info = {
+    return {
         "os_name": os.name,
         "platform": sys.platform,
-        "posix_modes_supported": posix,
+        "posix_modes_supported": os.name == "posix",
     }
-    if symlink_probe is not None:
-        info["symlink_supported"] = symlink_probe["supported"]
-        info["symlink_reason"] = symlink_probe["reason"]
-    return info
 
 
 def git_options(repo, out=None):
@@ -211,13 +166,40 @@ def export_blobs(objects, files, out, *, collect_entries=False):
         raise
 
 
-def verify_exported_attributes(entries, out, posix=None, symlink_probe=None):
+def verify_exported_attributes(entries, out, posix=None):
     """Compare exported disk entries against expected Git modes and SHA-256 digests."""
     if posix is None:
         posix = os.name == "posix"
     root = Path(out)
+    expected_map = {rel: (git_mode, sha256) for rel, git_mode, sha256 in sorted(entries)}
+    expected_dirs = {parent.as_posix() for rel in expected_map for parent in Path(rel).parents}
     files, unverified, problems = [], [], []
-    for rel, git_mode, expected_sha256 in sorted(entries):
+    bad_parents = {}
+    if os.path.lexists(root):
+        pending = [root]
+        while pending:
+            current = pending.pop()
+            info = current.lstat()
+            rel = current.relative_to(root).as_posix()
+            found = entry_kind(info)
+            if rel in expected_dirs:
+                if found == "dir":
+                    pending.extend(current.iterdir())
+                else:
+                    bad_parents[rel] = found
+            elif rel not in expected_map:
+                problems.append("extra")
+    for rel, (git_mode, expected_sha256) in expected_map.items():
+        replaced_parent = next((bad_parents[p.as_posix()] for p in Path(rel).parents
+                                if p.as_posix() in bad_parents), None)
+        if replaced_parent is not None:
+            problems.append("type")
+            files.append({
+                "path": rel, "git_mode": git_mode, "sha256": expected_sha256,
+                "size": None, "observed_kind": replaced_parent, "observed_mode": None,
+                "content_verified": False, "mode_status": "mismatch",
+            })
+            continue
         path = root / rel
         if not os.path.lexists(path):
             problems.append("missing")
@@ -278,16 +260,10 @@ def verify_exported_attributes(entries, out, posix=None, symlink_probe=None):
             "status": "unverified",
             "reason": "platform cannot represent POSIX mode bits",
         })
-    if symlink_probe is not None and not symlink_probe["supported"]:
-        env_diffs.append({
-            "kind": "symlink_unsupported",
-            "status": "unverified",
-            "reason": symlink_probe["reason"],
-        })
     return {
         "schema": "snapshot-manifest/v1",
-        "environment": environment_info(symlink_probe),
-        "posix_modes_verified": posix,
+        "environment": environment_info(),
+        "posix_modes_verified": bool(posix and "mode" not in problems),
         "files": files,
         "unverified": unverified,
         "environment_differences": env_diffs,
@@ -327,97 +303,11 @@ def snapshot(repo, sha, out):
 def snapshot_with_manifest(repo, sha, out):
     """Export a commit and return both the snapshot/v1 summary and attribute manifest."""
     summary, entries = _export(repo, sha, out, collect_entries=True)
-    symlink_probe = probe_symlink_support()
-    manifest = verify_exported_attributes(entries, out, symlink_probe=symlink_probe)
+    manifest = verify_exported_attributes(entries, out)
     manifest["source_sha"] = summary["source_sha"]
     manifest["tree_sha"] = summary["tree_sha"]
     manifest["manifest_sha256"] = summary["manifest_sha256"]
     return {"schema": "snapshot-with-manifest/v1", "summary": summary, "manifest": manifest}
-
-
-def audit_tree_entries(repo, sha, symlink_probe=None):
-    """Read-only audit of a commit tree including symlinks, submodules, and name collisions."""
-    require(re.fullmatch(r"[0-9a-f]{40}", sha), "入力元の40桁のコミットSHAを指定してください")
-    git, options = git_options(repo)
-    if symlink_probe is None:
-        symlink_probe = probe_symlink_support()
-    entries, collisions, non_portable, symlinks, submodules, unsupported = [], [], [], [], [], []
-    with subprocess.Popen(git + ["cat-file", "--batch"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, **options) as process:
-        objects = Objects(process)
-        commit = b"".join(objects.chunks(sha, b"commit"))
-        match = re.match(rb"tree ([0-9a-f]{40})\n", commit)
-        require(match, "コミットのツリーが不正です")
-        tree = match[1].decode()
-
-        def walk_tree(oid, prefix=()):
-            data = b"".join(objects.chunks(oid, b"tree"))
-            seen = {}
-            pos = 0
-            while pos < len(data):
-                end = data.index(b"\0", pos)
-                mode, name = data[pos:end].decode("utf-8").split(" ", 1)
-                child = data[end + 1:end + 21].hex()
-                require(len(child) == 40, "Gitツリーが不完全です")
-                pos = end + 21
-                rel = "/".join((*prefix, name))
-                try:
-                    key = portable(name)
-                except ValueError as error:
-                    non_portable.append({"path": rel, "mode": mode, "reason": str(error)})
-                    key = unicodedata.normalize("NFC", name.casefold())
-                if key in seen:
-                    collisions.append({"path": rel, "conflicts_with": seen[key], "mode": mode})
-                else:
-                    seen[key] = rel
-                if mode == "40000":
-                    walk_tree(child, (*prefix, name))
-                elif mode == "120000":
-                    raw = b"".join(objects.chunks(child, b"blob"))
-                    target = raw.decode("utf-8", errors="surrogateescape")
-                    outside = is_symlink_outside(rel, target)
-                    symlinks.append({
-                        "path": rel, "mode": mode, "target": target,
-                        "escapes_root": outside,
-                    })
-                    entries.append({"path": rel, "git_mode": mode, "oid": child, "kind": "symlink"})
-                elif mode == "160000":
-                    submodules.append({"path": rel, "mode": mode, "oid": child})
-                    entries.append({"path": rel, "git_mode": mode, "oid": child, "kind": "submodule"})
-                elif mode in ("100644", "100755"):
-                    entries.append({"path": rel, "git_mode": mode, "oid": child, "kind": "file"})
-                else:
-                    unsupported.append({"path": rel, "mode": mode, "oid": child})
-                    entries.append({"path": rel, "git_mode": mode, "oid": child, "kind": "other"})
-
-        walk_tree(tree)
-    unverified = []
-    if os.name != "posix":
-        for item in entries:
-            if item["kind"] == "file":
-                unverified.append({
-                    "path": item["path"], "attribute": "mode", "git_mode": item["git_mode"],
-                    "status": "unverified", "reason": "platform cannot represent POSIX mode bits",
-                })
-    if not symlink_probe["supported"]:
-        for item in symlinks:
-            unverified.append({
-                "path": item["path"], "attribute": "symlink", "git_mode": item["mode"],
-                "status": "unverified", "reason": symlink_probe["reason"],
-            })
-    return {
-        "schema": "snapshot-audit/v1",
-        "source_sha": sha,
-        "tree_sha": tree,
-        "environment": environment_info(symlink_probe),
-        "entries": entries,
-        "case_collisions": collisions,
-        "non_portable": non_portable,
-        "symlinks": symlinks,
-        "submodules": submodules,
-        "unsupported": unsupported,
-        "unverified": unverified,
-    }
 
 
 def main():
@@ -429,6 +319,11 @@ def main():
     args = parser.parse_args()
     try:
         if args.manifest is not None:
+            out_check = args.out.resolve(strict=False)
+            man_check = args.manifest.resolve(strict=False)
+            require(not (man_check == out_check or out_check in man_check.parents
+                         or man_check in out_check.parents),
+                    "出力先とマニフェスト出力先が重なっています")
             manifest_path = args.manifest
             require(manifest_path.name not in ("", ".", ".."), "マニフェスト出力先には新しいファイルを指定してください")
             portable(manifest_path.name)
@@ -438,7 +333,11 @@ def main():
             result = snapshot_with_manifest(args.repo, args.sha, args.out)
             with manifest_path.open("x", encoding="utf-8") as stream:
                 json.dump(result["manifest"], stream, sort_keys=True, ensure_ascii=False)
-            print(json.dumps(result["summary"], sort_keys=True))
+            summary = dict(result["summary"])
+            if result["manifest"]["problems"]:
+                summary["problems"] = result["manifest"]["problems"]
+            print(json.dumps(summary, sort_keys=True))
+            return 1 if result["manifest"]["problems"] else 0
         else:
             print(json.dumps(snapshot(args.repo, args.sha, args.out), sort_keys=True))
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as error:

@@ -10,11 +10,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import snapshot as snapshot_mod
 from snapshot import (
     OutputOverlap,
-    audit_tree_entries,
     git_options,
-    is_symlink_outside,
     portable,
     snapshot,
     snapshot_with_manifest,
@@ -197,29 +196,29 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertFalse(marker.exists())
 
+    def test_block_case_collision(self):
+        self.git("config", "core.ignorecase", "false")
+        go_oid = self.git("rev-parse", "HEAD:go")
+        with self.assertRaisesRegex(ValueError, "衝突"):
+            snapshot(self.repo, self.stage("100644", go_oid, "GO"), self.out)
+        self.assertFalse(self.out.exists())
+
+    def test_git_options_isolates_hooks_fsmonitor_and_config(self):
+        with patch.dict(os.environ, {"GIT_DIR": "bad", "GIT_CONFIG_GLOBAL": "bad", "GIT_CONFIG_SYSTEM": "bad"}):
+            git, options = git_options(self.repo)
+        self.assertIn("core.fsmonitor=false", git)
+        self.assertIn("core.hooksPath=" + os.devnull, git)
+        env = options["env"]
+        self.assertEqual(env.get("GIT_CONFIG_NOSYSTEM"), "1")
+        self.assertEqual(env.get("GIT_CONFIG_GLOBAL"), os.devnull)
+        self.assertNotIn("GIT_DIR", env)
+        self.assertNotIn("GIT_CONFIG_SYSTEM", env)
+
     def test_output_parent_rejected(self):
         with self.assertRaisesRegex(ValueError, "既存の出力先"):
             snapshot(self.repo, self.sha, self.repo.parent)
         with self.assertRaises(OutputOverlap):
             git_options(self.repo, self.repo.parent)
-
-    def test_is_symlink_outside(self):
-        for safe in (("link", "a.txt"), ("dir/link", "../go"), ("a/b/link", "./c.txt"), ("a/b/link", "../c/d")):
-            with self.subTest(case=safe):
-                self.assertFalse(is_symlink_outside(*safe))
-        for unsafe in (
-            ("link", "/etc/passwd"),
-            ("link", "\\\\server\\share\\x"),
-            ("link", "C:\\Windows\\System32"),
-            ("link", "C:relative"),
-            ("link", "../outside"),
-            ("dir/link", "../../outside"),
-            ("a/b/link", "x/../../../../outside"),
-            ("link", ""),
-            ("link", "bad\x00target"),
-        ):
-            with self.subTest(case=unsafe):
-                self.assertTrue(is_symlink_outside(*unsafe))
 
     def test_snapshot_with_manifest_and_unverified_reasons(self):
         result = snapshot_with_manifest(self.repo, self.sha, self.out)
@@ -242,17 +241,80 @@ class Snapshot(unittest.TestCase):
             self.assertTrue(any(d["kind"] == "posix_mode_unsupported" and d["executable_count"] == 1
                                 for d in manifest["environment_differences"]))
 
-        # Verify non-POSIX + missing-symlink reporting deterministically on every OS.
         entries = [(f["path"], f["git_mode"], f["sha256"]) for f in manifest["files"]]
-        sim = verify_exported_attributes(
-            entries, self.out, posix=False,
-            symlink_probe={"supported": False, "reason": "PermissionError (1314)"},
-        )
+        sim = verify_exported_attributes(entries, self.out, posix=False)
         self.assertFalse(sim["posix_modes_verified"])
         self.assertEqual(sim["problems"], [])
         self.assertEqual(len(sim["unverified"]), len(self.contents))
-        self.assertEqual({d["kind"] for d in sim["environment_differences"]},
-                         {"posix_mode_unsupported", "symlink_unsupported"})
+        self.assertEqual({d["kind"] for d in sim["environment_differences"]}, {"posix_mode_unsupported"})
+
+    def test_verify_exported_attributes_rejects_faults(self):
+        def make_export(name):
+            out = self.root / name
+            result = snapshot_with_manifest(self.repo, self.sha, out)
+            entries = [(f["path"], f["git_mode"], f["sha256"]) for f in result["manifest"]["files"]]
+            return out, entries
+
+        # content
+        out, entries = make_export("fault_content")
+        data = (out / "dir/a.bin").read_bytes()
+        (out / "dir/a.bin").write_bytes(b"\xff" + data[1:])
+        checked = verify_exported_attributes(entries, out, posix=False)
+        self.assertEqual(checked["problems"], ["content"])
+        by_path = {f["path"]: f for f in checked["files"]}
+        self.assertFalse(by_path["dir/a.bin"]["content_verified"])
+
+        # missing
+        out, entries = make_export("fault_missing")
+        (out / "空.txt").unlink()
+        checked = verify_exported_attributes(entries, out, posix=False)
+        self.assertEqual(checked["problems"], ["missing"])
+        by_path = {f["path"]: f for f in checked["files"]}
+        self.assertEqual(by_path["空.txt"]["observed_kind"], "missing")
+
+        # type
+        out, entries = make_export("fault_type")
+        (out / "go").unlink()
+        (out / "go").mkdir()
+        checked = verify_exported_attributes(entries, out, posix=False)
+        self.assertEqual(checked["problems"], ["type"])
+        by_path = {f["path"]: f for f in checked["files"]}
+        self.assertEqual(by_path["go"]["observed_kind"], "dir")
+
+        # mode mismatch -> posix_modes_verified must be False (and True when all modes match)
+        out, entries = make_export("fault_mode")
+        actual_entries = [(p, f"100{(out / p).stat().st_mode & 0o777:03o}", s) for p, _, s in entries]
+        ok_checked = verify_exported_attributes(actual_entries, out, posix=True)
+        self.assertEqual(ok_checked["problems"], [])
+        self.assertTrue(ok_checked["posix_modes_verified"])
+        go_actual = (out / "go").stat().st_mode & 0o777
+        wrong_mode = f"100{go_actual ^ 0o100:03o}"
+        wrong_entries = [(p, wrong_mode if p == "go" else m, s) for p, m, s in actual_entries]
+        checked = verify_exported_attributes(wrong_entries, out, posix=True)
+        self.assertEqual(checked["problems"], ["mode"])
+        self.assertFalse(checked["posix_modes_verified"])
+        by_path = {f["path"]: f for f in checked["files"]}
+        self.assertEqual(by_path["go"]["mode_status"], "mismatch")
+
+        # extra file
+        out, entries = make_export("fault_extra")
+        (out / "extra.txt").write_bytes(b"extra")
+        checked = verify_exported_attributes(entries, out, posix=False)
+        self.assertEqual(checked["problems"], ["extra"])
+
+        # parent folder replaced by link/junction with matching content behind it
+        out, entries = make_export("fault_parent")
+        moved = self.root / "moved_dir"
+        (out / "dir").rename(moved)
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(moved), str(out / "dir"))
+        else:
+            (out / "dir").symlink_to(moved, target_is_directory=True)
+        checked = verify_exported_attributes(entries, out, posix=False)
+        self.assertEqual(checked["problems"], ["type"])
+        by_path = {f["path"]: f for f in checked["files"]}
+        self.assertFalse(by_path["dir/a.bin"]["content_verified"])
 
     def test_cli_manifest_flag_and_overwrite_refusal(self):
         manifest_path = self.root / "manifest.json"
@@ -280,31 +342,43 @@ class Snapshot(unittest.TestCase):
                                 capture_output=True)
         self.assertNotEqual(inside.returncode, 0)
         self.assertFalse((self.repo / "manifest.json").exists())
+        # Overlapping --out and --manifest must be refused before export leaves anything behind.
+        for label, out_rel, man_rel in (
+            ("same", "overlap_same", "overlap_same"),
+            ("child", "overlap_child", "overlap_child/m.json"),
+            ("parent", "overlap_parent/sub", "overlap_parent"),
+        ):
+            with self.subTest(label=label):
+                out_p = self.root / out_rel
+                man_p = self.root / man_rel
+                res = subprocess.run([sys.executable, "-B", "-X", "utf8", script,
+                                      "--repo", str(self.repo), "--sha", self.sha,
+                                      "--out", str(out_p), "--manifest", str(man_p)],
+                                     capture_output=True)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("重なっています", res.stderr.decode("utf-8", errors="replace"))
+                self.assertFalse(out_p.exists())
 
-    def test_audit_tree_entries_symlinks_submodules_and_case_collisions(self):
-        self.git("config", "core.ignorecase", "false")
-        esc_oid = self.git("hash-object", "-w", "--stdin", data=b"../../outside")
-        int_oid = self.git("hash-object", "-w", "--stdin", data=b"dir/a.bin")
-        go_oid = self.git("rev-parse", "HEAD:go")
-        self.git("update-index", "--add", "--cacheinfo", "120000", esc_oid, "escape")
-        self.git("update-index", "--add", "--cacheinfo", "120000", int_oid, "safe_link")
-        self.git("update-index", "--add", "--cacheinfo", "160000", self.sha, "nested")
-        self.git("update-index", "--add", "--cacheinfo", "100644", go_oid, "GO")
-        sha = self.git("commit-tree", self.git("write-tree"), "-m", "audit-fixture")
-        audit = audit_tree_entries(
-            self.repo, sha,
-            symlink_probe={"supported": False, "reason": "PermissionError (1314)"},
-        )
-        self.assertEqual(audit["schema"], "snapshot-audit/v1")
-        symlinks = {s["path"]: s for s in audit["symlinks"]}
-        self.assertTrue(symlinks["escape"]["escapes_root"])
-        self.assertFalse(symlinks["safe_link"]["escapes_root"])
-        self.assertEqual([s["path"] for s in audit["submodules"]], ["nested"])
-        self.assertTrue(any(c["path"] in ("go", "GO") for c in audit["case_collisions"]))
-        symlink_unverified = [u for u in audit["unverified"] if u["attribute"] == "symlink"]
-        self.assertEqual(len(symlink_unverified), 2)
-        self.assertTrue(all(u["reason"] == "PermissionError (1314)" for u in symlink_unverified))
-        self.assertFalse(self.out.exists())
+    def test_cli_manifest_problems_returns_nonzero(self):
+        out_p = self.root / "out_problem"
+        man_p = self.root / "man_problem.json"
+        fake_result = {
+            "schema": "snapshot-with-manifest/v1",
+            "summary": {"schema": "snapshot/v1", "manifest_sha256": "0" * 64},
+            "manifest": {"schema": "snapshot-manifest/v1", "problems": ["content"]},
+        }
+        from contextlib import redirect_stdout
+        from io import StringIO
+        buf = StringIO()
+        argv = ["snapshot.py", "--repo", str(self.repo), "--sha", self.sha,
+                "--out", str(out_p), "--manifest", str(man_p)]
+        with patch.object(snapshot_mod, "snapshot_with_manifest", return_value=fake_result), \
+                patch.object(sys, "argv", argv), redirect_stdout(buf):
+            code = snapshot_mod.main()
+        self.assertEqual(code, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["problems"], ["content"])
+        self.assertTrue(man_p.exists())
 
 
 if __name__ == "__main__":

@@ -84,7 +84,7 @@ def check(repo, sha, work):
     before = source_state(git, options)
     expected = listing(git, options, sha)
     tree = subprocess.check_output(git + ["rev-parse", "--verify", sha + "^{tree}"], **options).decode().strip()
-    measured, problems, unverified = [], [], []
+    measured, problems = [], []
     for name in ("first", "second"):
         out = Path(work) / name
         claim = snapshot(repo, sha, out)
@@ -93,39 +93,28 @@ def check(repo, sha, work):
         problems += found
         if claim != {"schema": "snapshot/v1", **facts}:
             problems.append("report")
-        if name == "first" and not posix:
-            for rel in sorted(expected):
-                mode, _ = expected[rel]
-                target = Path(out) / rel
-                try:
-                    observed = f"0o{stat.S_IMODE(target.lstat().st_mode):03o}"
-                except OSError:
-                    observed = None
-                unverified.append({
-                    "path": rel,
-                    "attribute": "mode",
-                    "git_mode": mode,
-                    "observed_mode": observed,
-                    "status": "unverified",
-                    "reason": "platform cannot represent POSIX mode bits",
-                })
         measured.append(facts)
     if measured[0] != measured[1]:
         problems.append("not-reproducible")
     if source_state(git, options) != before:
         problems.append("source-changed")
-    env_diffs = []
-    if not posix:
-        env_diffs.append({
-            "kind": "posix_mode_unsupported",
-            "affected_count": len(unverified),
-            "executable_count": sum(1 for item in unverified if item["git_mode"] == "100755"),
-            "status": "unverified",
-            "reason": "platform cannot represent POSIX mode bits",
-        })
+    unverified_paths = [] if posix else sorted(expected)
+    unverified = (
+        [{"reason": "platform cannot represent POSIX mode bits",
+          "count": len(unverified_paths),
+          "paths": unverified_paths}]
+        if unverified_paths else []
+    )
+    env_diffs = (
+        [{"kind": "posix_mode_unsupported",
+          "count": len(unverified_paths),
+          "executable_count": sum(1 for rel in unverified_paths if expected[rel][0] == "100755"),
+          "reason": "platform cannot represent POSIX mode bits"}]
+        if unverified_paths else []
+    )
     return dict(measured[0], schema="snapshot-check/v1", problems=sorted(problems),
-                modes_unverified=0 if posix else measured[0]["tracked_files"],
-                environment={"os_name": os.name, "posix_modes_verified": posix},
+                modes_unverified=len(unverified_paths),
+                environment={"os_name": os.name, "posix_modes_verified": bool(posix and "mode" not in problems)},
                 unverified=unverified,
                 environment_differences=env_diffs)
 

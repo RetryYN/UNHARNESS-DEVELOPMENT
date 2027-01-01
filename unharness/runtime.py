@@ -418,6 +418,90 @@ class Receiver:
         except (sqlite3.Error, OSError):
             return {"state": "reconcile"}
 
+    def operations(self):
+        """List this actor's visible operations without starting, claiming or settling anything."""
+        groups = {"unprocessed": [], "confirmed": [], "unresolved": []}
+        states = ("claimed", "running", "finished", "stopped", "timeout", "historical", "unused")
+        try:
+            if not Path(self.path).is_file():
+                return {"state": "reconcile"}
+            base = baseline() if self.verify is None else self.verify()
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                if db.execute("PRAGMA encoding").fetchone()[0].upper() != "UTF-8":
+                    return {"state": "reconcile"}
+                check_pair(db)
+                for table in ("hidden_history", "launches"):
+                    db.execute(f"SELECT 1 FROM {table} LIMIT 0")
+                hidden_raw = {r[0] for r in db.execute(
+                    "SELECT CAST(op AS BLOB) FROM hidden_history WHERE ns=? AND actor=?", self.identity)}
+                rows = db.execute("SELECT typeof(op),CAST(op AS BLOB),typeof(ticket),CAST(ticket AS BLOB) "
+                                  "FROM tasks WHERE ns=? AND actor=? ORDER BY op", self.identity).fetchall()
+                orphan_hidden = hidden_raw - {r[1] for r in rows}
+                for op_type, op_raw, ticket_type, ticket_raw in rows:
+                    if op_raw in hidden_raw:
+                        continue
+                    try:
+                        if op_type != "text":
+                            raise ValueError("invalid op")
+                        op = op_raw.decode("utf-8")
+                    except (UnicodeDecodeError, ValueError):
+                        if not orphan_hidden:
+                            groups["unresolved"].append({"state": "reconcile", "operation": None,
+                                                         "target": None, "current": False})
+                        continue
+                    key = (*self.identity, op)
+                    try:
+                        if ticket_type != "text":
+                            raise ValueError("invalid ticket")
+                        raw_ticket = ticket_raw.decode("utf-8")
+                        t = Ticket(**json.loads(raw_ticket))
+                        if isinstance(t.operation, str) and t.operation.encode("utf-8") in hidden_raw:
+                            continue
+                        if (t.namespace, t.actor, t.operation) != key or t.encode() != raw_ticket:
+                            raise ValueError("registration mismatch")
+                        target = t.target
+                    except (TypeError, ValueError, KeyError, UnicodeDecodeError, RecursionError):
+                        if not orphan_hidden:
+                            groups["unresolved"].append({"state": "reconcile", "operation": op,
+                                                         "target": None, "current": False})
+                        continue
+                    try:
+                        latest = current_target(db, t, verify=lambda: base) if target.startswith("scope-v1:") else base
+                        current = target == latest
+                    except (sqlite3.Error, TypeError, ValueError, KeyError, RecursionError):
+                        current = False
+                    lrow = db.execute("SELECT typeof(state),CAST(state AS BLOB),"
+                                      "typeof(started),CASE WHEN typeof(started)='integer' THEN started END,"
+                                      "typeof(finished),CASE WHEN typeof(finished)='integer' THEN finished END,"
+                                      "typeof(code),CASE WHEN typeof(code)='integer' THEN code END "
+                                      "FROM launches WHERE ns=? AND actor=? AND op=?", key).fetchone()
+                    if lrow is None:
+                        group, receipt = "unprocessed", {"state": "unprocessed"}
+                    else:
+                        st_type, st_raw, *fields = lrow
+                        try:
+                            if st_type != "text":
+                                raise ValueError("invalid state")
+                            state = st_raw.decode("utf-8")
+                            vals = fields[1::2]
+                            if (state not in states
+                                    or any(ft not in ("null", "integer") or (v is not None and type(v) is not int)
+                                           for ft, v in zip(fields[0::2], vals))
+                                    or (state == "finished" and (
+                                        any(type(v) is not int for v in vals) or vals[1] < vals[0]))):
+                                raise ValueError("invalid receipt")
+                            receipt = dict(zip(("state", "started", "finished", "code"), (state, *vals)))
+                        except (UnicodeDecodeError, ValueError):
+                            receipt = {"state": "reconcile"}
+                        group = "confirmed" if receipt["state"] == "finished" else "unresolved"
+                    groups[group].append(dict(receipt, operation=op, target=target, current=current))
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, RuntimeError, AttributeError,
+                subprocess.SubprocessError):
+            return {"state": "reconcile"}
+        return dict(groups, state="listed")
+
     def _command(self, t):
         return (COMMANDS if self._commands is None else self._commands)[t.step]
 
@@ -664,12 +748,16 @@ def main(*, verify=None, witness=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("db", type=Path)
     parser.add_argument("identity", nargs=4, metavar="ID", help="host-bound tenant contract project actor")
-    parser.add_argument("command", choices=("dispatch", "status", "stdio"))
+    parser.add_argument("command", choices=("dispatch", "status", "operations", "stdio"))
     parser.add_argument("operation", nargs="?")
     args = parser.parse_args()
     receiver = Receiver(args.db, *args.identity, verify=verify, witness=witness)
     if args.command == "stdio":
         serve(receiver)
+    elif args.command == "operations":
+        if args.operation is not None:
+            parser.error("operations takes no operation")
+        print(json.dumps(receiver.operations()))
     elif not args.operation:
         parser.error("operation required")
     else:

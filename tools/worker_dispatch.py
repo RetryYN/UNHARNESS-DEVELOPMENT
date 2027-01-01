@@ -718,7 +718,8 @@ class Dispatch:
         live = data["live"][key]
         dev.require(not live.get("invalid_reason"), f"restore the request: {live.get('invalid_reason')}")
         dev.require(live["snapshot"]["run"] == job["brief"]["scope"], "the build of a former run")
-        dev.require(live.get("accepted_head") == job["output_head"], "this build was returned or replaced")
+        dev.require(data["_accepted_builds"].get(key) == (operation, job["generation"])
+                    and live.get("accepted_head") == job["output_head"], "this build was returned or replaced")
         return job, data
 
     def state(self, operation):

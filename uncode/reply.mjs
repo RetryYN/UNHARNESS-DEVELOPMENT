@@ -57,6 +57,9 @@ export function createReplies({current,respondToUserInput,lookup}) {
       try { receipt = await lookup(record.commandId); } catch { /* Still unresolved. */ }
       return observe(record,receipt);
     }
+    // Only this view's own submit answers true. Another view of the question does not.
+    let own;
+    const claimed = () => own !== undefined && operations.get(slot) === own;
     async function submit(answer) {
       if (!nonempty(answer)) return "denied";
       const prior = operations.get(slot);
@@ -65,6 +68,7 @@ export function createReplies({current,respondToUserInput,lookup}) {
       // Claim before crossing the transport boundary. A timeout never frees this slot.
       const record = {pinned,answer,commandId:crypto.randomUUID(),accepted:false,pending:true};
       operations.set(slot,record);
+      own = record;
       let receipt;
       try {
         receipt = await respondToUserInput({environmentId:key.environmentId,input:{
@@ -82,7 +86,7 @@ export function createReplies({current,respondToUserInput,lookup}) {
     if (prior && !same(fixed,prior.pinned,pinned)) return null;
     return {identity:JSON.stringify(pinned),expiresAt:q.expiresAt,
       question:{open:true,id:pinned.questionId,version:pinned.version,text:pinned.text},
-      state:prior ? (prior.accepted ? "accepted" : prior.pending ? "pending" : "unknown") : "ready",submit,check};
+      state:prior ? (prior.accepted ? "accepted" : prior.pending ? "pending" : "unknown") : "ready",submit,check,claimed};
   }
   return {open,watch};
 }

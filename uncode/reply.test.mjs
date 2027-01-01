@@ -962,7 +962,7 @@ test("a damaged record blocks the question instead of allowing a second send", a
   const record = JSON.parse(value);
   for (const damaged of ["","{","null","1","{}",value.slice(0,-1),undefined,Promise.resolve(null),
     ...Object.keys(record).map(field => JSON.stringify({...record,[field]:undefined})),
-    [value],
+    [value],false,true,0,1n,{},record,new String(value),new TextEncoder().encode(value),"\ufeff"+value,JSON.stringify(value),
     ...["text",[record.commandId],record.commandId+"-extra","0"+record.commandId,record.commandId.slice(0,-1)+"A",
       record.commandId.replace(/-[^-]+/,""),record.commandId.replace(/-[^-]+/,"$&$&"),
       // One character too few or too many in each group.
@@ -1126,12 +1126,17 @@ test("a check also waits for a save that starts as soon as another one failed", 
 
 test("a failed save reports blocked only once no other answer holds the question", async () => {
   // The record of another page, unlike one of this view, or a damaged one, still holds it.
-  for (const patch of [{},{device:"two"},{generation:2},{actor:"second",owner:"second"},"{damaged"]) {
+  for (const thrown of [false,true])
+  for (const patch of [{},{device:"two"},{generation:2},{actor:"second",owner:"second"},"{damaged",false]) {
     const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
-    f.store.claim = async (...args) => { await gate.promise; return claim(...args); };
+    f.store.claim = async (...args) => {
+      await gate.promise;
+      if (thrown) throw Error("private");
+      return claim(...args);
+    };
     const views = [0,1].map(() => f.replies.open(target));
     const sending = views.map(view => view.submit("mine"));
-    if (typeof patch === "string") f.saved.set(JSON.stringify(
+    if (typeof patch !== "object") f.saved.set(JSON.stringify(
       ["contract","environmentId","projectId","threadId","runId","requestId","questionId","version"]
         .map(field => f.grant[field])),patch);
     else {
@@ -1143,7 +1148,7 @@ test("a failed save reports blocked only once no other answer holds the question
     }
     const sent = f.sent.length;
     gate.resolve();
-    assert.deepEqual(await Promise.all(sending),["denied","denied"],JSON.stringify(patch));
+    assert.deepEqual(await Promise.all(sending),["denied","denied"],JSON.stringify([thrown,patch]));
     assert.ok(views.every(view => !view.claimed()));
     assert.equal(f.sent.length,sent);
   }
@@ -1259,7 +1264,30 @@ const rewordings = [
   ["Which branch?","Which  branch?"],
   ["Caf\u00e9?","Cafe\u0301?"], // equal after NFC
   ["Plan \uff12?","Plan 2?"], // equal after NFKC only
+  ["Line\r\nbreak?","Line\nbreak?"],
+  ["Line\rbreak?","Line\nbreak?"],
+  ["A\\nB?","A\nB?"],
+  ["A &amp; B?","A & B?"],
+  ["Use \u201cA\u201d?","Use \"A\"?"],
+  ["A\u2013B?","A-B?"],
+  ["Plan 02?","Plan 2?"],
+  ["A or B?","B or A?"],
+  ["Stra\u00dfe?","Strasse?"],
+  ["\u304b?","\u30ab?"],
+  ["Cafe?","Caf\u00e9?"],
+  ["A\ud800?","A\ufffd?"], // equal once encoded as UTF-8
+  ["x".repeat(5000)+"1","x".repeat(5000)+"2"],
+  // Every space, control and invisible character: absent, as a space, doubled, or outside.
+  ...Array.from({length:0x10000},(_,code) => String.fromCharCode(code))
+    .filter(c => /[\s\p{Cc}\p{Cf}\p{DI}]/u.test(c))
+    .flatMap(c => [[`A${c}B?`,"AB?"],[`A${c}B?`,"A B?"],[`A${c}${c}B?`,`A${c}B?`],[c+"AB?","AB?"],["AB?"+c,"AB?"]])
+    .filter(([original,wording]) => original !== wording),
 ];
+// The text and a version of it that is easily taken for the same.
+const lookalikes = text => [[text,text.toUpperCase()],...[" ","\t","\n","\r\n","\0","\u00a0","\u200b","\ufeff"]
+  .flatMap(c => [c+text,text+c,text[0]+c+text.slice(1)].map(changed => [text,changed])),
+  ...[["\r\n","\n"],["\r","\n"],["\t"," "],["\u00a0"," "],["  "," "],["\n\n","\n"]]
+    .map(pair => pair.map(c => text[0]+c+text.slice(1)))];
 test("a question reworded under one version is not the question that was answered", async () => {
   for (const settled of [false,true]) for (const [original,wording] of rewordings) {
     const f = pages(), label = JSON.stringify([settled,original,wording]);
@@ -1295,6 +1323,40 @@ test("a question reworded during the save is not answered", async () => {
     assert.equal(view.claimed(),false,label);
     assert.equal(f.saved.size,1,label);
     assert.equal(f.sent.length,0,label);
+  }
+});
+
+test("an identifier that differs slightly is another one, during the save and in a record", async () => {
+  for (const field of [...Object.keys(target),"contract","requestId","questionId","version","actor","device"])
+    for (const [original,changed] of lookalikes(fixture().grant[field])) {
+      const f = pages(), held = Promise.withResolvers(), {claim} = f.store;
+      const label = JSON.stringify([field,original,changed]);
+      const set = value => Object.assign(f.grant,{[field]:value},field === "actor" && {owner:value});
+      set(original);
+      const asked = Object.fromEntries(Object.keys(target).map(name => [name,f.grant[name]]));
+      const view = f.replies.open(asked);
+      f.store.claim = async (...args) => { await held.promise; return claim(...args); };
+      const sending = view.submit("same");
+      set(changed);
+      held.resolve();
+      assert.equal(await sending,"denied",label);
+      assert.deepEqual([view.claimed(),f.sent.length,f.checked.length],[false,0,0],label);
+      set(original);
+      assert.equal(f.load().open(asked).state,"unknown",label);
+      const [[slot,value]] = f.saved;
+      f.saved.set(slot,JSON.stringify({...JSON.parse(value),[field]:changed}));
+      assert.equal(f.load().open(asked),null,label);
+    }
+});
+
+test("an answer that differs slightly from the sent one is refused", async () => {
+  for (const [sent,other] of lookalikes("main").flatMap(pair => [pair,pair.toReversed()])) {
+    const f = pages(), view = f.replies.open(target), label = JSON.stringify([sent,other]);
+    assert.equal(await view.submit(sent),"accepted",label);
+    assert.equal(f.sent[0].input.answers.q,sent,label);
+    assert.equal(await view.submit(other),"denied",label);
+    assert.equal(await view.submit(sent),"accepted",label);
+    assert.equal(f.sent.length,1,label);
   }
 });
 
@@ -1405,6 +1467,25 @@ test("a reloaded screen offers the lookup only, and another page's answer keeps 
   assert.match(here.result.textContent,/受理しました/);
   assert.equal(here.input.value,"");
   assert.equal(shared.sent.length,1);
+});
+
+test("an answer that was saved but never sent is not reported as sent", async t => {
+  for (const samePage of [true,false]) {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    const replies = f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }});
+    const view = screen(t,samePage ? replies : f.load());
+    const saving = replies.open(target).submit("first");
+    f.grant.open = false;
+    gate.resolve();
+    assert.equal(await saving,"blocked");
+    f.grant.open = true;
+    view.input.value = "second";
+    await view.send.onclick();
+    assert.equal(view.result.textContent,"別の画面の回答の受理が未確認のため、この内容は送れません。下書きは残しています。");
+    assert.equal(view.input.value,"second");
+    assert.equal(view.send.textContent,"受理を照会");
+    assert.equal(f.sent.length,0);
+  }
 });
 
 test("text that another page kept from being saved is a draft again", async t => {

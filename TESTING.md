@@ -31,11 +31,11 @@ CI の通常ログには[実行用スクリプト](.github/ci.py)を通して固
 - GitHub の必須承認数は 0 件です。[独立査読の記録](docs/governance/review-records.md)は別に照合します。main または変更先が進んだら、対象版と合流予定ツリーを確認し直します。古い実行の再試行だけでは新しい組合せを検証できません。
 - CI が失敗したら、まずジョブの開始と失敗ステップを確認します。起動できなかった場合は GitHub の注釈で原因を確認します。未実行を合格に数えません。
 - main へは GitHub の PR マージだけで反映し、直接 push しません。方式はマージコミット（Create a merge commit）に限ります。最新の main を反映した head では検査したツリーがそのまま main に入り、査読した head も元の SHA で残ります。スカッシュは査読した head を履歴に残さず、リベースは全コミットを作り直して記録者を書き換えます。
-- マージの実施を委任された担当は、照合済みの head と自分の匿名アドレス（noreply）を指定して、次を実行します（Windows では Git Bash）。匿名アドレスを取得できないか形式が違えば、マージの手前で止まります。空の指定は GitHub に送られず、別のアドレスで合流するおそれがあるためです。指定が受け付けられなければマージせず、指定を外して再試行しません。条件がそろう前に予約する自動マージは使いません。
+- マージの実施を委任された担当は、照合済みの head と自分の匿名アドレス（noreply）を指定して、次を bash で実行します（Windows では Git Bash）。匿名アドレスを取得できないか、取得した値の全体が1件の匿名アドレスでなければ、マージの手前で止まります。空の指定は GitHub に送られず、別のアドレスで合流するおそれがあるためです。指定が受け付けられなければマージせず、指定を外して再試行しません。条件がそろう前に予約する自動マージは使いません。
 
-  ```sh
+  ```bash
   mail=$(gh api user --jq '"\(.id)+\(.login)@users.noreply.github.com"') &&
-    printf '%s\n' "$mail" | grep -Eqx '[0-9]+\+[A-Za-z0-9-]+[@]users\.noreply\.github\.com' &&
+    [[ $mail =~ ^[0-9]+\+[A-Za-z0-9-]+[@]users\.noreply\.github\.com$ ]] &&
     gh pr merge PR番号 --merge --match-head-commit HEADのSHA --author-email "$mail"
   ```
 

@@ -421,6 +421,16 @@ class Metrics(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.measure(plan, records)
 
+    def test_a_single_reversed_or_empty_window_is_refused(self):
+        for needs in ([], ["A"]):
+            for begin, end in ((50, 10), (10, 10)):
+                plan, records = example()
+                for item, after in zip(plan["changes"], ([], needs, [])):
+                    item["after"] = after
+                records.update(receipts="judged", windows=[dict(begin=begin, end=end, eligible={"A": "w"}, running=["A"])])
+                with self.subTest(needs=needs, begin=begin), self.assertRaisesRegex(ValueError, "invalid windows"):
+                    metrics.measure(plan, records)
+
     def test_windows_exclude_gaps_and_overlap(self):
         plan, records = example()
         records["windows"] = records["windows"][-3:]
@@ -519,10 +529,18 @@ class Metrics(unittest.TestCase):
         for unsure in (["A"], ["B"], ["X"], ["C", "C"], "C", None):
             with self.subTest(unsure=unsure), self.assertRaisesRegex(ValueError, "unsure"):
                 metrics.measure(plan, records | dict(windows=[row | dict(unsure=unsure)]))
-        for item in plan["changes"]:  # Without prerequisites no order can be unknown.
-            item["after"] = []
-        with self.assertRaisesRegex(ValueError, "contradicts"):
-            metrics.measure(plan, records | dict(windows=[row | dict(unsure=["C"])]))
+
+    def test_a_plan_without_prerequisites_ignores_the_unsure_field(self):
+        for declared in (False, True):
+            plan, records = example("live")
+            for item in plan["changes"] if declared else ():
+                item["after"] = []
+            plain = metrics.measure(plan, records)
+            self.assertTrue(plain["consecutive"])
+            for unsure in (["C"], ["A"], "anything", None):
+                records["windows"][0]["unsure"] = unsure
+                with self.subTest(declared=declared, unsure=unsure):
+                    self.assertEqual(metrics.measure(plan, records), plain)
 
     def test_an_assisted_change_out_of_order_is_named_as_well(self):
         results = {"A": dict(state="autonomous", started_ms=1, received_ms=9),

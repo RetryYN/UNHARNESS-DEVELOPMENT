@@ -86,7 +86,7 @@ def opportunities(windows, after, results):
         blocked, running = row.get("blocked", {}), set(row["running"])
         require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
                 and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
-        idle = names(row.get("unsure", []), results, "unsure")
+        idle = names(row.get("unsure", []), results, "unsure") if ordered else []  # Older records may use the name.
         require(not set(idle) & (blocked.keys() | row["eligible"].keys()), "invalid unsure work")
         for key in (row["eligible"].keys() - running | blocked.keys()) if ordered else ():
             last, unknown = received(results, after.get(key, []))

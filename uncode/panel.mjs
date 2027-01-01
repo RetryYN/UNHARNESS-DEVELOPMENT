@@ -85,10 +85,12 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     send.textContent = value === "unknown" ? "受理を照会" : "返信する";
     root.querySelector("#result").textContent = {
       ready:"", pending:"確認中", unknown:"受理は未確認です。再送せず照会してください。",
-      accepted:"返信を受理しました。", denied:"返信できません。質問と権限を確認してください。",
+      accepted:"返信を受理しました。", blocked:"返信の記録を確認できないため、送信も照会もできません。", denied:"返信できません。質問と権限を確認してください。",
     }[value];
     if (value === "accepted" || value === "denied") input.value = "";
   }
+  // Text stays a draft until the transport has taken it.
+  const wasSent = identity => answered?.identity === identity && answered.claimed();
   function setReply(next, keepDraft = false) {
     if (!editor) return;
     expiresAt = next?.expiresAt;
@@ -97,8 +99,10 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     // Keep one draft in this mount only. Repeated offline or incomplete frames have
     // no editor binding. The first live observation consumes or drops it.
     // Acceptance has already emptied the input. An answer this view sent is no draft.
-    if (reply && input.value && (result === "ready" || answered !== reply.identity))
+    if (reply && input.value && (result === "ready" || !wasSent(reply.identity)))
       draft = {identity:reply.identity, value:input.value};
+    // It may have been sent while this panel was disconnected.
+    if (draft && wasSent(draft.identity)) draft = undefined;
     reply = next;
     input.value = draft && draft.identity === next?.identity ? draft.value : "";
     if (!keepDraft) draft = undefined;
@@ -112,10 +116,10 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     }
     showResult(next?.state ?? "ready");
   }
-  // Another view may hold this question, with its send pending or its receipt lost.
-  function holder(identity) {
-    const held = replies.open({...key,runId:run},{includeAccepted:true});
-    return held?.identity === identity && ["pending","unknown"].includes(held.state) ? held : null;
+  // After a refusal: the same question, if this view may still show it.
+  function remaining(identity, states) {
+    const now = replies.open({...key,runId:run},{includeAccepted:true});
+    return now?.identity === identity && states.includes(now.state) ? now : null;
   }
   if (editor) send.onclick = async () => {
     if (!reply || revoked || !dialog.open || !detail || send.disabled) return;
@@ -124,23 +128,24 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     if (!check && !input.value.trim()) return;
     showResult("pending");
     const settling = check ? active.check() : active.submit(input.value);
-    // submit() takes the question before it returns. Text that did not take it is still a draft.
-    if (active.claimed()) answered = active.identity;
+    if (!check) answered = active;
     const value = await settling;
     // Reconnection may have rebound the same operation while sending or looking it up.
     // Read its current receipt instead of applying a late result to another binding.
     if (!revoked && active !== reply && active.identity === reply?.identity) return refresh(true);
     if (active === reply && !revoked) {
-      // A refusal because of another view is not a lost grant.
-      const held = value === "denied" && !check && !active.claimed() && holder(active.identity);
-      if (held) {
-        reply = held;
-        expiresAt = held.expiresAt;
-        showResult(held.state);
-        root.querySelector("#result").textContent =
-          (held.state === "pending" ? "別の画面で回答を送信中のため、" : "別の画面で送った回答の受理が未確認のため、") +
+      // Neither a refusal because of another view nor a failed save is a lost grant.
+      const now = value === "blocked" ? remaining(active.identity,["ready","blocked","pending","unknown"])
+        : value === "denied" && !check && !active.claimed() && remaining(active.identity,["pending","unknown"]);
+      if (now) {
+        reply = now;
+        expiresAt = now.expiresAt;
+        showResult(now.state);
+        if (!check) root.querySelector("#result").textContent = value === "blocked"
+          ? "送信していません。下書きは残しています。"
+          : (now.state === "pending" ? "別の画面で回答を送信中のため、" : "別の画面で送った回答の受理が未確認のため、") +
           "この内容は送れません。下書きは残しています。";
-      } else if (value === "denied") {
+      } else if (value === "denied" || value === "blocked") {
         setReply(null);
         notice.hidden = false;
         notice.textContent = "返信できません。質問と権限を確認してください。";

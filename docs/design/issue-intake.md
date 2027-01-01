@@ -5,10 +5,14 @@
 ~~~sh
 python -B tools/issue_intake.py docs/design/examples/ordering.json --snapshot docs/design/examples/ordering.json
 python -B tools/issue_intake.py policy.json --previous previous.json --report report.json
+python -B tools/issue_intake.py policy.json --state intake.sqlite3 --report report.json
+python -B tools/issue_intake.py policy.json --state intake.sqlite3 --accept RECEIPT
 python -B tools/test_issue_intake.py
 ~~~
 
-1行目は[固定例](examples/ordering.json)の再生。2行目は権限のある接続先を設定した場合だけ行う実照会。ローカルの確認では省く。初回は `--previous` を省く。前回の成功出力を別名で保管し、終了値1なら更新しない。終了値1の出力（PR照合だけの失敗を含む）を `--previous` に渡すと、差分と確認位置を返さず未確認・終了値1になるので、直前の成功出力を渡し直す。動作確認用の固定例は架空の判断だけを収録しているので、実運用には現在の方針と証拠を渡す。
+出力の保管と渡し直しを任せるときは、`--previous` の代わりに `--state` でリポジトリの外の保存先を指定する。照会に成功すると `receipt` が付く。`detected` を受付の台帳に記録した後で `--accept` にその値を渡すと、次回の比較元が進む。渡さなければ、出力を失っても次回に同じ差分をもう一度返すので、受付側はIssue番号と `digest` で重複を除く。差分が0件なら自動で進む。より新しい出力がある場合や照会中に比較元が変わった場合は、進めずに終了値1を返す。保存先が壊れているか別のリポジトリのものなら、終了値1で内容を変えない。新しい保存先では全件を新規として返す。計測記録は `--accept` を待たずに引き継ぐ。
+
+1行目は[固定例](examples/ordering.json)の再生。2〜3行目は権限のある接続先を設定した場合だけ行う実照会。4行目は通信しない。ローカルの確認では省く。初回は `--previous` を省く。前回の成功出力を別名で保管し、終了値1なら更新しない。終了値1の出力（PR照合だけの失敗を含む）を `--previous` に渡すと、差分と確認位置を返さず未確認・終了値1になるので、直前の成功出力を渡し直す。動作確認用の固定例は架空の判断だけを収録しているので、実運用には現在の方針と証拠を渡す。
 
 ## 待ち時間の起点
 

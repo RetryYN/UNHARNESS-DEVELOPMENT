@@ -723,10 +723,28 @@ class Work(Page):
             self.assertEqual(self.files(), files)
             writer.execute("ROLLBACK")
             self.assertEqual(self.titles(), ["two"])
-            writer.execute("BEGIN IMMEDIATE")  # Nothing is in the ledger itself yet, so this is the moment before.
-            writer.execute("UPDATE gui_jobs SET operation='three'")
-            self.assertEqual(self.titles(), ["two"])
-            writer.execute("ROLLBACK")
+
+    def test_change_before_its_commit_is_missing_as_for_any_reader(self):
+        """A revocation counts from its commit. The list and SQLite agree before and after it."""
+        for mode in ("DELETE", "PERSIST", "TRUNCATE"):
+            with self.subTest(mode):
+                self.g = self.relay()
+                self.offer("one")
+                writer, reader = (sqlite3.connect(self.g.path, isolation_level=None) for _ in range(2))
+                self.addCleanup(writer.close)
+                self.addCleanup(reader.close)
+                writer.execute(f"PRAGMA journal_mode={mode}")
+                def read():
+                    row, = bridge.snapshot(self.g.path, *IDS, [PROJECT], "pc-1", clock=lambda: 11)["sessions"]
+                    expires, = reader.execute("SELECT expires FROM gui_peers WHERE actor='ag'").fetchone()
+                    self.assertEqual(row["connection"], "connected" if 11 < expires else "disconnected")
+                    return row["connection"]
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute("UPDATE gui_peers SET expires=0 WHERE actor='ag'")
+                with patch.object(bridge, "sleep", side_effect=AssertionError("waited")):
+                    self.assertEqual(read(), "connected")
+                    writer.execute("COMMIT")
+                    self.assertEqual(read(), "disconnected")
 
     def test_change_cut_off_by_a_crash_is_refused_until_it_is_undone(self):
         self.offer("one")
@@ -803,6 +821,19 @@ os._exit(17)"""
         with patch.object(bridge, "sleep", lambda _: self.g.path.with_name("ledger.watch").touch()), \
                 self.assertRaisesRegex(ValueError, "paired ledger"):
             self.titles()
+
+    def test_second_ledger_that_appears_during_the_reading_is_refused(self):
+        self.offer("one")
+        pairing = transaction(self.g.path)
+        def pair():  # The first ledger does not name the second one before the commit.
+            supervised.Watch(self.g.path, "owner", 1).initialize(pairing.__enter__())
+        for hooks in ((pair,), (lambda: None, self.g.path.with_name("ledger.watch").touch)):
+            with self.subTest(len(hooks)), self.after_read(*hooks), \
+                    self.assertRaisesRegex(ValueError, "paired ledger"):
+                self.titles()
+            if len(hooks) == 1:
+                pairing.__exit__(InterruptedError, InterruptedError(), None)
+            self.g.path.with_name("ledger.watch").unlink(missing_ok=True)
 
     def test_wal_ledger_is_refused_before_it_is_opened(self):
         """Reading it would update the files beside it, and create them again once the writer has closed."""

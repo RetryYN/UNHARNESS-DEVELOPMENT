@@ -99,6 +99,7 @@ def _image(path, patience=3):
 
     A writer completes the header of its journal before it changes the ledger, and removes the journal or its
     header to commit. Two equal readings around a moment without a valid header are the ledger of that moment.
+    Changes not committed by then are missing, as for every other reader of SQLite.
     See https://www.sqlite.org/fileformat2.html#the_rollback_journal
 
     Run this in a process without connections to this ledger, because closing a file on Linux drops the locks
@@ -119,6 +120,8 @@ def _image(path, patience=3):
         except PermissionError:  # Windows, while SQLite deletes it.
             idle = False
         if idle and path.read_bytes() == data:
+            # The second ledger exists before the first one names it.
+            _expect(not os.path.lexists(f"{path}.watch"), "paired ledger is not supported")
             return data
         _expect(monotonic() < limit, "ledger is being written or was left unfinished")
         sleep(0.02)

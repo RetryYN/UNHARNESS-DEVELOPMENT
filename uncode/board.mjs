@@ -141,7 +141,8 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   return {...r, state:unverified ? null : r.state, key: keyFor(JSON.stringify([r.environment, r.session])), notes, ...added};
 }
 
-const urgency = r => r.reply === "mine" ? -1 : r.state === "waiting_reply" || r.question?.open ? 0 : r.state === "failed" ? 1 : r.notes.length ? 2 : 3;
+// Only a current observation can put the viewer's own question ahead of the others.
+const urgency = r => r.reply === "mine" && r.fresh ? -1 : r.state === "waiting_reply" || r.question?.open ? 0 : r.state === "failed" ? 1 : r.notes.length ? 2 : 3;
 const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 export function readBoard(snapshot, keyFor) {
@@ -207,7 +208,8 @@ export function render(board, {timeZone, locale = "ja-JP", embedded = false, rep
   const remaining = u => u === null || u.remaining === null ? missing : `${u.remaining.toLocaleString(locale)} ${escape(u.unit)}`;
 
   // A value from an old observation is a past value, never the current one.
-  const seen = (r, value) => badge(r.fresh ? value : [`不明（最終観測時は「${value[0]}」）`, "missing"]);
+  const seen = (r, value) => badge(r.fresh ? value
+    : [`不明（${r.observed_at === null ? "観測なし。渡された値は" : "最終観測時は"}「${value[0]}」）`, "missing"]);
   const reply = r => r.reply === null ? badge(UNKNOWN) : seen(r, REPLY[r.reply]);
   const next = r => r.next === null ? badge(UNKNOWN) : seen(r, [r.next.assigned ? r.next.name : "担当なし", "idle"]);
   const accepted = r => {
@@ -228,7 +230,7 @@ export function render(board, {timeZone, locale = "ja-JP", embedded = false, rep
     return items && `\n<span class="meta">${items}</span>`;
   };
   const addedDetail = r => added(r, pair) + (r.reply !== undefined && r.question?.open
-    ? pair("回答者", r.reply_to === null ? badge(UNKNOWN) : escape(r.reply_to)) : "");
+    ? pair("回答者", r.reply_to === null ? badge(UNKNOWN) : r.fresh ? escape(r.reply_to) : seen(r, [r.reply_to])) : "");
   const acceptance = r => r.accepted === undefined ? "" : `<h3>検収</h3>${r.acceptance === null ? `<p>${badge(UNKNOWN)}</p>`
     : !r.acceptance.recorded ? `<p>${accepted(r)}</p>`
     : `<dl>${pair("現在の版に対して", accepted(r))}${pair("検収時の結果", escape(named(VERDICT, r.acceptance.verdict)[0]))}

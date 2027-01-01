@@ -241,11 +241,48 @@ test("A value from an old or cut-off observation is not shown as current", () =>
   const values = {reply_to: "alice", next: {assigned: false}, acceptance: accept()};
   for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {observed_at: null}, {connection: "disconnected"}]) {
     const s = one("run-101", {...values, ...gap}, {viewer: "alice"});
-    assert.equal(label(s, "自分の回答"), "missing:不明（最終観測時は「不要」）");
-    assert.equal(label(s, "次の担当"), "missing:不明（最終観測時は「担当なし」）");
-    assert.equal(label(s, "検収"), "missing:不明（最終観測時は「合格」）");
+    const when = gap.observed_at === null ? "観測なし。渡された値は" : "最終観測時は";
+    assert.equal(label(s, "自分の回答"), `missing:不明（${when}「不要」）`);
+    assert.equal(label(s, "次の担当"), `missing:不明（${when}「担当なし」）`);
+    assert.equal(label(s, "検収"), `missing:不明（${when}「合格」）`);
     assert.match(summary(page(s)), /自分の回答が必要 不明 1件　検収後に版が変更 不明 1件$/);
   }
+});
+
+test("The person asked is shown as current only on a current observation", () => {
+  const asked = (patch, viewer = "alice") => {
+    const s = one("run-102", patch, {viewer});
+    return section(page(s), "run-102", s).detail.match(/<dt>回答者<\/dt><dd>(.*?)<\/dd>/)?.[1];
+  };
+  assert.equal(asked({reply_to: "bob"}), "bob");
+  assert.equal(asked({reply_to: null}), `<span class="badge missing">不明</span>`);
+  assert.equal(asked({reply_to: "bob", question: {open: false}}), undefined);
+  for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {connection: "disconnected"}])
+    assert.equal(asked({reply_to: "bob", ...gap}), `<span class="badge missing">不明（最終観測時は「bob」）</span>`);
+  assert.equal(asked({reply_to: "bob", observed_at: null}),
+    `<span class="badge missing">不明（観測なし。渡された値は「bob」）</span>`);
+});
+
+test("A question last seen before a disconnection does not outrank a current one", () => {
+  const open = {state: "waiting_reply", question: {open: true, id: "q", version: "1", text: "x"}};
+  const s = {...change("run-102", {reply_to: "alice"}), viewer: "alice"};
+  const first = s.sessions.find(r => r.run === "run-101");
+  Object.assign(first, {...open, reply_to: "alice", connection: "disconnected"});
+  assert.deepEqual(runs(s).slice(0, 2), ["run-102", "run-101"]);
+  first.connection = "connected";
+  assert.deepEqual(runs(s).slice(0, 2), ["run-101", "run-102"]);
+});
+
+test("Times on the boundary are accepted and a longer name is another person", () => {
+  const observed = sample().sessions.find(r => r.run === "run-101").observed_at;
+  assert.equal(label(one("run-101", {acceptance: accept({head: SHA(9), at: observed})}), "検収"), "wait:検収後に版が変更");
+  assert.equal(label(one("run-101", {acceptance: accept({at: sample().now})}), "検収"), "good:合格（現在の版）");
+  const edge = new Date(Date.parse(sample().now) - sample().stale_after_seconds * 1000);
+  const at = ms => label(one("run-101", {next: {assigned: false}, observed_at: new Date(edge - ms).toISOString()}), "次の担当");
+  assert.equal(at(0), "idle:担当なし");
+  assert.equal(at(1), "missing:不明（最終観測時は「担当なし」）");
+  for (const [viewer, reply_to] of [["alice", "alice-2"], ["alice-2", "alice"]])
+    assert.equal(label(one("run-102", {reply_to}, {viewer}), "自分の回答"), "idle:自分以外が回答");
 });
 
 test("New items on work outside the scope change nothing on the page", () => {
@@ -273,7 +310,8 @@ test("New items add no action, and their text cannot become markup", () => {
 test("Malformed new items are rejected", () => {
   for (const patch of [{reply_to: ""}, {next: {}}, {next: {assigned: true}}, {next: {assigned: false, name: "x"}},
     {next: {assigned: true, name: " "}}, {acceptance: {recorded: true}}, {acceptance: {recorded: false, head: "x"}},
-    {acceptance: accept({head: ""})}, {acceptance: accept({at: "2026-12-28T00:00:01Z"})}, {owner: "x"}])
+    {acceptance: accept({head: ""})}, {acceptance: accept({base: ""})}, {acceptance: accept({verdict: ""})},
+    {next: {assigned: 0}}, {next: {assigned: 1, name: "x"}}, {acceptance: {recorded: 0}}, {acceptance: accept({recorded: 1})}, {acceptance: accept({at: "2026-12-28T00:00:01Z"})}, {owner: "x"}])
     assert.throws(() => page(change("run-101", patch)), undefined, JSON.stringify(patch));
   assert.throws(() => page({...sample(), viewer: ""}));
 });

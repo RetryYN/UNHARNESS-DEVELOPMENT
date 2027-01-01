@@ -497,13 +497,24 @@ class HostLoop(unittest.TestCase):
         granted_keys = [k for k in ("A", "C") if snap["live"][k]["grants"]]
         self.assertEqual(len(granted_keys), 1)
 
+    def test_only_selected_mandates_are_queried_again(self):
+        self._setup_roadmap_five_tasks()
+        checks = []
+        unused = self.make_mandate(id="unused", features=("F-999",),
+                                   is_revoked=lambda: checks.append("unused") or False)
+        selected = self.make_mandate(is_revoked=lambda: checks.append("selected") or False)
+        permits, _ = supervisor.materialize_permits(self.g.host, [unused, selected])
+        self.assertTrue(permits)
+        self.assertEqual(checks.count("unused"), 1)
+        self.assertEqual(checks.count("selected"), 2)
+
     def test_mandate_withdrawn_revoked_or_shortened_at_grant_lock_leaves_no_permit_or_row(self):
         import runtime
 
         self._setup_roadmap_five_tasks()
         host = self.g.host
         original_lock = runtime.lock_step
-        for change in ("withdrawn", "revoked", "shortened"):
+        for change in ("withdrawn", "revoked", "shortened", "duplicate"):
             with self.subTest(change=change):
                 mandates = [self.make_mandate(id=f"m-{change}")]
                 changed = False
@@ -515,6 +526,8 @@ class HostLoop(unittest.TestCase):
                         changed = True
                         if change == "withdrawn":
                             mandates.clear()
+                        elif change == "duplicate":
+                            mandates.append(replace(mandates[0], revoked=True))
                         elif change == "revoked":
                             mandates[0] = replace(mandates[0], revoked=True)
                         else:

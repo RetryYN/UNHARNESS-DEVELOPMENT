@@ -8,15 +8,26 @@ from __future__ import annotations
 
 import importlib
 from pathlib import Path
+import sys
 from typing import Any
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 VERIFY_PHASES = ("simulate", "incident", "derive")
 
 
 def selected_phases(plan: dict[str, Any] | None) -> list[str]:
-    """Return selected design-verification phases in canonical order."""
+    """Return selected design-verification phases in canonical order.
+
+    Rejects uncompiled plan inputs (dicts containing ``profile`` or ``risks``
+    without compiled ``steps``/``phases``/``groups``) instead of treating them
+    as unselected.
+    """
     if not isinstance(plan, dict):
         return []
+    has_compiled = any(key in plan for key in ("steps", "phases", "groups"))
+    has_uncompiled = any(key in plan for key in ("profile", "risks"))
+    if has_uncompiled and not has_compiled:
+        raise ValueError("uncompiled plan: pass compiled plan with steps")
     found: set[str] = set()
     for key in ("steps", "add", "phases"):
         values = plan.get(key)
@@ -28,6 +39,18 @@ def selected_phases(plan: dict[str, Any] | None) -> list[str]:
             if isinstance(group, (list, tuple)):
                 found.update(v for v in group if isinstance(v, str) and v in VERIFY_PHASES)
     return [phase for phase in VERIFY_PHASES if phase in found]
+
+
+def _import_verify_runner():
+    repo_str = str(_REPO_ROOT)
+    added = repo_str not in sys.path
+    if added:
+        sys.path.append(repo_str)
+    try:
+        return importlib.import_module("modules.design_cycle.verify_runner")
+    finally:
+        if added and repo_str in sys.path:
+            sys.path.remove(repo_str)
 
 
 def run_selected(
@@ -66,7 +89,7 @@ def run_selected(
     if revision is not None and (type(revision) is not int or revision <= 0):
         raise ValueError("revision must be a positive integer")
 
-    runner = importlib.import_module("modules.design_cycle.verify_runner")
+    runner = _import_verify_runner()
     return runner.run_verification(
         phases=phases,
         pack=pack,

@@ -82,3 +82,13 @@ python3 -B -m unittest discover -s tools -p 'test_design_depth.py'
 2. `rules` は種類ごとの対象キーと最低件数です。全種類を満たす必要があります。同一対象・同一版の完全な入力を渡し、同じ種類とキーは1件と数えます。`common` をすべての候補経路に加え、`entries` の宣言順に利用可能な経路を探します。証拠自体の信頼性と権限の有効性は入力側が確認します。
 3. `cases` に正常例と反例、`model` と `events` に負荷と障害、`plan` に工程と設計判断を置きます。小規模な表示用に、証拠キーの全組合せと経路の最小停止条件はそれぞれ12要素以下で列挙します。
 4. `--pack <id>` で対象だけを試せます。省略すると全ファイルを探索します。実物の照合を増やす場合だけ [接続部](probes.py) と専用試験を用意します。定義から任意のプログラムは実行できません。
+
+## 選択時だけ起動する入口と5状態台帳（`design_verify.py` / `verify_runner.py`）
+
+[tools/design_verify.py](../../tools/design_verify.py) は工程計画（`compile_plan` の出力など `steps` / `phases` / `groups` を持つ辞書）から `simulate`（05）・`incident`（06）・`derive`（07）のいずれかが選ばれているときだけ `modules.design_cycle.verify_runner` を遅延読込みします。未選択時は `modules.design_cycle` とカートリッジJSONを読み込まず、即座に `skipped` を返します。
+
+- **受け付ける計画形式**: `steps` / `phases` / `groups` を持つ展開済みの計画辞書を渡します。`profile` や `risks` のみを持つ未展開の計画辞書は未選択と誤認せず `ValueError` で拒否します。
+- **排他台帳（SQLite `BEGIN IMMEDIATE`）**: [verify_runner.py](verify_runner.py) の `VerifyLedger` は、`.db` / `.sqlite` / `.sqlite3` を指定して `VerifyLedger.open_sqlite(path, ...)` で開くと、読込み→状態遷移→保存を 1 つの `BEGIN IMMEDIATE` トランザクション内で実行し、`COMMIT` 完了後にのみ `started` を返します。JSON 台帳（`save`/`load`）との互換も維持しており、`VerifyLedger.transact(path, fn)` は隣接する `<name>.lock.db` の排他ロックと原子的な JSON 置換で更新します。
+- **5状態と未決計上**: 重点試験ごとに `expectation_pending`（期待値未定）・`pending`（未実施）・`running`（実行中）・`received`（結果受領）・`held`（保留）を区別します。未実施・未採点（`passed=None`）・競合ありの項目は `passed` に数えず、`unresolved`・`handoff()`・`superseded_unresolved` に残します。
+- **観測と採点の分離・二重起動防止**: `receive_result()` で観測を受領し、後から `grade_result()` で採点を確定できます。`run_id` の再使用は永続履歴で拒否し、起動ごとに一意な `launch_token`（`ticket_id`）を発行して照合します。実行中に保留した場合は `held_run_id` を引継ぎに含め、保留中の遅延結果は `late_results` に記録し、`reopen(confirmed_stopped=True)` でなければ再開できません。
+- **制限事項**: 既存の実行基盤からの直接接続は本 PR の対象外（別 PR で対応）です。`observation_ticket()` は期待値テキストの混入を検出して拒否しますが、言い換えや意味的な漏洩の防止は呼出し側の責任です。このモジュールは承認・合流・配備の権限を付与しません。

@@ -110,7 +110,16 @@ class SnapshotCheck(Fixture):
             work = self.root / name
             work.mkdir()
             with patch.object(snapshot_check, "os", type("Named", (), {"name": name, "fsdecode": os.fsdecode})):
-                self.assertEqual(snapshot_check.check(self.repo, self.sha, work)["modes_unverified"], unverified)
+                checked = snapshot_check.check(self.repo, self.sha, work)
+                self.assertEqual(checked["modes_unverified"], unverified)
+                self.assertEqual(len(checked["unverified"]), unverified)
+                self.assertEqual(checked["environment"]["posix_modes_verified"], name == "posix")
+                if name == "nt":
+                    self.assertTrue(all(u["status"] == "unverified" and u["reason"] for u in checked["unverified"]))
+                    self.assertEqual(checked["environment_differences"][0]["kind"], "posix_mode_unsupported")
+                    self.assertEqual(checked["environment_differences"][0]["executable_count"], 1)
+                else:
+                    self.assertEqual(checked["environment_differences"], [])
                 # The command checks modes only where the platform holds them. Windows keeps 0o666.
                 code, problems = self.verdict(lambda out: (out / "go").chmod(0o744))
             self.assertEqual((code, "mode" in problems), (1, True) if name == "posix" else (0, False))

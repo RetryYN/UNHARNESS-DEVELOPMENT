@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from snapshot import git_options, require, snapshot
+from snapshot import entry_kind, git_options, require, snapshot
 
 
 def listing(git, options, sha):
@@ -26,9 +26,7 @@ def listing(git, options, sha):
 
 def kind(info):
     """A Windows junction reports itself as a directory, so test the reparse attribute first."""
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-        return "link"
-    return "dir" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else "other"
+    return entry_kind(info)
 
 
 def walk(root):
@@ -86,7 +84,7 @@ def check(repo, sha, work):
     before = source_state(git, options)
     expected = listing(git, options, sha)
     tree = subprocess.check_output(git + ["rev-parse", "--verify", sha + "^{tree}"], **options).decode().strip()
-    measured, problems = [], []
+    measured, problems, unverified = [], [], []
     for name in ("first", "second"):
         out = Path(work) / name
         claim = snapshot(repo, sha, out)
@@ -95,13 +93,41 @@ def check(repo, sha, work):
         problems += found
         if claim != {"schema": "snapshot/v1", **facts}:
             problems.append("report")
+        if name == "first" and not posix:
+            for rel in sorted(expected):
+                mode, _ = expected[rel]
+                target = Path(out) / rel
+                try:
+                    observed = f"0o{stat.S_IMODE(target.lstat().st_mode):03o}"
+                except OSError:
+                    observed = None
+                unverified.append({
+                    "path": rel,
+                    "attribute": "mode",
+                    "git_mode": mode,
+                    "observed_mode": observed,
+                    "status": "unverified",
+                    "reason": "platform cannot represent POSIX mode bits",
+                })
         measured.append(facts)
     if measured[0] != measured[1]:
         problems.append("not-reproducible")
     if source_state(git, options) != before:
         problems.append("source-changed")
+    env_diffs = []
+    if not posix:
+        env_diffs.append({
+            "kind": "posix_mode_unsupported",
+            "affected_count": len(unverified),
+            "executable_count": sum(1 for item in unverified if item["git_mode"] == "100755"),
+            "status": "unverified",
+            "reason": "platform cannot represent POSIX mode bits",
+        })
     return dict(measured[0], schema="snapshot-check/v1", problems=sorted(problems),
-                modes_unverified=0 if posix else measured[0]["tracked_files"])
+                modes_unverified=0 if posix else measured[0]["tracked_files"],
+                environment={"os_name": os.name, "posix_modes_verified": posix},
+                unverified=unverified,
+                environment_differences=env_diffs)
 
 
 def main(argv=None):

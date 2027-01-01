@@ -239,13 +239,40 @@ test("An outdated acceptance leaves no current pass beside a completed run", () 
 
 test("A value from an old or cut-off observation is not shown as current", () => {
   const values = {reply_to: "alice", next: {assigned: false}, acceptance: accept()};
-  for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {observed_at: null}, {connection: "disconnected"}]) {
+  for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {observed_at: null}, {connection: "disconnected"},
+    {connection: null}, {connection: "offline"}, {connection: "connecting"}]) {
     const s = one("run-101", {...values, ...gap}, {viewer: "alice"});
     const when = gap.observed_at === null ? "観測なし。渡された値は" : "最終観測時は";
     assert.equal(label(s, "自分の回答"), `missing:不明（${when}「不要」）`);
     assert.equal(label(s, "次の担当"), `missing:不明（${when}「担当なし」）`);
     assert.equal(label(s, "検収"), `missing:不明（${when}「合格」）`);
     assert.match(summary(page(s)), /自分の回答が必要 不明 1件　検収後に版が変更 不明 1件$/);
+  }
+});
+
+test("The acceptance section tells what was accepted apart from what it means now", () => {
+  const section3 = patch => {
+    const s = one("run-101", patch);
+    return part(section(page(s), "run-101", s).detail, "検収");
+  };
+  const entry = (html, name) => html.match(new RegExp(`<dt>${name}</dt><dd>(.*?)</dd>`))?.[1];
+  const only = html => plain(html).trim();
+  assert.equal(only(section3({acceptance: null})), "不明");
+  assert.equal(only(section3({acceptance: {recorded: false}})), "未検収");
+  assert.equal(only(section3({acceptance: {recorded: false}, connection: null})), "不明（最終観測時は「未検収」）");
+  const old = {observed_at: "2026-12-27T23:30:00Z"}, other = {head: SHA(9)};
+  const cases = [[accept(), {}, "合格（現在の版）", "合格"], [accept({verdict: "fail"}), {}, "不合格（現在の版）", "不合格"],
+    [accept({verdict: null}), {}, "未取得（現在の版）", "未取得"], [accept(other), {}, "検収後に版が変更", "合格"],
+    [accept({...other, at: null}), {}, "不明", "合格"], [accept(), old, "不明（最終観測時は「合格」）", "合格"],
+    [accept(other), old, "不明（最終観測時は「検収後に版が変更」）", "合格"]];
+  for (const [acceptance, patch, now, then] of cases) {
+    const html = section3({acceptance, ...patch});
+    assert.equal(plain(entry(html, "現在の版に対して")), now);
+    assert.equal(entry(html, "検収時の結果"), then);
+    assert.equal(entry(html, "検収した基準版"), `<code>${acceptance.base}</code>`);
+    assert.equal(entry(html, "検収した対象版"), `<code>${acceptance.head}</code>`);
+    if (acceptance.at === null) assert.equal(plain(entry(html, "検収時刻")), "未取得");
+    else assert.ok(entry(html, "検収時刻").startsWith(`<time datetime="${acceptance.at}">`));
   }
 });
 
@@ -269,6 +296,10 @@ test("A question last seen before a disconnection does not outrank a current one
   const first = s.sessions.find(r => r.run === "run-101");
   Object.assign(first, {...open, reply_to: "alice", connection: "disconnected"});
   assert.deepEqual(runs(s).slice(0, 2), ["run-102", "run-101"]);
+  for (const connection of [null, "offline"]) {
+    first.connection = connection;
+    assert.deepEqual(runs(s).slice(0, 2), ["run-102", "run-101"]);
+  }
   first.connection = "connected";
   assert.deepEqual(runs(s).slice(0, 2), ["run-101", "run-102"]);
 });
@@ -314,4 +345,11 @@ test("Malformed new items are rejected", () => {
     {next: {assigned: 0}}, {next: {assigned: 1, name: "x"}}, {acceptance: {recorded: 0}}, {acceptance: accept({recorded: 1})}, {acceptance: accept({at: "2026-12-28T00:00:01Z"})}, {owner: "x"}])
     assert.throws(() => page(change("run-101", patch)), undefined, JSON.stringify(patch));
   assert.throws(() => page({...sample(), viewer: ""}));
+  // A caller that passes objects, not JSON, gets the same message with or without the new items.
+  const listed = Object.assign([], sample().sessions[0]);
+  for (const viewer of [{}, {viewer: "alice"}]) {
+    assert.throws(() => page({...sample(), scope: {contract: sample().contract, projects: [undefined]}, sessions: [null], ...viewer}),
+      /session: expected project/);
+    assert.throws(() => page({...sample(), sessions: [listed], ...viewer}), /session: expected project/);
+  }
 });

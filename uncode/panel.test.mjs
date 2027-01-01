@@ -188,11 +188,13 @@ function asking(t, patch) {
   return {...f, grant, sent, replies, open: () => replies.open({...key,runId:"secret"})};
 }
 const spaces = {spaces:"  ", newline:"\n", crlf:"\r\n", tab:"\t", ideographic:"\u3000", bom:"\ufeff", nbsp:"\u00a0"};
-for (const [name,pad] of Object.entries(spaces))
-for (const field of ["text","questionId","version","requestId"])
-test(`a question with outer ${name} in ${field} is shown and answered unchanged`, async t => {
-  const plain = {text:"Which branch?", questionId:"q", version:"v1", requestId:"req"};
-  for (const value of [pad+plain[field],plain[field]+pad,pad+plain[field]+pad]) {
+const plain = {text:"Which branch?", questionId:"q", version:"v1", requestId:"req"};
+const values = Object.entries(spaces).map(([name,pad]) =>
+  [`outer ${name}`,field => [pad+plain[field],plain[field]+pad,pad+plain[field]+pad]]);
+for (const [name,variants] of [...values,["a single character",() => ["1"]]])
+for (const field of Object.keys(plain))
+test(`a question with ${name} in ${field} is shown and answered unchanged`, async t => {
+  for (const value of variants(field)) {
     const f = asking(t,{[field]:value});
     const shown = {...plain,[field]:value};
     assert.equal(f.elements["#reply"].hidden,false);
@@ -226,11 +228,14 @@ test("a question that differs only in outer spaces is another question", t => {
     t.mock.timers.reset();
   }
 });
-test("a blank question is refused by both sides and leaves the panel readable", t => {
-  for (const blank of ["",...Object.values(spaces),Object.values(spaces).join("")]) {
-    for (const field of ["text","questionId","version"]) {
+test("a question that is blank or not text is refused by both sides and leaves the panel readable", async t => {
+  for (const blank of ["",...Object.values(spaces)," \t",Object.values(spaces).join(""),1,true,null,["x"]]) {
+    for (const field of Object.keys(plain)) {
       const f = asking(t,{[field]:blank});
       assert.equal(f.open(),null);
+      f.elements.textarea.value = "main";
+      await f.elements["#send"].onclick?.();
+      assert.equal(f.sent.length,0);
       assert.equal(f.elements["#reply"].hidden,true);
       assert.match(f.elements["#replyReason"].textContent,/返信できません/);
       assert.match(f.content.innerHTML,/実行中/);
@@ -246,6 +251,6 @@ test("a blank question is refused by both sides and leaves the panel readable", 
     for (const field of ["id","version","text"])
       assert.throws(() => board({question:{...question,[field]:blank}}),new RegExp(`question ${field}: expected text`));
     // Only the question may carry outer spaces. The names of the work stay strict.
-    assert.throws(() => board({title:blank+" x"}),/title: expected text/);
+    assert.throws(() => board({title:typeof blank === "string" ? blank+" x" : blank}),/title: expected text/);
   }
 });

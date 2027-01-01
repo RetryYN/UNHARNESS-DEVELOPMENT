@@ -1,0 +1,583 @@
+"""The proposals always come from the real cycle and its real plan, never from a handwritten list."""
+from copy import deepcopy
+from itertools import permutations
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest import mock
+
+import cycle
+import engine
+from engine import HERE, PACKS
+import focus_results
+
+TEMPLATE = HERE.parents[1] / "docs/design/cartridge.template.json"
+TARGET = "a" * 40
+KEY = bytes(range(32))
+
+
+def command(*args):
+    return subprocess.run([sys.executable, "-B", "-X", "utf8", str(HERE / "cycle.py"), *map(str, args)],
+                          capture_output=True, text=True, encoding="utf-8")
+
+
+def key_file(folder):
+    path = Path(folder) / "key"
+    path.write_text(KEY.hex(), encoding="ascii")
+    return path
+
+
+class FocusResults(unittest.TestCase):
+    def setUp(self):
+        self.load(inputs=[TEMPLATE])
+        self.item, = self.items
+
+    def load(self, **kw):
+        self.packs = {}
+        self.items = cycle.collect(packs=self.packs, **kw)["items"]
+        self.tasks = self.assign()
+
+    def assign(self):
+        return focus_results.assignments(self.items, TARGET, self.packs, KEY)
+
+    def row(self, n=0, state="observed", match=None, run="run-1", observed="旧版は保留", **kw):
+        expect = next(t["expect"] for t in self.item["focus"] if t["id"] == self.tasks[n]["id"])
+        return dict(self.tasks[n], run=run, state=state, observed=observed if state == "observed" else None,
+                    match=match, expect=None if match is None else expect) | kw
+
+    def settle(self, *rows, target=TARGET, ignored=None):
+        items = deepcopy(self.items)
+        self.assertEqual(focus_results.settle(items, list(rows), target, self.packs, KEY), ignored or {})
+        return items[0]
+
+    def first(self, *rows, **kw):
+        return self.settle(*rows, **kw)["focus"][0]["execution"]
+
+    def test_the_observer_gets_every_decided_test_without_its_expectation(self):
+        decided = [t for t in self.item["focus"] if t["expect"]]
+        self.assertTrue(0 < len(decided) < len(self.item["focus"]))
+        self.assertEqual([t["id"] for t in self.tasks], [t["id"] for t in decided])
+        for task, test in zip(self.tasks, decided):
+            self.assertEqual(task.keys(), {"id", "target", "definition", "tag", "action", "observe"})
+            self.assertNotIn(test["expect"], json.dumps(task, ensure_ascii=False))
+
+    def test_states_stay_apart_and_open_tests_reach_the_next_step(self):
+        cases = {"pending": [], "running": [self.row(state="running")], "observed": [self.row()],
+                 "matched": [self.row(match=True)], "mismatch": [self.row(match=False)]}
+        before = len(self.item["feedback"])
+        for state, rows in cases.items():
+            with self.subTest(state):
+                item = self.settle(*rows)
+                self.assertEqual(item["focus"][0]["execution"], state)
+                self.assertEqual({t["execution"] for t in item["focus"][1:]}, {"pending", "undecided"})
+                self.assertTrue(all((t["execution"] == "undecided") == (not t["expect"]) for t in item["focus"]))
+                self.assertEqual(item["state"], "difference" if state == "mismatch" else "incomplete")
+                self.assertEqual(item["feedback"][:before], self.item["feedback"])  # Nothing matched had a proposal.
+                carried = [row["reason"] for row in item["feedback"][before:]]
+                self.assertEqual(carried, [f"{t['id']} {t['execution']}" for t in item["focus"]
+                                           if t["execution"] not in ("matched", "undecided")])
+                self.assertTrue(all(row["step"] == "observe" for row in item["feedback"][before:]))
+
+    def test_resent_and_progressing_reports_count_once_in_any_order(self):
+        steps = [self.row(state="running"), self.row(), self.row(match=True), self.row(match=True)]
+        for rows in permutations(steps):
+            self.assertEqual(self.first(*rows), "matched")
+
+    def test_contradictory_reports_are_held(self):
+        for rows in ([self.row(state="running"), self.row(state="running", run="run-2")],
+                     [self.row(match=True), self.row(match=True, run="run-2")],
+                     [self.row(match=True), self.row(match=False)],
+                     [self.row(), self.row(observed="別の観測", match=True)]):
+            for order in (rows, rows[::-1]):
+                item = self.settle(*order)
+                self.assertEqual((item["focus"][0]["execution"], item["state"]), ("held", "incomplete"))
+                self.assertIn(self.tasks[0]["id"] + " held", [row["reason"] for row in item["feedback"]])
+
+    def test_another_version_proves_nothing(self):
+        other = self.row(match=True, target="b" * 40)
+        self.assertEqual(self.first(other, ignored={"other-target": 1}), "pending")
+        self.assertEqual(self.first(other, self.row(match=False), ignored={"other-target": 1}), "mismatch")
+        self.assertEqual(self.first(other, target="b" * 40), "matched")
+
+    def test_all_matched_keeps_undecided_requirements_open(self):
+        rows = [self.row(n, match=True) for n in range(len(self.tasks))]
+        self.assertEqual(self.settle(*rows)["state"], "incomplete")
+        for t in self.items[0]["focus"]:
+            t["expect"] = t["expect"] or "決めた期待"
+        self.tasks = self.assign()
+        rows = [self.row(n, match=True) for n in range(len(self.tasks))]
+        self.assertEqual(self.settle(*rows)["state"], "checked")
+        for state in ("plan-only", "difference", "incomplete"):  # A result never improves the earlier state.
+            self.items[0]["state"] = state
+            self.assertEqual(self.settle(*rows)["state"], state)
+            self.assertEqual(self.settle()["state"], state)
+
+    def test_malformed_rows_are_refused(self):
+        good = self.row(match=True)
+        for bad in (self.row(id=""), self.row(id=[]), self.row(target=None), self.row(match=1), self.row(match=0.0), self.row(match="true"), self.row(run=""), self.row(run="a\tb"),
+                    self.row(run="a\u3000b"), self.row(run=" a"), self.row(state="done"),
+                    self.row(observed=""), self.row(observed=" \n"), self.row(observed=1),
+                    self.row(match=True, expect=None), self.row(match=True, expect=""), self.row(expect="x"), self.row(state="running", observed="x") | dict(observed="x"),
+                    self.row(state="running", match=True), good | dict(extra="x"),
+                    {k: v for k, v in good.items() if k != "run"}, [], None,
+                    *(good | dict(target="old", match=json.loads(n)) for n in ("NaN", "Infinity", "1e999")),
+                    good | dict(definition="0" * 64, observed=[float("nan")])):
+            with self.subTest(bad), self.assertRaisesRegex(ValueError, "results: "):
+                self.settle(bad)
+        for rows, target in (({}, TARGET), ([], None), ([], "")):
+            with self.assertRaisesRegex(ValueError, "results: "):
+                focus_results.settle(self.items, rows, target, self.packs, KEY)
+        self.assertRaises(ValueError, focus_results.assignments, self.items, "", self.packs, KEY)
+
+    def test_a_judgment_counts_only_for_the_expectation_it_used(self):
+        question = self.item["focus"][-1]
+        question["expect"] = "VERDICT_OLD"
+        self.tasks = self.assign()
+        judged, seen = self.row(-1, match=True), self.row(-1)
+        self.assertEqual(self.settle(judged)["focus"][-1]["execution"], "matched")
+        question["expect"] = "VERDICT_NEW"
+        self.assertEqual(self.assign(), self.tasks)  # The observer cannot tell that the expectation changed.
+        for rows, state in (([judged], "observed"), ([judged, seen], "observed"),
+                            ([judged, self.row(-1, match=True)], "matched"),
+                            ([judged, self.row(-1, match=False)], "mismatch"),
+                            # A wrong rubric cannot hide that another run or another observation exists.
+                            ([judged, self.row(-1, match=True, run="run-2")], "held"),
+                            ([judged, self.row(-1, match=True, observed="別の観測")], "held")):
+            for order in (rows, rows[::-1]):
+                item = self.settle(*order, ignored={"changed-expectation": 1})
+                self.assertEqual(item["focus"][-1]["execution"], state)
+                self.assertEqual(question["id"] + " " + state in [f["reason"] for f in item["feedback"]], state != "matched")
+        question["tag"] = "another"  # The same wording for another phenomenon is another test.
+        self.assertEqual(self.settle(self.row(-1, match=True), ignored={"other-test": 1})["focus"][-1]["execution"], "pending")
+
+    def test_wording_is_left_to_the_author(self):
+        question = self.item["focus"][-1]
+        for expect, action in (("1", "1名で承認を取り消す"), ("CAFÉ", "CAFÉTERIA の入力を1件送る"), ("hold", "threshold を変える")):
+            question.update(expect=expect, action=action)
+            self.tasks = self.assign()
+            with self.subTest(expect):
+                self.assertEqual((self.tasks[-1]["action"], "expect" in self.tasks[-1]), (action, False))
+                self.assertEqual(self.settle(self.row(-1, match=True))["focus"][-1]["execution"], "matched")
+
+    def test_any_change_of_the_definition_but_the_expectation_wording_makes_another_test(self):
+        pack = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+        question = pack["review"]["questions"][0]
+        question.update(action="平常時の流量目標を達成したかを調べる", observe="平常時の全量転送", expect="目標達成")
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pack.json"
+
+            def load(value):
+                path.write_text(json.dumps(value), encoding="utf-8")
+                self.load(inputs=[path])
+                self.item, = self.items
+
+            load(pack)
+            judged = self.row(-1, match=True)
+            self.assertEqual(self.settle(judged)["focus"][-1]["execution"], "matched")
+            amount, route, order, note = (deepcopy(pack) for _ in range(4))
+            amount["model"]["sources"]["sender"][0] = 1
+            amount["review"]["goal"]["totalMB"] = 3
+            route["entries"]["予備"] = ["primary", "standby"]
+            order["entries"] = dict(reversed(order["entries"].items()))  # The first route has priority.
+            note["plan"]["design"]["boundary"] += "追記"
+            for changed in (amount, route, order, note):
+                load(changed)
+                item = self.settle(judged, ignored={"other-test": 1})
+                self.assertEqual((item["focus"][-1]["execution"], item["state"]), ("pending", "incomplete"))
+            question["expect"] = "別の期待"
+            load(pack)
+            self.assertEqual(self.tasks[-1]["definition"], judged["definition"])
+            self.assertEqual(self.settle(judged, ignored={"changed-expectation": 1})["focus"][-1]["execution"], "observed")
+
+    def test_the_identifier_cannot_confirm_a_guessed_expectation(self):
+        """The observer may know everything but the key, even when other fields repeat the expectation."""
+        def pack(expect):
+            value = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+            value["review"]["questions"][0]["expect"] = expect
+            value["plan"]["design"]["acceptance"] = value["note"] = "期待は " + expect
+            return value
+
+        test = self.item["focus"][-1]
+        given = focus_results.seal(pack("hold"), test, KEY)
+        self.assertRegex(given, "^[0-9a-f]{64}$")
+        for guess in ("ready", "hold"):
+            for known in (pack(guess), pack(guess) | {"review": pack("")["review"]}):
+                for value in (known, [known, *(test[k] for k in ("id", "tag", "action", "observe"))]):
+                    for raw in (json.dumps(value), json.dumps(value, ensure_ascii=False), json.dumps(value, sort_keys=True)):
+                        self.assertNotEqual(hashlib.sha256(raw.encode()).hexdigest(), given)
+            self.assertNotEqual(focus_results.seal(pack(guess), test, bytes(32)), given)
+
+    def test_a_damaged_key_file_is_refused(self):
+        with TemporaryDirectory() as tmp:
+            self.assertRaises(OSError, focus_results.read_key, Path(tmp) / "missing")
+            path = key_file(tmp)
+            for ending in ("", "\n"):
+                path.write_text(KEY.hex() + ending, encoding="ascii")
+                self.assertEqual(focus_results.read_key(path), KEY)
+            for bad in ("", "00", "{}", "g" * 64, KEY.hex() * 2):
+                path.write_text(bad, encoding="utf-8")
+                self.assertRaisesRegex(ValueError, "results: ", focus_results.read_key, path)
+
+    def test_the_order_of_the_rows_does_not_order_the_reasons(self):
+        rows = [self.row(target="b" * 40), self.row(definition="0" * 64), self.row(match=True, expect="以前の期待")]
+        for order in permutations(rows):
+            ignored = focus_results.settle(deepcopy(self.items), list(order), TARGET, self.packs, KEY)
+            self.assertEqual(list(ignored.items()), [("changed-expectation", 1), ("other-target", 1), ("other-test", 1)])
+
+    def test_every_registered_definition_can_still_be_assigned(self):
+        self.load()
+        before = [t["definition"] for t in self.tasks]
+        for precedents in (False, True):
+            self.load(precedents=precedents)
+            self.assertEqual(len(self.items), len(list(PACKS.glob("*.json"))))
+            expect = {t["id"]: t["expect"] for i in self.items for t in i["focus"]}
+            self.assertEqual([t["id"] for t in self.tasks], [key for key, value in expect.items() if value])
+            rows = [dict(t, run="r", state="observed", observed="ok", match=True, expect=expect[t["id"]])
+                    for t in self.tasks]
+            self.assertEqual(len({t["definition"] for t in self.tasks}), len(self.tasks))
+            # Published leads shift the numbers of the questions. A ticket from the other numbering is another test.
+            self.assertEqual([t["definition"] for t in self.tasks] == before, not precedents)
+            self.assertEqual(focus_results.settle(self.items, rows, TARGET, self.packs, KEY), {})
+            self.assertEqual({t["execution"] for i in self.items for t in i["focus"] if t["expect"]}, {"matched"})
+
+    def old_tickets(self):
+        """Genuine assignments that are not current: each comes from a wording, a case or an expectation that is gone."""
+        question, tickets = self.item["focus"][0], {}
+        for name, change in dict(tag={"tag": "別の現象"}, action={"action": "別の操作"}, observe={"observe": "別の観測先"},
+                                 number={"id": "daily-report/v1/focus-99"}).items():
+            with mock.patch.dict(question, change):
+                tickets[name] = self.assign()[0]
+        with mock.patch.dict(self.item["focus"][-1], expect="前に決めた期待"):
+            tickets["undecided"] = self.assign()[-1]
+        with mock.patch.dict(self.packs, {self.item["id"]: self.packs[self.item["id"]] | {"revision": 0}}):
+            tickets["definition"] = self.assign()[0]
+        return tickets
+
+    def test_unrelated_rows_are_counted_without_hiding_the_others(self):
+        good = [self.row(n, match=True) for n in range(len(self.tasks))]
+        old = self.old_tickets()
+        result = dict(run="run-2", state="observed", observed="legacy", match=True)
+        unrelated = {"other-target": [self.row(target="b" * 40), self.row(target="b" * 40, id="cms/v1/focus-01"),
+                                      dict(target="b" * 40, definition="0" * 64)],
+                     # The ticket shows that these are not current, so the rest of the row is of no interest.
+                     "other-test": [dict(t, **result, expect=None) for t in old.values()]
+                     + [old["action"], dict(target=TARGET, definition="0" * 64)]}
+        every = [row for rows in unrelated.values() for row in rows]
+        resent = [dict(reversed(row.items())) for row in every]  # The order of fields is not content.
+        for rows in (good + every, every + good, every + good + resent, resent + every + good + every):
+            item = self.settle(*rows, ignored={k: len(v) for k, v in unrelated.items()})
+            self.assertEqual([t["execution"] for t in item["focus"]], ["matched"] * len(good) + ["undecided"])
+
+    def test_no_damage_to_a_row_hides_a_mismatch(self):
+        """Damage every field and every pair of fields of current, old and unrelated rows among matched ones."""
+        self.load(names=["cms"])
+        self.item, = self.items
+        good = [self.row(n, match=True) for n in range(len(self.tasks))]
+        self.assertEqual(self.settle(*good)["state"], "checked")
+        absent = object()
+        values = [absent, None, True, 0, 1.5, [], ["x"], {}, "", " ", "\n", "a\tb"]
+
+        def damaged(row):
+            fields = list(row)
+            yield row | {"extra": None}
+            for n, a in enumerate(fields):
+                for x in values:
+                    one = {k: v for k, v in (row | {a: x}).items() if v is not absent}
+                    yield one
+                    yield one | {"extra": "x"}
+                    for b in fields[n + 1:]:
+                        for y in values:
+                            yield {k: v for k, v in (one | {b: y}).items() if v is not absent}
+
+        with mock.patch.dict(self.item["focus"][0], action="別の操作"):
+            old = self.assign()[0]
+        small = [{k: item[k] for k in ("id", "focus", "feedback", "state")} for item in self.items]
+        self.enterContext(mock.patch.object(focus_results, "assignments", return_value=self.tasks))  # Sealed once.
+        for name, base in dict(current={}, old=old, target={"target": "b" * 40},
+                               case={"definition": "0" * 64, "id": "media/v1/focus-01"}).items():
+            refused, ignored, held = 0, 0, []
+            wrong = self.row(match=False, run="run-2") | base
+            for row in damaged(wrong):
+                items = deepcopy(small)
+                try:
+                    reasons = focus_results.settle(items, [*good, row], TARGET, self.packs, KEY)
+                except ValueError as exc:
+                    self.assertRegex(str(exc), f"malformed row {len(good) + 1}$")
+                    refused += 1
+                    continue
+                if name == "current":
+                    self.assertEqual((items[0]["focus"][0]["execution"], items[0]["state"]), ("held", "incomplete"), row)
+                    held.append({k: v for k, v in row.items() if v != wrong[k]})
+                else:  # Only the target and the definition have to be readable before a row may be set apart.
+                    self.assertEqual([row.get(k) for k in ("target", "definition")], [wrong["target"], wrong["definition"]])
+                    self.assertEqual(sum(reasons.values()), 1)
+                    ignored += 1
+            self.assertGreater(refused, 0)
+            self.assertEqual(ignored > 0, name != "current")
+            # Four changes are no damage: they report another run completely.
+            self.assertEqual(held, [] if name != "current" else [
+                {"observed": "a\tb"}, {"observed": "a\tb", "match": True}, {"match": None, "expect": None}, {"match": True}])
+
+    def test_a_row_that_contradicts_its_own_ticket_is_refused(self):
+        """The ticket identifies the wording, so another wording under the same ticket is damage, not an old test."""
+        good = [self.row(n, match=True) for n in range(len(self.tasks))]
+        for change in [{k: "別の内容"} for k in ("id", "tag", "action", "observe")] + [
+                {k: self.tasks[1][k]} for k in ("id", "tag", "action", "observe", "definition")] + [
+                {"definition": value} for value in ("0" * 63, "0" * 65, "G" * 64, self.tasks[0]["definition"] + "\n")]:
+            with self.subTest(change), self.assertRaisesRegex(ValueError, "results: malformed row"):
+                self.settle(*good, self.row(match=False, run="run-2", **change))
+
+    def test_a_resent_void_judgment_counts_once_but_different_ones_apart(self):
+        rows = [self.row(match=True, expect="old"), self.row(match=False, expect="old"), self.row(match=True, expect="older")]
+        for resent in (rows, rows + rows, [row for row in rows for _ in range(3)]):
+            self.assertEqual(self.settle(*resent, ignored={"changed-expectation": 3})["focus"][0]["execution"], "observed")
+        numbers = [dict(definition="0" * 64, target="old", match=value) for value in (1, True, 1.0, "1")]
+        self.settle(*numbers, *numbers, ignored={"other-target": 4})
+
+    def test_an_observation_is_kept_as_written(self):
+        for observed in ("first\nsecond", " x\t", "日本語"):
+            self.assertEqual(self.first(self.row(observed=observed, match=True, run="run 1 日本語")), "matched")
+
+    def test_command_roundtrip(self):
+        with TemporaryDirectory() as tmp:
+            path, view, new = (Path(tmp) / name for name in ("results.json", "view.html", "new.html"))
+            bound = ["--input", TEMPLATE, "--target", TARGET, "--key", key_file(tmp)]
+            self.assertEqual(command(*bound, "--observations", path).returncode, 2)
+            tasks = command(*bound, "--assign")
+            self.assertEqual(tasks.returncode, 0, tasks.stderr)
+            expect = {t["id"]: t["expect"] for t in self.item["focus"]}
+            rows = [dict(task, run="r", state="observed", observed="ok", match=True, expect=expect[task["id"]])
+                    for task in json.loads(tasks.stdout)]
+            path.write_text(json.dumps(rows), encoding="utf-8")
+            done = command(*bound, "--observations", path, "--json", "--html", view)
+            report = json.loads(done.stdout)
+            self.assertEqual(report["ignored"], {})
+            item, = report["items"]
+            self.assertEqual({t["execution"] for t in item["focus"]}, {"matched", "undecided"})
+            self.assertEqual(done.returncode, 2)  # The undecided question is still open.
+            self.assertEqual([t["id"] for t in item["focus"]], list(expect))
+            self.assertIn('"execution": "matched"', view.read_text(encoding="utf-8"))
+            self.assertIn(f"matched {len(rows)}件", command(*bound, "--observations", path).stdout)
+            path.write_text("{", encoding="utf-8")
+            self.assertEqual(command(*bound, "--observations", path).returncode, 2)
+            path.write_text(json.dumps([rows[0] | dict(match=False), rows[1] | dict(target="old")]), encoding="utf-8")
+            done = command(*bound, "--observations", path)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("使わなかった結果 other-target 1件", done.stdout)
+            for args in ([*bound, "--assign", "--observations", path], [*bound, "--assign", "--json"],
+                         [*bound, "--assign", "--html", new], bound, bound[:4], bound[:2] + bound[4:],
+                         [*bound[:4], "--assign"], [*bound[:2], *bound[4:], "--observations", path]):
+                done = command(*args)
+                self.assertEqual((done.returncode, done.stdout), (2, ""), args)
+            self.assertFalse(new.exists())
+
+    def test_command_keeps_other_cases_when_a_definition_is_broken(self):
+        with TemporaryDirectory() as tmp:
+            path, broken = Path(tmp) / "results.json", Path(tmp) / "media.json"
+            pack = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+            pack["review"] = {"questions": [None]}
+            broken.write_text(json.dumps(pack), encoding="utf-8")
+            planned = Path(tmp) / "planned.json"  # No focused test is derived, so its review is never read.
+            pack["id"] = "planned"
+            pack["plan"].update(profile="Light", add=[], reason="計画だけを確かめます。")
+            planned.write_text(json.dumps(pack), encoding="utf-8")
+            args = ["--pack", "cms", "--input", broken, "--input", planned, "--target", TARGET, "--key", key_file(tmp)]
+            done = command(*args, "--assign")
+            self.assertEqual(done.returncode, 2)
+            self.assertEqual([line.split("  ")[0] for line in done.stderr.splitlines()], [str(broken)])
+            tasks = json.loads(done.stdout)
+            self.assertEqual({t["id"].split("/")[0] for t in tasks}, {"cms"})
+            row = dict(tasks[0], run="r", state="observed", observed="ok", match=None, expect=None)
+            path.write_text(json.dumps([row, row | dict(id="media/v1/focus-01", definition="0" * 64)]), encoding="utf-8")
+            done = command(*args, "--observations", path, "--json")
+            report = json.loads(done.stdout)
+            self.assertEqual((done.returncode, report["ignored"], list(report["errors"])),
+                             (2, {"other-test": 1}, [str(broken)]))
+            self.assertEqual(report["items"][0]["focus"][0]["execution"], "observed")
+
+    def test_every_abbreviation_from_before_still_works(self):
+        before = {"--help": [], "--pack": ["cms"], "--input": ["x.json"], "--risk": ["permissions"], "--precedents": [],
+                  "--probes": [], "--json": [], "--html": ["x.html"]}
+
+        def parsed(*args):
+            real, seen = cycle.argparse.ArgumentParser.parse_args, []
+            with (mock.patch.object(sys, "argv", ["cycle.py", *args]), mock.patch("sys.stdout"), mock.patch("sys.stderr"),
+                  mock.patch.object(cycle.argparse.ArgumentParser, "parse_args", lambda parser: seen.append(real(parser)))):
+                try:
+                    cycle.main()
+                except AttributeError:  # main() has no arguments to go on with.
+                    return vars(seen[0])
+                except SystemExit as exc:
+                    return exc.code
+
+        for option, value in before.items():
+            full = parsed(option, *value)
+            self.assertEqual(full == 0, option == "--help")
+            for end in range(3, len(option) + 1):
+                short = option[:end]
+                unique = sum(name.startswith(short) for name in before) == 1
+                with self.subTest(short):
+                    self.assertEqual(parsed(short, *value), full if unique else 2)
+                    if value:
+                        self.assertEqual(parsed(short + "=" + value[0]), full if unique else 2)
+
+    def test_the_page_shows_the_state_that_the_results_gave(self):
+        """Run the script of the page on a minimal document and read the heading and the fields of each test."""
+        script = """
+const fs=require('fs'),vm=require('vm')
+const node=tag=>({tag,textContent:'',children:[],setAttribute(){},append(...c){this.children.push(...c)},
+  replaceChildren(...c){this.children=c},querySelector(t){return this.children.find(c=>c.tag===t)}})
+const ids={},document={getElementById:id=>ids[id]??=node(id),createElement:node}
+vm.runInNewContext(fs.readFileSync(0,'utf8').match(/<script>([^]*)<[/]script>/)[1],{document})
+const text=n=>[n.textContent,...n.children.flatMap(text)].filter(Boolean)
+const all=n=>[n,...n.children.flatMap(all)]
+const box=all(ids.lab).find(n=>n.id==='feedback')
+console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
+"""
+        def page(rows):
+            html = (HERE / "cycle.template.html").read_text(encoding="utf-8").replace("/*CYCLE_DATA*/", json.dumps(rows))
+            done = subprocess.run(["node", "-e", script], input=html, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        plain = page({"items": self.items, "errors": {}})
+        self.assertEqual([row[0].split("\u3000")[1] for row in plain], ["類似候補", "未照合", "予測外", "予測外", "未解決"])
+        self.assertTrue(all("導出時の分類" not in row for row in plain))
+        question = self.item["focus"][-1]
+        question["expect"] = "決めた期待"
+        self.tasks = self.assign()
+        words = {"pending": "未実施", "running": "実行中", "observed": "結果受領・未判定", "matched": "一致",
+                 "mismatch": "不一致", "held": "保留", "undecided": "期待未定"}
+        for state, rows in {"pending": [], "running": [self.row(-1, state="running")], "observed": [self.row(-1)],
+                            "matched": [self.row(-1, match=True)], "mismatch": [self.row(-1, match=False)],
+                            "held": [self.row(-1), self.row(-1, run="run-2")], "undecided": []}.items():
+            question["expect"] = "" if state == "undecided" else "決めた期待"
+            shown = page({"items": [self.settle(*rows)], "errors": {}, "ignored": {}})[-1]
+            self.assertEqual(shown[:3], [question["id"] + "\u3000" + words[state], "導出時の分類", "未解決"])
+
+    def test_without_the_options_the_output_stays_as_it_was(self):
+        """Rebuild each report from the steps that existed before this feature, then compare all of it."""
+        from derived_tests import derive
+        from incident_lookup import lookup
+
+        def before(path):
+            pack = cycle.read(path)
+            plan, cfg = engine.planning(pack, ()), pack["review"]
+            trial, trace = cycle.with_requirements(pack, plan)
+            item = {k: pack[k] for k in ("id", "revision", "title", "limit")}
+            item.update(plan=plan, executed=["simulate", "incident", "derive"], simulation=cycle.simulate(trial, cfg))
+            item["incident"] = lookup(list(item["simulation"]["signals"]), cfg["scope"])
+            item.update(derived=derive(trial), focus=cycle.focus_tests(item, cfg), feedback=[],
+                        examples=engine.check_examples(trial),
+                        guards=[{"key": key, "match": True} for key in cfg["mandatory"]], trace=trace,
+                        changes=cfg["changes"], requestedProbe=False,
+                        probe={"status": "unverified", "limits": "隔離試験は未実施です。", "observed": {}})
+            for t in item["focus"]:
+                self.assertEqual(list(t), ["id", "tag", "status", "action", "expect", "observe", "back", "execution"])
+                self.assertEqual(t["execution"], "pending")
+                if t["back"] != "observe":
+                    reason = "事例からの追加観点" if t["expect"] else "期待未決"
+                    item["feedback"].append(dict(step=t["back"], reason=t["id"] + " " + reason, action=t["action"]))
+            return item | {"state": "checked"}
+
+        keys = ["id", "revision", "title", "limit", "plan", "executed", "simulation", "incident", "derived", "focus",
+                "feedback", "examples", "guards", "trace", "changes", "probe", "requestedProbe", "state"]
+        with TemporaryDirectory() as tmp:
+            for n, (args, paths) in enumerate(((["--input", TEMPLATE], [TEMPLATE]), ([], sorted(PACKS.glob("*.json"))))):
+                view = Path(tmp) / f"{n}.html"
+                done = command(*args, "--json", "--html", view)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                items = [{k: item[k] for k in keys} for item in map(before, paths)]
+                # Compare the text, so that the order of fields and the number format count too.
+                self.assertEqual(done.stdout, json.dumps({"items": items, "errors": {}}, ensure_ascii=False) + "\n")
+                self.assertIn(done.stdout.strip().replace("<", "\\u003c"), view.read_text(encoding="utf-8"))
+        done = command("--input", TEMPLATE)
+        self.assertEqual((done.returncode, done.stderr, len(done.stdout.splitlines())), (0, "", 7))
+        self.assertEqual(done.stdout.splitlines()[-1],
+                         "この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
+
+
+class Command(unittest.TestCase):
+    """The findings of the reviews, reproduced with the real command and a registered case."""
+    def run_case(self, tmp, edit=lambda rows: rows):
+        bound = ["--pack", "cms", "--target", "current", "--key", key_file(tmp)]
+        tasks = json.loads(command(*bound, "--assign").stdout)
+        expect = {t["id"]: t["expect"] for t in json.loads(command("--pack", "cms", "--json").stdout)["items"][0]["focus"]}
+        rows = [dict(t, run="run-1", state="observed", observed="actual A", match=True, expect=expect[t["id"]])
+                for t in tasks]
+        path = Path(tmp) / "rows.json"
+        path.write_text(json.dumps(edit(rows)), encoding="utf-8")
+        return command(*bound, "--observations", path, "--json")
+
+    def test_a_damaged_mismatch_from_another_run_is_refused(self):
+        def add(change=(), drop=()):
+            return lambda rows: rows + [{k: v for k, v in (rows[0] | dict(run="run-2", match=False) | dict(change)).items()
+                                         if k not in drop}]
+        with TemporaryDirectory() as tmp:
+            done = self.run_case(tmp, edit=add())
+            self.assertEqual((done.returncode, json.loads(done.stdout)["items"][0]["focus"][0]["execution"]), (2, "held"))
+            for edit in (add(drop=["observe"]), add(drop=["tag"]), add(drop=["action"]), add({"action": None})):
+                done = self.run_case(tmp, edit=edit)
+                self.assertEqual((done.returncode, done.stdout), (2, ""))
+                self.assertIn("results: malformed row 6", done.stderr)
+
+    def test_a_matched_test_leaves_no_instruction(self):
+        with TemporaryDirectory() as tmp:
+            plain = json.loads(command("--pack", "cms", "--json").stdout)["items"][0]
+            proposed = [row["reason"].split()[0] for row in plain["feedback"] if row["reason"].startswith("cms/")]
+            self.assertEqual(proposed, ["cms/v2/focus-03", "cms/v2/focus-04"])
+            done = self.run_case(tmp)
+            item, = json.loads(done.stdout)["items"]
+            self.assertEqual((done.returncode, item["state"]), (0, "checked"))
+            self.assertEqual(item["feedback"], [row for row in plain["feedback"] if not row["reason"].startswith("cms/")])
+            done = self.run_case(tmp, edit=lambda rows: rows[:2] + [rows[2] | dict(match=False)] + rows[3:])
+            item, = json.loads(done.stdout)["items"]
+            self.assertEqual([(row["step"], row["reason"]) for row in item["feedback"] if row["reason"].startswith("cms/")],
+                             [("design", "cms/v2/focus-03 事例からの追加観点"), ("observe", "cms/v2/focus-03 mismatch")])
+
+    def test_an_assignment_only_reads_the_key_of_the_caller(self):
+        with TemporaryDirectory() as tmp:
+            key, broken, missing = key_file(tmp), Path(tmp) / "broken.json", Path(tmp) / "missing"
+            broken.write_text("{}", encoding="utf-8")
+            files = sorted(Path(tmp).iterdir())
+            for target in ("", " ", "\u00a0", "a\nb", " a"):
+                done = command("--pack", "cms", "--assign", "--target", target, "--key", key)
+                self.assertEqual((done.returncode, done.stdout), (2, ""), repr(target))
+            done = command("--pack", "cms", "--assign", "--target", "a b", "--key", missing)
+            self.assertEqual((done.returncode, done.stdout), (2, ""))
+            done = command("--input", broken, "--assign", "--target", "a b", "--key", key)
+            self.assertEqual((done.returncode, done.stdout), (2, "[]\n"))
+            first = command("--pack", "cms", "--risk", "release", "--assign", "--target", "a b", "--key", key)
+            again = command("--pack", "cms", "--assign", "--target", "a b", "--key", key)
+            self.assertEqual((first.returncode, again.returncode, first.stdout), (0, 0, again.stdout))
+            self.assertEqual(len(json.loads(first.stdout)), 5)
+            self.assertEqual((sorted(Path(tmp).iterdir()), key.read_text(encoding="ascii")), (files, KEY.hex()))
+            key.write_text("0" * 64, encoding="ascii")
+            other = command("--pack", "cms", "--assign", "--target", "a b", "--key", key)
+            self.assertNotEqual(json.loads(other.stdout), json.loads(again.stdout))
+
+    def test_a_case_with_only_undecided_tests_reaches_the_requirement(self):
+        with TemporaryDirectory() as tmp:
+            pack = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+            pack["plan"]["add"] = []
+            question, = pack["review"]["questions"][:1]
+            pack["review"]["questions"] = [question | {"expect": ""}]
+            source, rows = Path(tmp) / "case.json", Path(tmp) / "rows.json"
+            source.write_text(json.dumps(pack), encoding="utf-8")
+            rows.write_text("[]", encoding="utf-8")
+            bound = ["--input", source, "--target", "current", "--key", key_file(tmp)]
+            done = command(*bound, "--assign")
+            self.assertEqual((done.returncode, done.stdout), (0, "[]\n"), done.stderr)
+            done = command(*bound, "--observations", rows, "--json")
+            item, = json.loads(done.stdout)["items"]
+            self.assertEqual((done.returncode, item["state"]), (2, "incomplete"))
+            self.assertEqual({t["execution"] for t in item["focus"]}, {"undecided"})
+            self.assertIn("spec", [row["step"] for row in item["feedback"]])
+
+
+if __name__ == "__main__":
+    unittest.main()

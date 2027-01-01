@@ -311,7 +311,7 @@ function testView(pack){
 function nextView(parent,pack){
   const box=section(parent,'feedback','重点試験と差し戻し')
   const step=id=>pack.plan.steps[id]?.name??id
-  add(box,'p','以下は次に確かめる内容です。未解決の問いと、すでに反映した変更を分けて記録します。')
+  add(box,'p',data.ignored?'残る差し戻しと、渡された結果を反映した重点試験です。':'以下は次に確かめる内容です。未解決の問いと、すでに反映した変更を分けて記録します。')
   for(const row of pack.feedback){
     const f=add(box,'div',null,'fact')
     add(f,'h3','戻り先　'+step(row.step),'warn')
@@ -321,8 +321,9 @@ function nextView(parent,pack){
   add(box,'h3',(data.ignored?'重点試験　':'未実施の重点試験　')+pack.focus.length+'件','space')
   const execution={pending:'未実施',undecided:'期待未定',running:'実行中',observed:'結果受領・未判定',matched:'一致',mismatch:'不一致',held:'保留'}
   for(const r of pack.focus){
-    const d=fold(box,r.id+'　'+(labels[r.status]??r.status))
-    fields(d,[...(data.ignored?[['実施',execution[r.execution]]]:[]),['現象',r.tag],['操作',r.action],['期待',r.expect||'未確定。要件を確認します。'],['観測先',r.observe],['戻り先',step(r.back)]])
+    const origin=labels[r.status]??r.status
+    const d=fold(box,r.id+'　'+(data.ignored?execution[r.execution]:origin))
+    fields(d,[...(data.ignored?[['導出時の分類',origin]]:[]),['現象',r.tag],['操作',r.action],['期待',r.expect||'未確定。要件を確認します。'],['観測先',r.observe],['戻り先',step(r.back)]])
   }
 }
 function probeView(parent,probe,limit){

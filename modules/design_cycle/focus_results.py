@@ -75,7 +75,7 @@ def settle(items, rows, target, seals):
     for n, row in enumerate(rows, 1):
         require(isinstance(row, dict) and text(row.get("id")) and text(row.get("target")),
                 f"results: malformed row {n}")
-        key, reason = row["id"], None
+        key, reason, content = row["id"], None, json.dumps(row, sort_keys=True)
         if row["target"] != target:
             reason = "other-target"
         elif key not in expect:
@@ -91,7 +91,7 @@ def settle(items, rows, target, seals):
                 row = row | {"match": None, "expect": None}
             found.setdefault(key, []).append(row)
         if reason:
-            ignored[reason] = ignored.get(reason, 0) + 1
+            ignored.setdefault(reason, set()).add(content)  # A resent row is the same row.
     for item in items:
         for t in item["focus"]:
             t["execution"] = status(found.get(t["id"], [])) if t["expect"] else "undecided"
@@ -102,4 +102,4 @@ def settle(items, rows, target, seals):
             item["state"] = "difference"
         elif states - {"matched"} and item["state"] == "checked":
             item["state"] = "incomplete"
-    return ignored
+    return {reason: len(contents) for reason, contents in ignored.items()}

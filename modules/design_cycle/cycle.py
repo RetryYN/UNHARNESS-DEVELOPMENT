@@ -326,18 +326,19 @@ def main():
     parser.add_argument("--risk", action="append", default=[])
     parser.add_argument("--precedents", action="store_true", help="compare scoped published design leads")
     parser.add_argument("--probes", action="store_true", help="also run registered isolated integrations")
-    parser.add_argument("--target", help="version under test, for --assign or --results")
+    # New names must not start like --input, --risk, --json, --html or --p*, whose abbreviations are in use.
+    parser.add_argument("--target", help="version under test, for --assign or --observations")
     parser.add_argument("--key", type=Path, help="secret kept from the observer. --assign creates a missing file")
     parser.add_argument("--assign", action="store_true", help="print the focused tests without their expectation")
-    parser.add_argument("--results", type=Path, help="JSON list of observations of the focused tests")
+    parser.add_argument("--observations", type=Path, help="JSON list of observations of the focused tests")
     parser.add_argument("--json", action="store_true", help="including all derived inputs, expectations and results")
     parser.add_argument("--html", type=Path, help="create an offline report at a new path")
     args = parser.parse_args()
-    if args.assign and (args.results or args.json or args.html):
-        parser.error("--assign prints only assignments. Run --results, --json or --html separately")
-    focused = bool(args.assign or args.results)
+    if args.assign and (args.observations or args.json or args.html):
+        parser.error("--assign prints only assignments. Run --observations, --json or --html separately")
+    focused = bool(args.assign or args.observations)
     if any((value is not None) != focused for value in (args.target, args.key)):
-        parser.error("--assign and --results need --target and --key, which have no other use")
+        parser.error("--assign and --observations need --target and --key, which have no other use")
     packs = {} if focused else None
     rows = collect(args.pack, inputs=args.input, risks=args.risk, probes=args.probes,
                    precedents=args.precedents, packs=packs)
@@ -350,7 +351,7 @@ def main():
                 print(json.dumps(focus_results.assignments(rows["items"], args.target, seals), ensure_ascii=False))
                 report_errors(rows)
                 return 2 if rows["errors"] else 0
-            rows["ignored"] = focus_results.settle(rows["items"], read(args.results), args.target, seals)
+            rows["ignored"] = focus_results.settle(rows["items"], read(args.observations), args.target, seals)
         except (OSError, ValueError, RecursionError) as exc:
             parser.error(str(exc))
     if args.html or args.json:

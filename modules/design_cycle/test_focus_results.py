@@ -8,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 import cycle
 import engine
@@ -111,7 +112,8 @@ class FocusResults(unittest.TestCase):
 
     def test_malformed_rows_are_refused(self):
         good = self.row(match=True)
-        for bad in (self.row(id=""), self.row(id=[]), self.row(target=None), self.row(match=1), self.row(match=0.0), self.row(match="true"), self.row(run=""), self.row(state="done"),
+        for bad in (self.row(id=""), self.row(id=[]), self.row(target=None), self.row(match=1), self.row(match=0.0), self.row(match="true"), self.row(run=""), self.row(run="a\tb"),
+                    self.row(run="a\u3000b"), self.row(run=" a"), self.row(state="done"),
                     self.row(observed=""), self.row(observed=" \n"), self.row(observed=1),
                     self.row(match=True, expect=None), self.row(match=True, expect=""), self.row(expect="x"), self.row(state="running", observed="x") | dict(observed="x"),
                     self.row(state="running", match=True), good | dict(extra="x"),
@@ -234,19 +236,27 @@ class FocusResults(unittest.TestCase):
                      + [self.row(action="obsolete", match=True, expect=None), dict(id=self.tasks[0]["id"], target=TARGET)],
                      "undecided-test": [self.row(**{k: undecided[k] for k in ("id", "tag", "action", "observe")})]}
         every = [row for rows in unrelated.values() for row in rows]
-        for rows in (good + every, every + good):
+        resent = [dict(reversed(row.items())) for row in every]  # The order of fields is not content.
+        for rows in (good + every, every + good, every + good + resent, resent + every + good + every):
             item = self.settle(*rows, ignored={k: len(v) for k, v in unrelated.items()})
             self.assertEqual([t["execution"] for t in item["focus"]], ["matched"] * len(good) + ["undecided"])
 
+    def test_a_resent_void_judgment_counts_once_but_different_ones_apart(self):
+        rows = [self.row(match=True, expect="old"), self.row(match=False, expect="old"), self.row(match=True, expect="older")]
+        for resent in (rows, rows + rows, [row for row in rows for _ in range(3)]):
+            self.assertEqual(self.settle(*resent, ignored={"changed-expectation": 3})["focus"][0]["execution"], "observed")
+        numbers = [dict(id="old", target="old", match=value) for value in (1, True, 1.0, "1")]
+        self.settle(*numbers, *numbers, ignored={"other-target": 4})
+
     def test_an_observation_is_kept_as_written(self):
         for observed in ("first\nsecond", " x\t", "日本語"):
-            self.assertEqual(self.first(self.row(observed=observed, match=True)), "matched")
+            self.assertEqual(self.first(self.row(observed=observed, match=True, run="run 1 日本語")), "matched")
 
     def test_command_roundtrip(self):
         with TemporaryDirectory() as tmp:
             path, view, new, key = (Path(tmp) / name for name in ("results.json", "view.html", "new.html", "key"))
             bound = ["--input", TEMPLATE, "--target", TARGET, "--key", key]
-            self.assertEqual(command(*bound, "--results", path).returncode, 2)
+            self.assertEqual(command(*bound, "--observations", path).returncode, 2)
             self.assertFalse(key.exists())
             tasks = command(*bound, "--assign")
             self.assertEqual(tasks.returncode, 0, tasks.stderr)
@@ -254,7 +264,7 @@ class FocusResults(unittest.TestCase):
             rows = [dict(task, run="r", state="observed", observed="ok", match=True, expect=expect[task["id"]])
                     for task in json.loads(tasks.stdout)]
             path.write_text(json.dumps(rows), encoding="utf-8")
-            done = command(*bound, "--results", path, "--json", "--html", view)
+            done = command(*bound, "--observations", path, "--json", "--html", view)
             report = json.loads(done.stdout)
             self.assertEqual(report["ignored"], {})
             item, = report["items"]
@@ -262,16 +272,16 @@ class FocusResults(unittest.TestCase):
             self.assertEqual(done.returncode, 2)  # The undecided question is still open.
             self.assertEqual([t["id"] for t in item["focus"]], list(expect))
             self.assertIn('"execution": "matched"', view.read_text(encoding="utf-8"))
-            self.assertIn(f"matched {len(rows)}件", command(*bound, "--results", path).stdout)
+            self.assertIn(f"matched {len(rows)}件", command(*bound, "--observations", path).stdout)
             path.write_text("{", encoding="utf-8")
-            self.assertEqual(command(*bound, "--results", path).returncode, 2)
+            self.assertEqual(command(*bound, "--observations", path).returncode, 2)
             path.write_text(json.dumps([rows[0] | dict(match=False), rows[1] | dict(target="old")]), encoding="utf-8")
-            done = command(*bound, "--results", path)
+            done = command(*bound, "--observations", path)
             self.assertEqual(done.returncode, 1)
             self.assertIn("使わなかった結果 other-target 1件", done.stdout)
-            for args in ([*bound, "--assign", "--results", path], [*bound, "--assign", "--json"],
+            for args in ([*bound, "--assign", "--observations", path], [*bound, "--assign", "--json"],
                          [*bound, "--assign", "--html", new], bound, bound[:4], bound[:2] + bound[4:],
-                         [*bound[:4], "--assign"], [*bound[:2], *bound[4:], "--results", path]):
+                         [*bound[:4], "--assign"], [*bound[:2], *bound[4:], "--observations", path]):
                 done = command(*args)
                 self.assertEqual((done.returncode, done.stdout), (2, ""), args)
             self.assertFalse(new.exists())
@@ -294,11 +304,71 @@ class FocusResults(unittest.TestCase):
             self.assertEqual({t["id"].split("/")[0] for t in tasks}, {"cms"})
             row = dict(tasks[0], run="r", state="observed", observed="ok", match=None, expect=None)
             path.write_text(json.dumps([row, row | dict(id="media/v1/focus-01")]), encoding="utf-8")
-            done = command(*args, "--results", path, "--json")
+            done = command(*args, "--observations", path, "--json")
             report = json.loads(done.stdout)
             self.assertEqual((done.returncode, report["ignored"], list(report["errors"])),
                              (2, {"unknown-test": 1}, [str(broken)]))
             self.assertEqual(report["items"][0]["focus"][0]["execution"], "observed")
+
+    def test_every_abbreviation_from_before_still_works(self):
+        before = {"--help": [], "--pack": ["cms"], "--input": ["x.json"], "--risk": ["permissions"], "--precedents": [],
+                  "--probes": [], "--json": [], "--html": ["x.html"]}
+
+        def parsed(*args):
+            real, seen = cycle.argparse.ArgumentParser.parse_args, []
+            with (mock.patch.object(sys, "argv", ["cycle.py", *args]), mock.patch("sys.stdout"), mock.patch("sys.stderr"),
+                  mock.patch.object(cycle.argparse.ArgumentParser, "parse_args", lambda parser: seen.append(real(parser)))):
+                try:
+                    cycle.main()
+                except AttributeError:  # main() has no arguments to go on with.
+                    return vars(seen[0])
+                except SystemExit as exc:
+                    return exc.code
+
+        for option, value in before.items():
+            full = parsed(option, *value)
+            self.assertEqual(full == 0, option == "--help")
+            for end in range(3, len(option) + 1):
+                short = option[:end]
+                unique = sum(name.startswith(short) for name in before) == 1
+                with self.subTest(short):
+                    self.assertEqual(parsed(short, *value), full if unique else 2)
+                    if value:
+                        self.assertEqual(parsed(short + "=" + value[0]), full if unique else 2)
+
+    def test_the_page_shows_the_state_that_the_results_gave(self):
+        """Run the script of the page on a minimal document and read the heading and the fields of each test."""
+        script = """
+const fs=require('fs'),vm=require('vm')
+const node=tag=>({tag,textContent:'',children:[],setAttribute(){},append(...c){this.children.push(...c)},
+  replaceChildren(...c){this.children=c},querySelector(t){return this.children.find(c=>c.tag===t)}})
+const ids={},document={getElementById:id=>ids[id]??=node(id),createElement:node}
+vm.runInNewContext(fs.readFileSync(0,'utf8').match(/<script>([^]*)<[/]script>/)[1],{document})
+const text=n=>[n.textContent,...n.children.flatMap(text)].filter(Boolean)
+const all=n=>[n,...n.children.flatMap(all)]
+const box=all(ids.lab).find(n=>n.id==='feedback')
+console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
+"""
+        def page(rows):
+            html = (HERE / "cycle.template.html").read_text(encoding="utf-8").replace("/*CYCLE_DATA*/", json.dumps(rows))
+            done = subprocess.run(["node", "-e", script], input=html, capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        plain = page({"items": self.items, "errors": {}})
+        self.assertEqual([row[0].split("\u3000")[1] for row in plain], ["類似候補", "未照合", "予測外", "予測外", "未解決"])
+        self.assertTrue(all("導出時の分類" not in row for row in plain))
+        question = self.item["focus"][-1]
+        question["expect"] = "決めた期待"
+        self.tasks = self.assign()
+        words = {"pending": "未実施", "running": "実行中", "observed": "結果受領・未判定", "matched": "一致",
+                 "mismatch": "不一致", "held": "保留", "undecided": "期待未定"}
+        for state, rows in {"pending": [], "running": [self.row(-1, state="running")], "observed": [self.row(-1)],
+                            "matched": [self.row(-1, match=True)], "mismatch": [self.row(-1, match=False)],
+                            "held": [self.row(-1), self.row(-1, run="run-2")], "undecided": []}.items():
+            question["expect"] = "" if state == "undecided" else "決めた期待"
+            shown = page({"items": [self.settle(*rows)], "errors": {}, "ignored": {}})[-1]
+            self.assertEqual(shown[:3], [question["id"] + "\u3000" + words[state], "導出時の分類", "未解決"])
 
     def test_without_the_options_the_output_stays_as_it_was(self):
         """Rebuild each report from the steps that existed before this feature, then compare all of it."""

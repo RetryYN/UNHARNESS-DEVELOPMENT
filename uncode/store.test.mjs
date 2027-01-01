@@ -249,6 +249,24 @@ test("a first read that ends after the deadline leaves the store unused", async 
   assert.equal(f.sent.length,1);
 });
 
+test("a connection lost during the first read ends the wait at once", async t => {
+  for (const [event,status] of [["onclose","unavailable"],["onversionchange","version"]]) {
+    const f = setup(t), gate = Promise.withResolvers();
+    f.disk.committing = gate.promise;
+    const opening = f.page({timeout:60_000});
+    while (!f.disk.connections.size) await new Promise(setImmediate);
+    const [connection] = f.disk.connections;
+    connection[event]();
+    const page = await Promise.race([opening,new Promise(resolve => setTimeout(resolve,500))]);
+    assert.equal(page?.store.status(),status);
+    assert.equal(connection.closed,true);
+    gate.resolve();
+    await new Promise(setImmediate);
+    assert.equal(page.store.status(),status);
+    assert.equal(page.open().state,"blocked");
+  }
+});
+
 test("the first reason for stopping stays", async t => {
   for (const event of ["onclose","onversionchange"]) {
     const f = setup(t), page = await f.page(), [connection] = f.disk.connections;
@@ -286,11 +304,13 @@ test("a damaged record blocks its question only", async t => {
   await (await f.page()).open().submit("answer");
   const [[slot,value]] = f.rows();
   for (const damaged of [null,undefined,1,{},"","{",value.slice(0,-1)]) {
+    f.disk.tables.operations.delete(slot);
+    const stale = (await f.page()).open();
     f.disk.tables.operations.set(slot,damaged);
+    assert.equal(await stale.submit("answer"),"denied",String(damaged));
     const page = await f.page(), label = String(damaged);
     assert.equal(page.store.status(),"ready",label);
-    // The store refuses to return a value that is no text. Broken text is refused by createReplies.
-    assert.equal(page.open()?.state,typeof damaged === "string" ? undefined : "blocked",label);
+    assert.equal(page.open(),null,label);
     assert.equal(page.open({threadId:"other"}).state,"ready",label);
   }
   assert.equal(f.sent.length,1);

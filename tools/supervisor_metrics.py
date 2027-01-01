@@ -58,6 +58,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
             and all(run[k] == item[k] for k in ("request", "target")), "changed-trial")
     start = failed = checked = reviewed = completed = received = None
     repairs, interventions = [], 0
+    last_input = None
     phases, first_evidence = [], {}
     phase, previous, retired, observed = None, set(), set(), set()
 
@@ -159,6 +160,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
             timeline.add(ref)
         if kind == "intervention":
             interventions += 1
+            last_input = ref, when
         elif kind in ("decision", "reserved"):
             continue  # Planned decision or booking. Neither proves work started.
         elif kind == "started":
@@ -176,8 +178,17 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
                         timeline.update(e["ref"] for e in objections)
             fail(event, version)
         elif kind == "repair_started":
-            require(failed is not None, "missing-failure")
-            repairs.append(when - failed)
+            require(completed is None, "repair-after-completion")
+            if failed is None:
+                require(last_input is not None and event.get("intervention_ref") == last_input[0]
+                        and phase_start < last_input[1] < when, "missing-failure")
+                due = last_input[1]
+                phases.append((phase_start, cutoff(None, due)))
+                claims.pop(item["id"], None)
+            else:
+                due = failed
+            last_input = None
+            repairs.append(when - due)
             retired.update(bound.get(phase, ()))
             previous.add(phase)
             phase, phase_start = ref, when

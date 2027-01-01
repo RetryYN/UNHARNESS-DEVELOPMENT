@@ -185,6 +185,70 @@ class TrialRecord(unittest.TestCase):
             self.held("unknown-input", add(origin))
         self.held("invalid-record", lambda rows: rows["A"].pop("inputs"))
 
+    def post_pass(self):
+        plan, sources = repaired()
+        a = sources["changes"]["A"]
+        a["checks"][0]["conclusion"] = "success"
+        a["checks"][1]["completed"] = iso(5)
+        a["runs"].append(reviewer("A", 6, 6.5) | dict(run="first-review"))
+        a["reviews"].insert(0, a["reviews"][0] | dict(
+            ref="first-pass", run="first-review", requested=iso(6), at=iso(6.5), head="a" * 40, tree="a" * 40))
+        a["inputs"].append(dict(at=iso(6.75), ref="external", origin="human"))
+        return plan, sources
+
+    def test_post_pass_repair_requires_intervention_and_fresh_evidence(self):
+        plan, sources = self.post_pass()
+        observed, report = self.score(plan, sources)
+        self.assertTrue(observed["changes"]["A"]["complete"])
+        self.assertEqual(report["changes"]["A"]["state"], "assisted")
+        self.assertEqual(report["changes"]["A"]["interventions"], 1)
+        self.assertFalse(report["live_confirmed"])
+        for field in ("checks", "reviews"):
+            plan, sources = self.post_pass()
+            a = sources["changes"]["A"]
+            a[field].pop()
+            self.assertNotIn(self.score(plan, sources)[1]["changes"]["A"]["state"], ("assisted", "autonomous"))
+
+    def test_assisted_repair_cannot_borrow_a_pass_for_the_same_tree(self):
+        for field in ("checks", "reviews"):
+            plan, sources = self.post_pass()
+            a = sources["changes"]["A"]
+            for row in a["checks"][:2] + a["reviews"][:1]:
+                row.update(head="e" * 40, tree="e" * 40)
+            # The final check or approval arrives after merge but before main CI finishes.
+            if field == "checks":
+                a["checks"][-1]["completed"] = iso(18)
+            else:
+                a["reviews"][-1]["at"] = iso(17.5)
+                a["merge"]["at"] = iso(16)
+                a["runs"][2]["completed"] = iso(17.5)
+            observed, report = self.score(plan, sources)
+            self.assertIn("merged-before-approval", observed["changes"]["A"]["reasons"])
+            self.assertNotIn(report["changes"]["A"]["state"], ("assisted", "autonomous"))
+
+    def test_assisted_repair_must_reference_its_own_intervention(self):
+        plan, sources = self.post_pass()
+        observed = record.build(plan, sources)
+        events = observed["changes"]["A"]["events"]
+        repair = next(e for e in events if e["kind"] == "repair_started")
+        repair["intervention_ref"] = "wrong"
+        self.assertEqual(metrics.measure(plan, observed)["changes"]["A"]["state"], "missing-failure")
+
+    def test_intervention_only_covers_one_later_repair_of_its_change(self):
+        for at, key in ((7, "A"), (7.1, "A"), (1.5, "A"), (6.75, "B")):
+            plan, sources = self.post_pass()
+            rows = sources["changes"]
+            rows["A"]["inputs"].pop()
+            rows[key]["inputs"].append(dict(at=iso(at), ref="external", origin="human"))
+            self.assertIn("unexpected-repair", self.score(plan, sources)[0]["changes"]["A"]["reasons"])
+        plan, sources = self.post_pass()
+        a = sources["changes"]["A"]
+        a["runs"][1]["completed"] = iso(8)
+        a["runs"].append(author("A", "private-worker-A", 9, 10, "repair"))
+        self.assertIn("unexpected-repair", self.score(plan, sources)[0]["changes"]["A"]["reasons"])
+        a["inputs"].append(dict(at=iso(8), ref="again", origin="human"))
+        self.assertEqual(self.score(plan, sources)[1]["changes"]["A"]["state"], "assisted")
+
     def test_failure_repair_and_fresh_review(self):
         plan, sources = repaired()
         observed, report = self.score(plan, sources)

@@ -67,6 +67,7 @@ class Change:
         self.worker = self.booked = self.done = self.thread = self.ack = None
         self.trees, self.reviewers = {}, {}
         self.checks, self.verdicts = [], []
+        self.merge = None
         self.pr_intervals, self.main_intervals = [], []
         self.decisions, self.limits, self.requests, self.remotes = [], [], [], []
 
@@ -244,7 +245,7 @@ def review(change, row):
         expires = micros(row["expires"])
         change.limits.append(expires)
     change.verdicts.append((at, result, row["family"], version["tree"],
-                            row.get("independent") is True, expires))
+                            row.get("independent") is True, expires, requested))
     if result == "pass":
         change.emit("reviewed", at, ref, requested, **version, requested_ms=requested,
                     independent=row["independent"] is True, expires=expires)
@@ -254,16 +255,16 @@ def review(change, row):
         change.emit("revoked", at, ref, requested, **version)
 
 
-def approved(change, at, tree):
+def approved(change, at, tree, after):
     """Both required jobs and an independent approval must already hold at the merge."""
     jobs_then, verdicts = {}, {}
-    for completed, name, tested, conclusion in change.checks:
+    for completed, name, tested, conclusion, started in change.checks:
         if completed <= at and tested == tree:
-            jobs_then[name] = conclusion
+            jobs_then[name] = conclusion if started > after else None
     # The latest verdict of each family counts. decisive() holds a tie.
-    for when, result, family, reviewed, independent, expires in sorted(change.verdicts, key=lambda v: v[0]):
+    for when, result, family, reviewed, independent, expires, requested in sorted(change.verdicts, key=lambda v: v[0]):
         if when <= at and reviewed == tree:
-            verdicts[family] = result, independent, expires
+            verdicts[family] = result, independent and requested > after, expires
     return (not in_flight(change.pr_intervals, tree, at)
             and all(jobs_then.get(name) == "success" for name in WORKFLOWS)
             and not any(result == "reject" for result, _, _ in verdicts.values())
@@ -283,8 +284,7 @@ def delivery(change, source):
         check(merge is not None or rows == [], "unmerged-main-check")
     else:
         at, ref, version = main[0]
-        if not approved(change, at, version["tree"]):
-            change.reasons.add("merged-before-approval")
+        change.merge = at, version["tree"]
         failures = False
         # Main checks run on the merge commit, so they are bound to the merged tree.
         for completed, job, _, started, conclusion, tested, results in jobs(change, rows, change.main_intervals):
@@ -322,7 +322,7 @@ def convert(change, source):
     change.each(source["runs"], lambda row: run(change, row, attempts))
     change.each(source["inputs"], lambda row: human_input(change, row))
     for completed, job, name, started, conclusion, version, results in jobs(change, source["checks"], change.pr_intervals):
-        change.checks.append((completed, name, version["tree"], conclusion))
+        change.checks.append((completed, name, version["tree"], conclusion, started))
         if conclusion != "success":
             change.emit("failed", completed, job, started, **version)
         elif passed(results):
@@ -336,7 +336,7 @@ def convert(change, source):
 
 
 def phases(change, attempts):
-    """The first run starts the work. A later one is a repair only after a failure of the current attempt."""
+    """The first run starts the work. A failure or a recorded intervention can open another attempt."""
     if not attempts or attempts[0][2] != "start":
         raise Held("missing-start-record")
     if any(purpose == "start" for _, _, purpose, _ in attempts[1:]):
@@ -355,18 +355,32 @@ def phases(change, attempts):
     if {at for at, *_ in attempts} & set(requests):
         change.reasons.add("unordered-records")
     failures = [(origin, e["at"]) for e, origin in change.events if e["kind"] in ("failed", "rejected")]
+    inputs = [(e["at"], e["ref"]) for e, _ in change.events if e["kind"] == "intervention"]
     starts, due = [], change.booked
+    assisted = False
+    approval_floor = change.begin
     for at, ref, purpose, observed in attempts:
+        extra = {}
         if starts:
-            due = min((failed for origin, failed in failures if origin >= starts[-1][0]), default=None)
+            since = starts[-1][0]
+            due = min((failed for origin, failed in failures if origin >= since), default=None)
             if due is None or due >= at:
-                if purpose == "repair" and len(starts) == 1:
-                    change.reasons.add("unexpected-repair")
-                continue
-        change.emit("repair_started" if starts else "started", at, ref, observed_ms=observed)
+                prior = max((row for row in inputs if since < row[0] < at), default=None)
+                if purpose != "repair" or prior is None:
+                    # Repeated runs of a failure-driven repair can continue the same attempt.
+                    if purpose == "repair" and (len(starts) == 1 or assisted):
+                        change.reasons.add("unexpected-repair")
+                    continue
+                due, extra["intervention_ref"] = prior
+                approval_floor = at
+        assisted = bool(extra)
+        change.emit("repair_started" if starts else "started", at, ref, observed_ms=observed, **extra)
         starts.append((at, change.events[-1][0]["ref"]))
         if due is not None:
             change.waits.append((due, at))
+    # Even a re-submission of identical content needs both approvals before merge.
+    if change.merge and not approved(change, *change.merge, approval_floor):
+        change.reasons.add("merged-before-approval")
     due = min((failed for origin, failed in failures if origin >= starts[-1][0]), default=None)
     if due is not None:
         change.waits.append((due, change.end))

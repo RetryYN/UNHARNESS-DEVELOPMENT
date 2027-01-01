@@ -40,6 +40,18 @@ def example(mode="trial"):
 
 
 class Metrics(unittest.TestCase):
+    def test_intervention_is_phase_local_and_cannot_be_reused(self):
+        plan, records = example("live")
+        events = records["changes"]["A"]["events"]
+        events[2] = dict(kind="intervention", ref="external", at=4)
+        events[3]["intervention_ref"] = "external"
+        report = metrics.measure(plan, records)
+        self.assertEqual(report["changes"]["A"]["state"], "assisted")
+        self.assertEqual(report["changes"]["A"]["repair_ms"], [3])
+        self.assertFalse(report["live_confirmed"])
+        events.insert(4, dict(kind="repair_started", ref="again", at=8, intervention_ref="external"))
+        self.assertEqual(metrics.measure(plan, records)["changes"]["A"]["state"], "missing-failure")
+
     def test_trial_and_replay(self):
         plan, records = example()
         records["changes"]["A"]["events"] *= 2

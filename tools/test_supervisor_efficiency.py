@@ -535,6 +535,8 @@ class Efficiency(unittest.TestCase):
         self.assertEqual(observed["serial_ms"], {"dispatch": 8})
         self.assertEqual(observed["unassigned_ms"], 12)
         self.assertEqual(observed["parallel_rate"], 8/18)
+        self.assertEqual([observed[k] for k in ("parallel_use", "undecided_ms", "worker_wait_ms")],
+                         ["unknown", 60, 0])
         log["windows"].pop(0)
         del log["windows"][0]["serial_reason"]
         observed = efficiency.measure(plan, log)["observed"]
@@ -543,6 +545,8 @@ class Efficiency(unittest.TestCase):
         log["windows"] = []
         observed = efficiency.measure(plan, log)["observed"]
         self.assertIsNone(observed["unassigned_ms"])
+        self.assertEqual([observed[k] for k in ("parallel_use", "undecided_ms", "worker_wait_ms")],
+                         ["unknown", None, None])
         self.assertIsNone(observed["serial_ms"])
 
 

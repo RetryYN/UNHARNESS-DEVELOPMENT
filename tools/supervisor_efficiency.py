@@ -24,9 +24,9 @@ from process_plan import text
 import supervisor_metrics as metrics
 
 
-def opportunities(windows, capacity):
+def opportunities(windows, score):
     """Count wall time once per disjoint interval, regardless of spare worker count."""
-    reasons = Counter()
+    capacity, reasons = score["capacity"], Counter()
     for row in windows:
         if len(row["eligible"]) >= 2 and len(row["running"]) == 1:
             reason = row.get("serial_reason")
@@ -36,8 +36,10 @@ def opportunities(windows, capacity):
     # Only the recorder can establish why execution was sequential.
     report = {k: capacity[k] for k in ("possible_ms", "parallel_ms", "parallel_rate",
                                        "unassigned_ms", "unknown_ms")}
+    report.update((k, score[k]) for k in ("parallel_use", "undecided_ms", "worker_wait_ms"))
     if not windows:
-        report.update(possible_ms=None, parallel_ms=None, unassigned_ms=None)
+        report.update(possible_ms=None, parallel_ms=None, unassigned_ms=None,
+                      undecided_ms=None, worker_wait_ms=None)
     return dict(report, serial_ms=dict(reasons) if windows else None)
 
 
@@ -171,7 +173,7 @@ def measure(plan, observations):
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         usage = None  # Ambiguous charges do not invalidate observed waits.
     return dict(mode=score["mode"], accepted=accepted, usage=usage, waits=delays,
-                observed=opportunities(observations["windows"], score["capacity"]))
+                observed=opportunities(observations["windows"], score))
 
 
 def main():

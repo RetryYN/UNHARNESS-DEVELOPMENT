@@ -78,11 +78,8 @@ export function createBoardServer(path, {clock = () => new Date(), log = console
   const server = createServer({requireHostHeader: false}, answer);
   // Node.js answers these by itself otherwise, without no-store.
   server.on("checkExpectation", answer);
-  // The final answer comes at once, without "100 Continue". A body that may still follow is never read.
-  server.on("checkContinue", (req, res) => {
-    res.setHeader("Connection", "close");
-    answer(req, res);
-  });
+  // The final answer comes at once, without "100 Continue". Node.js then closes the connection itself.
+  server.on("checkContinue", answer);
   const refuse = socket => {
     if (!socket.writable) return socket.destroy();
     socket.end("HTTP/1.1 400 Bad Request\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");

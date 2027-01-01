@@ -73,8 +73,8 @@ export function createReplies({current,respondToUserInput,lookup,store}) {
       // Nothing is sent before the save is settled, so there is nothing to look up until then.
       // If it failed, another page may hold the saved operation.
       if (!permitted(false)) return "denied";
-      const saving = operations.get(slot)?.saving;
-      if (saving) {
+      // Another send can start as soon as a failed save frees the slot.
+      for (let saving; (saving = operations.get(slot)?.saving);) {
         await saving;
         if (!permitted(false)) return "denied";
       }
@@ -85,19 +85,24 @@ export function createReplies({current,respondToUserInput,lookup,store}) {
       try { receipt = await lookup(record.commandId); } catch { /* Still unresolved. */ }
       return observe(record,receipt);
     }
-    // Only this view's own submit answers true. Another view of the question does not.
+    // Only this view's own submit answers true, and only once its save, if any, succeeded.
+    // Another view of the question does not.
     let own;
-    const claimed = () => own !== undefined && operations.get(slot) === own;
+    const claimed = () => own !== undefined && operations.get(slot) === own && !own.saving;
     async function save(record) {
       try {
         if (await store.claim(slot,JSON.stringify({commandId:record.commandId,
-          ...Object.fromEntries(saved.map(field => [field,pinned[field]]))})) === true) return true;
+          ...Object.fromEntries(saved.map(field => [field,pinned[field]]))})) === true) {
+          record.saving = undefined;
+          return true;
+        }
       } catch { /* Without a saved record nothing is sent. */ }
       operations.delete(slot);
       return false;
     }
     async function submit(answer) {
-      if (!nonempty(answer)) return "denied";
+      // A lost grant neither reads the store nor waits for a save.
+      if (!nonempty(answer) || !permitted(false)) return "denied";
       const prior = recall();
       if (prior === null) return "denied";
       // An answer that was not saved was not sent. Another page's result is not its result.

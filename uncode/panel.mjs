@@ -89,6 +89,8 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     }[value];
     if (value === "accepted" || value === "denied") input.value = "";
   }
+  // A send that is still being saved may yet fail. Then the text was never sent.
+  const answers = identity => answered?.identity === identity && answered.claimed();
   function setReply(next, keepDraft = false) {
     if (!editor) return;
     expiresAt = next?.expiresAt;
@@ -97,8 +99,10 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     // Keep one draft in this mount only. Repeated offline or incomplete frames have
     // no editor binding. The first live observation consumes or drops it.
     // Acceptance has already emptied the input. An answer this view sent is no draft.
-    if (reply && input.value && (result === "ready" || answered !== reply.identity))
+    if (reply && input.value && (result === "ready" || !answers(reply.identity)))
       draft = {identity:reply.identity, value:input.value};
+    // Its save may have succeeded while this panel was disconnected.
+    if (draft && answers(draft.identity)) draft = undefined;
     reply = next;
     input.value = draft && draft.identity === next?.identity ? draft.value : "";
     if (!keepDraft) draft = undefined;
@@ -124,11 +128,9 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     if (!check && !input.value.trim()) return;
     showResult("pending");
     const settling = check ? active.check() : active.submit(input.value);
-    // submit() takes the question before it returns. Text that did not take it is still a draft.
-    if (active.claimed()) answered = active.identity;
+    // Text that did not take the question is still a draft.
+    if (!check) answered = active;
     const value = await settling;
-    // The save may have failed since. Then the text was never sent.
-    if (!check && answered === active.identity && !active.claimed()) answered = undefined;
     // Reconnection may have rebound the same operation while sending or looking it up.
     // Read its current receipt instead of applying a late result to another binding.
     if (!revoked && active !== reply && active.identity === reply?.identity) return refresh(true);

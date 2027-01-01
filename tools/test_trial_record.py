@@ -433,6 +433,92 @@ class TrialRecord(unittest.TestCase):
         never = scored({"C": ["A", "B"]}, 0, lambda sources: sources["changes"]["B"].update(receipt=None))[0]
         self.assertEqual(never["changes"]["C"]["state"], "started-before-prerequisite")
 
+    def chained(self, after, **times):
+        """Work times per change as start, end of the run and receipt. None leaves the change unfinished."""
+        plan, sources = example()
+        for item in plan["changes"]:
+            key = item["id"]
+            item["after"] = after.get(key, [])
+            row, (start, stop, receipt) = sources["changes"][key], times[key]
+            letter = key.lower() * 40
+            row["booking"]["at"] = iso(1)
+            row["runs"] = [author(key, "private-worker-" + key, start, stop), reviewer(key, stop + 4, stop + 5)]
+            row["inputs"] = []
+            row["checks"] = [job(key, n, letter, stop + 2, stop + 3) for n in ("design", "regression")]
+            row["reviews"][0].update(at=iso(stop + 5), requested=iso(stop + 4), expires=iso(99))
+            row["merge"]["at"] = iso(stop + 7)
+            row["main_checks"] = [job(key + "-main", n, "d" * 39 + key.lower(), stop + 8, stop + 10, tree=letter)
+                                  for n in ("design", "regression")]
+            row["receipt"] = receipt and row["receipt"] | dict(at=iso(receipt))
+        return plan, sources
+
+    def test_an_indirect_prerequisite_counts_like_a_direct_one(self):
+        chain = {"B": ["A"], "C": ["B"]}
+        for receipt in (64, None):
+            plan, sources = self.chained(chain, A=(20, 50, receipt), B=(2, 10, 24), C=(25, 40, 54))
+            observed, report = self.score(plan, sources)
+            self.assertEqual([report["changes"][key]["state"] for key in "BC"], ["started-before-prerequisite"] * 2)
+            self.assertEqual((report["parallel_use"], report["capacity"]["possible_ms"], report["undecided_ms"]),
+                             ("none", 0, 0))
+            self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {})
+        # B is held, but the receipt of A at 25 alone shows that C was too early.
+        plan, sources = self.chained(chain, A=(2, 14, 25), B=(3, 10, 24), C=(12, 30, 44))
+        sources["changes"]["B"]["sources_complete"] = False
+        observed, report = self.score(plan, sources)
+        self.assertEqual(observed["windows"][0]["blocked"], {"C": "dependency"})
+        self.assertEqual(report["changes"]["C"]["state"], "started-before-prerequisite")
+        self.assertEqual((report["capacity"]["parallel_ms"], report["parallel_use"]), (0, "unknown"))
+
+    def test_time_before_a_receipt_is_not_serial_work_either(self):
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 20, 31), B=(5, 8, 40), C=(50, 60, 75))
+        observed = record.build(plan, sources)
+        # C could start at any time. A runs until 20, and B only counts from the receipt at 31.
+        self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {"unknown": 18000})
+        plan["changes"][2]["after"] = ["B"]
+        observed = record.build(plan, sources)
+        self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {})
+        # The same two changes side by side, as an older record would show them.
+        for row in observed["windows"]:
+            if row["running"] == ["A"]:
+                row["eligible"]["B"] = "w"
+                row["blocked"].pop("B", None)
+        self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {})
+
+    def shared_worker(self, needs=("A",)):
+        """B fails at 4 and waits for its repair at 32. It shares its worker with C."""
+        plan, sources = self.chained({"B": list(needs)}, A=(3, 20, 31), B=(2, 3, None), C=(20, 28, 42))
+        b = sources["changes"]["B"]
+        b["booking"]["worker"] = "shared"
+        b["runs"] = [author("B", "shared", 2, 3), author("B", "shared", 32, 40, "repair")]
+        b.update(checks=[job("B", "design", "b" * 40, 3, 4, "failure"), job("B", "regression", "b" * 40, 3, 4)],
+                 reviews=[], merge=None, main_checks=[])
+        c = sources["changes"]["C"]
+        c["booking"].update(at=iso(2), worker="shared")
+        c["runs"][0]["worker"] = "shared"
+        sources["busy"] = [dict(worker="shared", started=iso(a), completed=iso(b)) for a, b in ((0, 2), (3, 4))]
+        return plan, sources
+
+    def test_work_that_has_to_wait_does_not_keep_its_worker(self):
+        plan, sources = self.shared_worker()
+        _, report = self.score(plan, sources)
+        self.assertEqual((report["parallel_use"], report["capacity"]["possible_ms"]), ("unused", 16000))
+        self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 16000)
+        # Without the dependency, B was booked first and does take the worker.
+        _, report = self.score(*self.shared_worker(()))
+        self.assertNotIn("C", report["capacity"]["dispatch_wait_ms"])
+
+    def test_a_held_prerequisite_decides_nothing_about_a_waiting_repair(self):
+        plan, sources = self.shared_worker()
+        sources["changes"]["A"]["sources_complete"] = False
+        _, report = self.score(plan, sources)
+        self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 16000)
+        self.assertEqual((report["parallel_use"], report["capacity"]["parallel_ms"]), ("unused", 0))
+        plan["changes"][2]["after"] = ["B"]  # Now nothing can run in parallel.
+        observed, report = self.score(plan, sources)
+        working = [row["eligible"].keys() for row in observed["windows"] if row["running"] == ["A"]]
+        self.assertEqual(working, [{"A"}, {"A", "B"}])  # B works elsewhere until 4, then waits.
+        self.assertEqual((report["parallel_use"], report["capacity"]["possible_ms"]), ("unknown", 0))
+
     def test_a_held_prerequisite_leaves_its_dependent_undecided(self):
         plan, sources = example()
         for item in plan["changes"]:

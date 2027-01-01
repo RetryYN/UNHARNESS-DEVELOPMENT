@@ -53,31 +53,49 @@ def capacity(windows, begin, end):
 
 
 def prerequisites(changes):
-    """Dependencies fixed with the plan. An undeclared one is missing, not empty."""
+    """Dependencies fixed with the plan, direct and indirect. An undeclared one is missing, not empty."""
     keys = [item["id"] for item in changes]
     after = {item["id"]: names(item["after"], keys, "after") for item in changes if "after" in item}
-    waves(after)
+    for wave in waves(after):
+        for key in wave:
+            if key in after:
+                after[key] = list(dict.fromkeys(
+                    need for direct in after[key] for need in (direct, *after.get(direct, []))))
     return after
+
+
+def received(results, needs):
+    """When the last prerequisite was received, infinity if never, and whether a receipt is unknown."""
+    known = [results[need]["received_ms"] for need in needs if "received_ms" in results[need]]
+    return float("inf") if None in known else max(known, default=0), len(known) < len(needs)
 
 
 def opportunities(windows, after, results):
     """Work before the receipt of a prerequisite is no parallel opportunity, even if it was running.
 
-    Without a valid trace of the prerequisite its receipt is unknown, so nothing is changed.
+    Such work is blocked. If the receipt is unknown, the work is unsure instead: neither an
+    opportunity nor proof that there was none. Unsure maps it to whether it was running.
     """
-    def ready(key):
-        known = [results[need]["received_ms"] for need in after.get(key, []) if "received_ms" in results[need]]
-        return float("inf") if None in known else max(known, default=0)
-
     rows = []
     for row in windows:
-        held = {key: ready(key) for key in row["eligible"] if ready(key) > row["begin"]}
-        edges = sorted({row["begin"], row["end"], *(at for at in held.values() if at < row["end"])})
+        blocked = row.get("blocked", {})
+        require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
+                and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
+        ready = {key: received(results, after.get(key, [])) for key in row["eligible"]}
+        edges = sorted({row["begin"], row["end"],
+                        *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
         for begin, end in zip(edges, edges[1:]):
-            early = {key for key, at in held.items() if at > begin}
+            early = {key for key, (at, _) in ready.items() if at > begin}
+            unsure = {key: key in row["running"] for key, (_, unknown) in ready.items()
+                      if unknown and key not in early}
+            left = ready.keys() - early - unsure.keys()
+            if any(key not in row["running"] for key in ready.keys() - left):
+                # The matching gave a worker to work that could not use it. Others may have had it instead.
+                unsure.update((key, False) for key, reason in blocked.items() if reason == "worker")
             rows.append(row | dict(
-                begin=begin, end=end, running=[key for key in row["running"] if key not in early],
-                eligible={key: worker for key, worker in row["eligible"].items() if key not in early}))
+                begin=begin, end=end, running=[key for key in row["running"] if key in left],
+                eligible={key: worker for key, worker in row["eligible"].items() if key in left},
+                blocked=blocked | dict.fromkeys(early, "dependency"), unsure=unsure))
     return rows
 
 
@@ -85,10 +103,7 @@ def reconcile_order(results, after):
     """The plan fixes the order. Starting before a prerequisite is received is no confirmed completion."""
     for key, needs in after.items():
         row = results[key]
-        if row["state"] in ("autonomous", "assisted") and any(
-                "received_ms" in results[need]
-                and (results[need]["received_ms"] is None or row["started_ms"] < results[need]["received_ms"])
-                for need in needs):
+        if row["state"] in ("autonomous", "assisted") and row["started_ms"] < received(results, needs)[0]:
             row["state"] = "started-before-prerequisite"
 
 
@@ -100,21 +115,21 @@ def parallel_use(windows, results, capacity):
     records made before the reasons existed. Never read that time as no opportunity.
     """
     undecided = busy = 0
+    hidden = False
     for row in windows:
-        begin, end, blocked = row["begin"], row["end"], row.get("blocked", {})
-        require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
-                and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
-        latest = begin
+        begin, end, blocked, unsure = row["begin"], row["end"], row["blocked"], row["unsure"]
+        latest = end if unsure else begin
         for key, result in results.items():
             if key not in row["eligible"] and key not in blocked:
                 start = None if result["state"] == "unobserved" else result.get("started_ms")
                 latest = max(latest, end if start is None else min(start, end))
         undecided += latest - begin
         busy += end - begin if "worker" in blocked.values() else 0
-    if capacity["unknown_ms"]:
+        hidden |= any(unsure.values()) and len(row["running"]) + sum(unsure.values()) >= 2
+    if capacity["unknown_ms"] or hidden:
         use = "unknown"
     elif capacity["possible_ms"] and not capacity["parallel_ms"]:
-        use = "unused"  # Undecided time cannot hide parallel work, only more opportunities.
+        use = "unused"  # The remaining undecided time cannot hide parallel work, only more opportunities.
     elif undecided:
         use = "unknown"
     else:
@@ -374,8 +389,11 @@ def measure(plan, observations, *, timelines=None):
             results[key] = dict(state="unobserved")
         except ValueError as exc:
             results[key] = dict(state=str(exc))
+            if runs[key].get("complete") is True:
+                results[key]["received_ms"] = None  # The complete record proves that no valid receipt exists.
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
-    windows = capacity(opportunities(observations["windows"], after, results), begin, end)
+    rows = opportunities(observations["windows"], after, results)
+    windows = capacity(rows, begin, end)
     reconcile_activity(results, completions, claims, observations["windows"])
     reconcile_order(results, after)
     count = sum(r["state"] == "autonomous" for r in results.values())
@@ -391,7 +409,7 @@ def measure(plan, observations, *, timelines=None):
     return dict(mode=plan["mode"], changes=results, autonomous=count, planned=len(changes),
                 rate=count / len(changes), consecutive=consecutive, live_confirmed=plan["mode"] == "live" and consecutive,
                 capacity=windows, handoff_resume_ms=resume,
-                **parallel_use(observations["windows"], results, windows))
+                **parallel_use(rows, results, windows))
 
 
 def main():

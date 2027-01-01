@@ -439,19 +439,75 @@ class Metrics(unittest.TestCase):
             results = {key: dict(received_ms=at) for key, at in received.items()}
             return metrics.opportunities([row], after, {"A": {}, "B": {}, "C": {}} | results)
 
+        row.update(blocked={}, unsure={})
         self.assertEqual(split({"A": [], "B": []}, A=99), [row])
-        self.assertEqual(split({"B": ["A"]}), [row])  # Without a valid trace of A, nobody knows.
-        self.assertEqual(split({"B": ["A"]}, A=10), [row])
-        early = row | dict(eligible={"A": "w1", "C": "w3"}, running=["A"])
+        for at in (9, 10):
+            self.assertEqual(split({"B": ["A"]}, A=at), [row])
+        alone = row | dict(eligible={"A": "w1", "C": "w3"}, running=["A"])
+        early = alone | dict(blocked={"B": "dependency"})
         for at in (50, 51, None):
             self.assertEqual(split({"B": ["A"]}, A=at), [early])
-        self.assertEqual(split({"B": ["A"]}, A=30), [early | dict(end=30), row | dict(begin=30)])
+        for at in (11, 30, 49):
+            self.assertEqual(split({"B": ["A"]}, A=at), [early | dict(end=at), row | dict(begin=at)])
+        # Without a valid trace of A, nobody knows. Another receipt still to come settles it.
+        self.assertEqual(split({"B": ["A"]}), [alone | dict(unsure={"B": True})])
+        self.assertEqual(split({"B": ["A", "C"]}, C=30),
+                         [early | dict(end=30), alone | dict(begin=30, unsure={"B": True})])
         # The last of several receipts decides, and each dependent has its own.
         self.assertEqual(split({"C": ["A", "B"]}, A=20, B=40),
-                         [row | dict(end=40, eligible={"A": "w1", "B": "w2"}), row | dict(begin=40)])
+                         [row | dict(end=40, eligible={"A": "w1", "B": "w2"}, blocked={"C": "dependency"}),
+                          row | dict(begin=40)])
         self.assertEqual(split({"B": ["A"], "C": ["B"]}, A=20, B=40), [
-            row | dict(end=20, eligible={"A": "w1"}, running=["A"]),
-            row | dict(begin=20, end=40, eligible={"A": "w1", "B": "w2"}), row | dict(begin=40)])
+            row | dict(end=20, eligible={"A": "w1"}, running=["A"], blocked={"B": "dependency", "C": "dependency"}),
+            row | dict(begin=20, end=40, eligible={"A": "w1", "B": "w2"}, blocked={"C": "dependency"}),
+            row | dict(begin=40)])
+
+    def test_indirect_prerequisites_are_declared_as_well(self):
+        plan, _ = example()
+        for item, needs in zip(plan["changes"], (["B"], ["C"], [])):
+            item["after"] = needs
+        self.assertEqual(metrics.prerequisites(plan["changes"]), {"A": ["B", "C"], "B": ["C"], "C": []})
+        del plan["changes"][2]["after"]
+        self.assertEqual(metrics.prerequisites(plan["changes"]), {"A": ["B", "C"], "B": ["C"]})
+
+    def test_a_complete_record_without_a_valid_receipt_was_never_received(self):
+        for complete, state in ((True, "started-before-prerequisite"), (False, "autonomous")):
+            plan, records = example()
+            for item, needs in zip(plan["changes"], ([], ["A"], ["A", "B"])):
+                item["after"] = needs
+            run = records["changes"]["A"]
+            run["complete"] = complete
+            run["events"][5]["independent"] = False
+            for row in records["windows"]:
+                row["blocked"] = {key: "dependency" for key in "BC" if key not in row["eligible"]}
+            report = metrics.measure(plan, records)
+            with self.subTest(complete=complete):
+                self.assertEqual([row["state"] for row in report["changes"].values()], ["self-review", state, state])
+                self.assertEqual((report["parallel_use"], report["capacity"]["parallel_ms"]), ("unknown", 0))
+
+    def test_unsure_work_can_hide_parallel_work_or_only_more_opportunities(self):
+        def use(running, **extra):
+            plan, records = example()
+            plan["changes"][0]["after"], plan["changes"][1]["after"], plan["changes"][2]["after"] = [], ["A"], []
+            records["changes"]["A"]["complete"] = False
+            rows = [dict(begin=0, end=50, eligible={"A": "w1", "C": "w3"}, running=["C"], blocked={"B": "dependency"}),
+                    dict(begin=50, end=100, eligible={"B": "w2", "C": "w3"}, running=running, blocked={}) | extra]
+            report = metrics.measure(plan, records | dict(windows=rows))
+            return report["parallel_use"], report["undecided_ms"]
+
+        self.assertEqual(use(["B", "C"]), ("unknown", 50))
+        for running in (["C"], ["B"], []):
+            self.assertEqual(use(running), ("unused", 50))
+
+    def test_a_worker_held_by_work_that_could_not_start_is_no_proof_of_no_opportunity(self):
+        plan, records = example()
+        for item, needs in zip(plan["changes"], ([], ["A"], [])):
+            item["after"] = needs
+        records["changes"]["A"]["events"].pop()
+        row = dict(begin=0, end=100, eligible={"A": "w1", "B": "w2"}, blocked={"C": "worker"})
+        for running, expected in ((["A"], ("unknown", 100)), (["A", "B"], ("none", 0))):
+            report = metrics.measure(plan, records | dict(windows=[row | dict(running=running)]))
+            self.assertEqual((report["parallel_use"], report["undecided_ms"]), expected)
 
     def test_reversed_windows_are_refused_with_dependencies(self):
         plan, records = example()
@@ -460,7 +516,7 @@ class Metrics(unittest.TestCase):
             metrics.measure(plan, records)
 
     def test_an_assisted_change_out_of_order_is_named_as_well(self):
-        results = {"A": dict(state="autonomous", received_ms=9),
+        results = {"A": dict(state="autonomous", started_ms=1, received_ms=9),
                    **{key: dict(state=key, started_ms=8, received_ms=20) for key in ("assisted", "repair")}}
         metrics.reconcile_order(results, {"A": [], "assisted": ["A"], "repair": ["A"]})
         self.assertEqual([row["state"] for row in results.values()],

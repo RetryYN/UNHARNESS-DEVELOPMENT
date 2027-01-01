@@ -403,16 +403,17 @@ def occupied(rows, begin, end):
 
 
 def assignable(c, changes, needs, at):
-    """Could this unstarted change be assigned? None if the records cannot tell.
+    """Could this idle change be assigned? None if the records cannot tell.
 
     A late booking is the supervisor's own delay, so it never decides this when the
     plan declares dependencies. Otherwise only the booking shows the work was ready.
     """
     if needs is None:
         return True if c.booked <= at else None
-    if any(changes[key].reasons for key in needs):
-        return None
-    return all(changes[key].received is not None and changes[key].received <= at for key in needs)
+    known = [changes[key].received for key in needs if not changes[key].reasons]
+    if any(received is None or received > at for received in known):
+        return False
+    return True if len(known) == len(needs) else None
 
 
 def windows(changes, begin, end, after, busy):
@@ -445,27 +446,26 @@ def windows(changes, begin, end, after, busy):
                 running.add(key)
             elif c.reasons:
                 continue
-            elif left < c.first:
+            elif left < c.first or any(a <= left and right <= b for a, b in c.waits):
                 ready = assignable(c, changes, after.get(key), left)
-                if ready:
-                    matched[key] = c.worker
-                elif ready is None:
+                if ready is None:
                     unsure.append(key)
-                else:
+                if ready or ready is None and left >= c.first:
+                    matched[key] = c.worker  # The scorer needs to see a started change that it cannot decide.
+                elif ready is False:
                     blocked[key] = "dependency"
-            elif any(a <= left and right <= b for a, b in c.waits):
-                matched[key] = c.worker
         elsewhere = {worker for worker, a, b in busy if a <= left and right <= b}
-        # One worker takes one change: the running one, else the earliest booking.
+        # One worker takes one change: the running one, else the earliest booking that is known to be ready.
         eligible = {}
-        for key in sorted(matched, key=lambda k: (k not in running, changes[k].booked, k)):
+        for key in sorted(matched, key=lambda k: (k not in running, k in unsure, changes[k].booked, k)):
             worker = digest(matched[key])
             if worker not in eligible.values() and (key in running or matched[key] not in elsewhere):
                 eligible[key] = worker
             elif key not in running:
                 blocked[key] = "worker"
         for key in unsure:
-            if changes[key].worker in elsewhere or digest(changes[key].worker) in eligible.values():
+            worker = changes[key].worker
+            if key not in matched and (worker in elsewhere or digest(worker) in eligible.values()):
                 blocked[key] = "worker"
         row = dict(begin=left // 1000, end=right // 1000, eligible=eligible,
                    running=sorted(running & eligible.keys()))

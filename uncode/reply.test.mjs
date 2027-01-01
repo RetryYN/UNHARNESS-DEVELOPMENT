@@ -16,7 +16,7 @@ function fixture() {
     requestId:"req", questionId:"q", version:"v1", text:"Which branch?"};
   const sent = [], checked = [], accepted = new Map();
   const f = {grant,sent,checked,accepted};
-  f.replies = createReplies({
+  f.options = {
     // A real host answers for the asked target. perThread models one question per thread.
     current:asked => f.perThread ? {...grant,threadId:asked.threadId} : grant,
     async respondToUserInput(command) {
@@ -32,7 +32,8 @@ function fixture() {
       checked.push(commandId);
       return f.offline ? null : accepted.get(commandId);
     },
-  });
+  };
+  f.replies = createReplies(f.options);
   return f;
 }
 
@@ -463,6 +464,19 @@ test("a failing listener cannot turn an accepted reply into an unknown one", asy
   assert.deepEqual({calls,later,stopped,shared},{calls:1,later:1,stopped:0,shared:1});
 });
 
+test("two lookups in flight announce one acceptance", async () => {
+  const f = fixture();
+  let calls = 0;
+  f.replies.watch(() => { calls++; });
+  const first = f.replies.open(target), second = f.replies.open(target);
+  f.lost = f.offline = true;
+  assert.equal(await first.submit("answer"),"unknown");
+  f.offline = false;
+  assert.deepEqual(await Promise.all([first.check(),second.check()]),["accepted","accepted"]);
+  assert.equal(calls,1);
+  assert.equal(f.sent.length,1);
+});
+
 test("a revoked screen leaves no subscription behind", async t => {
   const f = fixture(), live = new Set();
   const replies = {...f.replies, watch(listener) {
@@ -849,4 +863,666 @@ for (const phase of ["pending","unknown"]) test("the same answer in two views is
     assert.match(view.result.textContent,/受理しました/);
   }
   assert.equal(f.sent.length,1);
+});
+
+// Saved records outlive a page. load() starts another page on the same host and store.
+function pages() {
+  const f = fixture(), saved = new Map();
+  f.saved = saved;
+  f.store = {
+    read:slot => saved.get(slot) ?? null,
+    async claim(slot,value) {
+      if (saved.has(slot)) return false;
+      saved.set(slot,value);
+      return true;
+    },
+  };
+  f.load = (store = f.store) => createReplies({...f.options,store});
+  f.replies = f.load();
+  return f;
+}
+async function unresolved(answer = "private answer") {
+  const f = pages();
+  f.lost = f.offline = true;
+  assert.equal(await f.replies.open(target).submit(answer),"unknown");
+  f.lost = f.offline = false;
+  f.id = f.sent[0].input.commandId;
+  f.checked.length = 0;
+  return f;
+}
+
+test("a reload looks up the original operation and never sends again", async () => {
+  const f = await unresolved();
+  const view = f.load().open(target);
+  assert.equal(view.state,"unknown");
+  assert.equal(view.question.text,"Which branch?");
+  for (const answer of ["private answer","another"]) assert.equal(await view.submit(answer),"denied");
+  f.offline = true;
+  assert.equal(await view.check(),"unknown");
+  // The receiver may close the question before the acceptance is confirmed.
+  f.grant.open = false;
+  const again = f.load(), last = again.open(target);
+  let notices = 0;
+  again.watch(() => notices++);
+  assert.equal(last.state,"unknown");
+  f.offline = false;
+  assert.equal(await last.check(),"accepted");
+  assert.equal(notices,1);
+  assert.equal(again.open(target),null);
+  assert.equal(again.open(target,{includeAccepted:true}).state,"accepted");
+  assert.deepEqual(f.checked,[f.id,f.id]);
+  assert.equal(f.sent.length,1);
+});
+
+test("the operation is saved before it is sent, with identifiers only", async () => {
+  const f = pages();
+  const respond = f.options.respondToUserInput;
+  let atSend;
+  f.options.respondToUserInput = command => { atSend = [...f.saved]; return respond(command); };
+  assert.equal(await f.load().open(target).submit("private answer"),"accepted");
+  assert.deepEqual(atSend,[...f.saved]);
+  const [[slot,value]] = atSend;
+  assert.deepEqual(JSON.parse(value),{commandId:f.sent[0].input.commandId,contract:"demo",...target,
+    requestId:"req",questionId:"q",version:"v1",actor:"owner",device:"one",generation:1});
+  assert.doesNotMatch(slot+value,/private answer|Which branch/);
+});
+
+test("a saved record serves only the same person, device, grant, run and question", async () => {
+  // The same question stays closed: its first answer may have arrived.
+  for (const patch of [{actor:"new",owner:"new"},{device:"new"},{generation:2}]) {
+    const f = await unresolved();
+    const original = {...f.grant};
+    Object.assign(f.grant,patch);
+    const page = f.load();
+    assert.equal(page.open(target),null,JSON.stringify(patch));
+    Object.assign(f.grant,original);
+    assert.equal(page.open(target).state,"unknown");
+    assert.equal(f.checked.length,0);
+    assert.equal(f.sent.length,1);
+  }
+  // Another run or question is a new operation.
+  for (const patch of [{runId:"other"},{version:"v2"},{requestId:"other"},{questionId:"other"},{contract:"other"}]) {
+    const f = await unresolved();
+    Object.assign(f.grant,patch);
+    const view = f.load().open({...target,runId:f.grant.runId});
+    assert.equal(view.state,"ready",JSON.stringify(patch));
+    assert.equal(await view.submit("new"),"accepted");
+    assert.equal(f.sent.length,2);
+    assert.notEqual(f.sent[1].input.commandId,f.id);
+    assert.equal(f.checked.length,0);
+  }
+  const f = await unresolved();
+  f.grant.authorized = false;
+  assert.equal(f.load().open(target),null);
+});
+
+test("a damaged record blocks the question instead of allowing a second send", async () => {
+  const sound = await unresolved();
+  const [value] = sound.saved.values();
+  const record = JSON.parse(value);
+  for (const damaged of ["","{","null","1","{}",value.slice(0,-1),undefined,Promise.resolve(null),
+    ...Object.keys(record).map(field => JSON.stringify({...record,[field]:undefined})),
+    [value],
+    ...["text",[record.commandId],record.commandId+"-extra","0"+record.commandId,record.commandId.slice(0,-1)+"A",
+      record.commandId.replace(/-[^-]+/,""),record.commandId.replace(/-[^-]+/,"$&$&"),
+      // One character too few or too many in each group.
+      ...[0,9,14,19,24].flatMap(at => ["","00"].map(c => record.commandId.slice(0,at)+c+record.commandId.slice(at+1))),
+      // Every group and every separator counts, not only the last or the first.
+      ...[0,9,14,19,24,35].flatMap(at => ["g","A"].map(c => record.commandId.slice(0,at)+c+record.commandId.slice(at+1))),
+      ...[8,13,18,23].map(at => record.commandId.slice(0,at)+"_"+record.commandId.slice(at+1))]
+      .map(commandId => JSON.stringify({...record,commandId})),
+    JSON.stringify({...record,version:"v2"}),
+    // Equal only after a conversion.
+    JSON.stringify({...record,generation:String(record.generation)}),
+    JSON.stringify({...record,version:[record.version]})]) {
+    const f = pages();
+    const stale = f.replies.open(target);
+    f.store.read = () => damaged;
+    assert.equal(f.load().open(target),null,String(damaged));
+    assert.equal(await stale.submit("answer"),"denied",String(damaged));
+    assert.equal(f.sent.length+f.checked.length+f.saved.size,0);
+  }
+});
+
+test("an unusable store sends nothing, and a repaired one resumes", async () => {
+  const fail = () => { throw Error("private"); };
+  for (const patch of [{read:fail},{read:undefined},{claim:fail},{claim:undefined},
+    {claim:async () => fail()},{claim:() => undefined},{claim:async () => "saved"}]) {
+    const f = pages(), store = {...f.store};
+    Object.assign(f.store,patch);
+    const replies = f.load();
+    const view = replies.open(target);
+    assert.equal(view.state,patch.read || "read" in patch ? "blocked" : "ready");
+    assert.equal(await view.submit("answer"),"blocked");
+    assert.equal(view.claimed(),false);
+    assert.equal(f.sent.length,0);
+    Object.assign(f.store,store);
+    assert.equal(await replies.open(target).submit("answer"),"accepted");
+    assert.equal(f.sent.length,1);
+  }
+});
+
+test("only one of several pages can send, even when they start together", async () => {
+  const f = pages();
+  const views = [f.replies,f.load(),f.load()].map(replies => replies.open(target));
+  assert.ok(views.every(view => view.state === "ready"));
+  const results = await Promise.all(views.map((view,i) => view.submit("answer "+i)));
+  assert.deepEqual(results,["accepted","denied","denied"]);
+  assert.equal(f.sent.length,1);
+  // A page whose read lags behind the winning claim still cannot send.
+  const late = f.load({...f.store,read:() => null});
+  assert.equal(await late.open(target).submit("late"),"blocked");
+  assert.equal(f.sent.length,1);
+  const other = f.load().open(target);
+  assert.equal(other.state,"unknown");
+  assert.equal(await other.check(),"accepted");
+});
+
+test("views of one page stay closed while the record is being saved", async () => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  f.store.claim = async (...args) => { await gate.promise; return claim(...args); };
+  const sending = f.replies.open(target).submit("first");
+  assert.equal(f.replies.open(target).state,"pending");
+  const second = f.replies.open(target).submit("second");
+  await new Promise(setImmediate);
+  assert.equal(f.sent.length,0);
+  gate.resolve();
+  assert.deepEqual(await Promise.all([sending,second]),["accepted","denied"]);
+  assert.equal(f.sent.length,1);
+});
+
+test("no view looks up an operation before its save is settled", async () => {
+  for (const end of ["saved","failed","refused"]) for (const ask of ["check","submit"]) {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    f.store.claim = async (...args) => {
+      await gate.promise;
+      if (end === "failed") throw Error("private");
+      return end === "saved" && claim(...args);
+    };
+    const first = f.replies.open(target), peer = f.replies.open(target);
+    const sending = first.submit("same"), asking = peer[ask]("same");
+    await new Promise(setImmediate);
+    assert.equal(f.checked.length+f.sent.length,0);
+    gate.resolve();
+    const sent = end === "saved";
+    assert.equal(await sending,sent ? "accepted" : "blocked");
+    assert.equal(await asking,sent ? "accepted" : ask === "check" ? "denied" : "blocked",end+ask);
+    assert.equal(f.sent.length,sent ? 1 : 0);
+    assert.ok(f.checked.every(id => id === f.sent[0].input.commandId));
+    if (!sent) assert.equal(f.checked.length,0);
+  }
+  // The grant may be lost while the other view's save is pending.
+  const f = pages(), gate = Promise.withResolvers();
+  f.store.claim = async () => { await gate.promise; return true; };
+  const sending = f.replies.open(target).submit("same"), asking = f.replies.open(target).check();
+  f.grant.authorized = false;
+  gate.resolve();
+  assert.deepEqual(await Promise.all([sending,asking]),["denied","denied"]);
+  assert.equal(f.checked.length+f.sent.length,0);
+});
+
+test("an open view finds the record of another page without being opened again", async () => {
+  const f = pages(), view = f.load().open(target);
+  assert.equal(await view.check(),"denied");
+  assert.equal(await f.load().open(target).submit("other"),"accepted");
+  f.checked.length = 0;
+  assert.equal(await view.check(),"accepted");
+  assert.deepEqual(f.checked,[f.sent[0].input.commandId]);
+});
+
+test("a grant lost while the record is being saved stops the send", async () => {
+  for (const patch of [{authorized:false},{open:false},{version:"v2"},{generation:2},{expiresAt:0}]) {
+    const f = pages(), original = {...f.grant};
+    const view = f.replies.open(target), sending = view.submit("answer");
+    Object.assign(f.grant,patch);
+    // Only a closed question leaves the grant standing.
+    assert.equal(await sending,"open" in patch ? "blocked" : "denied",JSON.stringify(patch));
+    assert.equal(view.claimed(),false);
+    assert.equal(f.sent.length,0);
+    // The saved operation keeps the question closed, as after any interrupted send.
+    Object.assign(f.grant,original);
+    assert.equal(f.replies.open(target).state,"unknown");
+    assert.equal(f.load().open(target).state,"unknown");
+  }
+});
+
+test("a check also waits for a save that starts as soon as another one failed", async () => {
+  for (const end of ["failed","refused"]) for (const second of [true,false]) {
+    const f = pages(), {claim} = f.store, gates = [Promise.withResolvers(),Promise.withResolvers()];
+    let claims = 0;
+    f.store.claim = async (...args) => {
+      const turn = claims++;
+      await gates[turn].promise;
+      if (turn === 0 && end === "failed") throw Error("private");
+      return turn === 1 && claim(...args);
+    };
+    const views = [0,1,2].map(() => f.replies.open(target));
+    const first = views[0].submit("first"), asking = views[1].check();
+    // Resend in the very step that frees the slot, before the check resumes.
+    const resent = gates[0].promise.then(async () => {
+      for (let i = 0; i < 20 && claims < 2; i++) {
+        const sending = views[2].submit("second");
+        if (claims === 2) return sending;
+        await null;
+      }
+    });
+    gates[0].resolve();
+    await new Promise(setImmediate);
+    assert.equal(claims,2);
+    assert.equal(f.checked.length+f.sent.length,0,end);
+    if (!second) {
+      // Another page wins meanwhile. The check must ask for its operation instead.
+      assert.equal(await f.load({...f.store,claim}).open(target).submit("elsewhere"),"accepted");
+      f.checked.length = 0;
+    }
+    gates[1].resolve();
+    assert.equal(await resent,second ? "accepted" : "denied");
+    assert.equal(await first,"blocked");
+    assert.equal(await asking,"accepted");
+    assert.equal(f.sent.length,1);
+    assert.ok(f.checked.every(id => id === f.sent[0].input.commandId));
+  }
+});
+
+test("a failed save reports blocked only once no other answer holds the question", async () => {
+  // The record of another page, unlike one of this view, or a damaged one, still holds it.
+  for (const patch of [{},{device:"two"},{generation:2},{actor:"second",owner:"second"},"{damaged"]) {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    f.store.claim = async (...args) => { await gate.promise; return claim(...args); };
+    const views = [0,1].map(() => f.replies.open(target));
+    const sending = views.map(view => view.submit("mine"));
+    if (typeof patch === "string") f.saved.set(JSON.stringify(
+      ["contract","environmentId","projectId","threadId","runId","requestId","questionId","version"]
+        .map(field => f.grant[field])),patch);
+    else {
+      const original = {...f.grant};
+      Object.assign(f.grant,patch);
+      const other = f.load({...f.store,claim}).open(target).submit("other");
+      assert.equal(await other,"accepted");
+      Object.assign(f.grant,original);
+    }
+    const sent = f.sent.length;
+    gate.resolve();
+    assert.deepEqual(await Promise.all(sending),["denied","denied"],JSON.stringify(patch));
+    assert.ok(views.every(view => !view.claimed()));
+    assert.equal(f.sent.length,sent);
+  }
+});
+
+test("a store that also stops answering reads leaves the answer unsent, not refused", async () => {
+  for (const refused of [true,false]) {
+    const f = pages(), view = f.replies.open(target), {read} = f.store;
+    f.store.claim = async () => {
+      f.store.read = () => { throw Error("private"); };
+      if (refused) return false;
+      throw Error("private");
+    };
+    assert.equal(await view.submit("answer"),"blocked");
+    assert.equal(f.replies.open(target).state,"blocked");
+    f.store.read = read;
+    assert.equal(f.replies.open(target).state,"ready");
+    assert.equal(f.sent.length,0);
+  }
+});
+
+test("views of one page get the same results together as one by one", async () => {
+  const acts = [["submit","a"],["submit","b"],["check"]], saves = ["saved","failed","refused","other"];
+  const every = (items,n) => n ? every(items,n-1).flatMap(rest => items.map(item => [...rest,item])) : [[]];
+  async function play(plan,ends,together) {
+    const f = pages(), {claim} = f.store;
+    let claims = 0;
+    f.store.claim = async (...args) => {
+      const end = ends[claims++];
+      await new Promise(setImmediate);
+      if (end === "saved") return claim(...args);
+      if (end === "failed") throw Error("private");
+      // Another page saves its own answer first.
+      if (end === "other") assert.equal(await f.load({...f.store,claim}).open(target).submit("elsewhere"),"accepted");
+      return false;
+    };
+    const views = plan.map(() => f.replies.open(target)), results = [];
+    const act = async ([name,text],i) => { results[i] = await views[i][name](text); };
+    if (together) await Promise.all(plan.map(act));
+    else for (const [i,one] of plan.entries()) await act(one,i);
+    return {results,claims,sent:f.sent.map(one => one.input.answers),saved:f.saved.size,
+      claimed:views.map(view => view.claimed()),state:f.replies.open(target)?.state ?? null};
+  }
+  for (const plan of every(acts,3)) for (const ends of every(saves,3))
+    assert.deepEqual(await play(plan,ends,true),await play(plan,ends,false),JSON.stringify([plan,ends]));
+});
+
+test("a saved answer that was never sent belongs to no later answer", async () => {
+  const f = pages(), views = [0,1,2].map(() => f.replies.open(target));
+  f.lost = f.offline = true;
+  const sending = views.slice(0,2).map(view => view.submit("same"));
+  f.grant.open = false;
+  assert.deepEqual(await Promise.all(sending),["blocked","denied"]);
+  f.grant.open = true;
+  for (const replies of [f.replies,f.load()]) for (const text of ["same","other"])
+    assert.equal(await replies.open(target).submit(text),"denied");
+  assert.equal(f.sent.length+f.checked.length,0);
+  assert.ok(views.every(view => !view.claimed()));
+  assert.equal(views[2].state,"ready");
+  assert.equal(await views[2].check(),"unknown");
+});
+
+test("a failed save waits neither for another principal nor after a lost grant", async () => {
+  for (const [patch,back] of [[{actor:"second",owner:"second"}],[{device:"two"}],[{generation:2}],
+    [{actor:"second",owner:"second"},true],[{device:"two"},true],[{generation:2},true],[{authorized:false}]]) {
+    const f = pages(), gate = Promise.withResolvers(), label = JSON.stringify([patch,back]);
+    const original = Object.fromEntries(["actor","owner","device","generation"].map(field => [field,f.grant[field]]));
+    let claims = 0, reads = 0;
+    f.store.claim = () => claims++ ? new Promise(() => {}) : gate.promise;
+    const views = [0,1].map(() => f.replies.open(target));
+    const sending = views.map(view => view.submit("mine"));
+    // Another save that never ends starts in the very step that frees the slot.
+    const started = gate.promise.then(async () => {
+      const lost = patch.authorized === false;
+      if (!lost) Object.assign(f.grant,patch);
+      const other = f.replies.open(target);
+      for (let i = 0; i < 20 && claims < 2; i++) {
+        void other?.submit("other");
+        if (claims < 2) await null;
+      }
+      Object.assign(f.grant,lost ? patch : back ? original : {});
+      f.store.read = () => { reads++; return null; };
+    });
+    gate.resolve(false);
+    await started;
+    assert.equal(claims,2,label);
+    const late = new Promise(resolve => setTimeout(resolve,200,"still waiting"));
+    assert.deepEqual(await Promise.all(sending.map(one => Promise.race([one,late]))),["blocked","denied"],label);
+    assert.equal(reads,0,label);
+  }
+  // Lost while the only save is pending: the store is not read, so nothing of it is kept either.
+  for (const fail of [false,true]) {
+    const f = pages(), gate = Promise.withResolvers(), {read} = f.store;
+    f.store.claim = async () => { await gate.promise; if (fail) throw Error("private"); return false; };
+    const sending = f.replies.open(target).submit("mine");
+    f.grant.authorized = false;
+    let reads = 0;
+    f.store.read = slot => { reads++; return read(slot); };
+    gate.resolve();
+    assert.equal(await sending,"denied");
+    assert.equal(reads,0);
+  }
+});
+
+test("a question reworded under one version is not the question that was answered", async () => {
+  for (const settled of [false,true]) {
+    const f = pages(), original = f.grant.text;
+    const answered = f.replies.open(target);
+    f.grant.text = "Another wording";
+    const reworded = f.replies.open(target);
+    f.grant.text = original;
+    if (!settled) f.store.claim = () => new Promise(() => {});
+    const sending = answered.submit("same");
+    if (settled) assert.equal(await sending,"accepted");
+    f.grant.text = "Another wording";
+    const late = new Promise(resolve => setTimeout(resolve,200,"still waiting"));
+    const [sent,checked] = [f.sent.length,f.checked.length];
+    for (const act of [() => reworded.submit("same"),() => reworded.check()])
+      assert.equal(await Promise.race([act(),late]),"denied");
+    assert.equal(f.replies.open(target,{includeAccepted:true}),null);
+    assert.deepEqual([f.sent.length,f.checked.length],[sent,checked]);
+  }
+});
+
+test("a lost grant neither reads the store nor waits for a save", async () => {
+  const f = pages(), views = [0,1].map(() => f.replies.open(target));
+  f.store.claim = () => new Promise(() => {});
+  views[0].submit("same");
+  f.grant.authorized = false;
+  assert.equal(await views[1].submit("same"),"denied");
+  const other = pages(), stale = other.replies.open(target);
+  let reads = 0;
+  other.store.read = () => { reads++; return null; };
+  other.grant.authorized = false;
+  assert.equal(await stale.submit("answer"),"denied");
+  assert.equal(reads,0);
+});
+
+test("a view claims an answer only once it is handed to the transport", async () => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  f.store.claim = async (...args) => { await gate.promise; return claim(...args); };
+  const view = f.replies.open(target), peer = f.replies.open(target);
+  const sending = view.submit("answer");
+  assert.equal(view.claimed(),false);
+  gate.resolve();
+  const respond = f.options.respondToUserInput;
+  f.options.respondToUserInput = command => respond(command);
+  assert.equal(await sending,"accepted");
+  assert.deepEqual([view.claimed(),peer.claimed()],[true,false]);
+});
+
+test("a store that cannot be read is shown as blocked and recovers", async () => {
+  const f = await unresolved(), {read} = f.store;
+  f.store.read = () => { throw Error("private"); };
+  const replies = f.load(), view = replies.open(target);
+  assert.equal(view.state,"blocked");
+  assert.equal(await view.submit("private answer"),"blocked");
+  assert.equal(await view.check(),"blocked");
+  f.grant.authorized = false;
+  assert.equal(await view.submit("private answer"),"denied");
+  assert.equal(replies.open(target),null);
+  f.grant.authorized = true;
+  f.grant.open = false;
+  assert.equal(replies.open(target),null);
+  f.store.read = read;
+  assert.equal(replies.open(target).state,"unknown");
+  assert.equal(f.checked.length,0);
+  assert.equal(await view.check(),"accepted");
+  assert.equal(f.sent.length,1);
+});
+
+test("another person's save neither delays nor answers a submit", async () => {
+  const f = pages();
+  f.store.claim = () => new Promise(() => {});
+  const first = f.replies.open(target);
+  Object.assign(f.grant,{actor:"second",owner:"second"});
+  const second = f.replies.open(target);
+  Object.assign(f.grant,{actor:"owner",owner:"owner"});
+  first.submit("same");
+  Object.assign(f.grant,{actor:"second",owner:"second"});
+  for (const asking of [second.submit("same"),second.submit("other"),second.check()])
+    assert.equal(await Promise.race([asking,new Promise(resolve => setImmediate(resolve,"waits"))]),"denied");
+  assert.equal(f.sent.length+f.checked.length,0);
+});
+
+test("after another page saved first, the remaining views look up its operation", async t => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  const slow = f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }});
+  const one = screen(t,slow), two = screen(t,slow), view = slow.open(target);
+  one.input.value = two.input.value = "main";
+  const clicked = [one.send.onclick(),two.send.onclick()], same = view.submit("main");
+  one.panel.revoke();
+  f.lost = true;
+  f.offline = true;
+  assert.equal(await f.load().open(target).submit("other"),"unknown");
+  f.lost = f.offline = false;
+  gate.resolve();
+  await Promise.all(clicked);
+  assert.equal(await same,"denied"); // The accepted answer is not this one.
+  two.panel.update([row],true);
+  assert.equal(two.send.textContent,"受理を照会");
+  assert.equal(two.input.value,"main");
+  f.checked.length = 0;
+  await two.send.onclick();
+  assert.match(two.result.textContent,/受理しました/);
+  assert.deepEqual(f.checked,[f.sent[0].input.commandId]);
+  assert.equal(f.sent.length,1);
+});
+
+test("a reloaded screen offers the lookup only, and another page's answer keeps a draft", async t => {
+  const f = await unresolved();
+  const reloaded = screen(t,f.load());
+  assert.equal(reloaded.send.textContent,"受理を照会");
+  assert.equal(reloaded.input.disabled,true);
+  assert.equal(reloaded.input.value,"");
+  await reloaded.send.onclick();
+  assert.match(reloaded.result.textContent,/受理しました/);
+  assert.equal(f.sent.length,1);
+
+  const shared = pages(), here = screen(t,shared.load());
+  here.input.value = "kept";
+  shared.lost = shared.offline = true;
+  assert.equal(await shared.load().open(target).submit("elsewhere"),"unknown");
+  await here.send.onclick();
+  assert.equal(here.input.value,"kept");
+  assert.match(here.result.textContent,/別の画面.*未確認/);
+  shared.offline = false;
+  await here.send.onclick();
+  assert.match(here.result.textContent,/受理しました/);
+  assert.equal(here.input.value,"");
+  assert.equal(shared.sent.length,1);
+});
+
+test("text that another page kept from being saved is a draft again", async t => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  const view = screen(t,f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }}));
+  view.input.value = "mine";
+  const clicked = view.send.onclick();
+  f.lost = f.offline = true;
+  assert.equal(await f.load().open(target).submit("other"),"unknown");
+  gate.resolve();
+  await clicked;
+  assert.match(view.result.textContent,/別の画面.*送れません/);
+  view.panel.update([],false);
+  view.panel.update([row],true);
+  assert.equal(view.input.value,"mine");
+  assert.equal(view.send.textContent,"受理を照会");
+  assert.equal(f.sent.length,1);
+});
+
+// The connection drops while the answer is being saved, and returns before or after the end.
+for (const end of ["failed","refused","saved"]) for (const early of [true,false])
+  test(`a disconnect during a save keeps only text that was never sent, ${end}, early=${early}`, async t => {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    const view = screen(t,f.load({...f.store,claim:async (...args) => {
+      await gate.promise;
+      if (end === "failed") throw Error("private");
+      return claim(...args);
+    }}));
+    view.input.value = "mine";
+    const clicked = view.send.onclick();
+    f.lost = f.offline = true;
+    if (end === "refused") assert.equal(await f.load().open(target).submit("other"),"unknown");
+    view.panel.update([],false);
+    assert.equal(view.input.value,"");
+    if (early) {
+      view.panel.update([row],true);
+      assert.deepEqual([view.input.value,view.input.disabled,view.send.disabled],["mine",true,true]);
+    }
+    gate.resolve();
+    await clicked;
+    if (!early) view.panel.update([row],true);
+    assert.equal(view.input.value,end === "saved" ? "" : "mine");
+    assert.equal(view.input.disabled,end !== "failed");
+    assert.equal(view.send.textContent,end === "failed" ? "返信する" : "受理を照会");
+    assert.equal(f.sent.length,end === "failed" ? 0 : 1);
+  });
+
+test("an answer already sent does not cost the next question its draft", async t => {
+  const f = screen(t);
+  f.input.value = "first";
+  await f.send.onclick();
+  f.grant.version = "v2";
+  f.panel.update([row],true);
+  f.input.value = "next draft";
+  f.panel.update([],false);
+  f.panel.update([row],true);
+  assert.equal(f.input.value,"next draft");
+  assert.equal(f.sent.length,1);
+});
+
+// The connection stays up. The store fails once and recovers.
+for (const broken of ["claim","read","refused"]) for (const lasting of [true,false])
+  test(`a failed ${broken} on a connected screen keeps the text, lasting=${lasting}`, async t => {
+    const f = pages(), store = {...f.store};
+    const view = screen(t,f.load(f.store));
+    view.input.value = "never sent";
+    f.store[broken === "read" ? "read" : "claim"] = broken === "refused" ? async () => false
+      : () => { throw Error("private"); };
+    const clicked = view.send.onclick();
+    if (!lasting) Object.assign(f.store,store);
+    await clicked;
+    assert.match(view.result.textContent,/送信していません.*下書きは残しています/);
+    assert.equal(view.input.value,"never sent");
+    assert.equal(view.elements["#reply"].hidden,false);
+    view.panel.update([row],true);
+    const unreadable = broken === "read" && lasting;
+    assert.equal(view.input.value,"never sent");
+    assert.deepEqual([view.input.disabled,view.send.disabled],[unreadable,unreadable]);
+    if (unreadable) {
+      const fresh = screen(t,f.load());
+      assert.match(fresh.result.textContent,/記録を確認できない/);
+      assert.deepEqual([fresh.input.disabled,fresh.send.disabled],[true,true]);
+    }
+    Object.assign(f.store,store);
+    view.panel.update([row],true);
+    assert.equal(view.input.value,"never sent");
+    assert.equal(view.input.disabled,false);
+    await view.send.onclick();
+    assert.match(view.result.textContent,/受理しました/);
+    assert.equal(view.input.value,"");
+    assert.equal(f.sent.length,1);
+  });
+
+for (const offline of [true,false]) for (const patch of [{open:false},{authorized:false}])
+  test(`text stopped after its save, offline=${offline} ${JSON.stringify(patch)}`, async t => {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    const view = screen(t,f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }}));
+    view.input.value = "never sent";
+    const clicked = view.send.onclick(), original = {...f.grant};
+    if (offline) view.panel.update([],false);
+    Object.assign(f.grant,patch);
+    gate.resolve();
+    await clicked;
+    if (!offline && "open" in patch) assert.match(view.result.textContent,/送信していません.*下書きは残しています/);
+    Object.assign(f.grant,original);
+    view.panel.update([row],true);
+    // A live screen that lost its grant drops the draft, as without a store.
+    const dropped = !offline && "authorized" in patch;
+    assert.equal(view.input.value,dropped ? "" : "never sent");
+    assert.equal(view.send.textContent,"受理を照会");
+    assert.equal(f.sent.length,0);
+  });
+
+test("a failed save keeps the text when another view starts its own at once", async t => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  let claims = 0, other;
+  const shared = f.load({...f.store,claim:async (...args) => {
+    if (!claims++) throw Error("private");
+    await gate.promise;
+    return claim(...args);
+  }});
+  const view = screen(t,{...shared,open:(...args) => {
+    const reply = shared.open(...args);
+    return reply && {...reply,submit:async text => {
+      const value = await reply.submit(text);
+      other = shared.open(target).submit("other");
+      return value;
+    }};
+  }});
+  view.input.value = "mine";
+  await view.send.onclick();
+  assert.equal(shared.open(target).state,"pending");
+  assert.match(view.result.textContent,/送信していません.*下書きは残しています/);
+  assert.deepEqual([view.input.value,view.input.disabled,view.send.disabled],["mine",true,true]);
+  gate.resolve();
+  assert.equal(await other,"accepted");
+  assert.equal(f.sent.length,1);
+});
+
+test("a failed save for a question that closed meanwhile closes the editor", async t => {
+  const f = pages(), gate = Promise.withResolvers();
+  const view = screen(t,f.load({...f.store,claim:async () => { await gate.promise; return false; }}));
+  view.input.value = "late";
+  const clicked = view.send.onclick();
+  f.grant.open = false;
+  gate.resolve();
+  await clicked;
+  assert.equal(view.elements["#reply"].hidden,true);
+  assert.match(view.elements["#notice"].textContent,/返信できません/);
+  assert.equal(f.sent.length,0);
 });

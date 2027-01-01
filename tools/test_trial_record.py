@@ -1,6 +1,8 @@
 """Synthetic source records. All identifiers are invented."""
+from collections import Counter
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from itertools import combinations, product
 import json
 from pathlib import Path
 import subprocess
@@ -478,12 +480,6 @@ class TrialRecord(unittest.TestCase):
         plan["changes"][2]["after"] = ["B"]
         observed = record.build(plan, sources)
         self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {})
-        # The same two changes side by side, as an older record would show them.
-        for row in observed["windows"]:
-            if row["running"] == ["A"]:
-                row["eligible"]["B"] = "w"
-                row["blocked"].pop("B", None)
-        self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {})
 
     def test_order_within_one_millisecond_follows_the_source_records(self):
         for start, state in ((24.0001, "started-before-prerequisite"), (24.0002, "autonomous"), (24.0003, "autonomous")):
@@ -498,42 +494,120 @@ class TrialRecord(unittest.TestCase):
         sources["changes"]["B"]["runs"][0]["started"] = iso(24.0001)
         self.assertNotIn("started_early", record.build(plan, sources)["changes"]["B"])
 
-    def test_only_the_recorder_that_judged_the_receipts_can_order_one_millisecond(self):
+    def test_every_receipt_decides_the_order_by_its_source_time(self):
         """C starts at 24.0005. Every expectation comes from the source times, never from the flag."""
-        start, times = 24.0005, (23.5, 24.0001, 24.0005, 24.0009, 24.5, None)
-        cases = [(at, damage) for at in times for damage in ("", "held", "invalid") if at or damage != "invalid"]
-
-        def expected(needs, start, unit):
-            """Unit 1 compares milliseconds as an older record has to. Equal ones prove no order."""
-            receipts = [float("inf") if at is None else round(at * 10000) // unit for at, damage in needs if not damage]
-            start = round(start * 10000) // unit
-            if any(start < at for at in receipts):
-                return "started-before-prerequisite"
-            unknown = len(receipts) < len(needs) or unit > 1 and start in receipts
-            return "prerequisite-unknown" if unknown else "autonomous"
-
-        seen = set()
+        cases = [(at, damage) for at in (23.5, 24.0001, 24.0005, 24.0009, 24.5, None)
+                 for damage in ("", "held", "invalid") if at or damage != "invalid"]
         for after in ({"C": ["A", "B"]}, {"B": ["A"], "C": ["B"]}, {"C": ["B"]}):
             for first in cases if "A" in str(after) else cases[:1]:
                 for second in cases:
-                    plan, sources = self.chained(after, A=(2, 8, first[0]), B=(4, 12, second[0]), C=(start, 32, 46))
+                    plan, sources = self.chained(after, A=(2, 8, first[0]), B=(4, 12, second[0]), C=(24.0005, 32, 46))
                     for key, (_, damage) in zip("AB", (first, second)):
-                        if damage == "held":
-                            sources["changes"][key]["sources_complete"] = False
-                        elif damage:
-                            sources["changes"][key]["receipt"]["head"] = "9" * 40
-                    observed, report = self.score(plan, sources)
+                        self.damage(sources["changes"][key], damage)
                     needs = [first, second] if "A" in str(after) else [second]
+                    known = [at for at, damage in needs if not damage]
+                    state = ("started-before-prerequisite" if any(at is None or at > 24.0005 for at in known)
+                             else "prerequisite-unknown" if len(known) < len(needs) else "autonomous")
                     with self.subTest(after=after, needs=needs):
-                        self.assertEqual(report["changes"]["C"]["state"], expected(needs, start, 1))
-                        del observed["receipts"]
-                        for flag in ({}, dict(started_early=True)):  # Older recorders differ in when they set it.
-                            observed["changes"]["C"].pop("started_early", None)
-                            observed["changes"]["C"].update(flag)
-                            state = metrics.measure(plan, observed)["changes"]["C"]["state"]
-                            self.assertEqual(state, expected(needs, start, 10))
-                            seen.add((bool(flag), state))
-        self.assertEqual(len(seen), 6)
+                        self.assertEqual(self.score(plan, sources)[1]["changes"]["C"]["state"], state)
+
+    @staticmethod
+    def damage(row, kind):
+        if kind == "held":
+            row["sources_complete"] = False
+        elif kind == "invalid":
+            row["receipt"]["head"] = "9" * 40
+
+    @staticmethod
+    def expected(after, times, damages, workers):
+        """Both reports, counted second by second from the source times alone."""
+        needs = {key: set(after.get(key, [])) for key in "ABC"}
+        needs["C"] |= {"A"} if "B" in needs["C"] and "A" in needs["B"] else set()
+        unknown = {key for key in "ABC" if any(damages.get(need) for need in needs[key])}
+        receipts = {key: [times[n][2] or 999 for n in needs[key] if not damages.get(n)] for key in "ABC"}
+        out, hidden = Counter(), False
+        for second in range(100):
+            active = {key for key in "ABC" if times[key][0] <= second < times[key][1]}
+            idle = {key for key in "ABC" if second < times[key][0] and damages.get(key) != "held"}
+            waits = {key for key in active | idle if max(receipts[key], default=0) > second}
+            doubt = (active | idle) & unknown - waits
+            busy, free, taken = set(), set(), {workers[key] for key in active}
+            for key in sorted(idle - waits):
+                if workers[key] in taken:
+                    busy.add(key)
+                elif key not in doubt:
+                    free.add(key)
+                    taken.add(workers[key])
+            # Work in doubt does not hold a worker, but it can still find the worker of running work busy.
+            busy -= {key for key in doubt if workers[key] not in {workers[k] for k in active}}
+            doubt -= busy
+            running = active - waits - doubt
+            named = waits | busy | running | free
+            out["undecided_ms"] += bool(doubt) or any(damages.get(key) and key not in named for key in "ABC")
+            out["worker_wait_ms"] += bool(busy)
+            out["unassigned_ms"] += bool(free)
+            out["possible_ms"] += len(running | free) > 1
+            out["parallel_ms"] += len(running) > 1
+            out["serial"] += len(running) == 1 and bool(free)
+            hidden |= bool(active & doubt) and len(running | active & doubt) > 1
+        use = ("unknown" if hidden else "unused" if out["possible_ms"] and not out["parallel_ms"]
+               else "unknown" if out["undecided_ms"] else "used" if out["possible_ms"] else "none")
+        states = {key: "started-before-prerequisite" if times[key][0] < max(receipts[key], default=0)
+                  else "prerequisite-unknown" if key in unknown else "autonomous"
+                  for key in "ABC" if times[key][2] and not damages.get(key)}
+        return {name: seconds * 1000 for name, seconds in out.items()} | dict(parallel_use=use), states
+
+    def test_both_reports_agree_with_the_source_times(self):
+        seen = Counter()
+        for after, a, b, c, shared, first, second in product(
+                ({"B": ["A"]}, {"C": ["A", "B"]}, {"B": ["A"], "C": ["B"]}, {"B": ["A"], "C": ["A"]}),
+                ((2, 10, 24), (20, 28, None)), ((4, 14, 27), (26, 34, 48)), ((8, 30, 44), (36, 44, 58), (50, 56, 70)),
+                ("", "BC", "ABC"), ("", "held", "invalid"), ("", "held", "invalid")):
+            times, damages = dict(A=a, B=b, C=c), dict(A=first, B=second)
+            workers = {key: "shared" if key in shared else "private-worker-" + key for key in "ABC"}
+            if first == "invalid" and a[2] is None or any(
+                    x[0] < y[1] and y[0] < x[1] for x, y in combinations([times[key] for key in shared], 2)):
+                continue  # Nothing to damage, or one worker on two changes at once.
+            plan, sources = self.chained(after, **times)
+            for key, row in sources["changes"].items():
+                row["booking"]["worker"] = row["runs"][0]["worker"] = workers[key]
+                self.damage(row, damages.get(key))
+            report, states = self.expected(after, times, damages, workers)
+            observed, score = self.score(plan, sources)
+            found = efficiency.measure(plan, observed)["observed"]
+            with self.subTest(after=after, times=times, damages=damages, shared=shared):
+                self.assertEqual({key: score["changes"][key]["state"] for key in states}, states)
+                self.assertEqual(found | dict(serial=sum(found["serial_ms"].values())), found | report)
+                self.assertEqual(score["capacity"] | score, score["capacity"] | score | {
+                    key: value for key, value in report.items() if key != "serial"})
+            seen.update([report["parallel_use"], *states.values()])
+        self.assertEqual(len(seen), 7)
+        self.assertGreater(min(seen.values()), 9, seen)
+
+    def test_a_plan_with_prerequisites_needs_a_record_with_judged_receipts(self):
+        """An older record does not say how it confirmed a receipt, so its reasons and its order prove nothing."""
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(32, 38, 57), C=(20, 30, 48))
+        sources["busy"] = [dict(worker="private-worker-C", started=iso(0), completed=iso(20))]
+        observed, report = self.score(plan, sources)
+        self.assertEqual((report["parallel_use"], report["capacity"]["possible_ms"]), ("unused", 6000))
+        # One interval from 20 to 30 that keeps the reason B had before its prerequisite was received at 24.
+        rows = [row for row in observed["windows"] if "C" in row["running"]]
+        observed["windows"] = [row for row in observed["windows"] if row not in rows[1:]]
+        rows[0].update(end=rows[-1]["end"], blocked={"B": "dependency"}, eligible={"C": rows[0]["eligible"]["C"]})
+        for tool in (metrics, efficiency):
+            with self.assertRaisesRegex(ValueError, "contradicts"):
+                tool.measure(plan, observed)
+            for mark in ({}, dict(receipts=None), dict(receipts=True)):
+                old = {key: value for key, value in observed.items() if key != "receipts"} | mark
+                with self.subTest(tool=tool.__name__, mark=mark), self.assertRaises(metrics.Unjudged):
+                    tool.measure(plan, old)
+                with TemporaryDirectory() as folder:
+                    files = [Path(folder, name) for name in ("plan.json", "observations.json")]
+                    for path, value in zip(files, (plan, old)):
+                        path.write_text(json.dumps(value), encoding="utf-8")
+                    done = subprocess.run([sys.executable, "-B", tool.__file__, *files], capture_output=True, text=True)
+                    self.assertEqual((done.returncode, done.stdout), (2, ""))
+                    self.assertIn("convert the source records again", done.stderr)
 
     def test_both_reports_use_the_same_corrected_windows(self):
         plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(26, 34, 48), C=(34.5, 42, 56))
@@ -542,12 +616,10 @@ class TrialRecord(unittest.TestCase):
             sources["changes"][key]["booking"]["worker"] = sources["changes"][key]["runs"][0]["worker"] = "shared"
         sources["busy"] = [dict(worker="shared", started=iso(3), completed=iso(5))]
         observed = record.build(plan, sources)
-        for marks, waiting in ((observed, 2000), ({k: v for k, v in observed.items() if k != "receipts"}, 0)):
-            with patch.object(efficiency, "opportunities", wraps=efficiency.opportunities) as used:
-                efficiency.measure(plan, marks)
-            rows = used.call_args.args[0]
-            self.assertEqual(sum(row["end"] - row["begin"] for row in rows
-                                 if row["blocked"].get("B") == "worker" and "B" not in row["unsure"]), waiting)
+        with patch.object(efficiency, "opportunities", wraps=efficiency.opportunities) as used:
+            efficiency.measure(plan, observed)
+        self.assertEqual(sum(row["end"] - row["begin"] for row in used.call_args.args[0]
+                             if row["blocked"].get("B") == "worker"), 2000)
 
     def test_a_duplicate_result_frees_no_dependent_work(self):
         plan, sources = self.chained({"B": ["A"]}, A=(2, 6, 24), B=(25, 30, 49), C=(65, 69, 90))
@@ -582,23 +654,6 @@ class TrialRecord(unittest.TestCase):
         sources["changes"]["A"]["sources_complete"] = False  # Another reason for an unknown receipt changes nothing.
         _, report = self.score(plan, sources)
         self.assertEqual((report["worker_wait_ms"], report["capacity"]["dispatch_wait_ms"]["C"]), (8000, 77000))
-
-    def test_an_older_record_keeps_no_reason_from_a_receipt_that_does_not_count(self):
-        """Records made before the scorer judged the receipts for the recorder. Only the windows differ."""
-        plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(10, 18, 32), C=(62, 70, 84))
-        c = sources["changes"]["C"]
-        for row in (*c["checks"], *c["reviews"], *c["main_checks"], c["merge"], c["receipt"]):
-            row["tree"] = "a" * 40
-        observed, report = self.score(plan, sources)
-        self.assertEqual((observed.pop("receipts"), report["undecided_ms"]), ("judged", 18000))
-        for reason in ("dependency", "worker"):
-            old = json.loads(json.dumps(observed))
-            for row in old["windows"]:
-                if row.pop("unsure", None):
-                    row["blocked"] = {"B": reason}
-            scores = metrics.measure(plan, old), efficiency.measure(plan, old)["observed"]
-            for score in scores:
-                self.assertEqual((score["undecided_ms"], score["worker_wait_ms"]), (18000, 0))
 
     def test_a_receipt_that_the_scorer_rejects_decides_nothing(self):
         def invalid(sources):
@@ -722,9 +777,8 @@ class TrialRecord(unittest.TestCase):
             _, report = self.planned({}, booked, shared)
             self.assertEqual((report["parallel_use"], report["worker_wait_ms"]), ("none", 18000))
         observed, _ = self.planned(None, None, shared)
-        # Before the bookings nothing is known. The worker is only busy once A runs.
-        self.assertEqual([row.get("unsure") for row in observed["windows"][:3]], [["A", "B", "C"], ["B", "C"], None])
-        self.assertEqual(observed["windows"][2]["blocked"], {"B": "worker", "C": "worker"})
+        self.assertEqual(observed["windows"][1]["blocked"], {"B": "worker", "C": "worker"})
+        self.assertFalse(any("unsure" in row for row in observed["windows"]))
 
     def test_irrelevant_occupation_does_not_split_windows(self):
         plan, sources = example()

@@ -15,6 +15,10 @@ from design_views import read, require
 from process_plan import identifiers, names, text, waves
 
 
+class Unjudged(ValueError):
+    """The record does not say that the recorder confirmed receipts as the scorer does."""
+
+
 def stamp(value):
     require(type(value) is int and value >= 0, "expected milliseconds")
     return value
@@ -70,37 +74,32 @@ def received(results, needs):
     return float("inf") if None in known else max(known, default=0), len(known) < len(needs)
 
 
-def opportunities(windows, after, results, judged=False):
+def opportunities(windows, after, results):
     """Work before the receipt of a prerequisite is no parallel opportunity, even if it was running.
 
     Such work is blocked. If the receipt is unknown, the work is unsure instead: neither an
     opportunity nor proof that there was none. Unsure maps it to whether it was running.
-    The recorder names idle work of this kind itself and says so with judged. An older record may
-    explain the waiting of such work by a receipt that does not count, so those reasons prove nothing.
-    Neither does a busy worker there without declared prerequisites. The work may not have been ready.
+    The recorder judged the same receipts to name idle work, so only running work is corrected.
     """
-    rows = []
+    rows, ordered = [], any(after.values())
     for row in windows:
-        blocked = row.get("blocked", {})
+        blocked, running = row.get("blocked", {}), set(row["running"])
         require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
                 and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
         idle = names(row.get("unsure", []), results, "unsure")
         require(not set(idle) & (blocked.keys() | row["eligible"].keys()), "invalid unsure work")
-        busy = [key for key, reason in blocked.items() if reason == "worker"]
-        doubtful = [] if judged else [key for key, reason in blocked.items() if reason == "worker" and key not in after
-                                      or received(results, after.get(key, []))[1]]
-        ready = {key: received(results, after.get(key, [])) for key in (*row["eligible"], *busy, *doubtful)}
+        for key in (row["eligible"].keys() - running | blocked.keys()) if ordered else ():
+            last, unknown = received(results, after.get(key, []))
+            require(last >= row["end"] if blocked.get(key) == "dependency"
+                    else last <= row["begin"] and (key in blocked or not unknown), "idle work contradicts the receipts")
+        ready = {key: received(results, after.get(key, [])) for key in running}
         edges = sorted({row["begin"], row["end"],
                         *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
         for begin, end in zip(edges, edges[1:]):
             early = {key for key, (at, _) in ready.items() if at > begin}
-            unsure = {key: key in row["running"] for key, (_, unknown) in ready.items()
-                      if unknown and key in row["eligible"] and key not in early}
+            unsure = dict.fromkeys(idle, False) | {
+                key: True for key, (_, unknown) in ready.items() if unknown and key not in early}
             left = row["eligible"].keys() - early - unsure.keys()
-            if any(key not in row["running"] for key in row["eligible"].keys() - left):
-                # The matching gave a worker to work that could not use it. Others may have had it instead.
-                unsure.update((key, False) for key in busy if key not in early)
-            unsure.update((key, False) for key in (*idle, *doubtful) if key not in early)
             rows.append(row | dict(
                 begin=begin, end=end, running=[key for key in row["running"] if key in left],
                 eligible={key: worker for key, worker in row["eligible"].items() if key in left},
@@ -108,20 +107,18 @@ def opportunities(windows, after, results, judged=False):
     return rows
 
 
-def reconcile_order(results, after, early=None):
+def reconcile_order(results, after, runs):
     """The plan fixes the order. Only a start after every receipt is a confirmed completion.
 
-    Early names the changes that started before a valid receipt, according to a recorder that judged
-    the receipts as the scorer does. Without it, nobody can order two events within one millisecond.
+    Only the recorder can order a start and a valid receipt within one millisecond.
     """
     for key, needs in after.items():
         row = results[key]
         if row["state"] in ("autonomous", "assisted"):
             last, unknown = received(results, needs)
-            same = row["started_ms"] == last
-            if row["started_ms"] < last or same and key in (early or ()):
+            if row["started_ms"] < last or row["started_ms"] == last and runs[key].get("started_early") is True:
                 row["state"] = "started-before-prerequisite"
-            elif unknown or same and early is None:
+            elif unknown:
                 row["state"] = "prerequisite-unknown"
 
 
@@ -142,7 +139,7 @@ def parallel_use(windows, results, capacity):
                 start = None if result["state"] == "unobserved" else result.get("started_ms")
                 latest = max(latest, end if start is None else min(start, end))
         undecided += latest - begin
-        busy += end - begin if any(why == "worker" and key not in unsure for key, why in blocked.items()) else 0
+        busy += end - begin if "worker" in blocked.values() else 0
         hidden |= any(unsure.values()) and len(row["running"]) + sum(unsure.values()) >= 2
     if capacity["unknown_ms"] or hidden:
         use = "unknown"
@@ -419,18 +416,19 @@ def measure(plan, observations, *, timelines=None, corrected=None):
     require(all(text(item[k]) for item in changes for k in ("request", "target", "recipient")),
             "missing planned identity")
     after = prerequisites(changes)
+    if any(after.values()) and observations.get("receipts") != "judged":
+        raise Unjudged("convert the source records again: the plan declares prerequisites, "
+                       "and these observations come from an older recorder")
     runs = observations["changes"]
     require(runs.keys() <= set(keys), "unplanned change")
     results, completions, claims = judge(plan, runs, end, timelines)
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
-    judged = observations.get("receipts") == "judged"
-    rows = opportunities(observations["windows"], after, results, judged)
+    rows = opportunities(observations["windows"], after, results)
     if corrected is not None:
         corrected.extend(rows)
     windows = capacity(rows, begin, end)
-    reconcile_order(results, after, {key for key, run in runs.items() if isinstance(run, dict)
-                                     and run.get("started_early") is True} if judged else None)
+    reconcile_order(results, after, runs)
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]
@@ -454,6 +452,8 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(measure(read(args.plan), read(args.observations)), sort_keys=True))
+    except Unjudged as exc:
+        parser.error(str(exc))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
         parser.error("incomplete or invalid trial records")
 

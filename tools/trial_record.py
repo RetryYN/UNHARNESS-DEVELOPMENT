@@ -421,7 +421,7 @@ def windows(changes, begin, end, after, busy, receipts):
 
     A held change appears only while actually observed running, never as idle.
     Idle work that could not be assigned is blocked. If its order cannot be confirmed, it is unsure,
-    unless its worker was observed on other work.
+    unless its worker was observed on other work. Without declared prerequisites it is left out.
     """
     busy = busy + [row for c in changes.values() for row in c.others]
     workers = {c.worker for c in changes.values()}
@@ -464,13 +464,15 @@ def windows(changes, begin, end, after, busy, receipts):
             elif key not in running:
                 blocked[key] = "worker"
         occupants = elsewhere | {changes[key].worker for key in running}
-        for key in [key for key in unsure if changes[key].worker in occupants]:
-            unsure.remove(key)
-            blocked[key] = "worker"
+        for key in unsure:
+            worker = changes[key].worker
+            if worker in occupants or key not in after and digest(worker) in eligible.values():
+                blocked[key] = "worker"
+        unsure = sorted(key for key in unsure if key in after and key not in blocked)
         row = dict(begin=left // 1000, end=right // 1000, eligible=eligible,
                    running=sorted(running & eligible.keys()))
         row.update(dict(blocked=blocked) if blocked else {})
-        row.update(dict(unsure=sorted(unsure)) if unsure else {})
+        row.update(dict(unsure=unsure) if unsure else {})
         if left in limits and result and result[-1] | dict(begin=row["begin"], end=row["end"]) == row:
             result[-1]["end"] = row["end"]  # A limit without any effect does not split the interval.
         else:

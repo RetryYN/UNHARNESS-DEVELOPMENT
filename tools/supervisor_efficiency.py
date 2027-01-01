@@ -183,6 +183,8 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(measure(read(args.plan), read(args.observations)), sort_keys=True))
+    except metrics.Unjudged as exc:
+        parser.error(str(exc))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
         parser.error("incomplete or invalid efficiency observations")
 

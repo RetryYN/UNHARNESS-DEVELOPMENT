@@ -122,17 +122,17 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     if ((!validStamp() && result === "ready") || Date.now() >= expiresAt) return refresh(true);
     const active = reply, check = result === "unknown";
     if (!check && !input.value.trim()) return;
-    // Text that another view's send keeps from leaving is still a draft.
-    if (!check && !holder(active.identity)) answered = active.identity;
     showResult("pending");
-    const value = await (check ? active.check() : active.submit(input.value));
-    if (value === "denied" && answered === active.identity) answered = undefined;
+    const settling = check ? active.check() : active.submit(input.value);
+    // submit() takes the question before it returns. Text that did not take it is still a draft.
+    if (active.claimed()) answered = active.identity;
+    const value = await settling;
     // Reconnection may have rebound the same operation while sending or looking it up.
     // Read its current receipt instead of applying a late result to another binding.
     if (!revoked && active !== reply && active.identity === reply?.identity) return refresh(true);
     if (active === reply && !revoked) {
       // A refusal because of another view is not a lost grant.
-      const held = value === "denied" && !check && holder(active.identity);
+      const held = value === "denied" && !check && !active.claimed() && holder(active.identity);
       if (held) {
         reply = held;
         expiresAt = held.expiresAt;

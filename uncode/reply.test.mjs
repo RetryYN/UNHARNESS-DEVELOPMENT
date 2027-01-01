@@ -759,10 +759,94 @@ for (const phase of ["pending","unknown"]) test("a refusal because of another vi
   f.grant.expiresAt = Date.now() + 5000;
   await peer.send.onclick();
   assert.equal(peer.input.value,"peer draft");
-  t.mock.timers.tick(5001);
+  t.mock.timers.tick(4999);
+  assert.equal(peer.elements["#reply"].hidden,false);
+  assert.equal(peer.input.value,"peer draft");
+  t.mock.timers.tick(1);
   assert.equal(peer.elements["#reply"].hidden,true);
   assert.equal(peer.input.value,"");
   assert.equal(f.sent.length,1);
   f.grant.expiresAt = Date.now() + 60000;
   await finish();
+});
+
+test("a click at the very end of the grant rechecks it instead of reporting a refusal", async t => {
+  t.mock.timers.enable({apis:["Date"],now:Date.now()});
+  const f = screen(t);
+  f.input.value = "late";
+  t.mock.timers.setTime(f.grant.expiresAt);
+  await f.send.onclick();
+  assert.equal(f.elements["#reply"].hidden,true);
+  assert.equal(f.elements["#notice"].hidden,true);
+  assert.equal(f.sent.length,0);
+});
+
+test("only the view whose submit took the question says so", async () => {
+  const f = fixture(), own = f.replies.open(target), peer = f.replies.open(target);
+  f.lost = f.offline = true;
+  assert.equal(own.claimed(),false);
+  const sending = own.submit("main");
+  assert.equal(own.claimed(),true); // Known before the send settles.
+  for (const text of ["other","main"]) await peer.submit(text);
+  await sending;
+  assert.deepEqual([own.claimed(),peer.claimed(),f.replies.open(target).claimed()],[true,false,false]);
+  f.grant.version = "v2";
+  f.grant.authorized = false;
+  const refused = f.replies.open(target);
+  assert.equal(refused,null);
+  f.grant.authorized = true;
+  const late = f.replies.open(target);
+  f.grant.authorized = false;
+  assert.equal(await late.submit("new"),"denied");
+  assert.equal(late.claimed(),false);
+});
+
+// The grant lapses for one check, just as the view's own send settles.
+for (const reconnect of [false,true]) test("a lapse after this view's own send is no refusal by another view, reconnect="+reconnect, async t => {
+  const f = screen(t), gate = Promise.withResolvers();
+  f.pending = gate.promise;
+  f.lost = f.offline = true;
+  f.input.value = "sender own answer";
+  const sending = f.send.onclick();
+  assert.equal(f.sent.length,1);
+  let lapses = 1;
+  Object.defineProperty(f.grant,"authorized",{get:() => lapses-- <= 0});
+  gate.resolve();
+  await sending;
+  assert.ok(lapses <= 0);
+  assert.doesNotMatch(f.result.textContent,/別の画面|送れません/);
+  assert.equal(f.elements["#reply"].hidden,true);
+  assert.match(f.elements["#notice"].textContent,/返信できません/);
+  if (reconnect) f.panel.update([],false);
+  f.panel.update([row],true);
+  assert.equal(f.input.value,"");
+  assert.equal(f.send.textContent,"受理を照会");
+  f.offline = false;
+  await f.send.onclick();
+  assert.match(f.result.textContent,/受理しました/);
+  assert.equal(f.sent.length,1);
+});
+
+// Both views hold the same text. Only one of them sent it.
+for (const phase of ["pending","unknown"]) test("the same answer in two views is one send until its acceptance, "+phase, async t => {
+  const {f,peer,finish} = await held(t,phase);
+  f.offline = true;
+  peer.input.value = "main";
+  await peer.send.onclick();
+  assert.match(peer.result.textContent,/受理は未確認です/);
+  assert.equal(peer.send.textContent,"受理を照会");
+  for (const view of [f,peer]) {
+    view.panel.update([],false);
+    view.panel.update([row],true);
+  }
+  assert.deepEqual([f.input.value,peer.input.value],["","main"]);
+  assert.ok(f.input.disabled && peer.input.disabled);
+  assert.equal(peer.send.disabled,phase === "pending");
+  f.offline = false;
+  await finish();
+  for (const view of [f,peer]) {
+    cleared(view);
+    assert.match(view.result.textContent,/受理しました/);
+  }
+  assert.equal(f.sent.length,1);
 });

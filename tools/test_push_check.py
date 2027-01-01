@@ -162,6 +162,77 @@ class PushPrivacy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(check.push_refs(io.BytesIO(data), 40))
 
+    def hosted_merge(self, old="", new="", parents=2):
+        """Write the headers of a real GitHub merge, with one part replaced."""
+        side = self.temporary(self.base, message="Side")
+        links = "".join(f"parent {oid}\n" for oid in (self.base, side, self.temporary(side))[:parents])
+        raw = (f"tree {self.tree}\n{links}"
+               "author Example <123+example-user" + chr(64) + "users.noreply.github.com> 1700000000 +0900\n"
+               "committer GitHub <noreply" + chr(64) + "github.com> 1700000000 +0900\n"
+               "gpgsig -----BEGIN PGP SIGNATURE-----\n \n wsFcBAABCAAQBQJrN5NA\n =Vw60\n"
+               " -----END PGP SIGNATURE-----\n \n\nMerge pull request #1 from example/topic\n\nTitle")
+        self.assertIn(old, raw)
+        path = self.root.parent / "commit"
+        path.write_bytes(raw.replace(old, new, 1).encode("utf8"))
+        return self.git("hash-object", "-t", "commit", "-w", str(path))
+
+    def test_github_merge_and_the_next_commit_pass_every_route(self):
+        self.install("--install")
+        merge = self.hosted_merge()
+        for tip in (merge, self.temporary(merge, message="Next")):
+            with self.subTest(merge=tip == merge):
+                self.git("checkout", "-q", "--detach", tip)
+                for mode in ("--history", "--ci-tip"):
+                    self.command(sys.executable, "-I", "-B", "tools/check_public.py", mode, UNHARNESS_SUBMITTED_SHA=tip)
+                self.git("push", "-q", "local", "HEAD:refs/heads/next")
+
+    def test_real_address_in_a_github_merge_stops_every_route(self):
+        self.install("--install")
+        merge = self.hosted_merge(old="123+example-user" + chr(64) + "users.noreply.github.com", new=self.address)
+        self.git("checkout", "-q", "--detach", merge)
+        for mode in ("--history", "--ci-tip"):
+            out = self.command(sys.executable, "-I", "-B", "tools/check_public.py", mode, ok=False,
+                               UNHARNESS_SUBMITTED_SHA=merge)
+            self.assertIn("identity", out)
+            self.assertNotIn(self.address, out)
+        self.blocked(f"{merge}:refs/heads/next", f"{self.temporary(merge)}:refs/heads/later")
+
+    def test_only_the_exact_github_merge_may_carry_noreply_addresses(self):
+        at = chr(64)
+        author = "123+example-user" + at + "users.noreply.github.com"
+        hosted = "noreply" + at + "github.com"
+        signature = "gpgsig -----BEGIN PGP SIGNATURE-----\n"
+        cases = {
+            "real author": dict(old=author, new=self.address),
+            "author domain suffix": dict(old=author, new=author + ".example.invalid"),
+            "author subdomain": dict(old=at + "users.", new=at + "x.users."),
+            "author without account ID": dict(old="123+", new=""),
+            "author is the service": dict(old=author, new=hosted),
+            "real committer": dict(old=hosted, new=self.address),
+            "committer domain suffix": dict(old=hosted, new=hosted + ".example.invalid"),
+            "committer is the account": dict(old=hosted, new=author),
+            "committer name": dict(old="committer GitHub ", new="committer Example "),
+            "unsigned": dict(old=signature, new="encoding UTF-8\n"),
+            "unfinished signature": dict(old=" -----END PGP SIGNATURE-----\n", new=""),
+            "extra header": dict(old=signature, new="encoding UTF-8\n" + signature),
+            "address in message": dict(old="Title", new="Co-authored-by: Example <" + author + ">"),
+            "address in name": dict(old="author Example", new="author " + self.address),
+            "address in signature": dict(old=" =Vw60", new=" " + self.address),
+            "content outside the reviewed head": dict(old=self.tree, new=self.git("mktree")),
+            "ordinary commit": dict(parents=1),
+            "root commit": dict(parents=0),
+            "three parents": dict(parents=3),
+        }
+        for name, change in cases.items():
+            with self.subTest(name=name):
+                issues = check.history(self.root, updates=io.BytesIO(
+                    f"HEAD {self.hosted_merge(**change)} refs/heads/next {'0' * 40}\n".encode()))
+                self.assertIn("address", issues)
+        # A tag is not a merge, whoever made it.
+        self.git("tag", "-a", "note", "-m", "Example", self.base,
+                 GIT_COMMITTER_NAME="GitHub", GIT_COMMITTER_EMAIL=hosted)
+        self.assertIn("identity", check.history(self.root))
+
     def test_ci_uses_the_submitted_parent_and_does_not_claim_a_history_check(self):
         for bad in (False, True):
             with self.subTest(bad=bad):

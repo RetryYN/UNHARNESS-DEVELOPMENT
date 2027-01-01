@@ -137,17 +137,28 @@ class Work(Page):
         ag = self.g.ui["ag"]
         self.offer("acknowledged")
         ag.ack(next(n["seq"] for n in ag.listen() if n["operation"] == "acknowledged"))
+        self.submit("submitted")
+        self.stop("stopped")
+        self.g.source.receive("received", 1, self.confirm("received"), "proof")
         self.g.host.bind(gui.Peer("ag", 2), gui.candidate("ag", gui.TASK).route, "gemini", 610)
         rows, _, _ = self.page(self.g)
         self.assertEqual({k: r["connection"] for k, r in rows.items()},
                          dict.fromkeys(("prepared", "offered", "acknowledged", "started"), "disconnected")
-                         | {"confirmed": "connected"})
+                         | dict.fromkeys(("submitted", "confirmed", "received", "stopped"), "connected"))
 
     def test_unstarted_work_past_its_deadline(self):
+        self.offer("prepared", defer=True)
         self.offer("one")
+        self.offer("acknowledged")
+        ag = self.g.ui["ag"]
+        ag.ack(next(n["seq"] for n in ag.listen() if n["operation"] == "acknowledged"))
+        rows = self.page(self.g, now=599)[0]
+        self.assertEqual({k: (r["state"], r["stop"]) for k, r in rows.items()},
+                         dict(prepared=("queued", None), one=("queued", None), acknowledged=("assigned", None)))
         self.g.now = 600
-        row = self.page(self.g)[0]["one"]
-        self.assertEqual((row["state"], row["next"], row["stop"]["reason"]), ("reconciling", None, "expired-unsettled"))
+        for row in self.page(self.g)[0].values():
+            self.assertEqual((row["state"], row["next"], row["stop"]),
+                             ("reconciling", None, dict(reason="expired-unsettled", resume=None)))
         self.g.host.expire("one", 1, unused_proof="unused")
         rows, shown, text = self.page(self.g)
         self.assertEqual((rows["one"]["worker"], rows["one"]["next"]), (None, dict(assigned=False)))
@@ -183,6 +194,14 @@ class Work(Page):
         self.g.offer(gui.task_for("two"), "claude",
                      replace(gui.BRIEF, request="one", remaining="one-rest", previous="one"))
         self.assertIsNone(resume(11))  # Somebody has it.
+
+    def test_age_limit_is_whole_seconds(self):
+        self.offer("one")
+        read = lambda stale: bridge.snapshot(self.g.path, *IDS, [PROJECT], "pc-1", stale=stale, clock=lambda: 11)
+        self.assertEqual([read(stale)["stale_after_seconds"] for stale in (0, 60)], [0, 60])
+        for stale in (-1, True, 1.0, "900", None):
+            with self.subTest(stale), self.assertRaisesRegex(ValueError, "whole seconds"):
+                read(stale)
 
     def test_environment_is_the_given_name(self):
         self.offer("one")
@@ -239,6 +258,11 @@ class Work(Page):
                 data.update(operation="secret-op", phase="broken", issued=10**6)
                 db.execute("INSERT INTO gui_jobs VALUES(?,?,1,?,?)",
                            (host.scope, "secret-op", "-".join(ids), json.dumps(data)))
+            with closing(sqlite3.connect(self.g.path)) as db, db:  # A message there was read later than the clock.
+                columns = [c[1] for c in db.execute("PRAGMA table_info(gui_mail)")]
+                copied = ",".join({"scope": "?", "acknowledged": "1000000"}.get(c, c) for c in columns if c != "seq")
+                db.execute(f"INSERT INTO gui_mail({','.join(c for c in columns if c != 'seq')}) "
+                           f"SELECT {copied} FROM gui_mail LIMIT 1", (host.scope,))
         expected = self.snap(self.g)
         self.assertEqual([s["title"] for s in expected["sessions"]], ["one"])
         self.assertNotRegex(json.dumps(expected), "secret|other")

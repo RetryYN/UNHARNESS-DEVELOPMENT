@@ -131,7 +131,7 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
   if (unverified) notes.push("停止を確認できていません");
   const added = {};
-  if (extra.length) added.fresh = observed !== null && age <= staleAfter && r.connection !== "disconnected";
+  if (extra.length) added.fresh = observed !== null && age <= staleAfter && r.connection === "connected";
   if (extra.includes("reply_to")) added.reply = replyStatus(r, viewer);
   if (extra.includes("acceptance")) {
     added.accepted = acceptanceStatus(r, observed);
@@ -161,9 +161,11 @@ export function readBoard(snapshot, keyFor) {
   const visible = s.sessions.filter(r => s.scope.projects.includes(r?.project));
   // Look at visible rows only, so a hidden row cannot make a column appear. A visible row
   // that lacks an item its neighbours have is unknown, not empty.
-  const extra = EXTRA.filter(k => (k === "reply_to" && identified) || visible.some(r => Object.hasOwn(r, k)));
+  const extra = EXTRA.filter(k => (k === "reply_to" && identified) || visible.some(r => Object.hasOwn(r ?? {}, k)));
   const blank = Object.fromEntries(extra.map(k => [k, null]));
-  const rows = visible.map(r => readRow(extra.length ? {...blank, ...r} : r, now, staleAfter, keyFor, extra, viewer));
+  // Leave anything that is not a plain record as it is, so readRow rejects it.
+  const fill = r => extra.length && typeof r === "object" && !Array.isArray(r) ? {...blank, ...r} : r;
+  const rows = visible.map(r => readRow(fill(r), now, staleAfter, keyFor, extra, viewer));
   requireValue(new Set(rows.map(r => r.key)).size === rows.length, "duplicate session");
   rows.sort((a, b) => urgency(a) - urgency(b) || order(a.project, b.project) ||
     order(a.environment, b.environment) || order(a.session, b.session));

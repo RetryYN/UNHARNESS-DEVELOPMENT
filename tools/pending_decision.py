@@ -682,9 +682,9 @@ def standing(path):
     Between them comes the latest time in the record. A clock behind it cannot tell how old the reading is."""
     path = Path(path).resolve()
     with path.open("rb") as stream:
-        wal = stream.read(20)[18:] == b"\2\2"
+        wal = 2 in stream.read(20)[18:]  # Either the write or the read version.
     # Even a read-only connection leaves two new files beside a closed WAL record.
-    require(not wal or all(os.path.lexists(f"{path}-{name}") for name in ("wal", "shm")),
+    require(not wal or all(os.path.exists(f"{path}-{name}") for name in ("wal", "shm")),
             "closed WAL record is not supported")
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3,
                                  isolation_level=None)) as db:

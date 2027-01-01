@@ -686,9 +686,16 @@ class Questions(Page):
         with patch("pending_decision.sqlite3.connect", lambda *a, **kw: uses.append((a[0], kw)) or connect(*a, **kw)):
             self.assertEqual([row["operation"] for row in standing(self.record)[2]], [ASK])
         self.assertTrue(uses and all(name.endswith("?mode=ro") and kw["uri"] for name, kw in uses))
+        folder, original = self.record.parent, self.record.read_bytes()
+        before = sorted(p.name for p in folder.iterdir())
+        for mark in (b"\1\2", b"\2\1"):  # One half of the mark is enough.
+            self.record.write_bytes(original[:18] + mark + original[20:])
+            with self.subTest(mark), self.assertRaisesRegex(ValueError, "closed WAL record"):
+                standing(self.record)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), before)
+        self.record.write_bytes(original)
         with closing(sqlite3.connect(self.record)) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
-        folder = self.record.parent
         for beside in ((), ("wal",), ("shm",)):
             extra = [folder / f"{self.record.name}-{name}" for name in beside]
             for path in extra:

@@ -1,19 +1,15 @@
 """Split diagnostic-model evidence into F-032..035 / AT-41..44 checks.
 
 Legacy provenance (F-017 / AT-22) is preserved as history and never treated as
-passing evidence for current acceptance criteria. Relabelling a legacy record
-without rerunning under current conditions always stays on hold.
-
-Each evaluated record distinguishes two statuses:
-- synthetic_scope_status: whether the synthetic 6-second queue model outputs
-  and cryptographic execution binding passed independent value-level checks.
-- acceptance_status (and status): overall AT-41..44 acceptance status, which
-  stays 'hold' whenever any AT action remains unexecuted.
+passing evidence for current acceptance criteria. External records are never
+trusted standalone: every evaluation reruns flow_diagnosis.report() and checks
+the entire record against the canonical rerun output and hand-computed
+reference expectations using strict type-preserving equality.
 """
-import copy
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,157 +23,30 @@ CODE_FILES = (
     "modules/design_cycle/flow.py",
     "experiments/diagnostic_models/evidence.py",
 )
+SPEC_FILES = (
+    "docs/design/features/F-032.json",
+    "docs/design/features/F-033.json",
+    "docs/design/features/F-034.json",
+    "docs/design/features/F-035.json",
+)
+TRACKED_FILES = CODE_FILES + SPEC_FILES
 
+LEGACY_IDS = {"F-017", "AT-22", "UH-17"}
 LEGACY_PROVENANCE = {
     "legacy_f": "F-017",
     "legacy_at": "AT-22",
     "note": "Original synthetic queue experiment provenance; not passing evidence for F-032..035.",
 }
 
-LEGACY_IDS = {"F-017", "AT-22", "UH-17"}
-
-UNEXECUTED_AT_ACTIONS = {
-    "F-032": [
-        "AT-41: concurrent event ordering disclosure vs non-disclosure",
-        "AT-41: capacity boundary before/at/after and missing supply conditions",
-        "AT-41: pre-query vs post-query timestamped arrival records",
-    ],
-    "F-033": [
-        "AT-42: upstream outage masking downstream and isolated recovery comparison",
-        "AT-42: late-arriving legacy version record handling",
-        "AT-42: similar public specification comparison",
-    ],
-    "F-034": [
-        "AT-43: single-change-only candidate set comparison",
-        "AT-43: missing section record comparison",
-        "AT-43: start-time-only shift with fixed order and processing time",
-    ],
-    "F-035": [
-        "AT-44: parent/child termination records with single-condition mutant",
-        "AT-44: late arrival, path failure, and recovery replay",
-        "AT-44: before/after fix comparison under identical inputs",
-    ],
-}
-
-_REQUIRED_COMMON_INPUT_KEYS = (
-    "demand_mb_per_second",
-    "buffer_mb_per_queue",
-    "timeline_columns",
-    "data_kind",
-)
-_REQUIRED_EXTRA_INPUT_KEYS = {
-    "F-032": (),
-    "F-033": ("cases",),
-    "F-034": ("plans",),
-    "F-035": ("oracle",),
-}
-
-_EXPECTED_HEALTHY_TIMELINE = [
-    [2, 2, 0, 0],
-    [4, 4, 0, 0],
-    [6, 6, 0, 0],
-    [8, 8, 0, 0],
-    [8, 8, 0, 0],
-    [8, 8, 0, 0],
-]
-_EXPECTED_LOSS_TIMELINE = [
-    [2, 1, 0, 1],
-    [4, 2, 0, 2],
-    [6, 3, 1, 2],
-    [8, 4, 2, 2],
-    [8, 5, 2, 1],
-    [8, 6, 2, 0],
-]
-_EXPECTED_PREDICTIONS = {
-    "healthy": {
-        "timeline_mb": _EXPECTED_HEALTHY_TIMELINE,
-        "sender_drop_mb": 0,
-        "receiver_drop_mb": 0,
-        "link_trial_drop_mb": 0,
-    },
-    "link": {
-        "timeline_mb": _EXPECTED_LOSS_TIMELINE,
-        "sender_drop_mb": 2,
-        "receiver_drop_mb": 0,
-        "link_trial_drop_mb": 0,
-    },
-    "receiver": {
-        "timeline_mb": _EXPECTED_LOSS_TIMELINE,
-        "sender_drop_mb": 0,
-        "receiver_drop_mb": 2,
-        "link_trial_drop_mb": 2,
-    },
-    "both": {
-        "timeline_mb": _EXPECTED_LOSS_TIMELINE,
-        "sender_drop_mb": 2,
-        "receiver_drop_mb": 0,
-        "link_trial_drop_mb": 2,
-    },
-}
-
-_EXPECTED_DIAGNOSES = {
-    "control": {
-        "status": "candidate",
-        "candidates": ["healthy"],
-        "next": None,
-    },
-    "aggregate": {
-        "status": "hold:ambiguous",
-        "candidates": ["link", "receiver", "both"],
-        "next": "sender_drop_mb",
-    },
-    "sender_loss": {
-        "status": "hold:ambiguous",
-        "candidates": ["link", "both"],
-        "next": "link_trial_drop_mb",
-    },
-    "receiver_loss": {
-        "status": "candidate",
-        "candidates": ["receiver"],
-        "next": None,
-    },
-}
-
-_EXPECTED_COVERAGE = {
-    "status": "represented",
-    "distinguished": ["receiver_drop_mb", "sender_drop_mb"],
-    "collapsed": [],
-    "unobserved": [],
-}
-
-_REQUIRED_PLAN_NAMES = ("none", "link", "receiver", "both", "rollback")
-_REQUIRED_PLAN_NUMBERS = (
-    "delivered_mb",
-    "dropped_mb",
-    "pending_mb",
-    "peak_mb",
-    "sender_peak_mb",
-    "receiver_peak_mb",
-    "sender_drop_mb",
-    "receiver_drop_mb",
-)
-_REQUIRED_CONDITIONS = ("healthy", "link", "receiver", "both")
-
-_EXPECTED_DERIVED_IDS = {
-    "normal": (
-        "normal-control-healthy",
-        "normal-receiver-loss-isolated",
-    ),
-    "counter": (
-        "counter-aggregate-ambiguous",
-        "counter-shifted-loss-not-improved",
-        "counter-unmodeled-double-drop",
-        "counter-reordered-timeline-rejected",
-    ),
-}
-
-_BASE_EXPECTED_SPECS = {
+REVIEWED_SPECS = {
     "F-032": {
         "uh": "UH-32",
         "f": "F-032",
         "at": "AT-41",
         "evidence_kind": "prediction",
         "title": "条件付き予測と容量試算",
+        "action_sha256": "0418840ac46a0008262c7743f076be0502ae28bdd2475399017c35e8c3931581",
+        "expect_sha256": "95ea8ec026cfb00e0d072e9198b8632ea0cae16edb4973dc494a81b60e2a9691",
     },
     "F-033": {
         "uh": "UH-33",
@@ -185,6 +54,8 @@ _BASE_EXPECTED_SPECS = {
         "at": "AT-42",
         "evidence_kind": "diagnosis",
         "title": "障害照会と原因診断",
+        "action_sha256": "513e24f3a0bf3820b740d7b77b0df15ef6b77d8fb00b849f8d32a33fb8aea7cb",
+        "expect_sha256": "def51c7023ea085cf6854fb2a9163dd12807fd7af4c1142f688d8a6e1a17cdd0",
     },
     "F-034": {
         "uh": "UH-34",
@@ -192,6 +63,8 @@ _BASE_EXPECTED_SPECS = {
         "at": "AT-43",
         "evidence_kind": "comparison",
         "title": "改善案と副作用の比較",
+        "action_sha256": "bb7348faea270200da82115f740dbe3a32ba115eac9198d84897e88774ebc092",
+        "expect_sha256": "3d44b576e6733fff70c52d3a3ffb7f0d4400821f98dcfc7949338c5e4436eea0",
     },
     "F-035": {
         "uh": "UH-35",
@@ -199,27 +72,293 @@ _BASE_EXPECTED_SPECS = {
         "at": "AT-44",
         "evidence_kind": "derived_test",
         "title": "試験導出と検出力の検証",
+        "action_sha256": "bb6a1210b1c5d1ea7da915d8e5424a74b3e54e516752a96636968d58c6afad82",
+        "expect_sha256": "487fc6698439dae716262a187c1c44a02cf538ad93ddec0ff51abf893360f415",
     },
 }
 
+UNEXECUTED_AT_ACTIONS = {
+    "F-032": [
+        "AT-41: 同時刻の終了・再試行・予約撤回の順を示す場合と伏せる場合で現状、単独変更、組合せを比較",
+        "AT-41: 容量上限の直前・一致・直後、供給欠測、負荷変化の条件",
+        "AT-41: 実測の到着時刻の変更と照会前後の結果記録",
+    ],
+    "F-033": [
+        "AT-42: 事例にない現象と事例にだけある条件",
+        "AT-42: 旧版の遅着",
+        "AT-42: 同一負荷で通信容量と受信処理能力を個別・同時に変更し区間別記録の有無を比較（実測条件）",
+        "AT-42: 上流の遮断と隔離先での復旧の比較",
+        "AT-42: 同じ現象に類似した公開仕様を加え他の候補が残るか確認",
+    ],
+    "F-034": [
+        "AT-43: 廃棄ゼロ目標で全候補と単独変更のみの候補群の比較",
+        "AT-43: 区間記録の欠測時の比較",
+        "AT-43: 直前合流とPR作成・回答時刻を突合し順序と処理時間を固定して着手時刻だけを動かす比較",
+    ],
+    "F-035": [
+        "AT-44: 基準版と判定条件を1つ変更した版で親子両方・片方の終了記録の再生",
+        "AT-44: 遅着・経路障害・復旧を同じ順に再生",
+        "AT-44: 代表例と導出例の順の入替えと修正後の同一入力再実行",
+        "AT-44: 外部事例から抽出した操作を期待未定と確定後の2条件で渡す",
+    ],
+}
 
-def _load_expected_specs():
-    specs = copy.deepcopy(_BASE_EXPECTED_SPECS)
-    for fid, spec in specs.items():
-        path = FEATURES_DIR / f"{fid}.json"
-        if path.is_file():
-            data = json.loads(path.read_text(encoding="utf-8"))
-            cases = data.get("cases") or []
-            case = cases[0] if cases and isinstance(cases[0], dict) else {}
-            spec["action"] = case.get("action")
-            spec["expect"] = case.get("expect")
+UNVERIFIED_SCOPE = {
+    "F-032": [
+        "real device capacity and latency",
+        *UNEXECUTED_AT_ACTIONS["F-032"],
+    ],
+    "F-033": [
+        "real incident logs and external OSS trace correlation",
+        *UNEXECUTED_AT_ACTIONS["F-033"],
+    ],
+    "F-034": [
+        "isolated live recovery time vs empty-queue rollback replay",
+        *UNEXECUTED_AT_ACTIONS["F-034"],
+    ],
+    "F-035": [
+        "independent blind observer execution on target runtime",
+        *UNEXECUTED_AT_ACTIONS["F-035"],
+    ],
+}
+
+
+def _plan(link, recv, sp, rp, sd, rd, deliv, drop, pend, peak, wait):
+    return {
+        "link_mb_s": link,
+        "receiver_mb_s": recv,
+        "sender_peak_mb": float(sp),
+        "receiver_peak_mb": float(rp),
+        "sender_drop_mb": float(sd),
+        "receiver_drop_mb": float(rd),
+        "delivered_mb": float(deliv),
+        "dropped_mb": float(drop),
+        "pending_mb": float(pend),
+        "peak_mb": float(peak),
+        "max_delivered_wait_s": wait,
+    }
+
+
+_HEALTHY_TL_INT = [[2, 2, 0, 0], [4, 4, 0, 0], [6, 6, 0, 0], [8, 8, 0, 0], [8, 8, 0, 0], [8, 8, 0, 0]]
+_LOSS_TL_INT = [[2, 1, 0, 1], [4, 2, 0, 2], [6, 3, 1, 2], [8, 4, 2, 2], [8, 5, 2, 1], [8, 6, 2, 0]]
+_HEALTHY_TL_FLT = [[float(v) for v in row] for row in _HEALTHY_TL_INT]
+_LOSS_TL_FLT = [[float(v) for v in row] for row in _LOSS_TL_INT]
+
+_P_HEALTHY = _plan(2, 2, 0, 0, 0, 0, 8, 0, 0, 0, 0)
+_P_LINK = _plan(1, 2, 2, 0, 2, 0, 6, 2, 0, 2, 2)
+_P_RECV = _plan(2, 1, 0, 2, 0, 2, 6, 2, 0, 2, 2)
+_P_BOTH = _plan(1, 1, 2, 0, 2, 0, 6, 2, 0, 2, 2)
+
+_EXPECTED_REPORT = {
+    "section_coverage": {
+        "status": "represented",
+        "distinguished": ["receiver_drop_mb", "sender_drop_mb"],
+        "collapsed": [],
+        "unobserved": [],
+    },
+    "scope": "synthetic F-017/AT-22",
+    "demand_mb_per_second": [2, 2, 2, 2, 0, 0],
+    "buffer_mb_per_queue": 2,
+    "timeline_columns": ["total", "delivered", "dropped", "pending"],
+    "predictions": {
+        "healthy": {"timeline_mb": _HEALTHY_TL_FLT, "sender_drop_mb": 0.0, "receiver_drop_mb": 0.0, "link_trial_drop_mb": 0.0},
+        "link": {"timeline_mb": _LOSS_TL_FLT, "sender_drop_mb": 2.0, "receiver_drop_mb": 0.0, "link_trial_drop_mb": 0.0},
+        "receiver": {"timeline_mb": _LOSS_TL_FLT, "sender_drop_mb": 0.0, "receiver_drop_mb": 2.0, "link_trial_drop_mb": 2.0},
+        "both": {"timeline_mb": _LOSS_TL_FLT, "sender_drop_mb": 2.0, "receiver_drop_mb": 0.0, "link_trial_drop_mb": 2.0},
+    },
+    "diagnoses": {
+        "control": {"observed": {"timeline_mb": _HEALTHY_TL_INT, "sender_drop_mb": 0, "receiver_drop_mb": 0, "link_trial_drop_mb": None}, "status": "candidate", "candidates": ["healthy"], "next": None},
+        "aggregate": {"observed": {"timeline_mb": _LOSS_TL_INT, "sender_drop_mb": None, "receiver_drop_mb": None, "link_trial_drop_mb": None}, "status": "hold:ambiguous", "candidates": ["link", "receiver", "both"], "next": "sender_drop_mb"},
+        "sender_loss": {"observed": {"timeline_mb": _LOSS_TL_INT, "sender_drop_mb": 2, "receiver_drop_mb": 0, "link_trial_drop_mb": None}, "status": "hold:ambiguous", "candidates": ["link", "both"], "next": "link_trial_drop_mb"},
+        "receiver_loss": {"observed": {"timeline_mb": _LOSS_TL_INT, "sender_drop_mb": 0, "receiver_drop_mb": 2, "link_trial_drop_mb": None}, "status": "candidate", "candidates": ["receiver"], "next": None},
+    },
+    "changes": {
+        "healthy": {"none": _P_HEALTHY, "link": _P_HEALTHY, "receiver": _P_HEALTHY, "both": _P_HEALTHY, "rollback": _P_HEALTHY},
+        "link": {"none": _P_LINK, "link": _P_HEALTHY, "receiver": _P_LINK, "both": _P_HEALTHY, "rollback": _P_LINK},
+        "receiver": {"none": _P_RECV, "link": _P_RECV, "receiver": _P_HEALTHY, "both": _P_HEALTHY, "rollback": _P_RECV},
+        "both": {"none": _P_BOTH, "link": _P_RECV, "receiver": _P_LINK, "both": _P_HEALTHY, "rollback": _P_BOTH},
+    },
+}
+
+_RECORD_KEYS = (
+    "target",
+    "version",
+    "version_source",
+    "input",
+    "observation",
+    "unverified",
+    "provenance",
+    "evidence_kind",
+    "unexecuted_at_actions",
+)
+
+
+def _strict_equal(a, b, *, _depth=0, _max_depth=32):
+    """Exact structural and type comparison (distinguishes bool/int/float)."""
+    if _depth > _max_depth:
+        return False
+    try:
+        if type(a) is not type(b):
+            return False
+        if isinstance(a, float):
+            return math.isfinite(a) and math.isfinite(b) and a == b
+        if isinstance(a, (int, str, bool)) or a is None:
+            return a == b
+        if isinstance(a, list):
+            return len(a) == len(b) and all(
+                _strict_equal(x, y, _depth=_depth + 1, _max_depth=_max_depth)
+                for x, y in zip(a, b)
+            )
+        if isinstance(a, dict):
+            return a.keys() == b.keys() and all(
+                _strict_equal(a[k], b[k], _depth=_depth + 1, _max_depth=_max_depth)
+                for k in a
+            )
+        return False
+    except (RecursionError, OverflowError, TypeError, ValueError):
+        return False
+
+
+def _sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_text(text):
+    return _sha256_bytes(text.encode("utf-8"))
+
+
+def _append_unique(items, value):
+    if value not in items:
+        items.append(value)
+
+
+def _clean_git_env():
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+
+def _run_git_bytes(*args):
+    try:
+        return subprocess.run(
+            ["git", "-C", str(REPO_ROOT), *args],
+            capture_output=True,
+            env=_clean_git_env(),
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _read_tracked_bytes():
+    data = {}
+    for rel in TRACKED_FILES:
+        try:
+            data[rel] = (REPO_ROOT / rel).read_bytes()
+        except OSError:
+            data[rel] = None
+    return data
+
+
+def _git_show_head(rel):
+    proc = _run_git_bytes("show", f"HEAD:{rel}")
+    if proc is None or proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _bundle_digest(file_bytes):
+    h = hashlib.sha256()
+    for rel in TRACKED_FILES:
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        content = file_bytes.get(rel)
+        if content is None:
+            h.update(b"<missing>")
         else:
-            spec["action"] = None
-            spec["expect"] = None
+            h.update(content)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _resolve_version_state(requested_version=None):
+    """Resolve version and detect uncommitted diffs against HEAD."""
+    file_bytes = _read_tracked_bytes()
+    digest = _bundle_digest(file_bytes)
+    dirty = False
+    head = None
+    if (REPO_ROOT / ".git").exists():
+        proc = _run_git_bytes("rev-parse", "HEAD")
+        if proc is not None and proc.returncode == 0:
+            candidate = proc.stdout.decode("ascii", errors="ignore").strip()
+            if len(candidate) == 40 and all(ch in "0123456789abcdef" for ch in candidate):
+                head = candidate
+    if head is not None:
+        for rel in TRACKED_FILES:
+            actual = file_bytes.get(rel)
+            committed = _git_show_head(rel)
+            if actual is None or committed is None or actual != committed:
+                dirty = True
+                break
+        if dirty:
+            resolved, source = f"dirty-{digest[:12]}", "working_tree_dirty"
+        else:
+            resolved, source = head, "git_head"
+    else:
+        resolved, source = f"bundle-{digest[:12]}", "code_bundle"
+    if requested_version is not None:
+        return requested_version, "explicit", dirty
+    return resolved, source, dirty
+
+
+def load_feature_specs():
+    """Load F-032..035 definitions from REPO_ROOT without crashing on corrupt files."""
+    specs = {}
+    for fid, reviewed in REVIEWED_SPECS.items():
+        path = FEATURES_DIR / f"{fid}.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise TypeError("feature definition root is not an object")
+            cases = data.get("cases")
+            if not isinstance(cases, list) or not cases or not isinstance(cases[0], dict):
+                raise KeyError("missing cases[0] object")
+            case = cases[0]
+            action = case.get("action")
+            expect = case.get("expect")
+            if not isinstance(action, str) or not isinstance(expect, str):
+                raise TypeError("action/expect must be strings")
+            specs[fid] = {
+                "uh": data.get("source"),
+                "f": data.get("id"),
+                "at": case.get("id"),
+                "evidence_kind": reviewed["evidence_kind"],
+                "title": data.get("title"),
+                "action_sha256": _sha256_text(action),
+                "expect_sha256": _sha256_text(expect),
+                "source_file": f"docs/design/features/{fid}.json",
+                "error": None,
+            }
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            specs[fid] = {"error": f"{type(exc).__name__}: {exc}"}
     return specs
 
 
-EXPECTED_SPECS = _load_expected_specs()
+def verify_spec_alignment(specs=None):
+    """Compare loaded feature definitions against REVIEWED_SPECS hashes."""
+    loaded = specs if specs is not None else load_feature_specs()
+    mismatches = []
+    for fid, reviewed in REVIEWED_SPECS.items():
+        actual = loaded.get(fid)
+        if not isinstance(actual, dict):
+            mismatches.append(f"missing spec {fid}")
+            continue
+        if actual.get("error"):
+            mismatches.append(f"{fid}: {actual['error']}")
+            continue
+        for key in ("uh", "f", "at", "title", "action_sha256", "expect_sha256"):
+            if actual.get(key) != reviewed[key]:
+                mismatches.append(f"{fid}.{key}: mismatch")
+    return {"aligned": not mismatches, "mismatches": mismatches, "specs": loaded}
 
 
 def _import_flow_modules():
@@ -232,725 +371,227 @@ def _import_flow_modules():
     return diagnose, report
 
 
-def _sha256_bytes(data):
-    return hashlib.sha256(data).hexdigest()
+def _derive_f035_observation(run_data, diagnose):
+    """Compute F-035 derived normal cases and counterexamples from rerun outputs."""
+    predictions = run_data["predictions"]
+    changes = run_data["changes"]
+    swapped = [_LOSS_TL_INT[1], _LOSS_TL_INT[0], *_LOSS_TL_INT[2:]]
 
+    ctrl_in = {"timeline_mb": _HEALTHY_TL_INT, "sender_drop_mb": 0, "receiver_drop_mb": 0}
+    ctrl_act = {"candidates": diagnose(predictions, ctrl_in)["candidates"]}
+    ctrl_exp = {"candidates": ["healthy"]}
 
-def _canonical_json(value):
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
+    recv_in = {"timeline_mb": _LOSS_TL_INT, "sender_drop_mb": 0, "receiver_drop_mb": 2}
+    recv_act = {"candidates": diagnose(predictions, recv_in)["candidates"]}
+    recv_exp = {"candidates": ["receiver"]}
 
+    agg_in = {"timeline_mb": _LOSS_TL_INT, "sender_drop_mb": None, "receiver_drop_mb": None}
+    agg_act = {"status": diagnose(predictions, agg_in)["status"]}
+    agg_exp = {"status": "hold:ambiguous"}
 
-def _sha256_json(value):
-    try:
-        return _sha256_bytes(_canonical_json(value).encode("utf-8"))
-    except (TypeError, ValueError):
-        return None
-
-
-def _compute_code_hashes(repo_root=None):
-    root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    hashes = {}
-    for rel in CODE_FILES:
-        path = root / rel
-        if not path.is_file():
-            fallback = REPO_ROOT / rel
-            if root != REPO_ROOT and fallback.is_file():
-                path = fallback
-            else:
-                return None
-        hashes[rel] = _sha256_bytes(path.read_bytes())
-    return hashes
-
-
-def _compute_spec_hash(fid, repo_root=None):
-    if not isinstance(fid, str) or fid not in EXPECTED_SPECS:
-        return None
-    root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    path = root / "docs" / "design" / "features" / f"{fid}.json"
-    if not path.is_file():
-        return None
-    return _sha256_bytes(path.read_bytes())
-
-
-def _get_git_head(repo_root=None):
-    root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    if not (root / ".git").exists():
-        return None
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    head = proc.stdout.strip()
-    if len(head) == 40 and all(ch in "0123456789abcdef" for ch in head):
-        return head
-    return None
-
-
-def _code_bundle_version(code_hashes):
-    digest = _sha256_json(code_hashes)
-    if not digest:
-        return None
-    return f"code-{digest[:12]}"
-
-
-def _resolve_version(repo_root=None, code_hashes=None, requested_version=None):
-    if requested_version is not None:
-        return requested_version, "explicit"
-    git_head = _get_git_head(repo_root)
-    if git_head is not None:
-        return git_head, "git_head"
-    if code_hashes is None:
-        code_hashes = _compute_code_hashes(repo_root)
-    return _code_bundle_version(code_hashes), "code_sha256"
-
-
-def _allowed_versions(repo_root=None, code_hashes=None):
-    allowed = set()
-    git_head = _get_git_head(repo_root)
-    if git_head is not None:
-        allowed.add(git_head)
-    if code_hashes is None:
-        code_hashes = _compute_code_hashes(repo_root)
-    bundle = _code_bundle_version(code_hashes)
-    if bundle is not None:
-        allowed.add(bundle)
-    return allowed
-
-
-def _build_execution_binding(
-    *,
-    target,
-    evidence_kind,
-    version,
-    provenance,
-    input_data,
-    observation,
-    code_hashes,
-    spec_sha256,
-):
-    input_sha256 = _sha256_json(input_data)
-    observation_sha256 = _sha256_json(observation)
-    payload = {
-        "target": target,
-        "evidence_kind": evidence_kind,
-        "version": version,
-        "provenance": provenance,
-        "code_sha256": code_hashes,
-        "spec_sha256": spec_sha256,
-        "input_sha256": input_sha256,
-        "observation_sha256": observation_sha256,
+    base_both = changes["both"]["none"]
+    moved = changes["both"]["link"]
+    shift_in = {
+        "sender_drop_mb": moved["sender_drop_mb"],
+        "receiver_drop_mb": moved["receiver_drop_mb"],
+        "dropped_mb": moved["dropped_mb"],
     }
-    return {
-        "code_sha256": dict(code_hashes) if isinstance(code_hashes, dict) else code_hashes,
-        "spec_sha256": spec_sha256,
-        "input_sha256": input_sha256,
-        "observation_sha256": observation_sha256,
-        "binding_digest": _sha256_json(payload),
-    }
+    shift_act = {"improved": moved["dropped_mb"] < base_both["dropped_mb"]}
+    shift_exp = {"improved": False}
 
+    dbl_in = {"sender_drop_mb": 2, "receiver_drop_mb": 2}
+    dbl_act = {"status": diagnose(predictions, dbl_in)["status"]}
+    dbl_exp = {"status": "hold:unmodeled"}
 
-def _nonempty_dict(value):
-    return isinstance(value, dict) and bool(value)
+    swap_in = {"timeline_mb": swapped}
+    swap_act = {"candidates": diagnose(predictions, swap_in)["candidates"]}
+    swap_exp = {"candidates": []}
 
-
-def _nonempty_str(value):
-    return isinstance(value, str) and bool(value.strip())
-
-
-def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
-def _num_eq(actual, expected):
-    return _is_number(actual) and _is_number(expected) and abs(float(actual) - float(expected)) == 0.0
-
-
-def _append_unique(items, value):
-    if value not in items:
-        items.append(value)
-
-
-def load_feature_specs(repo_root=None):
-    """Load F-032..035 definitions directly from docs/design/features/."""
-    root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    features_dir = root / "docs" / "design" / "features"
-    specs = {}
-    for fid, expected in EXPECTED_SPECS.items():
-        path = features_dir / f"{fid}.json"
-        if not path.is_file():
-            specs[fid] = None
-            continue
-        data = json.loads(path.read_text(encoding="utf-8"))
-        cases = data.get("cases") or []
-        case = cases[0] if cases and isinstance(cases[0], dict) else {}
-        specs[fid] = {
-            "uh": data.get("source"),
-            "f": data.get("id"),
-            "at": case.get("id"),
-            "evidence_kind": expected["evidence_kind"],
-            "title": data.get("title"),
-            "action": case.get("action"),
-            "expect": case.get("expect"),
-            "source_file": str(path.relative_to(root)).replace("\\", "/"),
-            "spec_sha256": _sha256_bytes(path.read_bytes()),
-        }
-    return specs
-
-
-def verify_spec_alignment(specs=None, repo_root=None):
-    """Compare loaded feature definitions against EXPECTED_SPECS."""
-    loaded = specs if specs is not None else load_feature_specs(repo_root)
-    mismatches = []
-    for fid, expected in EXPECTED_SPECS.items():
-        actual = loaded.get(fid)
-        if not isinstance(actual, dict):
-            mismatches.append(f"missing spec {fid}")
-            continue
-        for key in ("uh", "f", "at", "title", "action", "expect"):
-            if actual.get(key) != expected[key]:
-                mismatches.append(
-                    f"{fid}.{key}: expected {expected[key]!r}, got {actual.get(key)!r}"
-                )
-    return {
-        "aligned": not mismatches,
-        "mismatches": mismatches,
-        "specs": loaded,
-    }
-
-
-def _normalize_target(target):
-    if not isinstance(target, dict):
-        return {}, False
-    normalized = {
-        "uh": target.get("uh"),
-        "f": target.get("f"),
-        "at": target.get("at"),
-    }
-    valid = all(isinstance(v, str) and bool(v.strip()) for v in normalized.values())
-    return normalized, valid
-
-
-def _check_input_requirements(fid, input_data, reasons):
-    if not _nonempty_dict(input_data):
-        _append_unique(reasons, "missing_input")
-        return
-    required = _REQUIRED_COMMON_INPUT_KEYS + _REQUIRED_EXTRA_INPUT_KEYS.get(fid, ())
-    for key in required:
-        val = input_data.get(key)
-        if val is None or val == "" or val == [] or val == {}:
-            _append_unique(reasons, "incomplete_input")
-            return
-
-
-def _check_f032_observation(obs, reasons):
-    if not _nonempty_str(obs.get("data_kind")):
-        _append_unique(reasons, "missing_data_kind")
-    if obs.get("baseline_fixed_before_observation") is not True:
-        _append_unique(reasons, "baseline_not_fixed_before_observation")
-
-    predictions = obs.get("predictions")
-    if not _nonempty_dict(predictions):
-        _append_unique(reasons, "missing_predictions")
-        return
-
-    if not set(_EXPECTED_PREDICTIONS.keys()).issubset(predictions.keys()):
-        _append_unique(reasons, "incomplete_predictions")
-        return
-
-    for cond, expected in _EXPECTED_PREDICTIONS.items():
-        entry = predictions.get(cond)
-        if not isinstance(entry, dict):
-            _append_unique(reasons, "prediction_value_mismatch")
-            return
-        timeline = entry.get("timeline_mb")
-        expected_tl = expected["timeline_mb"]
-        if not isinstance(timeline, list) or len(timeline) != len(expected_tl):
-            _append_unique(reasons, "invalid_prediction_timeline")
-            return
-        for row, exp_row in zip(timeline, expected_tl):
-            if not isinstance(row, list) or len(row) != 4 or not all(_is_number(x) and x >= 0 for x in row):
-                _append_unique(reasons, "invalid_prediction_timeline")
-                return
-            total, delivered, dropped, pending = row
-            if not _num_eq(total, delivered + dropped + pending):
-                _append_unique(reasons, "invalid_prediction_timeline")
-                return
-            if not all(_num_eq(a, b) for a, b in zip(row, exp_row)):
-                _append_unique(reasons, "prediction_value_mismatch")
-                return
-        for field in ("sender_drop_mb", "receiver_drop_mb", "link_trial_drop_mb"):
-            if not _num_eq(entry.get(field), expected[field]):
-                _append_unique(reasons, "prediction_value_mismatch")
-                return
-
-
-def _check_f033_observation(obs, reasons):
-    diagnoses = obs.get("diagnoses")
-    if not _nonempty_dict(diagnoses):
-        _append_unique(reasons, "missing_diagnoses")
-    elif not set(_EXPECTED_DIAGNOSES.keys()).issubset(diagnoses.keys()):
-        _append_unique(reasons, "incomplete_diagnoses")
-    else:
-        for case, exp in _EXPECTED_DIAGNOSES.items():
-            entry = diagnoses.get(case)
-            if not isinstance(entry, dict):
-                _append_unique(reasons, "diagnosis_value_mismatch")
-                break
-            if (
-                entry.get("status") != exp["status"]
-                or entry.get("candidates") != exp["candidates"]
-                or entry.get("next") != exp["next"]
-            ):
-                _append_unique(reasons, "diagnosis_value_mismatch")
-                break
-
-    coverage = obs.get("section_coverage")
-    if not _nonempty_dict(coverage):
-        _append_unique(reasons, "missing_section_coverage")
-    elif any(coverage.get(k) != v for k, v in _EXPECTED_COVERAGE.items()):
-        _append_unique(reasons, "section_coverage_mismatch")
-
-    if obs.get("ambiguity_preserved") is not True:
-        _append_unique(reasons, "ambiguity_not_preserved")
-
-
-def _check_f034_observation(obs, reasons):
-    if obs.get("shifted_loss_not_counted_as_gain") is not True:
-        _append_unique(reasons, "shifted_loss_counted_as_gain")
-
-    changes = obs.get("changes")
-    if not _nonempty_dict(changes):
-        _append_unique(reasons, "missing_changes")
-        return
-
-    if not set(_REQUIRED_CONDITIONS).issubset(changes.keys()):
-        _append_unique(reasons, "incomplete_comparison_plans")
-        return
-
-    for cond in _REQUIRED_CONDITIONS:
-        plans = changes.get(cond)
-        if not isinstance(plans, dict) or not set(_REQUIRED_PLAN_NAMES).issubset(plans.keys()):
-            _append_unique(reasons, "incomplete_comparison_plans")
-            return
-        for plan_name in _REQUIRED_PLAN_NAMES:
-            plan = plans.get(plan_name)
-            if not isinstance(plan, dict) or not plan:
-                _append_unique(reasons, "incomplete_comparison_plans")
-                return
-            for field in _REQUIRED_PLAN_NUMBERS:
-                val = plan.get(field)
-                if not _is_number(val) or val < 0:
-                    _append_unique(reasons, "invalid_comparison_values")
-                    return
-            if not _num_eq(plan["delivered_mb"] + plan["dropped_mb"] + plan["pending_mb"], 8):
-                _append_unique(reasons, "comparison_conservation_violation")
-                return
-            if not _num_eq(plan["sender_drop_mb"] + plan["receiver_drop_mb"], plan["dropped_mb"]):
-                _append_unique(reasons, "comparison_conservation_violation")
-                return
-            if plan["peak_mb"] > 2 or plan["sender_peak_mb"] > 2 or plan["receiver_peak_mb"] > 2:
-                _append_unique(reasons, "comparison_peak_out_of_range")
-                return
-        if plans["rollback"] != plans["none"]:
-            _append_unique(reasons, "rollback_mismatch")
-            return
-
-    both = changes["both"]
-    if not (
-        _num_eq(both["none"]["dropped_mb"], 2)
-        and _num_eq(both["none"]["sender_drop_mb"], 2)
-        and _num_eq(both["none"]["receiver_drop_mb"], 0)
-        and _num_eq(both["none"]["delivered_mb"], 6)
-        and _num_eq(both["none"]["pending_mb"], 0)
-    ):
-        _append_unique(reasons, "comparison_value_mismatch")
-        return
-    if not (
-        _num_eq(both["link"]["sender_drop_mb"], 0)
-        and _num_eq(both["link"]["receiver_drop_mb"], 2)
-        and _num_eq(both["link"]["dropped_mb"], 2)
-        and _num_eq(both["link"]["sender_peak_mb"], 0)
-        and _num_eq(both["link"]["receiver_peak_mb"], 2)
-        and _num_eq(both["link"]["delivered_mb"], 6)
-        and _num_eq(both["link"]["pending_mb"], 0)
-    ):
-        _append_unique(reasons, "shifted_loss_counted_as_gain")
-        return
-    if not (
-        _num_eq(both["receiver"]["sender_drop_mb"], 2)
-        and _num_eq(both["receiver"]["receiver_drop_mb"], 0)
-        and _num_eq(both["receiver"]["dropped_mb"], 2)
-    ):
-        _append_unique(reasons, "comparison_value_mismatch")
-        return
-    if not (
-        _num_eq(both["both"]["dropped_mb"], 0)
-        and _num_eq(both["both"]["sender_drop_mb"], 0)
-        and _num_eq(both["both"]["receiver_drop_mb"], 0)
-        and _num_eq(both["both"]["delivered_mb"], 8)
-        and _num_eq(both["both"]["pending_mb"], 0)
-        and _num_eq(both["both"]["peak_mb"], 0)
-    ):
-        _append_unique(reasons, "comparison_value_mismatch")
-        return
-    if not (
-        _num_eq(changes["healthy"]["none"]["dropped_mb"], 0)
-        and _num_eq(changes["healthy"]["none"]["delivered_mb"], 8)
-        and _num_eq(changes["link"]["none"]["sender_drop_mb"], 2)
-        and _num_eq(changes["link"]["none"]["receiver_drop_mb"], 0)
-        and _num_eq(changes["link"]["link"]["dropped_mb"], 0)
-        and _num_eq(changes["receiver"]["none"]["sender_drop_mb"], 0)
-        and _num_eq(changes["receiver"]["none"]["receiver_drop_mb"], 2)
-        and _num_eq(changes["receiver"]["receiver"]["dropped_mb"], 0)
-    ):
-        _append_unique(reasons, "comparison_value_mismatch")
-        return
-
-
-def _verify_derived_case_oracle(case):
-    """Independent hand-derived oracle check for each F-035 derived test case."""
-    cid = case.get("id")
-    inp = case.get("input")
-    exp = case.get("expected")
-    act = case.get("actual")
-    if not isinstance(inp, dict) or not isinstance(exp, dict) or not isinstance(act, dict):
-        return False
-    if cid == "normal-control-healthy":
-        return (
-            inp.get("timeline_mb") == _EXPECTED_HEALTHY_TIMELINE
-            and _num_eq(inp.get("sender_drop_mb"), 0)
-            and _num_eq(inp.get("receiver_drop_mb"), 0)
-            and act.get("candidates") == ["healthy"]
-            and act == exp
-        )
-    if cid == "normal-receiver-loss-isolated":
-        return (
-            inp.get("timeline_mb") == _EXPECTED_LOSS_TIMELINE
-            and _num_eq(inp.get("sender_drop_mb"), 0)
-            and _num_eq(inp.get("receiver_drop_mb"), 2)
-            and act.get("candidates") == ["receiver"]
-            and act == exp
-        )
-    if cid == "counter-aggregate-ambiguous":
-        return (
-            inp.get("timeline_mb") == _EXPECTED_LOSS_TIMELINE
-            and inp.get("sender_drop_mb") is None
-            and inp.get("receiver_drop_mb") is None
-            and act.get("status") == "hold:ambiguous"
-            and act == exp
-        )
-    if cid == "counter-shifted-loss-not-improved":
-        return (
-            _num_eq(inp.get("sender_drop_mb"), 0)
-            and _num_eq(inp.get("receiver_drop_mb"), 2)
-            and _num_eq(inp.get("dropped_mb"), 2)
-            and act.get("improved") is False
-            and act == exp
-        )
-    if cid == "counter-unmodeled-double-drop":
-        return (
-            _num_eq(inp.get("sender_drop_mb"), 2)
-            and _num_eq(inp.get("receiver_drop_mb"), 2)
-            and act.get("status") == "hold:unmodeled"
-            and act == exp
-        )
-    if cid == "counter-reordered-timeline-rejected":
-        swapped = [_EXPECTED_LOSS_TIMELINE[1], _EXPECTED_LOSS_TIMELINE[0], *_EXPECTED_LOSS_TIMELINE[2:]]
-        return (
-            inp.get("timeline_mb") == swapped
-            and act.get("candidates") == []
-            and act == exp
-        )
-    return False
-
-
-def _check_derived_case_list(cases, expected_ids, missing_reason, fail_reason, reasons):
-    if not isinstance(cases, list) or not cases:
-        _append_unique(reasons, missing_reason)
-        return
-    seen_ids = set()
-    for case in cases:
-        if not isinstance(case, dict):
-            _append_unique(reasons, fail_reason)
-            return
-        for key in ("id", "input", "expected", "actual", "passed"):
-            if key not in case:
-                _append_unique(reasons, fail_reason)
-                return
-        if not _nonempty_str(case["id"]) or not _nonempty_dict(case["input"]):
-            _append_unique(reasons, fail_reason)
-            return
-        if case["passed"] is not True or case["actual"] != case["expected"]:
-            _append_unique(reasons, fail_reason)
-            return
-        if not _verify_derived_case_oracle(case):
-            _append_unique(reasons, fail_reason)
-            return
-        seen_ids.add(case["id"])
-    if not set(expected_ids).issubset(seen_ids):
-        _append_unique(reasons, missing_reason)
-
-
-def _check_f035_observation(obs, reasons):
-    normals = obs.get("normal_cases")
-    counters = obs.get("counterexamples")
-    _check_derived_case_list(
-        normals,
-        _EXPECTED_DERIVED_IDS["normal"],
-        "missing_normal_cases",
-        "failed_normal_case",
-        reasons,
-    )
-    _check_derived_case_list(
-        counters,
-        _EXPECTED_DERIVED_IDS["counter"],
-        "missing_counterexamples",
-        "failed_counterexample",
-        reasons,
-    )
-    if obs.get("all_passed") is not True:
-        _append_unique(reasons, "all_passed_not_true")
-    if obs.get("independent_oracle") is not True:
-        _append_unique(reasons, "oracle_not_independent")
-    if obs.get("model_agreement_only") is not False:
-        _append_unique(reasons, "model_agreement_only")
-
-
-def _check_kind_requirements(fid, obs, reasons):
-    if not _nonempty_dict(obs):
-        return
-    if fid == "F-032":
-        _check_f032_observation(obs, reasons)
-    elif fid == "F-033":
-        _check_f033_observation(obs, reasons)
-    elif fid == "F-034":
-        _check_f034_observation(obs, reasons)
-    elif fid == "F-035":
-        _check_f035_observation(obs, reasons)
-
-
-def _check_execution_binding(
-    *,
-    binding,
-    target,
-    evidence_kind,
-    version,
-    provenance,
-    input_data,
-    observation,
-    fid,
-    repo_root,
-    reasons,
-):
-    if not isinstance(binding, dict):
-        _append_unique(reasons, "missing_execution_binding")
-        return
-    required = {
-        "code_sha256",
-        "spec_sha256",
-        "input_sha256",
-        "observation_sha256",
-        "binding_digest",
-    }
-    if not required.issubset(binding.keys()):
-        _append_unique(reasons, "missing_execution_binding")
-        return
-
-    actual_code = _compute_code_hashes(repo_root)
-    if actual_code is None or binding.get("code_sha256") != actual_code:
-        _append_unique(reasons, "code_binding_mismatch")
-
-    actual_spec = _compute_spec_hash(fid, repo_root)
-    if actual_spec is None or binding.get("spec_sha256") != actual_spec:
-        _append_unique(reasons, "spec_binding_mismatch")
-
-    actual_input = _sha256_json(input_data)
-    if actual_input is None or binding.get("input_sha256") != actual_input:
-        _append_unique(reasons, "input_binding_mismatch")
-
-    actual_obs = _sha256_json(observation)
-    if actual_obs is None or binding.get("observation_sha256") != actual_obs:
-        _append_unique(reasons, "observation_binding_mismatch")
-
-    expected_digest = _sha256_json(
-        {
-            "target": target,
-            "evidence_kind": evidence_kind,
-            "version": version,
-            "provenance": provenance,
-            "code_sha256": actual_code,
-            "spec_sha256": actual_spec,
-            "input_sha256": actual_input,
-            "observation_sha256": actual_obs,
-        }
-    )
-    if expected_digest is None or binding.get("binding_digest") != expected_digest:
-        _append_unique(reasons, "binding_digest_mismatch")
-
-
-def evaluate_evidence(record, *, spec_map=None, repo_root=None):
-    """Evaluate a single evidence record strictly. Any gap produces status='hold'."""
-    specs = spec_map if spec_map is not None else EXPECTED_SPECS
-    synthetic_reasons = []
-
-    if not isinstance(record, dict):
+    def _case(cid, inp, exp, act):
         return {
-            "target": {},
-            "status": "hold",
-            "synthetic_scope_status": "hold",
-            "acceptance_status": "hold",
-            "reasons": ["invalid_record"],
-            "unexecuted_at_actions": [],
-            "version": None,
-            "version_source": None,
-            "input": None,
-            "observation": None,
-            "unverified": ["entire record invalid"],
-            "provenance": {},
-            "evidence_kind": None,
-            "executed": False,
-            "rerun": False,
-            "execution_binding": None,
+            "id": cid,
+            "input": inp,
+            "expected": exp,
+            "actual": act,
+            "passed": _strict_equal(act, exp),
         }
 
-    target, target_valid = _normalize_target(record.get("target"))
-    version = record.get("version")
-    version_source = record.get("version_source")
-    input_data = record.get("input")
-    observation = record.get("observation")
-    raw_unverified = record.get("unverified")
-    raw_provenance = record.get("provenance")
-    evidence_kind = record.get("evidence_kind")
-    executed = record.get("executed") is True
-    rerun = record.get("rerun") is True
-    execution_binding = record.get("execution_binding")
+    return {
+        "normal_cases": [
+            _case("normal-control-healthy", ctrl_in, ctrl_exp, ctrl_act),
+            _case("normal-receiver-loss-isolated", recv_in, recv_exp, recv_act),
+        ],
+        "counterexamples": [
+            _case("counter-aggregate-ambiguous", agg_in, agg_exp, agg_act),
+            _case("counter-shifted-loss-not-improved", shift_in, shift_exp, shift_act),
+            _case("counter-unmodeled-double-drop", dbl_in, dbl_exp, dbl_act),
+            _case("counter-reordered-timeline-rejected", swap_in, swap_exp, swap_act),
+        ],
+    }
 
-    unverified = list(raw_unverified) if isinstance(raw_unverified, list) else []
-    provenance = dict(raw_provenance) if isinstance(raw_provenance, dict) else {}
 
-    fid = target.get("f") if isinstance(target.get("f"), str) else None
-    if not target_valid:
+def _build_records(run_data, diagnose, version, version_source):
+    base_input = {
+        "demand_mb_per_second": run_data["demand_mb_per_second"],
+        "buffer_mb_per_queue": run_data["buffer_mb_per_queue"],
+        "timeline_columns": run_data["timeline_columns"],
+        "data_kind": "synthetic",
+    }
+    provenance = dict(LEGACY_PROVENANCE, relabelled=False, legacy_converted=False)
+    inputs = {
+        "F-032": dict(base_input),
+        "F-033": {**base_input, "cases": sorted(run_data["diagnoses"].keys())},
+        "F-034": {**base_input, "plans": ["none", "link", "receiver", "both", "rollback"]},
+        "F-035": {**base_input, "oracle": "hand_derived_independent_of_simulate"},
+    }
+    observations = {
+        "F-032": {"predictions": run_data["predictions"], "data_kind": "synthetic"},
+        "F-033": {"diagnoses": run_data["diagnoses"], "section_coverage": run_data["section_coverage"]},
+        "F-034": {"changes": run_data["changes"]},
+        "F-035": _derive_f035_observation(run_data, diagnose),
+    }
+    records = {}
+    for fid, reviewed in REVIEWED_SPECS.items():
+        records[fid] = {
+            "target": {"uh": reviewed["uh"], "f": reviewed["f"], "at": reviewed["at"]},
+            "version": version,
+            "version_source": version_source,
+            "input": inputs[fid],
+            "observation": observations[fid],
+            "unverified": list(UNVERIFIED_SCOPE[fid]),
+            "provenance": dict(provenance),
+            "evidence_kind": reviewed["evidence_kind"],
+            "unexecuted_at_actions": list(UNEXECUTED_AT_ACTIONS[fid]),
+        }
+    return records
+
+
+def _empty_hold(reason):
+    return {
+        "target": {},
+        "status": "hold",
+        "synthetic_scope_status": "hold",
+        "acceptance_status": "hold",
+        "reasons": [reason],
+        "unexecuted_at_actions": [],
+        "version": None,
+        "version_source": None,
+        "input": None,
+        "observation": None,
+        "unverified": ["entire record invalid"],
+        "provenance": {},
+        "evidence_kind": None,
+    }
+
+
+def _evaluate_against_canonical(record, fid, canonical, expected_canonical, *, alignment, dirty):
+    synthetic_reasons = []
+    target = record.get("target")
+    if not isinstance(target, dict) or not all(isinstance(target.get(k), str) for k in ("uh", "f", "at")):
         _append_unique(synthetic_reasons, "invalid_target")
-    elif any(v in LEGACY_IDS for v in target.values()):
+    elif any(target.get(k) in LEGACY_IDS for k in ("uh", "f", "at")):
         _append_unique(synthetic_reasons, "legacy_id_only")
-    elif fid not in specs:
+    elif fid not in REVIEWED_SPECS or not _strict_equal(target, expected_canonical["target"]):
         _append_unique(synthetic_reasons, "spec_mismatch")
-    else:
-        spec = specs[fid]
-        if target.get("uh") != spec.get("uh") or target.get("at") != spec.get("at"):
-            _append_unique(synthetic_reasons, "spec_mismatch")
 
-    if provenance.get("relabelled") is not False and (
-        "relabelled" in provenance or "legacy_converted" in provenance
-    ):
-        _append_unique(synthetic_reasons, "relabelled_legacy_evidence")
-    elif provenance.get("legacy_converted") is not False and (
-        "relabelled" in provenance or "legacy_converted" in provenance
+    prov = record.get("provenance")
+    if isinstance(prov, dict) and (
+        ("relabelled" in prov and prov.get("relabelled") is not False)
+        or ("legacy_converted" in prov and prov.get("legacy_converted") is not False)
     ):
         _append_unique(synthetic_reasons, "relabelled_legacy_evidence")
 
-    if not isinstance(raw_unverified, list) or not raw_unverified or not all(
-        _nonempty_str(item) for item in raw_unverified
-    ):
-        _append_unique(synthetic_reasons, "missing_unverified")
-
-    if (
-        not isinstance(raw_provenance, dict)
-        or not _nonempty_str(raw_provenance.get("legacy_f"))
-        or not _nonempty_str(raw_provenance.get("legacy_at"))
-    ):
-        _append_unique(synthetic_reasons, "missing_provenance")
-
-    if not executed:
-        _append_unique(synthetic_reasons, "not_executed")
-    if not rerun:
-        _append_unique(synthetic_reasons, "not_rerun_under_current_criteria")
-    if not _nonempty_str(version):
-        _append_unique(synthetic_reasons, "missing_version")
-    else:
-        allowed_versions = _allowed_versions(repo_root)
-        if not allowed_versions or version not in allowed_versions:
-            _append_unique(synthetic_reasons, "version_mismatch")
-
-    if not _nonempty_dict(input_data):
-        _append_unique(synthetic_reasons, "missing_input")
-    elif fid in specs:
-        _check_input_requirements(fid, input_data, synthetic_reasons)
-
-    if not _nonempty_dict(observation):
-        _append_unique(synthetic_reasons, "missing_observation")
-
-    if fid in specs and "spec_mismatch" not in synthetic_reasons and "legacy_id_only" not in synthetic_reasons and "invalid_target" not in synthetic_reasons:
-        expected_kind = specs[fid]["evidence_kind"]
-        if evidence_kind != expected_kind:
-            if evidence_kind == "prediction":
-                _append_unique(synthetic_reasons, "prediction_only")
-            else:
-                _append_unique(synthetic_reasons, "wrong_evidence_kind")
-        else:
-            _check_kind_requirements(fid, observation, synthetic_reasons)
-
-    _check_execution_binding(
-        binding=execution_binding,
-        target=target,
-        evidence_kind=evidence_kind,
-        version=version,
-        provenance=provenance,
-        input_data=input_data,
-        observation=observation,
-        fid=fid,
-        repo_root=repo_root,
-        reasons=synthetic_reasons,
+    checks = (
+        ("version", "version_mismatch"),
+        ("version_source", "version_source_mismatch"),
+        ("input", "input_mismatch"),
+        ("observation", "observation_mismatch"),
+        ("unverified", "unverified_mismatch"),
+        ("provenance", "provenance_mismatch"),
+        ("unexecuted_at_actions", "unexecuted_at_actions_mismatch"),
     )
+    for field, reason in checks:
+        if not _strict_equal(record.get(field), expected_canonical[field]):
+            _append_unique(synthetic_reasons, reason)
 
-    unexecuted_actions = list(UNEXECUTED_AT_ACTIONS.get(fid, ()))
+    # Also ensure the live rerun itself agrees with the hand-computed expectation.
+    if not _strict_equal(canonical["input"], expected_canonical["input"]):
+        _append_unique(synthetic_reasons, "input_mismatch")
+    if not _strict_equal(canonical["observation"], expected_canonical["observation"]):
+        _append_unique(synthetic_reasons, "observation_mismatch")
+
+    kind = record.get("evidence_kind")
+    if not _strict_equal(kind, expected_canonical["evidence_kind"]):
+        reason = "prediction_only" if kind == "prediction" and fid != "F-032" else "evidence_kind_mismatch"
+        _append_unique(synthetic_reasons, reason)
+
+    extra_keys = set(record.keys()) - set(_RECORD_KEYS)
+    if extra_keys:
+        _append_unique(synthetic_reasons, "unexpected_fields")
+
+    if not alignment["aligned"]:
+        _append_unique(synthetic_reasons, "spec_alignment_mismatch")
+    if dirty:
+        _append_unique(synthetic_reasons, "uncommitted_changes")
+
+    unexecuted = list(UNEXECUTED_AT_ACTIONS.get(fid, ()))
     all_reasons = list(synthetic_reasons)
-    if unexecuted_actions:
+    if unexecuted:
         _append_unique(all_reasons, "unexecuted_at_actions")
 
-    synthetic_status = "pass" if not synthetic_reasons else "hold"
-    acceptance_status = "pass" if not all_reasons else "hold"
-
+    syn_status = "pass" if not synthetic_reasons else "hold"
+    acc_status = "pass" if not all_reasons else "hold"
     return {
-        "target": target,
-        "status": acceptance_status,
-        "synthetic_scope_status": synthetic_status,
-        "acceptance_status": acceptance_status,
+        "target": {k: target.get(k) for k in ("uh", "f", "at")} if isinstance(target, dict) else {},
+        "status": acc_status,
+        "synthetic_scope_status": syn_status,
+        "acceptance_status": acc_status,
         "reasons": all_reasons,
-        "unexecuted_at_actions": unexecuted_actions,
-        "version": version,
-        "version_source": version_source,
-        "input": input_data,
-        "observation": observation,
-        "unverified": unverified,
-        "provenance": provenance,
-        "evidence_kind": evidence_kind,
-        "executed": executed,
-        "rerun": rerun,
-        "execution_binding": execution_binding,
+        "unexecuted_at_actions": unexecuted,
+        "version": record.get("version"),
+        "version_source": record.get("version_source"),
+        "input": record.get("input"),
+        "observation": record.get("observation"),
+        "unverified": record.get("unverified") if isinstance(record.get("unverified"), list) else [],
+        "provenance": prov if isinstance(prov, dict) else {},
+        "evidence_kind": kind,
     }
+
+
+def evaluate_evidence(record):
+    """Evaluate a record solely by strict comparison against a fresh rerun."""
+    try:
+        if not isinstance(record, dict):
+            return _empty_hold("invalid_record")
+        target = record.get("target")
+        fid = target.get("f") if isinstance(target, dict) and isinstance(target.get("f"), str) else None
+        diagnose, report = _import_flow_modules()
+        alignment = verify_spec_alignment()
+        version, version_source, dirty = _resolve_version_state()
+        run_data = report()
+        actual_records = _build_records(run_data, diagnose, version, version_source)
+        expected_records = _build_records(_EXPECTED_REPORT, diagnose, version, version_source)
+        if fid not in REVIEWED_SPECS:
+            ref = expected_records["F-032"]
+            return _evaluate_against_canonical(record, fid, ref, ref, alignment=alignment, dirty=dirty)
+        return _evaluate_against_canonical(
+            record,
+            fid,
+            actual_records[fid],
+            expected_records[fid],
+            alignment=alignment,
+            dirty=dirty,
+        )
+    except (RecursionError, OverflowError, TypeError, ValueError):
+        return _empty_hold("invalid_record")
 
 
 def relabel_legacy_record(legacy_record, new_target):
     """Preserve legacy provenance while marking a relabelled record as non-rerun."""
-    old_target, _ = _normalize_target(
-        legacy_record.get("target") if isinstance(legacy_record, dict) else None
-    )
-    target, _ = _normalize_target(new_target)
+    old_target = legacy_record.get("target") if isinstance(legacy_record, dict) else {}
+    if not isinstance(old_target, dict):
+        old_target = {}
+    target = dict(new_target) if isinstance(new_target, dict) else {}
     raw_prov = legacy_record.get("provenance") if isinstance(legacy_record, dict) else None
     provenance = dict(raw_prov) if isinstance(raw_prov, dict) else {}
     provenance.update(
@@ -967,305 +608,43 @@ def relabel_legacy_record(legacy_record, new_target):
     return {
         "target": target,
         "version": legacy_record.get("version") if isinstance(legacy_record, dict) else None,
+        "version_source": legacy_record.get("version_source") if isinstance(legacy_record, dict) else None,
         "input": legacy_record.get("input") if isinstance(legacy_record, dict) else None,
         "observation": legacy_record.get("observation") if isinstance(legacy_record, dict) else None,
         "unverified": unverified,
         "provenance": provenance,
         "evidence_kind": legacy_record.get("evidence_kind") if isinstance(legacy_record, dict) else None,
-        "executed": False,
-        "rerun": False,
+        "unexecuted_at_actions": legacy_record.get("unexecuted_at_actions") if isinstance(legacy_record, dict) else [],
     }
 
 
-def _independent_derived_cases(run_data, diagnose):
-    """Verify hand-derived normal cases and counterexamples against current outputs."""
-    predictions = run_data["predictions"]
-    changes = run_data["changes"]
-
-    swapped_timeline = [
-        _EXPECTED_LOSS_TIMELINE[1],
-        _EXPECTED_LOSS_TIMELINE[0],
-        *_EXPECTED_LOSS_TIMELINE[2:],
-    ]
-
-    ctrl_input = {
-        "timeline_mb": _EXPECTED_HEALTHY_TIMELINE,
-        "sender_drop_mb": 0,
-        "receiver_drop_mb": 0,
-    }
-    ctrl_actual = {"candidates": diagnose(predictions, ctrl_input)["candidates"]}
-    ctrl_expected = {"candidates": ["healthy"]}
-
-    recv_input = {
-        "timeline_mb": _EXPECTED_LOSS_TIMELINE,
-        "sender_drop_mb": 0,
-        "receiver_drop_mb": 2,
-    }
-    recv_actual = {"candidates": diagnose(predictions, recv_input)["candidates"]}
-    recv_expected = {"candidates": ["receiver"]}
-
-    normal_cases = [
-        {
-            "id": "normal-control-healthy",
-            "input": ctrl_input,
-            "expected": ctrl_expected,
-            "actual": ctrl_actual,
-            "passed": ctrl_actual == ctrl_expected,
-        },
-        {
-            "id": "normal-receiver-loss-isolated",
-            "input": recv_input,
-            "expected": recv_expected,
-            "actual": recv_actual,
-            "passed": recv_actual == recv_expected,
-        },
-    ]
-
-    agg_input = {
-        "timeline_mb": _EXPECTED_LOSS_TIMELINE,
-        "sender_drop_mb": None,
-        "receiver_drop_mb": None,
-    }
-    agg_actual = {"status": diagnose(predictions, agg_input)["status"]}
-    agg_expected = {"status": "hold:ambiguous"}
-
-    moved = changes["both"]["link"]
-    shift_input = {
-        "sender_drop_mb": moved["sender_drop_mb"],
-        "receiver_drop_mb": moved["receiver_drop_mb"],
-        "dropped_mb": moved["dropped_mb"],
-    }
-    shift_actual = {
-        "improved": not (
-            moved["sender_drop_mb"] == 0
-            and moved["receiver_drop_mb"] == 2
-            and moved["dropped_mb"] == 2
-        )
-    }
-    shift_expected = {"improved": False}
-
-    double_input = {"sender_drop_mb": 2, "receiver_drop_mb": 2}
-    double_actual = {"status": diagnose(predictions, double_input)["status"]}
-    double_expected = {"status": "hold:unmodeled"}
-
-    swap_input = {"timeline_mb": swapped_timeline}
-    swap_actual = {"candidates": diagnose(predictions, swap_input)["candidates"]}
-    swap_expected = {"candidates": []}
-
-    counterexamples = [
-        {
-            "id": "counter-aggregate-ambiguous",
-            "input": agg_input,
-            "expected": agg_expected,
-            "actual": agg_actual,
-            "passed": agg_actual == agg_expected,
-        },
-        {
-            "id": "counter-shifted-loss-not-improved",
-            "input": shift_input,
-            "expected": shift_expected,
-            "actual": shift_actual,
-            "passed": shift_actual == shift_expected,
-        },
-        {
-            "id": "counter-unmodeled-double-drop",
-            "input": double_input,
-            "expected": double_expected,
-            "actual": double_actual,
-            "passed": double_actual == double_expected,
-        },
-        {
-            "id": "counter-reordered-timeline-rejected",
-            "input": swap_input,
-            "expected": swap_expected,
-            "actual": swap_actual,
-            "passed": swap_actual == swap_expected,
-        },
-    ]
-    return normal_cases, counterexamples
-
-
-def _make_record(
-    *,
-    spec,
-    fid,
-    version,
-    version_source,
-    input_data,
-    observation,
-    unverified,
-    provenance,
-    evidence_kind,
-    code_hashes,
-    repo_root,
-):
-    target = {
-        "uh": spec.get("uh") if isinstance(spec, dict) else None,
-        "f": spec.get("f") if isinstance(spec, dict) else fid,
-        "at": spec.get("at") if isinstance(spec, dict) else None,
-    }
-    spec_sha256 = spec.get("spec_sha256") if isinstance(spec, dict) else _compute_spec_hash(fid, repo_root)
-    binding = _build_execution_binding(
-        target=target,
-        evidence_kind=evidence_kind,
-        version=version,
-        provenance=provenance,
-        input_data=input_data,
-        observation=observation,
-        code_hashes=code_hashes,
-        spec_sha256=spec_sha256,
-    )
-    return {
-        "target": target,
-        "version": version,
-        "version_source": version_source,
-        "input": input_data,
-        "observation": observation,
-        "unverified": unverified,
-        "provenance": provenance,
-        "evidence_kind": evidence_kind,
-        "executed": True,
-        "rerun": True,
-        "execution_binding": binding,
-    }
-
-
-def build_current_evidence(version=None, *, repo_root=None):
-    """Rerun the synthetic queue model and split evidence by F-032..035."""
+def build_current_evidence(version=None):
+    """Rerun the synthetic queue model, verify against expectations, and split F-032..035."""
     diagnose, report = _import_flow_modules()
-    root = Path(repo_root) if repo_root is not None else REPO_ROOT
-    alignment = verify_spec_alignment(repo_root=root)
-    specs = alignment["specs"]
-    code_hashes = _compute_code_hashes(root)
-    resolved_version, version_source = _resolve_version(
-        repo_root=root,
-        code_hashes=code_hashes,
-        requested_version=version,
-    )
+    alignment = verify_spec_alignment()
+    resolved_version, version_source, dirty = _resolve_version_state(requested_version=version)
     run_data = report()
+    actual_records = _build_records(run_data, diagnose, resolved_version, version_source)
+    expected_records = _build_records(_EXPECTED_REPORT, diagnose, resolved_version, version_source)
+    report_version, report_source = resolved_version, version_source
+    if version is not None:
+        head_ver, head_src, _ = _resolve_version_state()
+        expected_records = _build_records(_EXPECTED_REPORT, diagnose, head_ver, head_src)
 
-    base_input = {
-        "demand_mb_per_second": run_data["demand_mb_per_second"],
-        "buffer_mb_per_queue": run_data["buffer_mb_per_queue"],
-        "timeline_columns": run_data["timeline_columns"],
-        "data_kind": "synthetic",
-    }
-    common_provenance = dict(LEGACY_PROVENANCE, relabelled=False, legacy_converted=False)
-
-    f032 = _make_record(
-        spec=specs.get("F-032"),
-        fid="F-032",
-        version=resolved_version,
-        version_source=version_source,
-        input_data=dict(base_input),
-        observation={
-            "predictions": run_data["predictions"],
-            "baseline_fixed_before_observation": True,
-            "data_kind": "synthetic",
-        },
-        unverified=[
-            "real device capacity and latency",
-            "concurrent event ordering ambiguity (AT-41)",
-            "live demand distribution outside synthetic 6s trace",
-        ],
-        provenance=dict(common_provenance),
-        evidence_kind="prediction",
-        code_hashes=code_hashes,
-        repo_root=root,
-    )
-
-    stages = run_data["diagnoses"]
-    f033 = _make_record(
-        spec=specs.get("F-033"),
-        fid="F-033",
-        version=resolved_version,
-        version_source=version_source,
-        input_data={**base_input, "cases": sorted(stages.keys())},
-        observation={
-            "diagnoses": stages,
-            "section_coverage": run_data["section_coverage"],
-            "ambiguity_preserved": (
-                stages["aggregate"]["status"] == "hold:ambiguous"
-                and len(stages["aggregate"]["candidates"]) == 3
-                and stages["sender_loss"]["status"] == "hold:ambiguous"
-                and stages["sender_loss"]["next"] == "link_trial_drop_mb"
-            ),
-        },
-        unverified=[
-            "real incident logs and external OSS trace correlation",
-            "upstream outage masking downstream causes (AT-42)",
-        ],
-        provenance=dict(common_provenance),
-        evidence_kind="diagnosis",
-        code_hashes=code_hashes,
-        repo_root=root,
-    )
-
-    moved = run_data["changes"]["both"]["link"]
-    f034 = _make_record(
-        spec=specs.get("F-034"),
-        fid="F-034",
-        version=resolved_version,
-        version_source=version_source,
-        input_data={**base_input, "plans": list(_REQUIRED_PLAN_NAMES)},
-        observation={
-            "changes": run_data["changes"],
-            "shifted_loss_not_counted_as_gain": (
-                moved["sender_drop_mb"] == 0
-                and moved["receiver_drop_mb"] == 2
-                and moved["dropped_mb"] == 2
-                and run_data["changes"]["both"]["rollback"] == run_data["changes"]["both"]["none"]
-            ),
-        },
-        unverified=[
-            "isolated live recovery time vs empty-queue rollback replay",
-            "concurrent merge/review wait separation (AT-43)",
-        ],
-        provenance=dict(common_provenance),
-        evidence_kind="comparison",
-        code_hashes=code_hashes,
-        repo_root=root,
-    )
-
-    normal_cases, counterexamples = _independent_derived_cases(run_data, diagnose)
-    f035 = _make_record(
-        spec=specs.get("F-035"),
-        fid="F-035",
-        version=resolved_version,
-        version_source=version_source,
-        input_data={**base_input, "oracle": "hand_derived_independent_of_simulate"},
-        observation={
-            "normal_cases": normal_cases,
-            "counterexamples": counterexamples,
-            "all_passed": all(c["passed"] for c in normal_cases + counterexamples),
-            "independent_oracle": True,
-            "model_agreement_only": False,
-        },
-        unverified=[
-            "independent blind observer execution on target runtime",
-            "parent/child termination race counterexamples (AT-44 -> AT-33)",
-        ],
-        provenance=dict(common_provenance),
-        evidence_kind="derived_test",
-        code_hashes=code_hashes,
-        repo_root=root,
-    )
-
-    records = {"F-032": f032, "F-033": f033, "F-034": f034, "F-035": f035}
     evaluated = {
-        fid: evaluate_evidence(rec, spec_map=EXPECTED_SPECS, repo_root=root)
-        for fid, rec in records.items()
+        fid: _evaluate_against_canonical(
+            actual_records[fid],
+            fid,
+            actual_records[fid],
+            expected_records[fid],
+            alignment=alignment,
+            dirty=dirty,
+        )
+        for fid in REVIEWED_SPECS
     }
-    if not alignment["aligned"]:
-        for ev in evaluated.values():
-            _append_unique(ev["reasons"], "spec_alignment_mismatch")
-            ev["synthetic_scope_status"] = "hold"
-            ev["acceptance_status"] = "hold"
-            ev["status"] = "hold"
-
     return {
-        "version": resolved_version,
-        "version_source": version_source,
+        "version": report_version,
+        "version_source": report_source,
         "legacy_provenance": dict(LEGACY_PROVENANCE),
         "spec_alignment": alignment,
         "evidence": evaluated,

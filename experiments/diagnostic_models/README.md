@@ -12,11 +12,14 @@ python3 -B -m unittest discover -s experiments/diagnostic_models -p 'test_*.py'
 
 `changes` は条件を変えた予測です。`rollback` は設定を戻して空のキューからやり直します。`section_coverage` は観測された差をモデルが表現できるかを調べます。値や増減方向の一致は別に照合します。
 
-`evidence.py` は同じ合成例の出力を現行の機能定義（`F-032〜035` / `UH-32〜35` / `AT-41〜44`）ごとに分け、対象・版（既定は `git rev-parse HEAD`、取得不可時は `code_sha256` 束 ID）・入力・観測・未確認範囲・由来（旧 `F-017 / AT-22`）・実行バインディング（`execution_binding`: 対象コード4ファイル、機能定義 JSON、入力、観測、全体の SHA-256）を記録します。自己申告の印だけでは合格にせず、コード・機能定義からの再ハッシュ照合と、独立期待値による値レベルの検算（予測時系列・保存則、診断候補と区間被覆、改善比較と負担移動、`F-035` 各例の `input`/`expected`/`actual`/`passed`）を行います。
+`evidence.py` は同じ合成例の出力を現行の機能定義（`F-032〜035` / `UH-32〜35` / `AT-41〜44`）ごとに分け、対象・版・入力・観測・未確認範囲・由来（旧 `F-017 / AT-22`）・未実行操作を記録します。自己申告の印やハッシュの束は使わず、評価のたびに `flow_diagnosis.report()` を再実行し、手計算した合成 6 秒キュー例の完全な参照期待値および正規レコード全体と厳密型一致（`type(a) is type(b)`、キー欠落・余分・1 数値改変も不一致）で照合します。
+
+- 版の取得時は `GIT_*` 環境変数を除去し、対象コード 4 ファイルと機能定義 4 ファイルの実バイト列を `git show HEAD:<path>` と比較します。1 ファイルでも未コミット差分があれば `uncommitted_changes` で保留とし、`version` は `dirty-<hash>` とします。`.git` が無い展開先では `code_bundle` として動作します。
+- 機能定義の `uh` / `f` / `at` / `title` / `action`・`expect` の SHA-256 は固定定数 `REVIEWED_SPECS` と照合し、改変や破損 JSON は例外を投げず `spec_alignment_mismatch` で保留とします。
 
 判定結果は2段階に分けて返します。
 
-- `synthetic_scope_status`: 合成 6 秒キュー例の範囲で、実行バインディング・仕様一致・値レベル検算・必須記録を満たせば `pass`、不備や改ざんがあれば `hold`。
-- `acceptance_status`（および `status`）: `AT-41〜44` 受入条件全体に対する判定。`cases[0].action` に未実行操作（`unexecuted_at_actions`）が残る限り `hold`（理由に `unexecuted_at_actions` を含む）。
+- `synthetic_scope_status`: 合成 6 秒キュー例の範囲で、再実行結果・参照期待値・機能定義照合・未コミット変更なし・記録全体の厳密一致をすべて満たせば `pass`、1 か所でも不一致があれば `hold`。
+- `acceptance_status`（および `status`）: `AT-41〜44` 受入条件全体に対する判定。`unexecuted_at_actions` が残る限り `hold` です。操作の実施記録に応じて未実行一覧を消し込み保留を解く仕組みは、本課題の範囲外の残作業（別課題／親課題 #12）です。
 
-旧 ID のみや ID 付け替えだけの変換、予測のみでの代用、仕様不一致、偽の版、条件不足、壊れた型、未実行はすべて `hold` にします。CLI 出力は ASCII エスケープ JSON（`ensure_ascii=True`）とし、出力先の文字コード（`cp1252` / `ascii` 等）に依存しません。
+CLI 出力は ASCII エスケープ JSON（`ensure_ascii=True, allow_nan=False`）とし、出力先の文字コード（`cp1252` / `ascii` 等）に依存しません。

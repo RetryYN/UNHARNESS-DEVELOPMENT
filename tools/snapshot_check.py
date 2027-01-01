@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from snapshot import git_options, require, snapshot
+from snapshot import entry_kind, git_options, require, snapshot
 
 
 def listing(git, options, sha):
@@ -24,13 +24,6 @@ def listing(git, options, sha):
     return files
 
 
-def kind(info):
-    """A Windows junction reports itself as a directory, so test the reparse attribute first."""
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-        return "link"
-    return "dir" if stat.S_ISDIR(info.st_mode) else "file" if stat.S_ISREG(info.st_mode) else "other"
-
-
 def walk(root):
     """Yield every entry without following links. An unreadable directory raises instead of being skipped."""
     pending = [Path(root)]
@@ -38,7 +31,7 @@ def walk(root):
         path = pending.pop()
         info = path.lstat()
         yield path, info
-        if kind(info) == "dir":
+        if entry_kind(info) == "dir":
             pending += path.iterdir()
 
 
@@ -54,12 +47,13 @@ def source_state(git, options):
             for root in roots for path, info in walk(root)}
 
 
-def inspect(root, expected, posix):
+def _inspect_with_checked(root, expected, posix):
     """Measure the files on disk. A mode that the platform cannot hold is unverified, not correct."""
     folders = {parent.as_posix() for rel in expected for parent in Path(rel).parents}
     problems, records, size = [], {}, 0
+    checked_modes = set()
     for path, info in walk(root):
-        rel, found = path.relative_to(root).as_posix(), kind(info)
+        rel, found = path.relative_to(root).as_posix(), entry_kind(info)
         if rel not in (folders if found == "dir" else expected):
             problems.append("extra")
         elif found not in ("dir", "file"):
@@ -69,15 +63,23 @@ def inspect(root, expected, posix):
             data = path.read_bytes()
             if hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest() != oid:
                 problems.append("content")
-            if posix and stat.S_IMODE(info.st_mode) != int(mode, 8) & 0o777:
-                problems.append("mode")
+            if posix:
+                checked_modes.add(rel)
+                if stat.S_IMODE(info.st_mode) != int(mode, 8) & 0o777:
+                    problems.append("mode")
             records[rel] = [rel, mode, hashlib.sha256(data).hexdigest()]
             size += len(data)
     problems += ["missing"] * len(expected.keys() - records.keys())
     lines = (json.dumps(records[rel], separators=(",", ":"), ensure_ascii=False) + "\n" for rel in sorted(records))
     return problems, dict(tracked_files=len(records), bytes=size,
                           executable_files=sum(mode == "100755" for _, mode, _ in records.values()),
-                          manifest_sha256=hashlib.sha256("".join(lines).encode("utf-8")).hexdigest())
+                          manifest_sha256=hashlib.sha256("".join(lines).encode("utf-8")).hexdigest()), checked_modes
+
+
+def inspect(root, expected, posix):
+    """Measure the files on disk. A mode that the platform cannot hold is unverified, not correct."""
+    problems, facts, _ = _inspect_with_checked(root, expected, posix)
+    return problems, facts
 
 
 def check(repo, sha, work):
@@ -86,13 +88,14 @@ def check(repo, sha, work):
     before = source_state(git, options)
     expected = listing(git, options, sha)
     tree = subprocess.check_output(git + ["rev-parse", "--verify", sha + "^{tree}"], **options).decode().strip()
-    measured, problems = [], []
+    measured, problems, checked_sets = [], [], []
     for name in ("first", "second"):
         out = Path(work) / name
         claim = snapshot(repo, sha, out)
-        found, facts = inspect(out, expected, posix)
+        found, facts, checked_modes = _inspect_with_checked(out, expected, posix)
         facts.update(source_sha=sha, tree_sha=tree)
         problems += found
+        checked_sets.append(checked_modes)
         if claim != {"schema": "snapshot/v1", **facts}:
             problems.append("report")
         measured.append(facts)
@@ -100,8 +103,38 @@ def check(repo, sha, work):
         problems.append("not-reproducible")
     if source_state(git, options) != before:
         problems.append("source-changed")
+    if posix:
+        checked_both = checked_sets[0] & checked_sets[1]
+        unverified_paths = sorted(expected.keys() - checked_both)
+        unverified = (
+            [{"reason": "file mode could not be measured",
+              "count": len(unverified_paths),
+              "paths": unverified_paths}]
+            if unverified_paths else []
+        )
+        env_diffs = []
+        posix_modes_verified = bool(expected and not unverified_paths and "mode" not in problems)
+    else:
+        unverified_paths = sorted(expected)
+        unverified = (
+            [{"reason": "platform cannot represent POSIX mode bits",
+              "count": len(unverified_paths),
+              "paths": unverified_paths}]
+            if unverified_paths else []
+        )
+        env_diffs = (
+            [{"kind": "posix_mode_unsupported",
+              "count": len(unverified_paths),
+              "executable_count": sum(1 for rel in unverified_paths if expected[rel][0] == "100755"),
+              "reason": "platform cannot represent POSIX mode bits"}]
+            if unverified_paths else []
+        )
+        posix_modes_verified = False
     return dict(measured[0], schema="snapshot-check/v1", problems=sorted(problems),
-                modes_unverified=0 if posix else measured[0]["tracked_files"])
+                modes_unverified=len(unverified_paths),
+                environment={"os_name": os.name, "posix_modes_verified": posix_modes_verified},
+                unverified=unverified,
+                environment_differences=env_diffs)
 
 
 def main(argv=None):

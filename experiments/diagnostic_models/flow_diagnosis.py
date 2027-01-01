@@ -1,5 +1,6 @@
-"""F-017 / AT-22. Replay a six-second queue simulation.
+"""Synthetic example, not acceptance. Derived from legacy F-017 / AT-22.
 
+Replay a six-second queue simulation.
 All inputs are synthetic. A virtual change is a forecast, never new evidence.
 """
 import json
@@ -72,7 +73,8 @@ def report():
     observed = [{k: results[name]["observed"][k] for k in fields}
                 for name in ("sender_loss", "receiver_loss")]
     coverage = contrast(observed, [predictions["link"], predictions["receiver"]])
-    return {"section_coverage": coverage, "scope": "synthetic F-017/AT-22",
+    return {"section_coverage": coverage,
+            "scope": "synthetic example, not acceptance; derived from legacy F-017/AT-22; see UH-32..35 / F-032..035 / AT-41..44",
             "demand_mb_per_second": DEMAND,
             "buffer_mb_per_queue": BUFFER_MB, "timeline_columns": COLUMNS,
             "predictions": predictions, "diagnoses": results, "changes": changes}

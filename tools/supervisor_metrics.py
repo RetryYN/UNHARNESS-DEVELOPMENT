@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 
 from design_views import read, require
-from process_plan import identifiers, text
+from process_plan import identifiers, names, text, waves
 
 
 def stamp(value):
@@ -50,6 +50,44 @@ def capacity(windows, begin, end):
                 parallel += duration
     return dict(unassigned_ms=idle, dispatch_wait_ms=waiting, unknown_ms=unknown + end - begin,
                 possible_ms=possible, parallel_ms=parallel, parallel_rate=parallel / possible if possible else None)
+
+
+def prerequisites(changes):
+    """Dependencies fixed with the plan. An undeclared one is missing, not empty."""
+    keys = [item["id"] for item in changes]
+    after = {item["id"]: names(item["after"], keys, "after") for item in changes if "after" in item}
+    waves(after)
+    return after
+
+
+def parallel_use(windows, results, capacity):
+    """Whether parallel opportunities were used, apart from autonomous completion.
+
+    Work that has not started is either eligible or blocked for a recorded reason.
+    Without either, nobody can tell whether it was left unassigned. This also covers
+    records made before the reasons existed. Never read that time as no opportunity.
+    """
+    undecided = busy = 0
+    for row in windows:
+        begin, end, blocked = row["begin"], row["end"], row.get("blocked", {})
+        require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
+                and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
+        latest = begin
+        for key, result in results.items():
+            if key not in row["eligible"] and key not in blocked:
+                start = None if result["state"] == "unobserved" else result.get("started_ms")
+                latest = max(latest, end if start is None else min(start, end))
+        undecided += latest - begin
+        busy += end - begin if "worker" in blocked.values() else 0
+    if capacity["unknown_ms"]:
+        use = "unknown"
+    elif capacity["possible_ms"] and not capacity["parallel_ms"]:
+        use = "unused"  # Undecided time cannot hide parallel work, only more opportunities.
+    elif undecided:
+        use = "unknown"
+    else:
+        use = "used" if capacity["possible_ms"] else "none"
+    return dict(parallel_use=use, undecided_ms=undecided, worker_wait_ms=busy)
 
 
 def trace(plan, item, run, end, seen, claims, timeline=None):
@@ -282,6 +320,7 @@ def measure(plan, observations, *, timelines=None):
     identifiers([item["request"] for item in changes], "distinct requests")
     require(all(text(item[k]) for item in changes for k in ("request", "target", "recipient")),
             "missing planned identity")
+    prerequisites(changes)
     runs = observations["changes"]
     require(runs.keys() <= set(keys), "unplanned change")
     results, seen, completions, claims = {}, {}, {}, {}
@@ -315,7 +354,8 @@ def measure(plan, observations, *, timelines=None):
         resume = started - changed
     return dict(mode=plan["mode"], changes=results, autonomous=count, planned=len(changes),
                 rate=count / len(changes), consecutive=consecutive, live_confirmed=plan["mode"] == "live" and consecutive,
-                capacity=windows, handoff_resume_ms=resume)
+                capacity=windows, handoff_resume_ms=resume,
+                **parallel_use(observations["windows"], results, windows))
 
 
 def main():

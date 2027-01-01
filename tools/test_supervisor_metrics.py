@@ -432,6 +432,35 @@ class Metrics(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.measure(plan, records)
 
+    def test_unexplained_waiting_is_undecided(self):
+        plan, records = example("live")
+        # C starts at 62, but the earlier rows do not say why it was not eligible.
+        report = metrics.measure(plan, records)
+        self.assertTrue(report["live_confirmed"])
+        self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("unknown", 60))
+        for row in records["windows"][:5]:
+            row["blocked"] = {"C": "dependency"}
+        report = metrics.measure(plan, records)
+        self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("used", 0))
+        records["windows"][2]["running"] = ["A"]
+        records["windows"][0]["blocked"] = {}
+        report = metrics.measure(plan, records)
+        self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("unused", 2))
+        del records["windows"][-1]  # An unobserved interval may hide parallel work.
+        self.assertEqual(metrics.measure(plan, records)["parallel_use"], "unknown")
+        for blocked in ({"A": "worker"}, {"C": "idle"}, []):
+            records["windows"][0]["blocked"] = blocked
+            self.assertRaises(ValueError, metrics.measure, plan, records)
+
+    def test_an_unobserved_change_is_never_proof_of_no_opportunity(self):
+        plan, records = example()
+        records["windows"] = [dict(begin=0, end=100, eligible={}, running=[],
+                                   blocked={"B": "dependency", "C": "dependency"})]
+        self.assertEqual(metrics.measure(plan, records)["undecided_ms"], 2)
+        records["changes"]["A"]["complete"] = False
+        report = metrics.measure(plan, records)
+        self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("unknown", 100))
+
     def test_handoff_is_a_separate_exercise(self):
         plan, records = example("live")
         records["handoff"] = dict(operation="X", switched_ms=1000, started_operation="Y", started_ms=1030)

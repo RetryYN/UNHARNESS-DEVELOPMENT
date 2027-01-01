@@ -3,10 +3,15 @@
 const route = ["environmentId","projectId","threadId","runId"];
 const scope = ["contract",...route,"requestId","questionId","version"];
 const fixed = [...scope,"actor","device","generation","text"];
+// Only identifiers may outlive the page. The question and answer texts never do.
+const saved = fixed.filter(field => field !== "text");
+const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const nonempty = value => typeof value === "string" && value.trim().length > 0;
 const same = (fields,a,b) => fields.every(field => a[field] === b[field]);
 
-export function createReplies({current,respondToUserInput,lookup}) {
+// store is optional: read(slot) returns the saved string or null at once, and
+// claim(slot,value) resolves to true only if it atomically saved the first value.
+export function createReplies({current,respondToUserInput,lookup,store}) {
   const operations = new Map();
   // Views learn only of a confirmed acceptance. A pending or unknown send
   // proves nothing, so it never reaches into another view through this path.
@@ -33,6 +38,21 @@ export function createReplies({current,respondToUserInput,lookup}) {
     if (!q || typeof q.open !== "boolean") return null;
     const pinned = Object.freeze(Object.fromEntries(fixed.map(field => [field,q[field]])));
     const slot = JSON.stringify(scope.map(field => pinned[field]));
+    // null: a send may exist but cannot be looked up, so neither lookup nor send is safe.
+    function recall() {
+      const known = operations.get(slot);
+      if (known || !store) return known;
+      try {
+        const value = store.read(slot);
+        if (value === null) return undefined;
+        if (typeof value !== "string") return null;
+        const {commandId,...binding} = JSON.parse(value);
+        if (typeof commandId !== "string" || !uuid.test(commandId) || !same(saved,binding,pinned)) return null;
+        const record = {pinned,commandId,accepted:false,pending:false};
+        operations.set(slot,record);
+        return record;
+      } catch { return null; }
+    }
     function permitted(requireOpen) {
       const live = grant(key);
       return live && same(fixed,live,pinned) && (!requireOpen || live.open === true);
@@ -50,21 +70,49 @@ export function createReplies({current,respondToUserInput,lookup}) {
       return record.accepted ? "accepted" : "unknown";
     }
     async function check() {
-      const record = operations.get(slot);
-      if (!permitted(false) || !record || !same(fixed,record.pinned,pinned)) return "denied";
+      // Nothing is sent before the save is settled, so there is nothing to look up until then.
+      // If it failed, another page may hold the saved operation.
+      if (!permitted(false)) return "denied";
+      const saving = operations.get(slot)?.saving;
+      if (saving) {
+        await saving;
+        if (!permitted(false)) return "denied";
+      }
+      const record = recall();
+      if (!record || !same(fixed,record.pinned,pinned)) return "denied";
       if (record.accepted) return "accepted";
       let receipt;
       try { receipt = await lookup(record.commandId); } catch { /* Still unresolved. */ }
       return observe(record,receipt);
     }
+    async function save(record) {
+      try {
+        if (await store.claim(slot,JSON.stringify({commandId:record.commandId,
+          ...Object.fromEntries(saved.map(field => [field,pinned[field]]))})) === true) return true;
+      } catch { /* Without a saved record nothing is sent. */ }
+      operations.delete(slot);
+      return false;
+    }
     async function submit(answer) {
       if (!nonempty(answer)) return "denied";
-      const prior = operations.get(slot);
-      if (prior) return prior.answer === answer ? check() : "denied";
+      const prior = recall();
+      if (prior === null) return "denied";
+      // An answer that was not saved was not sent. Another page's result is not its result.
+      if (prior?.answer === answer) return prior.saving && !await prior.saving ? "denied" : check();
+      if (prior) return "denied";
       if (!permitted(true)) return "denied";
       // Claim before crossing the transport boundary. A timeout never frees this slot.
       const record = {pinned,answer,commandId:crypto.randomUUID(),accepted:false,pending:true};
       operations.set(slot,record);
+      if (store) {
+        // Save before sending, so that a reload at any later point finds the operation.
+        record.saving = save(record);
+        if (!await record.saving) return "denied";
+        if (!permitted(true)) {
+          record.pending = false;
+          return "denied";
+        }
+      }
       let receipt;
       try {
         receipt = await respondToUserInput({environmentId:key.environmentId,input:{
@@ -76,7 +124,8 @@ export function createReplies({current,respondToUserInput,lookup}) {
       const state = observe(record,receipt);
       return state === "unknown" ? check() : state;
     }
-    const prior = operations.get(slot);
+    const prior = recall();
+    if (prior === null) return null;
     // A receiver can close the prompt before its acknowledgement reaches us.
     if (!q.open && (!prior || (prior.accepted && !includeAccepted))) return null;
     if (prior && !same(fixed,prior.pinned,pinned)) return null;

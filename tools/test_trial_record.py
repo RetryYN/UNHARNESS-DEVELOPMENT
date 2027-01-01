@@ -343,6 +343,124 @@ class TrialRecord(unittest.TestCase):
         for row in observed["windows"]:
             self.assertEqual(len(row["eligible"]), len(set(row["eligible"].values())))
 
+    def planned(self, after, booked=None, edit=lambda sources: None):
+        """The same work and start times. Only the bookings and the declared dependencies differ."""
+        plan, sources = example()
+        for item in plan["changes"]:
+            if after is not None:
+                item["after"] = after.get(item["id"], [])
+            if booked is not None:
+                sources["changes"][item["id"]]["booking"]["at"] = iso(booked)
+        edit(sources)
+        observed, report = self.score(plan, sources)
+        self.assertTrue(report["live_confirmed"], report)
+        return observed, report
+
+    @staticmethod
+    def at_start(sources):
+        for key, second in (("A", 2), ("B", 10), ("C", 62)):
+            sources["changes"][key]["booking"]["at"] = iso(second)
+
+    def test_a_late_booking_does_not_hide_unassigned_work(self):
+        for booked, edit in ((1, lambda sources: None), (None, lambda sources: None), (None, self.at_start)):
+            with self.subTest(booked=booked, edit=edit):
+                _, report = self.planned({}, booked, edit)
+                self.assertEqual(report["capacity"]["unassigned_ms"], 62000)
+                self.assertEqual(report["capacity"]["dispatch_wait_ms"], {"A": 2000, "B": 10000, "C": 62000})
+                self.assertEqual(report["capacity"]["parallel_rate"], 0)
+                self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("unused", 0))
+
+    def test_undeclared_dependencies_leave_the_time_before_booking_undecided(self):
+        _, early = self.planned(None, 1)
+        self.assertEqual((early["capacity"]["unassigned_ms"], early["capacity"]["parallel_rate"]), (61000, 0))
+        self.assertEqual((early["parallel_use"], early["undecided_ms"]), ("unused", 1000))
+        _, late = self.planned(None, None, self.at_start)
+        self.assertEqual((late["capacity"]["unassigned_ms"], late["capacity"]["parallel_rate"]), (0, None))
+        self.assertEqual((late["parallel_use"], late["undecided_ms"]), ("unknown", 62000))
+
+    def test_a_dependent_plan_is_not_a_missed_opportunity(self):
+        def serial(sources):  # B starts at 26 and C at 62, after the receipts at 24 and 48.
+            shifted = example()[1]["changes"]["B"]
+            text = json.dumps(shifted)
+            for second in range(60, 7, -1):
+                text = text.replace(iso(second), iso(second + 16))
+            sources["changes"]["B"] = json.loads(text)
+
+        for booked in (1, None):
+            observed, report = self.planned({"B": ["A"], "C": ["B"]}, booked, serial)
+            self.assertEqual(report["capacity"]["dispatch_wait_ms"], {"A": 2000, "B": 2000, "C": 14000})
+            self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("none", 0))
+            self.assertIsNone(report["capacity"]["parallel_rate"])
+            self.assertEqual(observed["windows"][0]["blocked"], {"B": "dependency", "C": "dependency"})
+        # Receipt frees the next work even if the supervisor books it much later.
+        _, report = self.planned({"C": ["A"]}, None)
+        self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 38000)
+
+    def test_a_held_prerequisite_leaves_its_dependent_undecided(self):
+        plan, sources = example()
+        for item in plan["changes"]:
+            item["after"] = ["A"] if item["id"] == "C" else []
+        sources["changes"]["A"]["sources_complete"] = False
+        observed, report = self.score(plan, sources)
+        self.assertFalse(any("C" in row.get("blocked", {}) for row in observed["windows"]))
+        self.assertNotIn("C", report["capacity"]["dispatch_wait_ms"])
+        self.assertGreaterEqual(report["undecided_ms"], 62000)
+
+    def test_a_worker_on_other_work_is_not_free(self):
+        def busy(*rows):
+            return lambda sources: sources.update(busy=[
+                dict(worker="private-worker-C", started=iso(a), completed=b and iso(b)) for a, b in rows])
+
+        for booked in (1, None):
+            observed, report = self.planned({}, booked, busy((-5, 30), (40, 50)))
+            self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 22000)
+            self.assertEqual((report["worker_wait_ms"], report["undecided_ms"]), (40000, 0))
+            self.assertNotIn("private-", json.dumps(observed))
+            # Known to be occupied, whatever it depends on.
+            self.assertEqual(self.planned(None, booked, busy((0, None)))[1]["undecided_ms"], 1000 if booked else 9000)
+
+        def reviewing(sources):  # The worker for C reviews A from 13 to 15.
+            sources["changes"]["A"]["runs"][1]["worker"] = "private-worker-C"
+
+        for booked in (1, None):
+            _, report = self.planned({}, booked, reviewing)
+            self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 60000)
+
+        def shared(sources):
+            for row in sources["changes"].values():
+                row["booking"]["worker"] = row["runs"][0]["worker"] = "private-shared"
+
+        for booked in (1, None):
+            _, report = self.planned({}, booked, shared)
+            self.assertEqual((report["parallel_use"], report["worker_wait_ms"]), ("none", 18000))
+        observed, _ = self.planned(None, None, shared)
+        self.assertEqual(observed["windows"][1]["blocked"], {"B": "worker", "C": "worker"})
+
+    def test_irrelevant_occupation_does_not_split_windows(self):
+        plan, sources = example()
+        observed = record.build(plan, sources)
+        self.assertEqual([row["begin"] // 1000 - BASE for row in observed["windows"]],
+                         [0, 1, 2, 9, 10, 18, 20, 28, 61, 62, 70, 80])
+        # B is already complete when its worker reviews C.
+        sources["changes"]["C"]["runs"][1]["worker"] = "private-worker-B"
+        self.assertEqual(record.build(plan, sources)["windows"], observed["windows"])
+
+    def test_parallel_work_and_invalid_plans(self):
+        def together(sources):
+            sources["changes"]["A"]["runs"][0]["completed"] = iso(14)
+
+        _, report = self.planned({}, None, together)
+        self.assertEqual((report["parallel_use"], report["capacity"]["parallel_ms"]), ("used", 4000))
+        for after in (["A"], ["missing"], "B", None, ["B", "B"]):
+            plan, sources = example()
+            plan["changes"][0]["after"] = after
+            observed = record.build(example()[0], sources)
+            for call in (lambda: record.build(plan, sources), lambda: metrics.measure(plan, observed)):
+                self.assertRaises(ValueError, call)
+        for busy in (None, [dict(worker="w", started=iso(3), completed=iso(2))]):
+            plan, sources = example()
+            self.assertRaises(ValueError, record.build, plan, sources | dict(busy=busy))
+
     def test_waiting_for_ci_or_review_is_not_waiting_for_assignment(self):
         def waits(plan, sources):
             return self.score(plan, sources)[1]["capacity"]["dispatch_wait_ms"]

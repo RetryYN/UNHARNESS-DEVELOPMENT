@@ -14,6 +14,7 @@ import re
 from design_views import read
 from merge_evidence import ABNORMAL, WORKFLOWS
 from process_plan import identifiers, text
+from supervisor_metrics import prerequisites
 
 # Process order breaks ties between events at the same source instant.
 ORDER = ("reserved", "started", "intervention", "failed", "rejected", "revoked",
@@ -64,7 +65,8 @@ class Change:
         # Its earliest end stands for it, which is safe only because decisive() rejects overlaps.
         self.shift, self.width = offset[1], SECOND - 1 + offset[1] - offset[0]
         self.reasons, self.events, self.spans, self.waits = set(), [], [], []
-        self.worker = self.booked = self.done = self.thread = self.ack = None
+        self.worker = self.booked = self.first = self.done = self.received = self.thread = self.ack = None
+        self.others = []  # Workers occupied by this change in another role.
         self.trees, self.reviewers = {}, {}
         self.checks, self.verdicts = [], []
         self.pr_intervals, self.main_intervals = [], []
@@ -181,6 +183,8 @@ def run(change, row, attempts):
     elif role == "reviewer":
         check(worker != change.worker, "worker-mismatch")
         change.reviewers[ref] = started, change.end if completed is None else completed
+    if role != "author":
+        change.others.append((worker, started, change.end if completed is None else completed))
 
 
 def human_input(change, row):
@@ -311,6 +315,7 @@ def delivery(change, source):
             version = change.version(row)
             if in_flight(change.main_intervals, version["tree"], at):
                 change.reasons.add("received-before-main-checks")
+            change.received = at
             change.emit("received", at, ref, **version, recipient=change.item["recipient"])
 
         change.each([source["receipt"]], received)
@@ -341,7 +346,7 @@ def phases(change, attempts):
         raise Held("missing-start-record")
     if any(purpose == "start" for _, _, purpose, _ in attempts[1:]):
         change.reasons.add("duplicate-start")
-    first = attempts[0][0]
+    first = change.first = attempts[0][0]
     if change.booked is not None and first < change.booked:
         change.reasons.add("reversed-time")
     if change.ack is not None:
@@ -385,37 +390,90 @@ def scored(change):
     return rows
 
 
-def windows(changes, begin, end):
+def occupied(rows, begin, end):
+    """Workers on work outside the plan. An open end lasts until the end of the record."""
+    check(isinstance(rows, list), "invalid-sources")
+    result = []
+    for row in rows:
+        start = micros(row["started"])
+        stop = end if row["completed"] is None else micros(row["completed"])
+        check(start <= stop, "invalid-sources")
+        result.append((ident(row["worker"]), max(start, begin), min(stop, end)))
+    return [(worker, start, stop) for worker, start, stop in result if start < stop]
+
+
+def assignable(c, changes, needs, at):
+    """Could this unstarted change be assigned? None if the records cannot tell.
+
+    A late booking is the supervisor's own delay, so it never decides this when the
+    plan declares dependencies. Otherwise only the booking shows the work was ready.
+    """
+    if needs is None:
+        return True if c.booked <= at else None
+    if any(changes[key].reasons for key in needs):
+        return None
+    return all(changes[key].received is not None and changes[key].received <= at for key in needs)
+
+
+def windows(changes, begin, end, after, busy):
     """Work can be assigned until it starts and from a failure until its repair, not during CI or review.
 
     A held change appears only while actually observed running, never as idle.
+    Unstarted work that could not be assigned is blocked. If that is uncertain, it is left out.
     """
+    busy = busy + [row for c in changes.values() for row in c.others]
+    workers = {c.worker for c in changes.values()}
     edges = {begin, end}
+    limits = {t for worker, *span in busy if worker in workers for t in span}
+    limits.update(changes[key].received for needs in after.values() for key in needs
+                  if changes[key].received is not None)
     for c in changes.values():
         edges.update(t for span in c.spans + c.waits for t in span)
         edges.update(t for t in (c.booked, c.done) if t is not None)
-    edges = sorted(edges)
+    limits -= edges
+    edges = sorted(edges | limits)
     result = []
     for left, right in zip(edges, edges[1:]):
         if left // 1000 == right // 1000:
             continue
-        matched, running = {}, set()
+        matched, running, blocked, unsure = {}, set(), {}, []
         for key, c in changes.items():
-            if c.booked is None or c.booked > left or c.done is not None and c.done <= left:
+            if c.booked is None or c.done is not None and c.done <= left:
                 continue
-            active = any(a <= left and right <= b for a, b in c.spans)
-            waiting = any(a <= left and right <= b for a, b in c.waits)
-            if active or waiting and not c.reasons:
+            if c.booked <= left and any(a <= left and right <= b for a, b in c.spans):
                 matched[key] = c.worker
-                running.update([key] if active else [])
+                running.add(key)
+            elif c.reasons:
+                continue
+            elif left < c.first:
+                ready = assignable(c, changes, after.get(key), left)
+                if ready:
+                    matched[key] = c.worker
+                elif ready is None:
+                    unsure.append(key)
+                else:
+                    blocked[key] = "dependency"
+            elif any(a <= left and right <= b for a, b in c.waits):
+                matched[key] = c.worker
+        elsewhere = {worker for worker, a, b in busy if a <= left and right <= b}
         # One worker takes one change: the running one, else the earliest booking.
         eligible = {}
         for key in sorted(matched, key=lambda k: (k not in running, changes[k].booked, k)):
             worker = digest(matched[key])
-            if worker not in eligible.values():
+            if worker not in eligible.values() and (key in running or matched[key] not in elsewhere):
                 eligible[key] = worker
-        result.append(dict(begin=left // 1000, end=right // 1000, eligible=eligible,
-                           running=sorted(running & eligible.keys())))
+            elif key not in running:
+                blocked[key] = "worker"
+        for key in unsure:
+            if changes[key].worker in elsewhere or digest(changes[key].worker) in eligible.values():
+                blocked[key] = "worker"
+        row = dict(begin=left // 1000, end=right // 1000, eligible=eligible,
+                   running=sorted(running & eligible.keys()))
+        row.update(dict(blocked=blocked) if blocked else {})
+        if left in limits and result and result[-1] | dict(begin=row["begin"], end=row["end"]) == row:
+            result[-1]["end"] = row["end"]  # A limit without any effect does not split the interval.
+        else:
+            result.append(row)
     return result
 
 
@@ -427,6 +485,7 @@ def build(plan, sources):
     check(begin // 1000 < end // 1000 and isinstance(sources["changes"], dict)
           and sources["changes"].keys() <= items.keys()
           and all(k in sources for k in ("config", "mode")), "invalid-sources")
+    after, busy = prerequisites(plan["changes"]), occupied(sources.get("busy", []), begin, end)
     offset = sources["github_offset_us"]
     check(isinstance(offset, list) and len(offset) == 2 and all(type(v) is int for v in offset)
           and offset[0] <= offset[1], "invalid-sources")
@@ -471,7 +530,7 @@ def build(plan, sources):
                           mode=plan["mode"], complete=not c.reasons, reasons=sorted(c.reasons),
                           events=scored(c))
                 for key, c in changes.items()}
-    return dict(through_ms=end // 1000, changes=observed, windows=windows(changes, begin, end))
+    return dict(through_ms=end // 1000, changes=observed, windows=windows(changes, begin, end, after, busy))
 
 
 def main():

@@ -228,6 +228,25 @@ class WorkerDispatch(unittest.TestCase):
                 dispatch.sending(OP)
         self.assertEqual(self.ok("sending", OP)["ticket"], self.run_ticket)
 
+    def test_delivery_during_retry_check_prevents_second_send(self):
+        self.ok("reserve")
+        first = self.ok("sending", OP)["ticket"]
+        retry, callback = wd.Dispatch(self.host), wd.Dispatch(self.host)
+        observe = retry.observe
+
+        def delivery_between_transactions(job, **options):
+            check = observe(job, **options)
+            callback.sent(OP, "delivered", first)
+            return check
+
+        with patch.object(retry, "observe", delivery_between_transactions):
+            with self.assertRaisesRegex(ValueError, "already sent"):
+                retry.sending(OP, undelivered="checked the thread", attempt=1, ticket=first)
+        log, _ = self.records()
+        self.assertEqual([(row[3], row[4]) for row in log],
+                         [("letter sending", None), ("letter sent", "delivered")])
+        self.assertNotIn("ticket", self.ok("status")[0])
+
     def test_late_completion_cannot_claim_a_retry_or_start_confirmation(self):
         self.ok("reserve")
         first = self.ok("sending", OP)["ticket"]

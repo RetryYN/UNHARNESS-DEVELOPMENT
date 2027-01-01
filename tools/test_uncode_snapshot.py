@@ -128,10 +128,11 @@ class Work(Page):
     def test_a_replaced_connection_is_disconnected_until_submission(self):
         self.g.take("ag", self.offer("started"))
         self.confirm("confirmed")
+        self.offer("offered")
         self.g.host.bind(gui.Peer("ag", 2), gui.candidate("ag", gui.TASK).route, "gemini", 610)
         rows, _, _ = self.page(self.g)
         self.assertEqual({k: r["connection"] for k, r in rows.items()},
-                         {"started": "disconnected", "confirmed": "connected"})
+                         {"started": "disconnected", "offered": "disconnected", "confirmed": "connected"})
 
     def test_unstarted_work_past_its_deadline(self):
         self.offer("one")
@@ -292,7 +293,8 @@ class Work(Page):
             with self.subTest(value), self.assertRaisesRegex(ValueError, "recorded time"):
                 bridge._iso(value, 9)
         grants = dict(receipt_delegations=[dict(granted=5), dict(granted=6, revoked=7)])
-        for key in bridge.TIMES:
+        for key in ("issued", "sent", "acknowledged", "started", "confirmed", "received", "stopped",
+                    "expired"):
             bridge._check_times({key: 9, **grants}, 9)
             with self.subTest(key), self.assertRaisesRegex(ValueError, "later than the clock"):
                 bridge._check_times({key: 9}, 8)
@@ -315,6 +317,11 @@ class Work(Page):
             self.assertEqual(len(self.snap(self.g)["sessions"]), 1)  # Open elsewhere: both files exist.
         with self.assertRaisesRegex(ValueError, "closed WAL"):
             self.snap(self.g)
+        rest = self.g.path.with_name(self.g.path.name + "-wal")
+        rest.touch()  # Left by a crash: opening it would still add the other file.
+        with self.assertRaisesRegex(ValueError, "closed WAL"):
+            self.snap(self.g)
+        rest.unlink()
         self.assertEqual([p.name for p in self.g.path.parent.iterdir() if p.name.endswith(("-wal", "-shm"))], [])
 
     def test_failed_write_leaves_no_output_and_no_detail(self):
@@ -336,8 +343,8 @@ class Work(Page):
 
     def test_names_are_not_split_into_letters(self):
         self.offer("one")
-        for projects, environment in ((PROJECT, "pc-1"), ([PROJECT], ["pc-1"]), ([PROJECT], "pc-1 ")):
-            with self.assertRaisesRegex(ValueError, "expected"):
+        for projects, environment in ((PROJECT, "pc-1"), ("ab", "pc-1"), ([PROJECT], ["pc-1"]), ([PROJECT], "pc-1 ")):
+            with self.subTest(projects), self.assertRaisesRegex(ValueError, "expected (distinct|an env)"):
                 bridge.snapshot(self.g.path, *IDS, projects, environment)
 
 

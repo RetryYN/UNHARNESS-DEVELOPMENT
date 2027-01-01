@@ -36,6 +36,7 @@ OPTIONAL = {
     "experiments/independent/test_machine_soak.py": ("Windows counters", 1),
     "experiments/independent/test_supervised.py": ("optional MCP", 2),
     "modules/design_cycle/test_probes.py": ("FFmpeg tools required", 1),
+    "unharness/test_mcp_sdk.py": ("optional MCP SDK 2.0.0", 5),
     "unharness/test_runtime.py": ("optional MCP test SDK", 1),
 }
 

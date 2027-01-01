@@ -26,6 +26,8 @@ CATALOG = json.loads((ROOT / "docs/design/process.json").read_text(encoding="utf
 META = {mcp_stdio.VERSION: mcp_stdio.PROTOCOL, mcp_stdio.CAPABILITIES: {}}
 ELSEWHERE = {"state": "held", "reason": "repository"}
 
+original_target = manifest.target
+
 
 def portable_target(directory):
     # Windows has no O_DIRECTORY. Linux runs the original reader and child.
@@ -196,6 +198,18 @@ class TwoRepositories(RepositoryCase):
         mcp_project.bind_repository(self.entries[0]["db"], *ids[:3], self.root / "alpha")
         right = mcp_project.ProjectReceiver(self.entries[0]["db"], *ids, directory=self.root / "alpha")
         self.assertEqual(right.dispatch("same-op")["state"], "finished")
+
+    def test_platform_without_pinned_reads_refuses_without_claiming(self):
+        limited = SimpleNamespace(**{k: v for k, v in vars(os).items() if k != "O_DIRECTORY"})
+        wire = self.connect()
+        with patch.object(manifest, "target", original_target), patch.object(manifest, "os", limited):
+            self.assertEqual(manifest.check(self.root / "alpha", self.alpha.target), manifest.UNVERIFIED)
+            self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op"),
+                             {"state": "held", "reason": "target_changed", "repository": "alpha"})
+            row, = wire.call("operations", repository="alpha")["unprocessed"]
+            self.assertFalse(row["current"])
+        self.assertEqual(self.launches("alpha"), [])
+        self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op")["state"], "finished")
 
     def test_ambiguous_configuration_is_rejected(self):
         a, b = self.entries

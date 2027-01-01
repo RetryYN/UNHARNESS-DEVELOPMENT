@@ -15,6 +15,8 @@ UNVERIFIED = 11
 def snapshot(directory):
     # The host owns the parent directories. Neither the final directory nor the
     # input file may redirect the check to another project.
+    if not hasattr(os, "O_DIRECTORY"):
+        raise OSError("this platform cannot pin the input")
     root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fd = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)

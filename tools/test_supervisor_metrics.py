@@ -39,6 +39,11 @@ def example(mode="trial"):
     return plan, observed
 
 
+def sealed(plan, records):
+    """As if the recorder had derived these synthetic records."""
+    return records | dict(receipts=metrics.fingerprint(plan, records))
+
+
 class Metrics(unittest.TestCase):
     def test_trial_and_replay(self):
         plan, records = example()
@@ -421,6 +426,16 @@ class Metrics(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.measure(plan, records)
 
+    def test_a_single_reversed_or_empty_window_is_refused(self):
+        for needs in ([], ["A"]):
+            for begin, end in ((50, 10), (10, 10)):
+                plan, records = example()
+                for item, after in zip(plan["changes"], ([], needs, [])):
+                    item["after"] = after
+                records.update(windows=[dict(begin=begin, end=end, eligible={"A": "w"}, running=["A"])])
+                with self.subTest(needs=needs, begin=begin), self.assertRaisesRegex(ValueError, "invalid windows"):
+                    metrics.measure(plan, sealed(plan, records))
+
     def test_windows_exclude_gaps_and_overlap(self):
         plan, records = example()
         records["windows"] = records["windows"][-3:]
@@ -431,6 +446,99 @@ class Metrics(unittest.TestCase):
         records["windows"] *= 2
         with self.assertRaises(ValueError):
             metrics.measure(plan, records)
+
+    def test_running_work_before_a_receipt_is_no_opportunity(self):
+        row = dict(begin=10, end=50, eligible={"A": "w1", "B": "w2", "C": "w3"}, running=["A", "B", "C"])
+
+        def split(after, **received):
+            results = {"A": {}, "B": {}, "C": {}} | {key: dict(received_ms=at) for key, at in received.items()}
+            return metrics.opportunities([row], after, results)
+
+        full = row | dict(blocked={}, unsure={})
+        alone = full | dict(eligible={"A": "w1", "C": "w3"}, running=["A", "C"])
+        early = alone | dict(blocked={"B": "dependency"})
+        self.assertEqual(split({"A": [], "B": []}, A=99), [full])
+        for at, expected in ((9, [full]), (10, [full]), (50, [early]), (51, [early]), (None, [early]),
+                             *((at, [early | dict(end=at), full | dict(begin=at)]) for at in (11, 30, 49))):
+            with self.subTest(at=at):
+                self.assertEqual(split({"B": ["A"]}, A=at), expected)
+        # Without a valid trace of A, nobody knows. Another receipt still to come settles it.
+        self.assertEqual(split({"B": ["A"]}), [alone | dict(unsure={"B": True})])
+        self.assertEqual(split({"B": ["A", "C"]}, C=30),
+                         [early | dict(end=30), alone | dict(begin=30, unsure={"B": True})])
+
+    def test_indirect_prerequisites_are_declared_as_well(self):
+        plan, _ = example()
+        for item, needs in zip(plan["changes"], (["B"], ["C"], [])):
+            item["after"] = needs
+        self.assertEqual(metrics.prerequisites(plan["changes"]), {"A": ["B", "C"], "B": ["C"], "C": []})
+        del plan["changes"][2]["after"]
+        self.assertEqual(metrics.prerequisites(plan["changes"]), {"A": ["B", "C"], "B": ["C"]})
+
+    def test_a_broken_record_only_affects_the_work_that_needs_it(self):
+        broken = (lambda run: None, lambda run: [], lambda run: 1, lambda run: "", lambda run: run.update(complete=False) or run,
+                  lambda run: run["events"][5].update(independent=False) or run,
+                  lambda run: run["events"][-1].update(at=999) or run, lambda run: run["events"][-1].update(at=None) or run)
+        for n, damage in enumerate(broken):
+            plan, records = example()
+            for item, needs in zip(plan["changes"], ([], ["A"], [])):
+                item["after"] = needs
+            records.update(windows=[
+                dict(begin=0, end=10, eligible={}, running=[], blocked={"C": "worker"}, unsure=["B"]),
+                dict(begin=10, end=26, eligible={"B": "w2"}, running=["B"], blocked={"C": "worker"}),
+                dict(begin=26, end=62, eligible={}, running=[], blocked={"C": "worker"}),
+                dict(begin=62, end=78, eligible={"C": "w3"}, running=["C"]), dict(begin=78, end=100, eligible={}, running=[])])
+            records["changes"]["A"] = damage(records["changes"]["A"])
+            report = metrics.measure(plan, sealed(plan, records))
+            states = [row["state"] for row in report["changes"].values()]
+            with self.subTest(n=n):
+                self.assertEqual(states[1:], ["prerequisite-unknown", "autonomous"])
+                self.assertNotIn(states[0], ("autonomous", "assisted"))
+                self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("unknown", 100))
+
+    def test_an_early_start_needs_a_prerequisite(self):
+        plan, records = example()
+        for item in plan["changes"]:
+            item["after"] = []
+        records["changes"]["B"]["started_early"] = True
+        self.assertEqual(metrics.measure(plan, records)["autonomous"], 3)
+
+    def test_the_recorder_can_name_idle_work_of_unknown_order(self):
+        plan, records = example()
+        for item, needs in zip(plan["changes"], ([], [], ["A"])):
+            item["after"] = needs
+        records["changes"]["A"].update(complete=False, events=[])  # A cannot be judged, and C never starts.
+        records["changes"]["C"]["events"] = records["changes"]["C"]["events"][:1]
+        def rows(**extra):  # B keeps to its own start and completion.
+            return [dict(begin=begin, end=end, eligible=dict.fromkeys(running or idle, "w2"), running=running,
+                         blocked={"A": "worker"}) | extra
+                    for begin, end, idle, running in ((0, 10, ["B"], []), (10, 26, [], ["B"]), (26, 100, [], []))]
+        for extra, expected in ((dict(blocked={"A": "worker", "C": "worker"}), ("none", 0)), (dict(unsure=["C"]), ("unknown", 100))):
+            with self.subTest(extra=extra):
+                report = metrics.measure(plan, sealed(plan, records | dict(windows=rows(**extra))))
+                self.assertEqual((report["parallel_use"], report["undecided_ms"]), expected)
+        for unsure in (["A"], ["B"], ["X"], ["C", "C"], "C", None):
+            with self.subTest(unsure=unsure), self.assertRaisesRegex(ValueError, "unsure"):
+                metrics.measure(plan, sealed(plan, records | dict(windows=rows(unsure=unsure))))
+
+    def test_a_plan_without_prerequisites_ignores_the_unsure_field(self):
+        for declared in (False, True):
+            plan, records = example("live")
+            for item in plan["changes"] if declared else ():
+                item["after"] = []
+            plain = metrics.measure(plan, records)
+            self.assertTrue(plain["consecutive"])
+            for unsure in (["C"], ["A"], "anything", None):
+                records["windows"][0]["unsure"] = unsure
+                with self.subTest(declared=declared, unsure=unsure):
+                    self.assertEqual(metrics.measure(plan, records), plain)
+
+    def test_an_assisted_change_out_of_order_is_named_as_well(self):
+        results = {"A": dict(state="autonomous", started_ms=1, received_ms=9),
+                   **{key: dict(state=key, started_ms=8, received_ms=20) for key in ("assisted", "repair")}}
+        metrics.reconcile_order(results, {"A": [], "assisted": ["A"], "repair": ["A"]}, {})
+        self.assertEqual([row["state"] for row in results.values()],
+                         ["autonomous", "started-before-prerequisite", "repair"])
 
     def test_unexplained_waiting_is_undecided(self):
         plan, records = example("live")

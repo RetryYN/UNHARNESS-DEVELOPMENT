@@ -523,6 +523,16 @@ class RunCase(unittest.TestCase):
             self.assertIsNone(entry["target"])
             self.assertFalse(entry["current"])
 
+        # A valid ticket encoded as BLOB (not TEXT) must still be isolated as reconcile.
+        blob_t = replace(self.t, operation="blob-ticket", reservation="lease-bt")
+        self.ctrl.register(blob_t)
+        with r.transaction(self.path) as db:
+            db.execute("UPDATE tasks SET ticket=? WHERE ns=? AND actor=? AND op='blob-ticket'",
+                       (blob_t.encode().encode("utf-8"), blob_t.namespace, blob_t.actor))
+        bt_entries = [x for x in self.rec.operations()["unresolved"] if x["operation"] == "blob-ticket"]
+        self.assertEqual(bt_entries, [{"state": "reconcile", "operation": "blob-ticket",
+                                       "target": None, "current": False}])
+
         # Missing required tables with zero rows for this actor must reconcile.
         for table in ("hidden_history", "launches", "tasks"):
             copy_path = self.path.with_name(f"missing-{table}.sqlite")
@@ -548,3 +558,204 @@ class RunCase(unittest.TestCase):
             db.execute("CREATE TABLE watch_pair (id TEXT PRIMARY KEY)")
             db.execute("INSERT INTO watch_pair VALUES('rev-b')")
         self.assertEqual(r.Receiver(paired, *self.ids).operations(), {"state": "reconcile"})
+
+        # Extra empty CLI argument must fail; missing ledger must not be created.
+        cli = [sys.executable, "-B", str(Path(r.__file__).resolve()), str(self.path), *self.ids, "operations"]
+        empty_arg = subprocess.run([*cli, ""], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(empty_arg.returncode, 0)
+        missing = self.path.with_name("does-not-exist.sqlite")
+        self.assertEqual(r.Receiver(missing, *self.ids).operations(), {"state": "reconcile"})
+        self.assertFalse(missing.exists())
+
+        # Host verifier raising ValueError, KeyError or SubprocessError reconciles cleanly.
+        for exc in (ValueError("bad"), KeyError("bad"), subprocess.SubprocessError("bad")):
+            def fail_verify(err=exc):
+                raise err
+            self.assertEqual(r.Receiver(self.path, *self.ids, verify=fail_verify).operations(),
+                             {"state": "reconcile"})
+
+    def test_operations_matrix_of_corrupt_columns_keeps_healthy_rows(self):
+        import handoff as ho
+        scope = ho.Scope("p", "r", "sub", "dep", ho.platform.python_version(), r.COMMANDS["test"], ("alice",))
+        base = r.baseline()
+        pinned = ho.pin(scope, 1, base)
+        scoped = replace(self.t, operation="scoped", reservation="lease-scoped", target=pinned)
+        self.ctrl.register(scoped)
+        ho.observe(self.path, scoped, scope, 1)
+        with r.transaction(self.path) as db:
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-scoped','finished',1,2,0)",
+                       (scoped.namespace, scoped.actor, "scoped", self.t.pool))
+        self.assertEqual(self.rec.operations()["confirmed"][0]["current"], True)
+        self.assertEqual(r.Receiver(self.path, *self.ids, verify=lambda: base).operations()["confirmed"][0]["current"],
+                         True)
+        # Same base but different observed generation must yield current=False (not base-only check).
+        ho.observe(self.path, scoped, scope, 2)
+        self.assertEqual(self.rec.operations()["confirmed"][0]["current"], False)
+        with r.transaction(self.path) as db:
+            db.execute("UPDATE observed SET seq=1 WHERE ns=? AND run=? AND step=?",
+                       (scoped.namespace, scoped.run, scoped.step))
+
+        # Matrix: type mismatch, invalid UTF-8 text, deep JSON nesting, NULL across columns.
+        bad_values = [
+            ("blob", b"\x78\xff"),
+            ("int", 123),
+            ("bad-utf8", "SQL:CAST(x'7bff7d' AS TEXT)"),
+            ("deep", "[" * 3000),
+            ("null", None),
+        ]
+        cli_base = [sys.executable, "-B", str(Path(r.__file__).resolve())]
+        for table, column, need_launch in (
+            ("tasks", "op", False),
+            ("tasks", "ticket", False),
+            ("launches", "state", True),
+            ("launches", "started", True),
+            ("launches", "finished", True),
+            ("launches", "code", True),
+            ("observed", "data", True),
+        ):
+            for label, val in bad_values:
+                if column in ("ticket", "data") and val is None:
+                    continue  # NOT NULL schema constraint rejects NULL tickets and observed.data.
+                if table == "launches" and column in ("finished", "code") and label == "int":
+                    val = "abc"  # Integer is valid for finished/code; use text for type mismatch.
+                copy_path = self.path.with_name(f"corrupt-{table}-{column}-{label}.sqlite")
+                copy_path.write_bytes(self.path.read_bytes())
+                target_op = "scoped" if table == "observed" else "badrow"
+                with r.closing(r.sqlite3.connect(copy_path)) as db:
+                    if table != "observed":
+                        bad_t = replace(self.t, operation="badrow", reservation="lease-bad")
+                        db.execute("INSERT INTO tasks VALUES(?,?,?,?)",
+                                   (bad_t.namespace, bad_t.actor, "badrow", bad_t.encode()))
+                        if need_launch:
+                            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-bad','finished',1,2,0)",
+                                       (bad_t.namespace, bad_t.actor, "badrow", bad_t.pool))
+                    expr = val[4:] if isinstance(val, str) and val.startswith("SQL:") else "?"
+                    params = () if expr != "?" else (val,)
+                    if table == "observed":
+                        db.execute(f"UPDATE observed SET {column}={expr} WHERE ns=? AND run=? AND step=?",
+                                   (*params, scoped.namespace, scoped.run, scoped.step))
+                    else:
+                        db.execute(f"UPDATE {table} SET {column}={expr} WHERE ns=? AND actor=? AND op=?",
+                                   (*params, self.t.namespace, self.t.actor, target_op))
+                    db.commit()
+
+                api_res = r.Receiver(copy_path, *self.ids).operations()
+                cli_proc = subprocess.run([*cli_base, str(copy_path), *self.ids, "operations"],
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                self.assertEqual(cli_proc.returncode, 0, (table, column, label, cli_proc.stderr))
+                cli_res = json.loads(cli_proc.stdout)
+                self.assertEqual(api_res, cli_res, (table, column, label))
+                self.assertEqual(api_res["state"], "listed")
+                self.assertEqual([x["operation"] for x in api_res["unprocessed"]], ["op"])
+                if table == "observed":
+                    conf = api_res["confirmed"]
+                    self.assertEqual(len(conf), 1)
+                    self.assertEqual(conf[0]["operation"], "scoped")
+                    self.assertEqual(conf[0]["target"], pinned)
+                    self.assertEqual(conf[0]["code"], 0)
+                    self.assertFalse(conf[0]["current"])
+                elif table == "tasks" and column == "op" and label in ("blob", "bad-utf8", "null"):
+                    bad_entries = [x for x in api_res["unresolved"] if x["operation"] is None]
+                    self.assertEqual(bad_entries, [{"state": "reconcile", "operation": None,
+                                                    "target": None, "current": False}])
+                else:
+                    expected_op = str(val) if table == "tasks" and column == "op" else "badrow"
+                    bad_entries = [x for x in api_res["unresolved"] if x["operation"] == expected_op]
+                    self.assertEqual(len(bad_entries), 1, (table, column, label, api_res))
+                    self.assertEqual(bad_entries[0]["state"], "reconcile")
+
+        # Missing observed table with a scope-v1 row isolates only current=False.
+        no_obs = self.path.with_name("no-observed.sqlite")
+        no_obs.write_bytes(self.path.read_bytes())
+        with r.transaction(no_obs) as db:
+            db.execute("DROP TABLE observed")
+        res = r.Receiver(no_obs, *self.ids).operations()
+        self.assertEqual(res["state"], "listed")
+        self.assertEqual([x["operation"] for x in res["unprocessed"]], ["op"])
+        self.assertEqual([x["operation"] for x in res["confirmed"]], ["scoped"])
+        self.assertEqual(res["confirmed"][0]["target"], pinned)
+        self.assertFalse(res["confirmed"][0]["current"])
+
+    def test_operations_hides_corrupt_hidden_history_rows(self):
+        cases = [
+            ("ticket-utf8", "UPDATE tasks SET ticket=CAST(x'7bff7d' AS TEXT) WHERE op='secret-h'"),
+            ("ticket-blob", "UPDATE tasks SET ticket=x'01ff' WHERE op='secret-h'"),
+            ("ticket-deep", f"UPDATE tasks SET ticket='{'[' * 3000}' WHERE op='secret-h'"),
+            ("op-utf8",
+             "UPDATE hidden_history SET op=CAST(x'62ff' AS TEXT) WHERE op='secret-h';"
+             "UPDATE tasks SET op=CAST(x'62ff' AS TEXT) WHERE op='secret-h'"),
+            ("op-blob",
+             "UPDATE hidden_history SET op=x'62ff' WHERE op='secret-h';"
+             "UPDATE tasks SET op=x'62ff' WHERE op='secret-h'"),
+            ("state-utf8", "UPDATE launches SET state=CAST(x'ff' AS TEXT) WHERE op='secret-h'"),
+            ("state-blob", "UPDATE launches SET state=x'ff' WHERE op='secret-h'"),
+        ]
+        for label, sql in cases:
+            copy_path = self.path.with_name(f"hidden-{label}.sqlite")
+            copy_path.write_bytes(self.path.read_bytes())
+            hidden = replace(self.t, operation="secret-h", reservation="lease-sh")
+            ctrl = r.Control(copy_path)
+            ctrl.register(hidden)
+            ctrl.set_history(hidden, readable=False)
+            with r.closing(r.sqlite3.connect(copy_path)) as db:
+                db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-sh','finished',1,2,0)",
+                           (hidden.namespace, hidden.actor, "secret-h", self.t.pool))
+                for stmt in sql.split(";"):
+                    db.execute(stmt)
+                db.commit()
+            listed = r.Receiver(copy_path, *self.ids).operations()
+            self.assertEqual(listed, {
+                "state": "listed",
+                "unprocessed": [{"state": "unprocessed", "operation": "op",
+                                 "target": self.t.target, "current": True}],
+                "confirmed": [],
+                "unresolved": [],
+            }, label)
+
+    def test_operations_rejects_incomplete_or_inconsistent_launches_and_reads_snapshot(self):
+        self.ctrl.limit(self.t, 10)
+        bad_launches = {
+            "no-started": ("finished", None, 2, 0),
+            "no-finished": ("finished", 1, None, 0),
+            "no-code": ("finished", 1, 2, None),
+            "reversed-time": ("finished", 5, 2, 0),
+            "null-state": (None, 1, 2, 0),
+            "upper-state": ("FINISHED", 1, 2, 0),
+            "blob-code": ("stopped", 1, 2, b"\xff"),
+        }
+        for name, (state, started, finished, code) in bad_launches.items():
+            t = replace(self.t, operation=name, reservation=f"lease-{name}")
+            self.ctrl.register(t)
+            with r.transaction(self.path) as db:
+                db.execute("INSERT INTO launches VALUES(?,?,?,?,?,?,?,?,?)",
+                           (t.namespace, t.actor, name, t.pool, t.reservation, state, started, finished, code))
+        listed = self.rec.operations()
+        self.assertEqual(listed["confirmed"], [])
+        self.assertEqual([x["operation"] for x in listed["unprocessed"]], ["op"])
+        unresolved = {x["operation"]: x["state"] for x in listed["unresolved"]}
+        self.assertEqual(unresolved, {name: "reconcile" for name in bad_launches})
+
+        # Uncommitted BEGIN IMMEDIATE write must not block or leak into operations().
+        with r.closing(r.sqlite3.connect(self.path, isolation_level=None, timeout=3)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("INSERT INTO tasks VALUES(?,?,?,?)",
+                           (self.t.namespace, self.t.actor, "uncommitted",
+                            replace(self.t, operation="uncommitted", reservation="lease-u").encode()))
+            snap = self.rec.operations()
+            writer.execute("ROLLBACK")
+        self.assertEqual([x["operation"] for x in snap["unprocessed"]], ["op"])
+
+        # A commit from another connection after BEGIN must not leak into the same WAL read snapshot.
+        with r.closing(r.sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        orig_check_pair = r.check_pair
+        def inject_commit(db):
+            res = orig_check_pair(db)
+            late = replace(self.t, operation="late-commit", reservation="lease-late")
+            with r.closing(r.sqlite3.connect(self.path, isolation_level=None, timeout=3)) as other:
+                other.execute("INSERT INTO tasks VALUES(?,?,?,?)",
+                              (late.namespace, late.actor, late.operation, late.encode()))
+            return res
+        with patch.object(r, "check_pair", side_effect=inject_commit):
+            snap_mid = self.rec.operations()
+        self.assertEqual([x["operation"] for x in snap_mid["unprocessed"]], ["op"])

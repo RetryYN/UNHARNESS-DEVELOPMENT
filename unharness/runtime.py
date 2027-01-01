@@ -420,7 +420,10 @@ class Receiver:
 
     def operations(self):
         """List this actor's visible operations without starting, claiming or settling anything."""
+        if not Path(self.path).is_file():
+            return {"state": "reconcile"}
         groups = {"unprocessed": [], "confirmed": [], "unresolved": []}
+        states = ("claimed", "running", "finished", "stopped", "timeout", "historical", "unused")
         try:
             base = baseline() if self.verify is None else self.verify()
             with closing(sqlite3.connect(self.path, timeout=3)) as db:
@@ -429,32 +432,66 @@ class Receiver:
                 check_pair(db)
                 for table in ("hidden_history", "launches"):
                     db.execute(f"SELECT 1 FROM {table} LIMIT 0")
-                for row in db.execute("SELECT op,ticket FROM tasks WHERE ns=? AND actor=? ORDER BY op",
-                                      self.identity).fetchall():
-                    key = (*self.identity, row["op"])
-                    if not available_task(db, key):
+                rows = db.execute("SELECT typeof(op),CAST(op AS BLOB),typeof(ticket),CAST(ticket AS BLOB) "
+                                  "FROM tasks WHERE ns=? AND actor=? ORDER BY op", self.identity).fetchall()
+                for op_type, op_raw, ticket_type, ticket_raw in rows:
+                    hidden = ("op IS NULL", self.identity) if op_raw is None else (
+                        "CAST(op AS BLOB)=?", (*self.identity, op_raw))
+                    if db.execute(f"SELECT 1 FROM hidden_history WHERE ns=? AND actor=? AND {hidden[0]}",
+                                  hidden[1]).fetchone():
                         continue
-                    target = None
-                    current = None
                     try:
-                        t = Ticket(**json.loads(row["ticket"]))
-                        if (t.namespace, t.actor, t.operation) != key or t.encode() != row["ticket"]:
+                        if op_type != "text":
+                            raise ValueError("invalid op")
+                        op = op_raw.decode("utf-8")
+                    except (UnicodeDecodeError, ValueError):
+                        groups["unresolved"].append({"state": "reconcile", "operation": None,
+                                                     "target": None, "current": False})
+                        continue
+                    key = (*self.identity, op)
+                    try:
+                        if ticket_type != "text":
+                            raise ValueError("invalid ticket")
+                        raw_ticket = ticket_raw.decode("utf-8")
+                        t = Ticket(**json.loads(raw_ticket))
+                        if (t.namespace, t.actor, t.operation) != key or t.encode() != raw_ticket:
                             raise ValueError("registration mismatch")
                         target = t.target
-                        current = current_target(db, t, verify=lambda: base) if target.startswith("scope-v1:") else base
-                        receipt = existing(db, key)
-                        if receipt is not None and receipt["state"] == "finished" and any(
-                                type(receipt[k]) is not int for k in ("started", "finished", "code")):
-                            receipt = {"state": "reconcile"}
-                    except (TypeError, ValueError, KeyError):
-                        receipt, target = {"state": "reconcile"}, None
-                    if receipt is None:
+                    except (TypeError, ValueError, KeyError, UnicodeDecodeError, RecursionError):
+                        groups["unresolved"].append({"state": "reconcile", "operation": op,
+                                                     "target": None, "current": False})
+                        continue
+                    try:
+                        latest = current_target(db, t, verify=lambda: base) if target.startswith("scope-v1:") else base
+                        current = target == latest
+                    except (sqlite3.Error, TypeError, ValueError, KeyError, RecursionError):
+                        current = False
+                    lrow = db.execute("SELECT typeof(state),CAST(state AS BLOB),"
+                                      "typeof(started),CASE WHEN typeof(started)='integer' THEN started END,"
+                                      "typeof(finished),CASE WHEN typeof(finished)='integer' THEN finished END,"
+                                      "typeof(code),CASE WHEN typeof(code)='integer' THEN code END "
+                                      "FROM launches WHERE ns=? AND actor=? AND op=?", key).fetchone()
+                    if lrow is None:
                         group, receipt = "unprocessed", {"state": "unprocessed"}
                     else:
+                        st_type, st_raw, *fields = lrow
+                        try:
+                            if st_type != "text":
+                                raise ValueError("invalid state")
+                            state = st_raw.decode("utf-8")
+                            vals = fields[1::2]
+                            if (state not in states
+                                    or any(ft not in ("null", "integer") or (v is not None and type(v) is not int)
+                                           for ft, v in zip(fields[0::2], vals))
+                                    or (state == "finished" and (
+                                        any(type(v) is not int for v in vals) or vals[1] < vals[0]))):
+                                raise ValueError("invalid receipt")
+                            receipt = dict(zip(("state", "started", "finished", "code"), (state, *vals)))
+                        except (UnicodeDecodeError, ValueError):
+                            receipt = {"state": "reconcile"}
                         group = "confirmed" if receipt["state"] == "finished" else "unresolved"
-                    groups[group].append(dict(receipt, operation=row["op"], target=target,
-                                              current=target is not None and target == current))
-        except (sqlite3.Error, OSError):
+                    groups[group].append(dict(receipt, operation=op, target=target, current=current))
+        except (sqlite3.Error, OSError, ValueError, KeyError, subprocess.SubprocessError):
             return {"state": "reconcile"}
         return dict(groups, state="listed")
 

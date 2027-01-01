@@ -560,9 +560,30 @@ class Recovery(unittest.TestCase):
         state = self.saved.with_name("live.sqlite3")
         with patch.object(feed, "timing", lambda *args: dict(repo=REPO, observed_ms=7)):
             self.offered(state)
-        with patch.object(feed, "timing", lambda *args: dict(status=feed.UNKNOWN)):
+        with patch.object(feed, "timing", return_value=dict(status=feed.UNKNOWN)) as measure:
             self.offered(state)
+        self.assertEqual(measure.call_args.args[3], dict(repo=REPO, observed_ms=7))
         self.assertEqual(feed.Position(state, REPO).load()[1]["timing"], dict(repo=REPO, observed_ms=7))
+
+    def test_position_moves_alone_when_nothing_is_detected(self):
+        state = self.saved.with_name("position.sqlite3")
+        first, _ = self.offered(state)
+        self.accept(state, first)
+        self.rows[102] = dict(issue(102), state="closed", pull_request={}, html_url=f"https://github.com/{REPO}/pull/102")
+        mark, rows = self.offered(state)
+        self.assertNotEqual(mark, first)
+        self.assertEqual((rows, feed.Position(state, REPO).load()[0]), ([], mark))
+
+    def test_interrupted_change_leaves_the_position(self):
+        position = feed.Position(self.saved.with_name("position.sqlite3"), REPO)
+        mark = position.offer(None, dict(repo=REPO, issues={}, last=0, gaps=[]), {}, True)
+
+        def broken(db, rows):
+            db.execute("delete from position")
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            position._change(broken)
+        self.assertEqual(position.load()[0], mark)
 
     def test_position_arguments_exclude_replay_and_hand_over(self):
         for extra in (["--state", "s", "--previous", "p"], ["--state", "s", "--snapshot", "p"], ["--accept", "r"],

@@ -399,6 +399,8 @@ class Supervisor:
         """Trusted adapter already verified actual model family, actor, permissions and scope."""
         checked_family, route_key = self._checked_bind(peer, route, family, expires, channel)
         with transaction(self.path) as db:
+            # A waiting successor must not displace a live peer after its own lease ends.
+            _expect(expires > self.clock(), "unknown identity or lease")
             self._bind_row(db, peer, checked_family, route_key, expires, channel)
         return Session(self, peer)
 

@@ -150,7 +150,8 @@ class Work(Page):
         self.g.host.expire("one", 1, unused_proof="unused")
         rows, shown, _ = self.page(self.g)
         self.assertEqual((rows["one"]["worker"], rows["one"]["next"]), (None, dict(assigned=False)))
-        self.assertIn("未対応の値（expired）", shown["one"])
+        self.assertIn('badge wait">期限切れ・未着手', shown["one"])
+        self.assertNotIn("未対応の値", shown["one"])
         self.assertIn("担当なし", shown["one"])
 
     def test_switch_shows_only_the_current_assignment(self):

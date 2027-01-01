@@ -96,6 +96,7 @@ class _Unavailable(ValueError):
     """An individual old or unverified assignment, never a dead session or a decoder error."""
 
 
+_DAMAGED = ValueError, TypeError, KeyError, AttributeError, RecursionError  # Never a database error.
 _UNSTARTED = ("prepared", "offered", "acknowledged")
 _RUNNING = ("started", "submitted", "confirmed")
 
@@ -273,6 +274,35 @@ def _check_reviewer(db, host, job):
         authors = _recorded_authors(db, host.scope, job["brief"]["request"], job["target"])
         _expect(authors is not None, "unconfirmed-authors")
         _expect(all(a != job["actor"] and f != job["family"] for a, f in authors), "reviewer not independent")
+
+
+def _same_origin(job):
+    """The source alone opens a result to a peer, so compare it with the request fixed at assignment."""
+    source, _, task = json.loads(job["fixed"])
+    return (source, task["operation"], task["target"], task["purpose"]) == (
+        job["source"], job["operation"], job["target"], job["purpose"])
+
+
+def _receipt(db, scope, job):
+    """A recorded receipt, or None unless the assignment and the notice saved with it agree."""
+    history = job.get("receipt_delegations")
+    receiver, receipt = job["source"], None
+    if history:
+        grant = ReceiptDelegation.from_record(history[-1]["grant"])
+        receiver = grant.recipient.actor
+        receipt = dict(actor=receiver, epoch=grant.recipient.epoch, approval=grant.approval)
+    decisions = ("pass", "fail") if job["purpose"] == "review" else ("done",)
+    if (job["phase"] != "received" or job.get("receipt") != receipt or not count(job["received"])
+            or job["decision"] not in decisions or job["report"] != job["decision"]):
+        return None
+    key = scope, job["operation"], job["generation"]
+    saved = db.execute("""SELECT count(*), sum(sender=? AND recipient=? AND item=?) FROM gui_mail
+        WHERE scope=? AND operation=? AND generation=? AND kind='received'""",
+                       (ref(receiver), ref(job["actor"]), ref(job["submission"]), *key)).fetchone()
+    if saved[:] != (1, 1):
+        return None
+    return dict(target=job["target"], purpose=job["purpose"], decision=job["decision"], run=ref(job["run"]),
+                evidence=job["submission"], receiver=receiver, received=job["received"])
 
 
 class Supervisor:
@@ -980,6 +1010,42 @@ class Session:
                     if job["phase"] == "stopped":
                         result[-1]["resume"] = _resume(job, self.host.clock())
             return result
+
+    def _readable(self, db, operation, generation):
+        """Only what `view`, or `receive` called again, would still answer on this connection."""
+        try:
+            return self._get(db, operation, generation)
+        except _Unavailable:
+            job, grant = self._recipient(db, operation, generation)
+            _expect(grant and self.host.verify(job) and job.get("receipt") == dict(
+                actor=self.peer.actor, epoch=self.peer.epoch, approval=grant.approval), "not assigned")
+            return job
+
+    def received(self):
+        """Find received results again. Absence is no evidence: what this peer may not read is never hinted at."""
+        scope, result = self.host.scope, []
+        with transaction(self.host.path) as db:
+            noted = {(op, gen) for op, gen in db.execute(
+                "SELECT operation,generation FROM gui_mail WHERE scope=? AND kind='received'", (scope,))}
+            # Undecodable text must not end the list for everyone, so read the bytes first.
+            for op, gen, raw in db.execute("""SELECT operation,max(generation),CAST(data AS BLOB) FROM gui_jobs
+                WHERE scope=? GROUP BY operation""", (scope,)):
+                try:
+                    if json.loads(raw).get("phase") != "received" and (op, gen) not in noted:
+                        continue
+                    job = self._readable(db, op, gen)
+                    _expect(_same_origin(job), "unknown origin")
+                except _DAMAGED:
+                    continue
+                try:
+                    found = _receipt(db, scope, job)
+                except _DAMAGED:
+                    found = None
+                result.append(dict(found or {}, operation=op, generation=gen,
+                                   state="received" if found else "unknown"))
+            # A lease that ended, even meanwhile, hid the rest. Refuse instead of returning a part.
+            _current(db, scope, self.peer, self.host.clock())
+        return result
 
     def view(self, operation, generation):
         with transaction(self.host.path) as db:

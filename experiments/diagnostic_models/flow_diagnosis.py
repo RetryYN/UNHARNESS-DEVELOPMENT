@@ -74,11 +74,11 @@ def report():
                 for name in ("sender_loss", "receiver_loss")]
     coverage = contrast(observed, [predictions["link"], predictions["receiver"]])
     return {"section_coverage": coverage,
-            "scope": "合成例。受入の合格ではない。旧 F-017 / AT-22 の資料に由来。現行の対応は UH-32〜35 / F-032〜035 / AT-41〜44。",
+            "scope": "synthetic example, not acceptance; derived from legacy F-017/AT-22; see UH-32..35 / F-032..035 / AT-41..44",
             "demand_mb_per_second": DEMAND,
             "buffer_mb_per_queue": BUFFER_MB, "timeline_columns": COLUMNS,
             "predictions": predictions, "diagnoses": results, "changes": changes}
 
 
 if __name__ == "__main__":
-    print(json.dumps(report(), indent=2, ensure_ascii=False, allow_nan=False))
+    print(json.dumps(report(), indent=2, allow_nan=False))

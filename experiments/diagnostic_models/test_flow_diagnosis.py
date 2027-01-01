@@ -1,5 +1,6 @@
 """Regression for the synthetic capacity experiment, legacy F-017 / AT-22."""
 import json
+import os
 import re
 import subprocess
 import sys
@@ -114,12 +115,13 @@ class FlowDiagnosis(unittest.TestCase):
 
     def test_scope_text_and_no_pass_claim_in_actual_output(self):
         proc = subprocess.run([sys.executable, "-B", str(HERE / "flow_diagnosis.py")],
-                              capture_output=True, text=True, encoding="utf-8", check=True)
+                              capture_output=True, text=True, encoding="ascii", check=True)
+        self.assertTrue(proc.stdout.isascii())
         cli_data = json.loads(proc.stdout)
         self.assertEqual(cli_data, self.run_data)
         scope = cli_data["scope"]
-        for phrase in ("合成例", "受入の合格ではない", "旧 F-017 / AT-22",
-                       "UH-32〜35", "F-032〜035", "AT-41〜44"):
+        for phrase in ("synthetic example", "not acceptance", "legacy F-017/AT-22",
+                       "UH-32..35", "F-032..035", "AT-41..44"):
             self.assertIn(phrase, scope)
 
         def walk(node):
@@ -133,13 +135,19 @@ class FlowDiagnosis(unittest.TestCase):
 
         for _, value in walk(cli_data):
             self.assertNotIsInstance(value, bool)
-        serialized = json.dumps(cli_data, ensure_ascii=False, allow_nan=False)
+        serialized = json.dumps(cli_data, allow_nan=False)
         self.assertEqual(
             re.findall(r"\b(pass|passed|passing|accepted|qualified|approved|verified|certified|success)\b",
                        serialized, re.IGNORECASE),
             [],
         )
-        self.assertEqual(serialized.replace("受入の合格ではない", "").count("合格"), 0)
+
+    def test_cli_succeeds_under_cp1252_and_ascii_stdout(self):
+        for enc in ("cp1252", "ascii"):
+            env = {**os.environ, "PYTHONIOENCODING": enc}
+            proc = subprocess.run([sys.executable, "-B", str(HERE / "flow_diagnosis.py")],
+                                  capture_output=True, text=True, encoding=enc, env=env, check=True)
+            self.assertEqual(json.loads(proc.stdout), self.run_data)
 
     def test_numeric_values_match_baseline_commit(self):
         self.assertEqual(self.run_data["demand_mb_per_second"], [2, 2, 2, 2, 0, 0])

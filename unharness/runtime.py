@@ -418,6 +418,46 @@ class Receiver:
         except (sqlite3.Error, OSError):
             return {"state": "reconcile"}
 
+    def operations(self):
+        """List this actor's visible operations without starting, claiming or settling anything."""
+        groups = {"unprocessed": [], "confirmed": [], "unresolved": []}
+        try:
+            base = baseline() if self.verify is None else self.verify()
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                check_pair(db)
+                for table in ("hidden_history", "launches"):
+                    db.execute(f"SELECT 1 FROM {table} LIMIT 0")
+                for row in db.execute("SELECT op,ticket FROM tasks WHERE ns=? AND actor=? ORDER BY op",
+                                      self.identity).fetchall():
+                    key = (*self.identity, row["op"])
+                    if not available_task(db, key):
+                        continue
+                    target = None
+                    current = None
+                    try:
+                        t = Ticket(**json.loads(row["ticket"]))
+                        if (t.namespace, t.actor, t.operation) != key or t.encode() != row["ticket"]:
+                            raise ValueError("registration mismatch")
+                        target = t.target
+                        current = current_target(db, t, verify=lambda: base) if target.startswith("scope-v1:") else base
+                        receipt = existing(db, key)
+                        if receipt is not None and receipt["state"] == "finished" and any(
+                                type(receipt[k]) is not int for k in ("started", "finished", "code")):
+                            receipt = {"state": "reconcile"}
+                    except (TypeError, ValueError, KeyError):
+                        receipt, target = {"state": "reconcile"}, None
+                    if receipt is None:
+                        group, receipt = "unprocessed", {"state": "unprocessed"}
+                    else:
+                        group = "confirmed" if receipt["state"] == "finished" else "unresolved"
+                    groups[group].append(dict(receipt, operation=row["op"], target=target,
+                                              current=target is not None and target == current))
+        except (sqlite3.Error, OSError):
+            return {"state": "reconcile"}
+        return dict(groups, state="listed")
+
     def _command(self, t):
         return (COMMANDS if self._commands is None else self._commands)[t.step]
 
@@ -664,12 +704,16 @@ def main(*, verify=None, witness=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("db", type=Path)
     parser.add_argument("identity", nargs=4, metavar="ID", help="host-bound tenant contract project actor")
-    parser.add_argument("command", choices=("dispatch", "status", "stdio"))
+    parser.add_argument("command", choices=("dispatch", "status", "operations", "stdio"))
     parser.add_argument("operation", nargs="?")
     args = parser.parse_args()
     receiver = Receiver(args.db, *args.identity, verify=verify, witness=witness)
     if args.command == "stdio":
         serve(receiver)
+    elif args.command == "operations":
+        if args.operation is not None:
+            parser.error("operations takes no operation")
+        print(json.dumps(receiver.operations()))
     elif not args.operation:
         parser.error("operation required")
     else:

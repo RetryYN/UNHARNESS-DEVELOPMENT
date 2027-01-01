@@ -373,3 +373,178 @@ class RunCase(unittest.TestCase):
         row = json.loads(subprocess.check_output([*cli, "dispatch", "r"]))
         self.assertEqual(row, self.rec.status("r"))
         self.assertEqual(len(self.launches()), 2)
+
+    def test_operations_groups_confirmed_unprocessed_and_failure(self):
+        pending = replace(self.t, operation="pending", reservation="lease-p")
+        fail = replace(self.t, operation="fail", reservation="lease-f")
+        self.ctrl.limit(self.t, 3)
+        self.ctrl.register(pending)
+        with patch.dict(r.COMMANDS, test=("-c", "pass")):
+            ok_receipt = self.rec.dispatch("op")
+        self.allow(fail)
+        with patch.dict(r.COMMANDS, test=("-c", "raise SystemExit(2)")):
+            fail_receipt = self.rec.dispatch("fail")
+
+        expected = {
+            "state": "listed",
+            "unprocessed": [{"state": "unprocessed", "operation": "pending",
+                             "target": self.t.target, "current": True}],
+            "confirmed": [
+                dict(fail_receipt, operation="fail", target=self.t.target, current=True),
+                dict(ok_receipt, operation="op", target=self.t.target, current=True),
+            ],
+            "unresolved": [],
+        }
+        self.assertEqual(self.rec.operations(), expected)
+        cli = [sys.executable, "-B", str(Path(r.__file__).resolve()), str(self.path), *self.ids, "operations"]
+        self.assertEqual(json.loads(subprocess.check_output(cli)), expected)
+        self.assertEqual([item["code"] for item in expected["confirmed"]], [2, 0])
+        bad_cli = subprocess.run([*cli, "op"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertNotEqual(bad_cli.returncode, 0)
+
+    def test_operations_places_incomplete_and_historical_in_unresolved(self):
+        self.ctrl.limit(self.t, 10)
+        ops = {}
+        for name in ("claimed", "running", "stopped", "timeout", "historical", "unused", "nocode"):
+            t = replace(self.t, operation=name, reservation=f"lease-{name}")
+            self.ctrl.register(t)
+            ops[name] = t
+
+        self.allow(ops["stopped"])
+        with patch.dict(r.COMMANDS, test=("-c", "import time; time.sleep(15)")), ThreadPoolExecutor(1) as pool:
+            work = pool.submit(self.rec.dispatch, "stopped")
+            end = r.time.monotonic() + 3
+            while self.rec.status("stopped")["state"] != "running" and r.time.monotonic() < end:
+                r.time.sleep(0.01)
+            self.assertEqual(self.ctrl.revoke(ops["stopped"]), 1)
+            self.assertEqual(work.result(timeout=3)["state"], "stopped")
+
+        self.allow(ops["historical"])
+        attempts = iter([self.t.target, "other"])
+        hist_rec = r.Receiver(self.path, *self.ids, verify=lambda: next(attempts))
+        with patch.dict(r.COMMANDS, test=("-c", "pass")):
+            self.assertEqual(hist_rec.dispatch("historical")["state"], "historical")
+
+        with r.transaction(self.path) as db:
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-claimed','claimed',NULL,NULL,NULL)",
+                       (ops["claimed"].namespace, ops["claimed"].actor, "claimed", self.t.pool))
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-running','running',1,NULL,NULL)",
+                       (ops["running"].namespace, ops["running"].actor, "running", self.t.pool))
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-timeout','timeout',1,2,NULL)",
+                       (ops["timeout"].namespace, ops["timeout"].actor, "timeout", self.t.pool))
+            db.execute("INSERT INTO launches VALUES(?,?,?,NULL,'lease-unused','unused',NULL,NULL,NULL)",
+                       (ops["unused"].namespace, ops["unused"].actor, "unused"))
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-nocode','finished',1,2,NULL)",
+                       (ops["nocode"].namespace, ops["nocode"].actor, "nocode", self.t.pool))
+
+        listed = self.rec.operations()
+        self.assertEqual(listed["state"], "listed")
+        self.assertEqual(listed["confirmed"], [])
+        self.assertEqual([x["operation"] for x in listed["unprocessed"]], ["op"])
+        unresolved = {x["operation"]: x["state"] for x in listed["unresolved"]}
+        self.assertEqual(unresolved, {
+            "claimed": "claimed", "running": "running", "stopped": "stopped",
+            "timeout": "timeout", "historical": "historical", "unused": "unused",
+            "nocode": "reconcile",
+        })
+        other_view = r.Receiver(self.path, *self.ids, verify=lambda: "changed").operations()
+        self.assertEqual(other_view["unprocessed"][0]["current"], False)
+
+    def test_operations_isolates_scope_and_hides_denied_history(self):
+        hidden = replace(self.t, operation="secret-hidden", reservation="lease-h")
+        hidden_bad = replace(self.t, operation="secret-damaged", reservation="lease-hb")
+        self.ctrl.register(hidden)
+        self.ctrl.register(hidden_bad)
+        self.ctrl.set_history(hidden, readable=False)
+        self.ctrl.set_history(hidden_bad, readable=False)
+        with r.transaction(self.path) as db:
+            db.execute("UPDATE tasks SET ticket='not-json' WHERE ns=? AND actor=? AND op='secret-damaged'",
+                       (hidden_bad.namespace, hidden_bad.actor))
+        for i, label in enumerate(("other-t", "other-c", "other-p", "other-a")):
+            who = list(self.ids)
+            who[i] = label
+            peer = replace(self.t, tenant=who[0], contract=who[1], project=who[2], actor=who[3],
+                           operation=f"secret-{label}", reservation=f"lease-{label}")
+            if i < 3:
+                self.ctrl.publish(peer, self.plan, self.snap)
+                self.ctrl.limit(peer, 1)
+            self.allow(peer)
+
+        listed = self.rec.operations()
+        raw = json.dumps(listed)
+        self.assertEqual([x["operation"] for x in listed["unprocessed"]], ["op"])
+        self.assertEqual(listed["confirmed"], [])
+        self.assertEqual(listed["unresolved"], [])
+        for forbidden in ("secret-hidden", "secret-damaged", "secret-other-t",
+                          "secret-other-c", "secret-other-p", "secret-other-a"):
+            self.assertNotIn(forbidden, raw)
+
+    def test_operations_is_read_only_and_dispatch_still_rechecks(self):
+        self.ctrl.revoke(self.t)
+        with r.closing(r.sqlite3.connect(self.path)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+        before = self.path.read_bytes()
+        wal = self.path.with_name(self.path.name + "-wal")
+        wal_before = wal.read_bytes() if wal.exists() else None
+        cli = [sys.executable, "-B", str(Path(r.__file__).resolve()), str(self.path), *self.ids, "operations"]
+        with patch.object(r.subprocess, "Popen") as spawn:
+            first = self.rec.operations()
+            second = self.rec.operations()
+            spawn.assert_not_called()
+        third = json.loads(subprocess.check_output(cli))
+        self.assertEqual(first, second)
+        self.assertEqual(second, third)
+        self.assertEqual([x["operation"] for x in first["unprocessed"]], ["op"])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(wal.read_bytes() if wal.exists() else None, wal_before)
+        self.assertEqual(self.launches(), [])
+        with patch.object(r.subprocess, "Popen") as spawn:
+            self.assertEqual(self.rec.dispatch("op"), {"state": "held", "reason": "authority"})
+            spawn.assert_not_called()
+
+    def test_operations_tolerates_damaged_row_and_reconciles_bad_ledger(self):
+        for name, payload in (
+            ("bad-json", "{broken"),
+            ("bad-fields", json.dumps({"target": self.t.target})),
+            ("bad-actor", replace(self.t, operation="bad-actor", actor="intruder").encode()),
+            ("bad-canonical", replace(self.t, operation="bad-canonical", reservation="lease-bad-canonical").encode() + " "),
+        ):
+            self.allow(replace(self.t, operation=name, reservation=f"lease-{name}"))
+            with r.transaction(self.path) as db:
+                db.execute("UPDATE tasks SET ticket=? WHERE ns=? AND actor=? AND op=?",
+                           (payload, self.t.namespace, self.t.actor, name))
+        listed = self.rec.operations()
+        self.assertEqual(listed["state"], "listed")
+        self.assertEqual([x["operation"] for x in listed["unprocessed"]], ["op"])
+        damaged = {x["operation"]: x for x in listed["unresolved"]}
+        self.assertEqual(set(damaged), {"bad-json", "bad-fields", "bad-actor", "bad-canonical"})
+        for entry in damaged.values():
+            self.assertEqual(entry["state"], "reconcile")
+            self.assertIsNone(entry["target"])
+            self.assertFalse(entry["current"])
+
+        # Missing required tables with zero rows for this actor must reconcile.
+        for table in ("hidden_history", "launches", "tasks"):
+            copy_path = self.path.with_name(f"missing-{table}.sqlite")
+            copy_path.write_bytes(self.path.read_bytes())
+            with r.transaction(copy_path) as db:
+                db.execute("DELETE FROM tasks")
+                db.execute(f"DROP TABLE {table}")
+            self.assertEqual(r.Receiver(copy_path, *self.ids).operations(), {"state": "reconcile"})
+
+        # Corrupt database file must reconcile.
+        corrupt = self.path.with_name("corrupt.sqlite")
+        corrupt.write_bytes(b"not a sqlite database")
+        self.assertEqual(r.Receiver(corrupt, *self.ids).operations(), {"state": "reconcile"})
+
+        # Mismatched .watch supervision pair must reconcile.
+        paired = self.path.with_name("paired.sqlite")
+        paired.write_bytes(self.path.read_bytes())
+        watch = paired.with_name(paired.name + ".watch")
+        with r.transaction(paired) as db:
+            db.execute("CREATE TABLE watch_pair (id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO watch_pair VALUES('rev-a')")
+        with r.transaction(watch) as db:
+            db.execute("CREATE TABLE watch_pair (id TEXT PRIMARY KEY)")
+            db.execute("INSERT INTO watch_pair VALUES('rev-b')")
+        self.assertEqual(r.Receiver(paired, *self.ids).operations(), {"state": "reconcile"})

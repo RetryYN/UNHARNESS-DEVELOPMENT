@@ -4,7 +4,6 @@ from contextlib import closing
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 import json
-import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -20,9 +19,6 @@ try:
 except PackageNotFoundError:
     SDK = False
 HERE = Path(__file__).resolve().parent
-# The server process is never patched. Without O_DIRECTORY it must refuse to check a project.
-READS = hasattr(os, "O_DIRECTORY")
-REFUSED = {"state": "held", "reason": "target_changed"}
 
 
 @unittest.skipUnless(SDK, "optional MCP SDK 2.0.0")
@@ -87,14 +83,9 @@ class RealSDK(RepositoryCase):
 
         result = asyncio.run(first())
         rows = self.launches("alpha")
-        if READS:
-            self.assertEqual((result["state"], result["verdict"]), ("finished", "pass"), result)
-            self.assertEqual(rows, [("same-op", "finished", 0)])
-        else:
-            self.assertEqual(result, dict(REFUSED, repository="alpha"))
-            self.assertEqual(rows, [])
-        groups = [[], ["same-op"], []] if READS else [["same-op"], [], []]
-        self.assertEqual(asyncio.run(second()), (groups, result))
+        self.assertEqual((result["state"], result["verdict"]), ("finished", "pass"), result)
+        self.assertEqual(rows, [("same-op", "finished", 0)])
+        self.assertEqual(asyncio.run(second()), ([[], ["same-op"], []], result))
         self.assertEqual((self.launches("alpha"), self.launches("beta")), (rows, []))
 
     def test_swapped_or_unrecorded_location_is_refused(self):
@@ -137,7 +128,7 @@ class RealSDK(RepositoryCase):
                                      {"state": "reconcile", "repository": "alpha"})
                 self.assertEqual(await self.listed(client, "beta"), [["same-op"], [], []])
                 result = await self.call(client, "dispatch", repository="beta", operation="same-op")
-                self.assertEqual(result["state"], "finished" if READS else "held", result)
+                self.assertEqual(result["state"], "finished", result)
 
         asyncio.run(trial())
 
@@ -194,10 +185,7 @@ class RealSDK(RepositoryCase):
         asyncio.run(legacy())
         self.assertEqual(self.launches("alpha"), [])
         result = asyncio.run(single())
-        if READS:
-            self.assertEqual((result["state"], result["verdict"]), ("finished", "pass"), result)
-        else:
-            self.assertEqual((result, self.launches("alpha")), (REFUSED, []))
+        self.assertEqual((result["state"], result["verdict"]), ("finished", "pass"), result)
 
 
 if __name__ == "__main__":

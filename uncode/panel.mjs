@@ -127,6 +127,8 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     // submit() takes the question before it returns. Text that did not take it is still a draft.
     if (active.claimed()) answered = active.identity;
     const value = await settling;
+    // The save may have failed since. Then the text was never sent.
+    if (!check && answered === active.identity && !active.claimed()) answered = undefined;
     // Reconnection may have rebound the same operation while sending or looking it up.
     // Read its current receipt instead of applying a late result to another binding.
     if (!revoked && active !== reply && active.identity === reply?.identity) return refresh(true);

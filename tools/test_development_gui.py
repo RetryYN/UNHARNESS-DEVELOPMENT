@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import unittest
 from unittest.mock import Mock, patch
@@ -2303,6 +2304,79 @@ class DevelopmentGUI(unittest.TestCase):
 
     def test_second_round_resumed_build_returns_to_build(self):
         self.redo_after_resume(2, self.failed_round(), "意図外の差分")
+
+    def dump(self):
+        with closing(sqlite3.connect(self.g.path)) as db:
+            return [db.execute(f"SELECT * FROM {name}").fetchall() for name in ("gui_jobs", "gui_mail", "gui_subjects")]
+
+    def send(self, offers, key, actor):
+        """Send the scope of one request to this worker, before any other request."""
+        self.data["free"] = [actor]
+        for row in self.data["board"]["tasks"]:
+            row["priority"] = int(row["id"] != key)
+        self.save()
+        offer = offers[key + "-scope"]
+        self.g.offer(offer["task"], actor, offer["brief"])
+        return offer["task"]
+
+    def test_a_display_saves_no_observation(self):
+        offers = self.queue([], "AB")
+        task = self.send(offers, "A", "ag")
+        run = self.g.take("ag", task)
+        self.worker.report("A-scope", 1, run, "done", "proof")
+        self.g.host.confirm("A-scope", 1, target=task.target, run=run, evidence="proof", decision="done",
+                            observed=("ag", "gemini"), actuals={replace(gui.WEEK, source="ag"): 1})
+        self.g.take("claude", self.send(offers, "B", "claude"))
+        self.data["live"]["B"]["enabled"] = False
+        self.save()
+        root = Path(self.data["orders"]["B"]["root"])
+        (root / "area/owned").write_bytes(b"unseen")
+        self.repo.git("-C", str(root), "commit", "-qam", "unseen")
+        before = self.dump()
+        self.assertEqual(self.g.host.holds(), [
+            dict(operation="B-scope", generation=1, reason="dead: request disabled")])
+        self.assertEqual(self.dump(), before)
+        self.assertEqual(self.g.source.receive("A-scope", 1, run, "proof"), "done")
+        self.assertIn("discovered", self.g.host.status("B-scope"))  # A receipt does save the new commit.
+
+    def test_a_confirmed_build_that_cannot_be_received_is_held(self):
+        """The same preparation as for a receipt, but without saving what it observed."""
+        self.first_inputs({})
+        with patch.object(self.g.source, "receive") as receive:
+            self.round_step("build", "build.1", content=b"first")
+        args = receive.call_args.args
+        before = self.dump()
+        self.assertEqual(self.g.host.holds(), [])
+        self.assertEqual(self.dump(), before)
+        (self.repo.root / "area/owned").write_bytes(b"late")
+        self.repo.commit()
+        row, = self.g.host.holds()
+        self.assertRegex(row["reason"], "^no-receiver: reconcile development assignment: HEAD changed")
+        self.assertEqual(self.dump(), before)
+        with self.assertRaises(ValueError) as caught:
+            self.g.source.receive(*args)
+        self.assertEqual(row["reason"], f"no-receiver: {caught.exception}")
+        self.repo.git("reset", "-q", "--hard", self.head)
+        self.assertEqual(self.g.host.holds(), [])
+        stray = self.repo.root / "outside"
+        stray.write_bytes(b"out of scope")
+        self.same_refusal(args)
+        stray.unlink()
+        self.live["reserved"] = dict(operation="build.1", generation=2, worker=self.g.host.status("build.1")["actor"])
+        self.save()
+        self.same_refusal(args, "mismatched reservation")
+        self.live["reserved"]["generation"] = 1
+        self.save()
+        self.assertEqual(self.g.host.holds(), [])
+        with patch("development.prepare", side_effect=subprocess.TimeoutExpired("git", 1)):
+            row, = self.g.host.holds()
+        self.assertRegex(row["reason"], "^no-receiver: .*timed out")
+
+    def same_refusal(self, args, why=""):
+        row, = self.g.host.holds()
+        with self.assertRaisesRegex(ValueError, why) as caught:
+            self.g.source.receive(*args)
+        self.assertEqual(row, dict(operation=args[0], generation=args[1], reason=f"no-receiver: {caught.exception}"))
 
     def test_one_damaged_assignment_leaves_the_running_work_held_not_missing(self):
         offers = self.queue([], "ABC")

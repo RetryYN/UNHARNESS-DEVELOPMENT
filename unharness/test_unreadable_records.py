@@ -241,9 +241,13 @@ class Unreadable(Case):
         self.check((self.source, self.worker), held=True)
         self.put(json.dumps(good))
         self.check((self.source, self.worker), held=False)
+        for damage in ({}, [["ag"]], [["ag", None]]):
+            self.put(json.dumps(dict(good, writers=damage)))
+            self.check((self.source, self.worker), held=True)
         for damage in ({}, [{}], [dict(grant=[])]):
             self.put(json.dumps(dict(good, receipt_delegations=damage)))
-            self.check((), held=True)
+            self.check((self.source, self.worker), held=True)
+            self.assertNotIn("b", [row["operation"] for row in self.source.active()])  # Both lists agree.
         good["brief"] = []  # Any verifier of the host may stumble over such a field.
         self.put(json.dumps(good))
         with patch.object(self.host, "_verify", lambda job: job["brief"].get("question") == gui.BRIEF.question):
@@ -300,30 +304,17 @@ class Unreadable(Case):
         self.assertEqual(self.host.holds(), [])
         with closing(sqlite3.connect(self.relay.path)) as db, db:
             db.execute("DELETE FROM gui_jobs WHERE operation='next'")
+        for field in good["stop"]:
+            if field != "contributors":
+                for stop in ({k: v for k, v in good["stop"].items() if k != field}, dict(good["stop"], **{field: {}})):
+                    self.put(json.dumps(dict(good, stop=stop)))
+                    self.check((self.source,), held=True)
         for deadline in (dict(), dict(deadline="soon")):
             good["brief"].pop("deadline", None)
             good["brief"].update(deadline)
             self.put(json.dumps(good))
             self.assertNotIn("b", [row["operation"] for row in self.source.active()])
             self.check((self.source,), held=True)
-
-    def test_a_lease_that_ends_at_a_damaged_record_is_still_refused(self):
-        self.offer("b")
-        job = json.loads(self.raw())
-        del job["target"]
-        self.put(json.dumps(job))
-
-        def verify(job):
-            if job["operation"] == "b":
-                self.relay.now = 610
-            return job["target"]
-
-        with closing(sqlite3.connect(self.relay.path)) as db, db:
-            db.execute("DELETE FROM gui_jobs WHERE operation='c'")  # Nothing after it would notice.
-        with patch.object(self.host, "_verify", verify):
-            with self.assertRaisesRegex(ValueError, "^inactive connection$") as caught:
-                self.source.active()
-        self.assertIsNone(caught.exception.__context__)  # Not even the trace tells more.
 
     def test_a_broken_verifier_is_not_taken_for_a_damaged_record(self):
         """In every phase, or a peer would read an empty list as no work left."""
@@ -374,6 +365,8 @@ class Unreadable(Case):
         good = json.loads(self.raw())
         good["brief"]["evidence"] = ["proof"]
         for damage, check in ((lambda job: job.pop("target"), lambda job: job["target"].encode()),
+                              (lambda job: job["brief"].update(evidence={"base": "proof"}),
+                               lambda job: job["brief"]["evidence"][0]),
                               (lambda job: job["brief"].update(evidence=[None]),
                                lambda job: [x.lower() for x in job["brief"]["evidence"]])):
             job = json.loads(json.dumps(good))
@@ -401,7 +394,7 @@ class Unreadable(Case):
         del job["expires"]
         self.put(json.dumps(job))
         for error in (sqlite3.OperationalError("database is locked"), sqlite3.DatabaseError("malformed")):
-            for failing, read in (("a", self.host.holds), ("a", self.source.active), ("b", self.source.active)):
+            for failing, read in (("a", self.host.holds), ("c", self.source.active)):
                 def verify(job):
                     if job["operation"] == failing:
                         raise error

@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 import sqlite3
+import subprocess
 import uuid
 
 from allowance import Window, count, inspect, settle_in
@@ -158,7 +159,7 @@ def _strict_text(raw):
 
 
 def _complete(job):
-    """Whether the fields every assignment needs are there. Their absence, not a broken check, explains a failure."""
+    """Whether the fields every assignment needs are there, before any check of the host reads them."""
     try:
         brief = Brief(**job["brief"])
         names = [job[k] for k in ("source", "actor", "family", "target")]
@@ -174,29 +175,17 @@ def _complete(job):
             names += (job["stop"][k] for k in ("reason", "evidence", "checkpoint", "remaining"))
         times = [job["epoch"], job["issued"], job["expires"], brief.deadline]
         history = job.get("receipt_delegations", [])
+        if not all(isinstance(x, list) for x in (history, job["writers"], job["brief"].get("evidence", []))):
+            return False
         for entry in history:
             names.append(ReceiptDelegation.from_record(entry["grant"]).recipient.actor)
             times.append(entry["granted"])
         return (all(map(ref, names)) and all(map(count, times))
                 and all(isinstance(job[k], str) for k in ("channel", "route", "booking", "purpose", "stage", "fixed"))
                 and job["phase"] in (*_UNSTARTED, *_RUNNING, "stopped", "received", "expired")
-                and isinstance(history, list) and isinstance(job["writers"], list)
                 and all(map(_identity, map(tuple, job["writers"]))))
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
-
-
-def _entry(job, actor, clock):
-    """What this source or worker of the assignment may recover, if anything."""
-    if job["phase"] in ("received", "expired") or (
-            job["phase"] in _UNSTARTED and job["actor"] == actor and not _open(job, clock())):
-        return None
-    row = dict(operation=job["operation"], generation=job["generation"], phase=job["phase"])
-    if job["phase"] == "stopped":
-        if job.get("successor") or _released(job) or job["source"] != actor:
-            return None
-        row["resume"] = _resume(job, clock())
-    return row
 
 
 def _save(db, scope, job):
@@ -401,15 +390,16 @@ class Supervisor:
         _expect(self._control is not None, "development scope not enabled")
         return self._control
 
-    def _process(self, operation, *, starting, offers=None, source=None):
+    def _process(self, operation, *, starting, offers=None, source=None, save=True):
         # No Git subprocesses under the shared SQLite write lock.
         check = None
         reason = "reconcile development assignment"
         if self._control:
             from development import INVALID, prepare
             try:
-                check = prepare(self, operation, self.clock(), starting=starting, offers=offers, source=source)
-            except INVALID as exc:
+                check = prepare(self, operation, self.clock(), starting=starting, offers=offers, source=source,
+                                **({} if save else {"save": False}))
+            except (*INVALID, *(() if save else (subprocess.SubprocessError,))) as exc:
                 # Keep the reason for this operation. Receipt lookup and stops remain accessible.
                 reason = f"{reason}: {exc}"
 
@@ -488,7 +478,7 @@ class Supervisor:
             job = _load(db, self.scope, operation)
             return dict(job, windows=_windows(db, job["booking"], self.clock()))
 
-    def _no_receiver(self, db, job):
+    def _no_receiver(self, db, job, process):
         """Why `receive` would refuse every connection. A delegation shuts out the source, even once revoked."""
         history = job.get("receipt_delegations")
         if history:
@@ -500,10 +490,12 @@ class Supervisor:
         try:
             Session(self, peer)._recipient(db, job["operation"], job["generation"])
             _check_reviewer(db, self, job)
+            if process:
+                process(db, job)
         except ValueError as exc:
             return str(exc) or "refused"
 
-    def _hold(self, db, operation, data, states, unjudged):
+    def _hold(self, db, operation, data, states, unjudged, process):
         """Why this assignment does not go on by itself, if so."""
         try:
             job = _load(db, self.scope, operation)
@@ -531,12 +523,12 @@ class Supervisor:
                 "SELECT 1 FROM gui_peers WHERE scope=? AND actor=? AND epoch=? AND expires>?",
                 (self.scope, job["actor"], job["epoch"], self.clock())).fetchone():
             return "disconnected"
-        if job["phase"] == "confirmed" and (why := self._no_receiver(db, job)):
+        if job["phase"] == "confirmed" and (why := self._no_receiver(db, job, process)):
             return f"no-receiver: {why}"
 
     def holds(self):
         """Host diagnostics only. Leave unverified work out of mail without losing its reason."""
-        data, states, unjudged = None, {}, None
+        data, states, unjudged, processes = None, {}, None, {}
         if self._control:
             from development import INVALID, judge
             try:
@@ -547,13 +539,17 @@ class Supervisor:
                 if not str(exc).startswith("Could not decode to UTF-8"):
                     raise
                 unjudged = "undecodable assignment"
+            # Prepare like a receipt, outside the lock, but save nothing. Work confirmed just now waits for the next look.
+            processes = {j["operation"]: self._process(j["operation"], starting=False, save=False)
+                         for j in (data or {}).get("_jobs", ())
+                         if j["phase"] == "confirmed" and states.get(j["operation"], ("",))[0] == "usable"}
         with transaction(self.path) as db:
             db.text_factory = _strict_text
             result = []
             for op, gen in db.execute("""SELECT operation,max(generation) FROM gui_jobs
                 WHERE scope=? GROUP BY operation ORDER BY operation""", (self.scope,)):
                 try:
-                    reason = self._hold(db, op, data, states, unjudged)
+                    reason = self._hold(db, op, data, states, unjudged, processes.get(op))
                 except sqlite3.Error:
                     raise
                 except Exception as exc:
@@ -982,9 +978,6 @@ class Session:
     def _get(self, db, operation, generation):
         _expect(type(generation) is int, "missing generation")
         peer = _current(db, self.host.scope, self.peer, self.host.clock())
-        return self._read(db, operation, generation, peer)
-
-    def _read(self, db, operation, generation, peer):
         job = _load(db, self.host.scope, operation, generation)
         if job["source"] != self.peer.actor and not (
                 job["phase"] != "prepared" and job["actor"] == self.peer.actor
@@ -1048,12 +1041,6 @@ class Session:
                 return result if not seconds or any(m["kind"] != "progress" for m in result) else []
         return wait(read, seconds)
 
-    def _whole(self, db, operation):
-        try:
-            return _complete(_load(db, self.host.scope, operation))
-        except (ValueError, TypeError, RecursionError):
-            return False
-
     def active(self):
         """Recover accepted work even after the last notification was acknowledged."""
         with transaction(self.host.path) as db:
@@ -1062,23 +1049,25 @@ class Session:
             result = []
             for op, gen in db.execute("""SELECT operation,max(generation) FROM gui_jobs
                 WHERE scope=? GROUP BY operation""", (self.host.scope,)):
-                peer = _current(db, self.host.scope, self.peer, self.host.clock())
                 try:
-                    row = _entry(self._read(db, op, gen, peer), self.peer.actor, self.host.clock)
+                    if not _complete(_load(db, self.host.scope, op)):
+                        continue  # Only the host may learn of a damaged record, from `holds`.
+                except (ValueError, TypeError, RecursionError):
+                    continue
+                try:
+                    job = self._get(db, op, gen)
                 except _Unavailable:
                     continue
-                except sqlite3.Error:
-                    raise
-                except Exception as exc:
-                    failure = exc
-                else:
-                    if row:
-                        result.append(row)
+                if job["phase"] == "expired" or (job["phase"] in _UNSTARTED
+                        and job["actor"] == self.peer.actor and not _open(job, self.host.clock())):
                     continue
-                # Only the host may learn of a damaged record, from `holds`. A broken check is no empty list.
-                if self._whole(db, op):
-                    raise failure
-                _current(db, self.host.scope, self.peer, self.host.clock())
+                if job["phase"] == "stopped" and (job.get("successor") or _released(job)
+                                                  or job["source"] != self.peer.actor):
+                    continue
+                if job["phase"] != "received":
+                    result.append(dict(operation=op, generation=gen, phase=job["phase"]))
+                    if job["phase"] == "stopped":
+                        result[-1]["resume"] = _resume(job, self.host.clock())
             return result
 
     def view(self, operation, generation):

@@ -12,6 +12,7 @@ UNCODE は、T3 Code の作業1件を一覧と詳細で確認する試作です�
 | [panel.mjs](panel.mjs) | 対象1件の選択、パネルの開閉、鮮度、返信欄 |
 | [subscription.mjs](subscription.mjs) | 接続と概要の監視、通知の順序と復帰条件 |
 | [reply.mjs](reply.mjs) | 質問1件への返信と、応答消失後の照会 |
+| [store.mjs](store.mjs) | 返信の操作 ID をブラウザに残す保存先 |
 | [t3.mjs](t3.mjs) | Node 側で作業1件を読み取り、HTML を置き換える処理 |
 | [receipt.mjs](receipt.mjs) | 画面の往復前後の記録の照合 |
 | [Uncode.jsx](Uncode.jsx)、[assemble.mjs](assemble.mjs) | T3 Code v0.1.18 用の画面部品と、使い捨てコピーへの組込み |
@@ -110,6 +111,23 @@ node uncode/demo.mjs
 - **保存先の障害**　読取りや保存に失敗した場合は送信しません。保存の確定を待つ間は、同じ画面群からの照会も待ちます。別のページが先に保存していれば、残った画面はその操作を照会します。保存の直後に中断した場合は、未送信でも未確認のまま残ります。
 - **送信しなかったことの通知**　保存先の障害などで送信せず、権限が残っている場合、`submit` は `blocked` を返します。保存先を読めない間は、開いた返信の `state` も `blocked` です。`claimed()` は、その画面の回答を送信処理へ渡した後だけ真になります。画面は、送信処理へ渡していない本文を、権限と質問が有効な間は下書きとして残し、送信していないことを示します。保存中に接続が切れた場合も同じです。
 - **受理後**　受理したことは保存しません。再読込みの後に、もう一度照会します。記録は自動で消えないため、対象の実行が終わった後にホストが削除します。
+
+ブラウザでは、IndexedDB を使う [openReplyStore](store.mjs) をそのまま渡せます。`read` が同期関数のため、**画面を開く前に**読込みの完了を待ちます。
+
+~~~js
+import {createReplies} from "./uncode/reply.mjs";
+import {openReplyStore} from "./uncode/store.mjs";
+const store = await openReplyStore(); // 既定の待ち時間は5秒。{timeout} で変更できる
+const replies = createReplies({current, respondToUserInput, lookup, store});
+// 対象の実行が終わったことをホストが確認した後に限る
+await store.forget({environmentId, projectId, threadId, runId});
+~~~
+
+- **開けない場合**　例外を出さず、送信を拒否する保存先を返します。開いた返信は `blocked` になり、理由は `store.status()` で分かります（`ready` 以外は `timeout`・`version`・`unavailable`・`closed`）。このときも `store` を必ず渡してください。省くと、保存せずに送信します。復旧には再読込みが必要です。
+- **読込み後に別のページが保存した場合**　画面には送信ボタンが残りますが、保存の時点で拒否し、送信しません。その後は「受理を照会」に変わります。
+- **保存が時間内に終わらない場合**　送信しません。遅れて保存が確定すると、未送信でも未確認のまま残ります。
+- **削除**　`forget` は実行1件分の記録を消し、件数を返します。消せなければ例外を出します。質問が有効なうちに消すと、再読込みの後に再び送信できてしまいます。
+- **限界**　共有範囲は、同じブラウザプロファイルの同じオリジンです。利用者やブラウザがサイトのデータを消すと、記録も失われます。
 
 停止要求のフラグだけでは終了を確認できません。`mountPanel` の `stopFor` が、同じ実行の終了、子処理の終了、編集の保存と根拠を返した場合だけ「停止済み」と表示します。
 

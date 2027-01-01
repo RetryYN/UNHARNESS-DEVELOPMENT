@@ -447,7 +447,7 @@ class Metrics(unittest.TestCase):
 
         def split(after, **received):
             results = {"A": {}, "B": {}, "C": {}} | {key: dict(received_ms=at) for key, at in received.items()}
-            return metrics.opportunities([row], after, results)
+            return metrics.opportunities([row], after, results, {})
 
         full = row | dict(blocked={}, unsure={})
         alone = full | dict(eligible={"A": "w1", "C": "w3"}, running=["A", "C"])
@@ -476,7 +476,7 @@ class Metrics(unittest.TestCase):
             row.update(dict(eligible={"B": "v", "C": "w"}) if name == "eligible" else
                        dict(unsure=["B"]) if name == "unsure" else dict(blocked={"B": name}))
             with self.subTest(begin=begin, end=end, needs=needs, name=name):
-                call = lambda: metrics.opportunities([row], {"B": needs, "D": ["A"]}, results)
+                call = lambda: metrics.opportunities([row], {"B": needs, "D": ["A"]}, results, {})
                 if valid:
                     self.assertEqual(call(), [dict(blocked={}) | row | dict(unsure=dict.fromkeys(row.get("unsure", ()), False))])
                 else:
@@ -498,15 +498,19 @@ class Metrics(unittest.TestCase):
             plan, records = example()
             for item, needs in zip(plan["changes"], ([], ["A"], [])):
                 item["after"] = needs
-            workers = {"A": "w1", "B": "w2", "C": "w3"}
-            records.update(receipts="judged", windows=[dict(begin=0, end=100, eligible=workers, running=[*workers])])
+            records.update(receipts="judged", windows=[
+                dict(begin=0, end=10, eligible={}, running=[], blocked={"C": "worker"}, unsure=["B"]),
+                dict(begin=10, end=26, eligible={"B": "w2"}, running=["B"], blocked={"C": "worker"}),
+                dict(begin=26, end=62, eligible={}, running=[], blocked={"C": "worker"}),
+                dict(begin=62, end=78, eligible={"C": "w3"}, running=["C"]), dict(begin=78, end=100, eligible={}, running=[])])
             records["changes"]["A"] = damage(records["changes"]["A"])
             report = metrics.measure(plan, records)
             states = [row["state"] for row in report["changes"].values()]
             with self.subTest(n=n):
                 self.assertEqual(states[1:], ["prerequisite-unknown", "autonomous"])
                 self.assertNotIn(states[0], ("autonomous", "assisted"))
-                self.assertEqual((report["parallel_use"], report["undecided_ms"]), ("unknown", 100))
+                self.assertEqual(report["parallel_use"], "unknown")
+                self.assertGreaterEqual(report["undecided_ms"], 26)  # Waiting and running B. A may be unobserved besides.
 
     def test_an_early_start_needs_a_prerequisite(self):
         plan, records = example()
@@ -521,14 +525,37 @@ class Metrics(unittest.TestCase):
             item["after"] = needs
         records["receipts"] = "judged"
         records["changes"]["A"]["complete"] = False
-        row = dict(begin=0, end=100, eligible={"B": "w2"}, running=["B"], blocked={"A": "worker"})
+        def rows(**extra):  # B keeps to its own start and completion.
+            return [dict(begin=begin, end=end, eligible=dict.fromkeys(running or idle, "w2"), running=running,
+                         blocked={"A": "worker"}) | extra
+                    for begin, end, idle, running in ((0, 10, ["B"], []), (10, 26, [], ["B"]), (26, 100, [], []))]
         for extra, expected in ((dict(blocked={"A": "worker", "C": "worker"}), ("none", 0)), (dict(unsure=["C"]), ("unknown", 100))):
             with self.subTest(extra=extra):
-                report = metrics.measure(plan, records | dict(windows=[row | extra]))
+                report = metrics.measure(plan, records | dict(windows=rows(**extra)))
                 self.assertEqual((report["parallel_use"], report["undecided_ms"]), expected)
         for unsure in (["A"], ["B"], ["X"], ["C", "C"], "C", None):
             with self.subTest(unsure=unsure), self.assertRaisesRegex(ValueError, "unsure"):
-                metrics.measure(plan, records | dict(windows=[row | dict(unsure=unsure)]))
+                metrics.measure(plan, records | dict(windows=rows(unsure=unsure)))
+
+    def test_work_cannot_run_outside_its_own_start_and_completion(self):
+        for key, needs in (("A", []), ("B", ["A"])):  # A runs from 2 to 18 and B from 32 to 48.
+            for begin, end, valid in ((0, 0, True), (-1, 0, False), (0, 1, False), (-9, -1, False), (16, 20, False)):
+                plan, records = example()
+                for item, after in zip(plan["changes"], ([], ["A"], [])):
+                    item["after"] = after
+                for event in records["changes"]["B"]["events"]:
+                    event.update({name: event[name] + 22 for name in ("at", "expires") if name in event})
+                start = dict(A=2, B=32)[key]
+                row = dict(begin=start + begin, end=start + 16 + end, eligible={key: "w"}, running=[key])
+                if begin in (-9, 16):  # Entirely before the start, or entirely after the completion.
+                    row["end"] = start + (-1 if begin == -9 else end)
+                records.update(receipts="judged", windows=[row | dict(begin=max(0, row["begin"]))])
+                with self.subTest(key=key, begin=begin, end=end):
+                    if valid:
+                        self.assertEqual(metrics.measure(plan, records)["changes"][key]["active_ms"], 16)
+                    else:
+                        self.assertRaisesRegex(ValueError, "before its start or after its completion",
+                                               metrics.measure, plan, records)
 
     def test_a_plan_without_prerequisites_ignores_the_unsure_field(self):
         for declared in (False, True):

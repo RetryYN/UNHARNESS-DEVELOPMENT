@@ -422,6 +422,33 @@ class WorkerDispatch(unittest.TestCase):
         with late:  # Handed in on time, so an interruption does not lose it.
             self.assertEqual(self.ok(*result)["phase"], "received")
 
+    def test_request_expires_after_observe_before_blocked(self):
+        self.begin()
+        dispatch = wd.Dispatch(self.host)
+        job = dispatch.job(OP)
+        control = json.loads(self.control.read_bytes())
+        end = self.now + 60_000
+
+        def expires(at):
+            control["live"]["A"]["expires"] = at
+            self.write("control.json", control)
+
+        def blocked(at):
+            with patch.object(wd, "now_ms", return_value=at), dispatch._tx() as (db, _, _):
+                return dispatch.blocked(db, job, check)
+
+        expires(end)
+        with patch.object(wd, "now_ms", return_value=end - 1):
+            check = dispatch.observe(job)
+        self.assertIsNone(blocked(end - 1))
+        self.assertIn("request expired", blocked(end) or "")
+        expires(end + 1)
+        self.assertIsNone(blocked(end))
+        expires(end - 1)
+        self.assertIn("request expired", blocked(end - 1) or "")
+        expires(True)
+        self.assertIsNotNone(blocked(end - 1))
+
     def test_a_changed_or_stopped_request_sends_nothing(self):
         self.ok("reserve")
         booked = json.loads(self.control.read_bytes())

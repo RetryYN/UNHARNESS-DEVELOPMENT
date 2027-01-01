@@ -497,13 +497,48 @@ class HostLoop(unittest.TestCase):
         granted_keys = [k for k in ("A", "C") if snap["live"][k]["grants"]]
         self.assertEqual(len(granted_keys), 1)
 
+    def test_only_selected_mandates_are_queried_again(self):
+        self._setup_roadmap_five_tasks()
+        checks = []
+        unused = self.make_mandate(id="unused", features=("F-999",),
+                                   is_revoked=lambda: checks.append("unused") or False)
+        selected = self.make_mandate(is_revoked=lambda: checks.append("selected") or False)
+        permits, _ = supervisor.materialize_permits(self.g.host, [None, replace(unused, id=[]), unused, selected])
+        self.assertTrue(permits)
+        self.assertEqual(checks.count("unused"), 1)
+        self.assertEqual(checks.count("selected"), 2)
+
+    def test_selected_mandate_replaced_during_another_recheck(self):
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        calls = []
+
+        def check_first():
+            calls.append(True)
+            if len(calls) == 2:
+                mandates[1] = replace(mandates[1], question="changed")
+            return False
+
+        mandates = [self.make_mandate(is_revoked=check_first),
+                    self.make_mandate(id="m2", features=("F-019",))]
+        permits, _ = supervisor.materialize_permits(host, mandates)
+        self.assertEqual(len(calls), 2)
+        with transaction(host.path) as db:
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall()
+        self.assertEqual([row[0] for row in rows], ["A"])
+        self.assertEqual(len(permits), 1)
+
     def test_mandate_withdrawn_revoked_or_shortened_at_grant_lock_leaves_no_permit_or_row(self):
         import runtime
 
         self._setup_roadmap_five_tasks()
         host = self.g.host
         original_lock = runtime.lock_step
-        for change in ("withdrawn", "revoked", "shortened"):
+        for change in ("withdrawn", "revoked", "shortened", "duplicate"):
             with self.subTest(change=change):
                 mandates = [self.make_mandate(id=f"m-{change}")]
                 changed = False
@@ -515,6 +550,8 @@ class HostLoop(unittest.TestCase):
                         changed = True
                         if change == "withdrawn":
                             mandates.clear()
+                        elif change == "duplicate":
+                            mandates.append(replace(mandates[0], revoked=True))
                         elif change == "revoked":
                             mandates[0] = replace(mandates[0], revoked=True)
                         else:
@@ -568,6 +605,30 @@ class HostLoop(unittest.TestCase):
                 "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
             ).fetchall() if exists else []
         self.assertEqual(rows, [])
+
+    def test_duplicate_added_during_revocation_recheck_blocks_grant(self):
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        calls = []
+
+        def check():
+            calls.append(True)
+            if len(calls) == 2:
+                mandates.append(replace(mandates[0], revoked=True))
+            return False
+
+        mandates = [self.make_mandate(is_revoked=check)]
+        with transaction(host.path) as db:
+            supervisor._ensure_mandate_tables(db)
+        result = supervisor.materialize_permits(host, mandates)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result, ({}, {}))
+        with transaction(host.path) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchone())
 
     def test_permit_deadline_seen_during_recheck_cannot_be_undone(self):
         from runtime import transaction

@@ -506,9 +506,32 @@ class TrialRecord(unittest.TestCase):
             row["tree"] = "a" * 40
         observed, report = self.score(plan, sources)
         self.assertEqual([report["changes"][key]["state"] for key in "ABC"],
-                         ["duplicate-result", "started-before-prerequisite", "duplicate-result"])
+                         ["duplicate-result", "prerequisite-unknown", "duplicate-result"])
         self.assertEqual(report["capacity"]["possible_ms"], 6000)
         self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {"unknown": 4000})
+
+    def test_a_worker_kept_for_work_after_a_duplicate_is_not_known_to_be_busy(self):
+        plan, sources = self.chained({"B": ["A"]}, A=(3, 10, 27), B=(65, 73, 89), C=(85, 94, 109))
+        sources["through"] = iso(125)
+        for key, booked in (("B", 1), ("C", 2)):
+            row = sources["changes"][key]
+            row["booking"].update(worker="same", at=iso(booked))
+            row["runs"][0]["worker"] = "same"
+            row["reviews"][0]["expires"] = iso(120)
+        _, before = self.score(plan, sources)
+        self.assertEqual(before["worker_wait_ms"], 46000)
+        c = sources["changes"]["C"]
+        for row in (*c["checks"], *c["reviews"], *c["main_checks"], c["merge"], c["receipt"]):
+            row["tree"] = "a" * 40
+        _, report = self.score(plan, sources)
+        self.assertEqual((report["worker_wait_ms"], report["undecided_ms"]), (8000, 46000))  # 38 s without work and 8 s of B, which may have been early.
+        self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 39000)
+
+    def test_a_receipt_and_the_end_of_its_review_within_one_millisecond(self):
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 27.0002), B=(30, 40, 55), C=(60, 70, 85))
+        sources["changes"]["A"]["reviews"][0]["expires"] = iso(27.0009)
+        _, report = self.score(plan, sources)
+        self.assertEqual([report["changes"][key]["state"] for key in "BC"], ["prerequisite-unknown", "autonomous"])
 
     def test_a_receipt_inside_an_interval_splits_its_serial_reason(self):
         plan, sources = self.chained({"B": ["A"]}, A=(2, 12, 24), B=(9, 29, 45), C=(47, 50, 65))

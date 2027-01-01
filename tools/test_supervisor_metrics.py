@@ -462,6 +462,15 @@ class Metrics(unittest.TestCase):
             row | dict(begin=20, end=40, eligible={"A": "w1", "B": "w2"}, blocked={"C": "dependency"}),
             row | dict(begin=40)])
 
+    def test_a_busy_worker_is_known_whatever_the_work_waits_for(self):
+        results = {"A": {}, "B": dict(received_ms=99), "C": {}, "D": {}}
+        row = dict(begin=10, end=50, eligible={"A": "w1"}, running=["A"], blocked={"C": "worker"})
+        self.assertEqual(metrics.opportunities([row], {"C": ["D"]}, results), [row | dict(unsure={})])
+        # Nothing is known about A, so its worker may have been free for D, but C had to wait anyway.
+        row = row | dict(running=[], blocked={"C": "worker", "D": "worker"})
+        self.assertEqual(metrics.opportunities([row], {"A": ["D"], "C": ["B"]}, results), [
+            row | dict(eligible={}, blocked={"C": "dependency", "D": "worker"}, unsure={"A": False, "D": False})])
+
     def test_indirect_prerequisites_are_declared_as_well(self):
         plan, _ = example()
         for item, needs in zip(plan["changes"], (["B"], ["C"], [])):
@@ -470,8 +479,9 @@ class Metrics(unittest.TestCase):
         del plan["changes"][2]["after"]
         self.assertEqual(metrics.prerequisites(plan["changes"]), {"A": ["B", "C"], "B": ["C"]})
 
-    def test_a_complete_record_without_a_valid_receipt_was_never_received(self):
-        for complete, state in ((True, "started-before-prerequisite"), (False, "prerequisite-unknown")):
+    def test_a_record_without_a_valid_receipt_leaves_the_order_unknown(self):
+        state = "prerequisite-unknown"
+        for complete in (True, False):
             plan, records = example()
             for item, needs in zip(plan["changes"], ([], ["A"], ["A", "B"])):
                 item["after"] = needs
@@ -484,6 +494,34 @@ class Metrics(unittest.TestCase):
             with self.subTest(complete=complete):
                 self.assertEqual([row["state"] for row in report["changes"].values()], ["self-review", state, state])
                 self.assertEqual((report["parallel_use"], report["capacity"]["parallel_ms"]), ("unknown", 0))
+
+    def test_a_broken_record_only_affects_the_work_that_needs_it(self):
+        broken = (lambda run: None, lambda run: [], lambda run: 1, lambda run: "",
+                  lambda run: run["events"][-1].update(at=999) or run, lambda run: run["events"][-1].update(at=None) or run)
+        for n, damage in enumerate(broken):
+            plan, records = example()
+            for item, needs in zip(plan["changes"], ([], ["A"], [])):
+                item["after"] = needs
+            records["changes"]["A"] = damage(records["changes"]["A"])
+            states = [row["state"] for row in metrics.measure(plan, records)["changes"].values()]
+            with self.subTest(n=n):
+                self.assertEqual(states[1:], ["prerequisite-unknown", "autonomous"])
+                self.assertNotIn(states[0], ("autonomous", "assisted"))
+
+    def test_an_early_start_needs_a_prerequisite(self):
+        plan, records = example()
+        for item in plan["changes"]:
+            item["after"] = []
+        records["changes"]["B"]["started_early"] = True
+        self.assertEqual(metrics.measure(plan, records)["autonomous"], 3)
+
+    def test_waiting_for_a_receipt_is_no_waiting_for_a_worker(self):
+        plan, records = example()
+        for item, needs in zip(plan["changes"], ([], ["A"], [])):
+            item["after"] = needs
+        row = dict(begin=20, end=30, eligible={"C": "w"}, running=["C"], blocked={"B": "worker"})
+        report = metrics.measure(plan, records | dict(windows=[row]))  # A is received at 24.
+        self.assertEqual(report["worker_wait_ms"], 6)
 
     def test_unsure_work_can_hide_parallel_work_or_only_more_opportunities(self):
         def use(running, **extra):

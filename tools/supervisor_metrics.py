@@ -81,17 +81,18 @@ def opportunities(windows, after, results):
         blocked = row.get("blocked", {})
         require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
                 and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
-        ready = {key: received(results, after.get(key, [])) for key in row["eligible"]}
+        busy = [key for key, reason in blocked.items() if reason == "worker"]
+        ready = {key: received(results, after.get(key, [])) for key in (*row["eligible"], *busy)}
         edges = sorted({row["begin"], row["end"],
                         *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
         for begin, end in zip(edges, edges[1:]):
             early = {key for key, (at, _) in ready.items() if at > begin}
             unsure = {key: key in row["running"] for key, (_, unknown) in ready.items()
-                      if unknown and key not in early}
-            left = ready.keys() - early - unsure.keys()
-            if any(key not in row["running"] for key in ready.keys() - left):
+                      if unknown and key in row["eligible"] and key not in early}
+            left = row["eligible"].keys() - early - unsure.keys()
+            if any(key not in row["running"] for key in row["eligible"].keys() - left):
                 # The matching gave a worker to work that could not use it. Others may have had it instead.
-                unsure.update((key, False) for key, reason in blocked.items() if reason == "worker")
+                unsure.update((key, False) for key in busy if key not in early)
             rows.append(row | dict(
                 begin=begin, end=end, running=[key for key in row["running"] if key in left],
                 eligible={key: worker for key, worker in row["eligible"].items() if key in left},
@@ -108,7 +109,7 @@ def reconcile_order(results, after, early=()):
         row = results[key]
         if row["state"] in ("autonomous", "assisted"):
             last, unknown = received(results, needs)
-            if row["started_ms"] < last or key in early:
+            if row["started_ms"] < last or needs and key in early:
                 row["state"] = "started-before-prerequisite"
             elif unknown:
                 row["state"] = "prerequisite-unknown"
@@ -131,7 +132,7 @@ def parallel_use(windows, results, capacity):
                 start = None if result["state"] == "unobserved" else result.get("started_ms")
                 latest = max(latest, end if start is None else min(start, end))
         undecided += latest - begin
-        busy += end - begin if "worker" in blocked.values() else 0
+        busy += end - begin if any(why == "worker" and key not in unsure for key, why in blocked.items()) else 0
         hidden |= any(unsure.values()) and len(row["running"]) + sum(unsure.values()) >= 2
     if capacity["unknown_ms"] or hidden:
         use = "unknown"
@@ -360,8 +361,7 @@ def reconcile_activity(results, completions, claims, windows):
     for keys in owners.values():
         if len(keys) > 1:
             for key in keys:
-                if results[key].get("received_ms") is not None:
-                    results[key]["received_ms"] = None  # Nor does it free any dependent work.
+                results[key].pop("received_ms", None)  # Nor does it show that any dependent work could start.
                 if results[key]["state"] in ("autonomous", "assisted"):
                     results[key]["state"] = "duplicate-result"
 
@@ -398,13 +398,11 @@ def measure(plan, observations, *, timelines=None):
             results[key] = dict(state="unobserved")
         except ValueError as exc:
             results[key] = dict(state=str(exc))
-            if runs[key].get("complete") is True:
-                results[key]["received_ms"] = None  # The complete record proves that no valid receipt exists.
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
     rows = opportunities(observations["windows"], after, results)
     windows = capacity(rows, begin, end)
-    reconcile_order(results, after, {key for key in runs if runs[key].get("started_early") is True})
+    reconcile_order(results, after, {key for key, run in runs.items() if isinstance(run, dict) and run.get("started_early") is True})
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]

@@ -597,14 +597,18 @@ def materialize_permits(host, mandates, *, permits=None):
                         if op.startswith(f"mandate:{m.id}:"):
                             live_used_ops[m.id].add(op)
 
+                # Query each selected mandate once under the lock. Later lookups can
+                # outlast earlier permits, so take one clock reading after all of them.
+                selected_mandates = {m.id: m for m in mandated_ops.values()}
+                valid_ids = {m.id for m in selected_mandates.values() if _mandate_active(m, host.clock())}
+                checked_at = host.clock()
                 for op, m, key, run, step, grant in pending_candidates:
                     fresh_live = raw_live_map.get(key)
                     fresh_snap = fresh_live.get("snapshot") if isinstance(fresh_live, dict) else None
                     fresh_grants = fresh_live.get("grants") if isinstance(fresh_live, dict) else None
-                    # Selection precedes the write lock. A mandate may lapse or be withdrawn while waiting.
                     if (
-                        not _mandate_active(m, host.clock())
-                        or not now <= host.clock() < generated[op].deadline
+                        m.id not in valid_ids
+                        or not now <= checked_at < generated[op].deadline
                         or not isinstance(fresh_live, dict)
                         or not isinstance(fresh_snap, dict)
                         or fresh_snap.get("run") != run

@@ -509,10 +509,75 @@ class HostLoop(unittest.TestCase):
                 result = supervisor.materialize_permits(host, (mandate,))
                 self.assertTrue(lost)
                 self.assertEqual(result, ({}, {}))
-                with runtime.transaction(host.path) as db:
-                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='gui_mandate_grants'").fetchone():
-                        self.assertEqual(db.execute("SELECT count(*) FROM gui_mandate_grants WHERE scope=?",
-                                                    (host.scope,)).fetchone()[0], 0)
+                self.assertEqual(self.granted_requests(), set())
+
+    def test_grant_batch_checks_deadlines_after_the_last_revocation_lookup(self):
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        now = 11
+        calls = []
+
+        def check(name):
+            def lookup():
+                nonlocal now
+                calls.append(name)
+                if len(calls) == 4:  # Both selected, then both checked under the lock.
+                    now = 20
+                return False
+            return lookup
+
+        first = self.make_mandate(expires=20, is_revoked=check("A"))
+        second = self.make_mandate(id="m2", features=("F-019",), expires=20, is_revoked=check("C"))
+        with patch.object(host, "clock", lambda: now):
+            for deadline, expected in ((20, set()), (21, {"C"})):
+                now = 11
+                calls.clear()
+                permits, bound = supervisor.materialize_permits(host, (first, replace(second, expires=deadline)))
+                self.assertCountEqual(calls, ["A", "C", "A", "C"])
+                self.assertEqual({p.request for p in permits.values()}, expected)
+                self.assertEqual(permits.keys(), bound.keys())
+                self.assertEqual(self.granted_requests(), expected)
+
+    def granted_requests(self):
+        from runtime import transaction
+        with transaction(self.g.host.path) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='gui_mandate_grants'").fetchone():
+                return set()
+            return {row[0] for row in db.execute("SELECT request FROM gui_mandate_grants WHERE scope=?",
+                                                 (self.g.host.scope,))}
+
+    def test_one_revocation_recheck_for_two_permits_of_one_mandate(self):
+        self._setup_roadmap_five_tasks()
+        calls = []
+
+        def lookup():
+            calls.append(True)
+            return False
+
+        mandate = self.make_mandate(features=("F-009", "F-019"), is_revoked=lookup)
+        permits, bound = supervisor.materialize_permits(self.g.host, (mandate,))
+        self.assertEqual({p.request for p in permits.values()}, {"A", "C"})
+        self.assertEqual(permits.keys(), bound.keys())
+        self.assertEqual(self.granted_requests(), {"A", "C"})
+        self.assertEqual(len(calls), 2)  # Initial selection plus one recheck.
+
+    def test_revocation_lookup_failure_is_local_to_one_mandate(self):
+        self._setup_roadmap_five_tasks()
+        calls = []
+
+        def lookup():
+            calls.append(True)
+            if len(calls) > 1:
+                raise OSError("lookup unavailable")
+            return False
+
+        first = self.make_mandate(is_revoked=lookup)
+        second = self.make_mandate(id="m2", features=("F-019",))
+        permits, bound = supervisor.materialize_permits(self.g.host, (first, second))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({p.request for p in permits.values()}, {"C"})
+        self.assertEqual(permits.keys(), bound.keys())
+        self.assertEqual(self.granted_requests(), {"C"})
 
     def test_mandate_max_operations_cap_across_restart(self):
         self._setup_roadmap_five_tasks()

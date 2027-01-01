@@ -553,7 +553,7 @@ class Position:
             require(rows.get("accepted", (None,))[0] == before, "position changed during the scan")
             db.execute("create table if not exists position(slot text primary key check(slot in ('accepted','offered')),"
                        " receipt text not null, data text not null)")
-            db.execute("delete from position")
+            db.execute("delete from position where slot='offered'")
             db.execute("insert or replace into position values(?,?,?)",
                        ("accepted" if accepted else "offered", mark, data))
             return mark

@@ -167,12 +167,28 @@ test("Only loopback, the exact Host and read methods reach the list", async t =>
   const get = await s.ask({headers: {Host: own}});
   assert.deepEqual([get.status, get.headers["cache-control"]], [200, "no-store"]);
 
-  const socket = connect(s.port, "127.0.0.1");
-  let raw = "";
-  socket.setEncoding("utf8").on("data", d => raw += d);
-  socket.write("GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
-  await once(socket, "close");
-  assert.match(raw, /^HTTP\/1\.1 403 [^]*Cache-Control: no-store/);
+  const raw = async text => {
+    const socket = connect(s.port, "127.0.0.1");
+    let reply = "";
+    socket.setEncoding("utf8").on("data", d => reply += d).on("error", () => {});
+    socket.write(text);
+    await once(socket, "close");
+    return reply;
+  };
+  const close = "Connection: close\r\n\r\n";
+  for (const [text, status] of [[`GET / HTTP/1.1\r\n${close}`, 403],
+    [`GET / HTTP/1.1\r\nHost: ${own}\r\nHost: example.invalid\r\n${close}`, 403],
+    [`GET / HTTP/1.1\r\nHost: example.invalid\r\nHost: ${own}\r\n${close}`, 403],
+    [`GET / HTTP/1.1\r\nHost: ${own}\r\nHost: ${own}\r\n${close}`, 403],
+    [`GET / HTTP/1.1\r\nHost: example.invalid\r\nExpect: other\r\n${close}`, 403],
+    [`GET / HTTP/9.9\r\nHost: ${own}\r\n${close}`, 400], ["not a request\r\n\r\n", 400],
+    [`GET /${"x".repeat(20000)} HTTP/1.1\r\nHost: ${own}\r\n${close}`, 400]]) {
+    const reply = await raw(text), name = text.slice(0, 60);
+    assert.match(reply, new RegExp(`^HTTP/1\\.1 ${status} [^]*Cache-Control: no-store\r\n`), name);
+    assert.ok(reply.endsWith("\r\n\r\n"), name);
+  }
+  assert.match(await raw(`GET / HTTP/1.1\r\nHost: ${own}\r\nExpect: other\r\n${close}`), /^HTTP\/1\.1 200 [^]*Cache-Control: no-store/);
+  assert.equal((await s.ask()).status, 200, "a broken request does not stop the server");
 });
 
 test("Repeated views change no file and create none", async t => {

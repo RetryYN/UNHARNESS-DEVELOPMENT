@@ -48,15 +48,25 @@ function load(path, now) {
 
 export function createBoardServer(path, {clock = () => new Date(), log = console.error} = {}) {
   // A request without Host is refused below, so that the refusal also carries no-store.
-  const server = createServer({requireHostHeader: false}, (req, res) => {
+  const answer = (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     // Another name that resolves to this address must not reach the list (DNS rebinding).
-    if (req.headers.host !== new URL(`http://${HOST}:${req.socket.localPort}`).host) return res.writeHead(403).end();
+    // req.headers keeps only the first of several Host lines.
+    const hosts = req.headersDistinct.host ?? [];
+    if (hosts.length !== 1 || hosts[0] !== new URL(`http://${HOST}:${req.socket.localPort}`).host)
+      return res.writeHead(403).end();
     if (req.method !== "GET" && req.method !== "HEAD") return res.writeHead(405, {Allow: "GET, HEAD"}).end();
     if (req.url !== "/") return res.writeHead(404).end();
     const {status, html, reason} = load(path, clock());
     if (reason) log(`一覧を取得できませんでした: ${reason}`);
     res.writeHead(status, {"Content-Type": "text/html; charset=utf-8"}).end(html);
+  };
+  const server = createServer({requireHostHeader: false}, answer);
+  // Node.js answers these by itself otherwise, without no-store.
+  server.on("checkExpectation", answer);
+  server.on("clientError", (error, socket) => {
+    if (!socket.writable) return socket.destroy();
+    socket.end("HTTP/1.1 400 Bad Request\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   });
   return {server, listen: (port, ready) => server.listen(port, HOST, ready)};
 }

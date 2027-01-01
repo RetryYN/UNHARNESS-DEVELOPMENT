@@ -166,7 +166,7 @@ class Relay(unittest.TestCase):
         old = ag.listen()[0]["seq"]
         ag.ack(old)
         self.host.ledger.observe(replace(WEEK, source="ag"), Reading(11, 650, 0, blocked=True))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "^not ready$"):
             ag.start("one", 1, "tree1", "q1")
         change = Transfer(1, "limit", "no-start", "next-part", ("checkpoint",))
         self.assertEqual(self.offer(actor="claude", switch=change)["generation"], 2)
@@ -458,6 +458,120 @@ class Relay(unittest.TestCase):
         self.host.revoke(new.peer)
         with self.assertRaises(ValueError):
             new.report("one", 2, run, "done", "diff")
+
+    def check_start_boundary(self, boundary):
+        ui = self.ui["ag"]
+        self.offer()
+        ui.ack(ui.listen()[0]["seq"])
+        self.now = boundary
+        args = ("one", 1, "tree1", "q1")
+        with self.assertRaises(ValueError):
+            ui.start(*args)
+        self.now -= 1
+        reopened = Session(self.reopen(), ui.peer)
+        with self.assertRaises(ValueError):
+            reopened.start(*args)
+        return reopened, args
+
+    def test_start_after_request_clock_rollback(self):
+        self.check_start_boundary(600)
+        other = task_for("two", target="tree2")
+        self.offer(other, "claude")
+        self.take("claude", other)
+
+    def test_start_after_reading_clock_rollback(self):
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 30, 60))
+        ui, args = self.check_start_boundary(30)
+        self.host.ledger.observe(w, Reading(29, 60, 60))
+        first = ui.start(*args)
+        self.assertTrue(first["start"])
+        self.now = 61
+        self.assertEqual(ui.start(*args)["run"], first["run"])
+
+    def test_old_writer_cannot_start_after_rejected_observation(self):
+        import sqlite3
+
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 30, 60))
+        ui, args = self.check_start_boundary(30)
+        # The old writer saves the job without rechecking the observed boundary.
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "start requires recheck"):
+            with transaction(self.path) as db:
+                db.execute("""UPDATE gui_jobs SET data=json_set(data,'$.phase','started',
+                              '$.run','old','$.started',29) WHERE scope=? AND operation='one'""",
+                           (self.host.scope,))
+        self.host.ledger.observe(w, Reading(29, 60, 60))
+        self.assertTrue(ui.start(*args)["start"])
+        with transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM gui_start_checks").fetchone()[0], 0)
+
+    def test_start_keeps_largest_rejected_time_and_checks_present(self):
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 30, 60))
+        ui, args = self.check_start_boundary(30)
+        for at in (50, 31):
+            self.now = at
+            with self.assertRaises(ValueError):
+                ui.start(*args)
+        self.host.ledger.observe(w, Reading(20, 45, 60))
+        with self.assertRaises(ValueError):
+            ui.start(*args)  # Valid at 31, expired at 50.
+        self.host.ledger.observe(w, Reading(40, 60, 60))
+        with self.assertRaises(ValueError):
+            ui.start(*args)  # Fresh at 50, still in the future at 31.
+        self.now = 40
+        self.assertTrue(ui.start(*args)["start"])
+
+    def test_start_guard_does_not_parse_damaged_json(self):
+        self.check_start_boundary(600)
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_jobs SET data='{' WHERE operation='one'")
+
+    def test_connection_expires_during_start_preparation(self):
+        self.offer()
+        ui = self.ui["ag"]
+        ui.ack(ui.listen()[0]["seq"])
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=600 WHERE actor='ag'")
+        original = ui.host._process
+
+        def advance(*args, **kwargs):
+            self.now = 600
+            return original(*args, **kwargs)
+
+        args = ("one", 1, "tree1", "q1")
+        self.now = 599
+        with patch.object(ui.host, "_process", advance), self.assertRaisesRegex(ValueError, "inactive connection"):
+            ui.start(*args)
+        self.now = 599
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            ui.start(*args)
+
+    def test_connection_and_request_expire_together(self):
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=600 WHERE actor='ag'")
+        self.check_start_boundary(600)
+
+    def test_start_boundary_before_acknowledgement(self):
+        self.offer()
+        ui = self.ui["ag"]
+        seq = ui.listen()[0]["seq"]
+        self.now = 600
+        with self.assertRaises(ValueError):
+            ui.start("one", 1, "tree1", "q1")
+        self.now = 599
+        ui.ack(seq)
+        with self.assertRaises(ValueError):
+            ui.start("one", 1, "tree1", "q1")
+
+    def test_start_after_week_clock_rollback(self):
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=800")
+        self.host.ledger.observe(replace(WEEK, source="ag"), Reading(10, 700, 60))
+        original = self.offer
+        self.offer = lambda: original(brief=replace(BRIEF, deadline=750))
+        self.check_start_boundary(700)
 
     def test_unauthorized_stale_and_expired(self):
         self.offer()

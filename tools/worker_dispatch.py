@@ -201,7 +201,7 @@ class Dispatch:
         return host, configured
 
     @contextmanager
-    def _tx(self, host=None, configured=None, *, seal_operation=None, prep_now=None):
+    def _tx(self, host=None, configured=None, *, seal_operation=None, prep_now=None, check_budget=False):
         if host is None or configured is None:
             host, configured = self._open(allow_register=False)
         if seal_operation is not None:
@@ -214,7 +214,8 @@ class Dispatch:
                     lead = self.config.get("lead")
                     check_peers = (lead,) if isinstance(lead, str) else ()
                     seal_at = max(prep_now, at) if prep_now is not None else at
-                    seal_job_in(db, host, job, seal_at, check_live=True, check_peers=check_peers)
+                    seal_job_in(db, host, job, seal_at, check_budget=check_budget,
+                                check_live=True, check_peers=check_peers)
 
             with _sealed_tx(host, seal_fn=seal) as (db, _):
                 bound = host._bound_path(db)
@@ -386,7 +387,7 @@ class Dispatch:
                         if sealed == "expired" else sealed)
         return None
 
-    def blocked(self, db, job, check, host=None):
+    def blocked(self, db, job, check, host=None, *, check_budget=False):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
         why = self._precheck(db, job, host=host)
         if why:
@@ -396,22 +397,22 @@ class Dispatch:
         except ValueError as exc:
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         if host is not None and _has_table(db, "gui_job_seals"):
-            sealed = job_seal_error(db, host, job, host.clock(), check_live=True)
+            sealed = job_seal_error(db, host, job, host.clock(), check_budget=check_budget, check_live=True)
             if sealed:
                 return sealed
         return None
 
-    def ready(self, job, *, seal=False, host=None, configured=None):
+    def ready(self, job, *, seal=False, check_budget=False, host=None, configured=None):
         seal_op = job["operation"] if seal else None
         if host is None or configured is None:
             host, configured = self._open()
-        with self._tx(host, configured, seal_operation=seal_op) as (db, host, _):
+        with self._tx(host, configured, seal_operation=seal_op, check_budget=check_budget) as (db, host, _):
             why = self._precheck(db, job, host=host)
         dev.require(why is None, why)
         check = self.observe(job, host=host)
         with self._tx(host, configured, seal_operation=seal_op,
-                      prep_now=getattr(check, "prep_now", None)) as (db, host, _):
-            why = self.blocked(db, job, check, host=host)
+                      prep_now=getattr(check, "prep_now", None), check_budget=check_budget) as (db, host, _):
+            why = self.blocked(db, job, check, host=host, check_budget=check_budget)
         dev.require(why is None, why)
 
     def verify(self, job, *, now=None):
@@ -690,20 +691,17 @@ class Dispatch:
         host, configured = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job, seal=True, host=host, configured=configured)
+        self.ready(job, seal=True, check_budget=True, host=host, configured=configured)
         session = self.session(host, job["actor"])
         with host._freeze_clock() as listen_at:
             try:
                 notices = session.listen()
             except ValueError:
-                with self._tx(host, configured, seal_operation=operation, prep_now=listen_at):
+                with self._tx(host, configured, seal_operation=operation, prep_now=listen_at, check_budget=True):
                     pass
                 raise
-        for notice in notices:
-            if (notice["operation"], notice["kind"]) == (operation, "request"):
-                session.ack(notice["seq"])
         max_at = [listen_at]
-        orig_clock = host._raw_clock
+        orig_clock = object.__getattribute__(host, "clock")
 
         def tracking_clock():
             val = orig_clock()
@@ -711,16 +709,19 @@ class Dispatch:
                 max_at[0] = val
             return val
 
-        host._raw_clock = tracking_clock
+        host.clock = tracking_clock
         try:
+            for notice in notices:
+                if (notice["operation"], notice["kind"]) == (operation, "request"):
+                    session.ack(notice["seq"])
             out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
         except ValueError:
-            host._raw_clock = orig_clock
-            with self._tx(host, configured, seal_operation=operation, prep_now=max_at[0]):
+            host.clock = orig_clock
+            with self._tx(host, configured, seal_operation=operation, prep_now=max_at[0], check_budget=True):
                 pass
             raise
         finally:
-            host._raw_clock = orig_clock
+            host.clock = orig_clock
         self.keep(job, "start", message, body)  # Only an accepted reply uses up its message ID.
         return dict(out, next="sending, for the start confirmation")
 

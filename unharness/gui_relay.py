@@ -462,30 +462,28 @@ class Supervisor:
                 PRIMARY KEY(scope,sha,evidence))""")
             self._control = self._bound_path(db)
 
-    @property
-    def clock(self):
-        if hasattr(self._clock_local, "value"):
-            value = self._clock_local.value
-            return lambda: value
-        return self._raw_clock
-
-    @clock.setter
-    def clock(self, fn):
-        self._raw_clock = fn
+    def __getattribute__(self, name):
+        if name == "clock":
+            local = object.__getattribute__(self, "_clock_local")
+            if hasattr(local, "value"):
+                value = local.value
+                return lambda: value
+        return object.__getattribute__(self, name)
 
     @contextmanager
     def _freeze_clock(self, fixed=None):
-        had = hasattr(self._clock_local, "value")
-        prev = getattr(self._clock_local, "value", None)
-        at = self._raw_clock() if fixed is None else fixed
-        self._clock_local.value = at
+        local = object.__getattribute__(self, "_clock_local")
+        had = hasattr(local, "value")
+        prev = getattr(local, "value", None)
+        at = object.__getattribute__(self, "clock")() if fixed is None else fixed
+        local.value = at
         try:
             yield at
         finally:
             if had:
-                self._clock_local.value = prev
+                local.value = prev
             else:
-                del self._clock_local.value
+                del local.value
 
     def declare_origin(self, sha, evidence, contributors):
         """Host only. Add evidence without replacing earlier declarations."""

@@ -1559,3 +1559,126 @@ class ExpirySeals(unittest.TestCase):
         self.now = 149
         with self.assertRaisesRegex(ValueError, "inactive connection"):
             self.source.send(t2.operation, 1)
+
+    def test_clock_supports_patch_object_and_restore(self):
+        orig = self.host.clock
+        with patch.object(self.host, "clock", side_effect=(20, 11)):
+            self.assertEqual(self.host.clock(), 20)
+            with self.host._freeze_clock() as at:
+                self.assertEqual(at, 11)
+                self.assertEqual(self.host.clock(), 11)
+        self.assertIs(self.host.clock, orig)
+        self.assertEqual(self.host.clock(), self.now)
+
+    def test_ack_seals_expiry_and_worker_peer_against_rollback_and_ignores_reading_seal(self):
+        # 1) job expires refused in ack stays refused on rollback
+        deadline = 200
+        t1 = task_for("ack-exp")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rae1", deadline=deadline),
+                           t1, [candidate("ag", t1)])
+        n1, = [n for n in self.ui["ag"].listen() if n["operation"] == t1.operation and n["kind"] == "request"]
+        self.now = deadline
+        with self.assertRaisesRegex(ValueError, "expired request"):
+            self.ui["ag"].ack(n1["seq"])
+        self.now = deadline - 1
+        with self.assertRaisesRegex(ValueError, "expired request"):
+            self.ui["ag"].ack(n1["seq"])
+
+        # 2) worker peer expires refused in ack stays refused on rollback
+        self.now = 11
+        c = candidate("ag", TASK)
+        self.ui["ag"] = self.host.bind(Peer("ag", 2), c.route, "gemini", 150)
+        t2 = task_for("ack-worker-exp")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rae2", deadline=300),
+                           t2, [candidate("ag", t2)])
+        n2, = [n for n in self.ui["ag"].listen() if n["operation"] == t2.operation and n["kind"] == "request"]
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.ui["ag"].ack(n2["seq"])
+        self.now = 149
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.ui["ag"].ack(n2["seq"])
+
+        # 3) reading seal created by start must NOT block normal-clock ack on an offered job
+        self.now = 11
+        self.ui["ag"] = self.host.bind(Peer("ag", 3), c.route, "gemini", 610)
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 100, 60))
+        t3 = task_for("ack-reading-seal")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rae3", deadline=300),
+                           t3, [candidate("ag", t3)])
+        n3, = [n for n in self.ui["ag"].listen() if n["operation"] == t3.operation and n["kind"] == "request"]
+        self.now = 100
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            self.ui["ag"].start(t3.operation, 1, t3.target, BRIEF.question)
+        self.assertEqual(self.ui["ag"].ack(n3["seq"]), "acknowledged")
+
+    def test_send_prep_now_and_seal_monotonic_max_and_peer_at_boundary(self):
+        # 1) send() seals using prep_now when _process observes expiry and tx reads earlier clock
+        deadline = 200
+        t1 = task_for("send-prep")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rsp1", deadline=deadline),
+                           t1, [candidate("ag", t1)], defer=True)
+        orig_process = self.host._process
+
+        def process_at_deadline(op, **kw):
+            self.now = deadline
+            proc = orig_process(op, **kw)
+            self.now = deadline - 1
+            return proc
+
+        with patch.object(self.host, "_process", process_at_deadline):
+            with self.assertRaisesRegex(ValueError, "expired"):
+                self.source.send(t1.operation, 1)
+        self.now = deadline - 1
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.source.send(t1.operation, 1)
+
+        # 2) _upsert_seal keeps max(min_next), not min(min_next)
+        self.now = 11
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 100, 60))
+        t2 = self.offer_and_ack("seal-max", brief=replace(BRIEF, remaining="rsm", deadline=400))
+        self.now = 100
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t2.operation, 1, t2.target, BRIEF.question)
+        self.host.ledger.observe(w, Reading(11, 200, 60))
+        self.now = 200
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t2.operation, 1, t2.target, BRIEF.question)
+        self.now = 149
+        self.host.ledger.observe(w, Reading(12, 150, 60))
+        with self.assertRaisesRegex(ValueError, "stale balance reading"):
+            self.ui["ag"].start(t2.operation, 1, t2.target, BRIEF.question)
+
+        # 3) peer seal still refuses when reconnected peer is at its own new expiry boundary
+        from gui_relay import job_seal_error, _load
+        self.now = 15
+        self.host.ledger.observe(w, Reading(13, 650, 60))
+        src_c = candidate("codex", TASK)
+        self.source = self.host.bind(Peer("codex", 2), src_c.route, "openai", 150)
+        t3 = task_for("peer-at-bound")
+        res3 = self.host.schedule(self.source.peer, replace(BRIEF, remaining="rpb", deadline=400),
+                                  t3, [candidate("ag", t3)], defer=True)
+        self.assertEqual(res3["state"], "reserved")
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t3.operation, 1)
+        self.now = 149
+        self.source = self.host.bind(Peer("codex", 3), src_c.route, "openai", 200)
+        with transaction(self.path) as db:
+            job = _load(db, self.host.scope, t3.operation, 1)
+            self.assertEqual(
+                job_seal_error(db, self.host, job, 200, check_peers=("codex",)),
+                "inactive connection: codex")
+
+    def test_live_expires_ignores_mismatched_snapshot_run(self):
+        import json
+        from gui_relay import _live_expires_value
+        control_path = self.path.with_name("control-live.json")
+        control_path.write_text(json.dumps({
+            "live": {"req-1": {"snapshot": {"run": "other-run"}, "expires": 9999}}
+        }), encoding="utf-8")
+        self.host._control = control_path
+        self.assertIsNone(_live_expires_value(self.host, "req-1", "expected-run"))
+        self.assertEqual(_live_expires_value(self.host, "req-1", "other-run"), 9999)

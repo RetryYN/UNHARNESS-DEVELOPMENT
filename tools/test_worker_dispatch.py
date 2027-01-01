@@ -1593,9 +1593,12 @@ class WorkerDispatch(unittest.TestCase):
         ack_args = self.reply("start", self.ack(), "m-start")
         ledger_path = self.dir / "ledger.sqlite"
         base_ledger = ledger_path.read_bytes()
+        base_control = self.control.read_bytes()
+        from allowance import Reading
 
-        for axis in ("job_expires", "lead_peer", "worker_peer"):
+        for axis in ("job_expires", "lead_peer", "worker_peer", "live_expires", "reading_fresh", "window_end"):
             ledger_path.write_bytes(base_ledger)
+            self.control.write_bytes(base_control)
             if axis == "job_expires":
                 deadline = job["expires"]
             elif axis == "lead_peer":
@@ -1603,11 +1606,39 @@ class WorkerDispatch(unittest.TestCase):
                 with wd.transaction(host.path) as db:
                     db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
                                (deadline, host.scope, self.config["lead"]))
-            else:
+            elif axis == "worker_peer":
                 deadline = self.now + 600_000
                 with wd.transaction(host.path) as db:
                     db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
                                (deadline, host.scope, job["actor"]))
+            elif axis == "live_expires":
+                deadline = self.now + 600_000
+                shortened = json.loads(base_control)
+                shortened["live"]["A"]["expires"] = deadline
+                self.write("control.json", shortened)
+            elif axis == "reading_fresh":
+                deadline = self.now + 600_000
+                w = wd.Dispatch(self.host).window(job["actor"])
+                host.ledger.configure(w, wd.Policy(cap=self.config["runs"], protect=True))
+                host.ledger.observe(w, Reading(1, deadline, self.config["runs"]))
+            else:  # window_end: peers, job expires, and live.expires all extend past w.end
+                deadline = self.config["window"][1]
+                w = wd.Dispatch(self.host).window(job["actor"])
+                host.ledger.configure(w, wd.Policy(cap=self.config["runs"], protect=False))
+                extended = json.loads(base_control)
+                extended["live"]["A"]["expires"] = deadline + 600_000
+                self.write("control.json", extended)
+                with wd.transaction(host.path) as db:
+                    db.execute("UPDATE gui_peers SET expires=? WHERE scope=?",
+                               (deadline + 600_000, host.scope))
+                    raw = json.loads(db.execute(
+                        "SELECT data FROM gui_jobs WHERE scope=? AND operation=? AND generation=?",
+                        (host.scope, OP, job["generation"])).fetchone()[0])
+                    raw["expires"] = deadline + 300_000
+                    raw["brief"]["deadline"] = deadline + 600_000
+                    db.execute(
+                        "UPDATE gui_jobs SET data=? WHERE scope=? AND operation=? AND generation=?",
+                        (json.dumps(raw), host.scope, OP, job["generation"]))
             saved_ledger = ledger_path.read_bytes()
 
             reads = [0]
@@ -1618,7 +1649,7 @@ class WorkerDispatch(unittest.TestCase):
 
             with patch.object(wd, "now_ms", side_effect=count_clock):
                 code, out = self.run_cli(*ack_args)
-            self.assertEqual(code, 0, out)
+            self.assertEqual(code, 0, f"axis={axis}: {out}")
             total = reads[0]
             self.assertGreater(total, 0)
 
@@ -1640,6 +1671,50 @@ class WorkerDispatch(unittest.TestCase):
                 else:
                     self.assertEqual(code, 0, out)
                     self.assertTrue(out["start"])
+        self.control.write_bytes(base_control)
+
+    def test_letter_and_sending_seal_and_block_rollback_on_expires_live_and_prep_now(self):
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        deadline = job["expires"]
+        ledger_path = self.dir / "ledger.sqlite"
+        base_ledger = ledger_path.read_bytes()
+        base_control = self.control.read_bytes()
+
+        # 1) letter() at job["expires"] seals so rollback letter() and sending() both refuse
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.refused("expired", "letter", OP)
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", "letter", OP)
+            self.refused("expired", "sending", OP)
+
+        # 2) sending() at live.A.expires seals so rollback letter() and sending() both refuse
+        ledger_path.write_bytes(base_ledger)
+        live_exp = self.now + 600_000
+        shortened = json.loads(base_control)
+        shortened["live"]["A"]["expires"] = live_exp
+        self.write("control.json", shortened)
+        with patch.object(wd, "now_ms", return_value=live_exp):
+            self.refused("", "sending", OP)
+        with patch.object(wd, "now_ms", return_value=live_exp - 1):
+            self.refused("live expires", "letter", OP)
+            self.refused("live expires", "sending", OP)
+
+        # 3) sending() seals using prep_now when only observe() (k=2) hits live_exp
+        ledger_path.write_bytes(base_ledger)
+        seen = [0]
+
+        def second_read_expires():
+            seen[0] += 1
+            return live_exp if seen[0] == 2 else live_exp - 1
+
+        with patch.object(wd, "now_ms", side_effect=second_read_expires):
+            code, out = self.run_cli("sending", OP)
+        self.assertEqual(code, 1, out)
+        with patch.object(wd, "now_ms", return_value=live_exp - 1):
+            self.refused("live expires", "sending", OP)
+        self.control.write_bytes(base_control)
 
     def test_lead_expiry_in_precheck_seals_until_next_epoch_reconnect(self):
         self.ok("reserve")

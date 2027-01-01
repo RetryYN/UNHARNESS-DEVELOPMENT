@@ -675,7 +675,7 @@ class WorkerDispatch(unittest.TestCase):
     def test_week_start_rollback(self):
         until = self.now + 600000
         self.edited(lambda c: c["window"].__setitem__(1, until))
-        self.check_start_rollback(until)
+        self.check_start_rollback(until, "inactive connection: dev")
 
     def test_the_deadline_itself_is_too_late(self):
         until = self.config["permits"][OP]["deadline"]

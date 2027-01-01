@@ -73,7 +73,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
   const editor = replies && root.querySelector("#reply");
   const input = editor && root.querySelector("textarea"), send = editor && root.querySelector("#send");
   const reason = root.querySelector("#replyReason");
-  let reply, result, draft, expiresAt;
+  let reply, result, draft, expiresAt, answered;
   // updatedAt dates a thread event. Only the live host can date a reply grant.
   function validStamp() {
     return observed?.stamp <= Date.now();
@@ -94,13 +94,13 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     expiresAt = next?.expiresAt;
     if (next && reply?.identity === next.identity &&
         (result === next.state || (result === "pending" && reply.state !== "pending" && next.state !== "accepted"))) return;
-    // Keep one unsent draft in this mount only. Repeated offline or incomplete frames have
+    // Keep one draft in this mount only. Repeated offline or incomplete frames have
     // no editor binding. The first live observation consumes or drops it.
-    if (keepDraft && reply && result === "ready" && input.value)
+    // Acceptance has already emptied the input. An answer this view sent is no draft.
+    if (reply && input.value && (result === "ready" || answered !== reply.identity))
       draft = {identity:reply.identity, value:input.value};
     reply = next;
-    input.value = draft && next?.state === "ready" && draft.identity === next.identity
-      ? draft.value : "";
+    input.value = draft && draft.identity === next?.identity ? draft.value : "";
     if (!keepDraft) draft = undefined;
     root.querySelector("#prompt").textContent = !next ? "" : next.state === "accepted" ? "受理済みの返信"
       : `質問（版 ${next.question.version}） ${next.question.text}`;
@@ -112,18 +112,35 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     }
     showResult(next?.state ?? "ready");
   }
+  // Another view may hold this question, with its send pending or its receipt lost.
+  function holder(identity) {
+    const held = replies.open({...key,runId:run},{includeAccepted:true});
+    return held?.identity === identity && ["pending","unknown"].includes(held.state) ? held : null;
+  }
   if (editor) send.onclick = async () => {
     if (!reply || revoked || !dialog.open || !detail || send.disabled) return;
     if ((!validStamp() && result === "ready") || Date.now() >= expiresAt) return refresh(true);
     const active = reply, check = result === "unknown";
     if (!check && !input.value.trim()) return;
+    // Text that another view's send keeps from leaving is still a draft.
+    if (!check && !holder(active.identity)) answered = active.identity;
     showResult("pending");
     const value = await (check ? active.check() : active.submit(input.value));
+    if (value === "denied" && answered === active.identity) answered = undefined;
     // Reconnection may have rebound the same operation while sending or looking it up.
     // Read its current receipt instead of applying a late result to another binding.
     if (!revoked && active !== reply && active.identity === reply?.identity) return refresh(true);
     if (active === reply && !revoked) {
-      if (value === "denied") {
+      // A refusal because of another view is not a lost grant.
+      const held = value === "denied" && !check && holder(active.identity);
+      if (held) {
+        reply = held;
+        expiresAt = held.expiresAt;
+        showResult(held.state);
+        root.querySelector("#result").textContent =
+          (held.state === "pending" ? "別の画面で回答を送信中のため、" : "別の画面で送った回答の受理が未確認のため、") +
+          "この内容は送れません。下書きは残しています。";
+      } else if (value === "denied") {
         setReply(null);
         notice.hidden = false;
         notice.textContent = "返信できません。質問と権限を確認してください。";

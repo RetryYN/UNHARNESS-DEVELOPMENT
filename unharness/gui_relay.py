@@ -296,6 +296,13 @@ class Supervisor:
             db.execute("""CREATE TABLE IF NOT EXISTS gui_jobs(
                 scope TEXT, operation TEXT, generation INTEGER, booking TEXT UNIQUE, data TEXT,
                 PRIMARY KEY(scope,operation,generation))""")
+            # Only a writer that rechecked this booking can clear its observation.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS gui_start_recheck
+                BEFORE UPDATE OF data ON gui_jobs
+                WHEN EXISTS (SELECT 1 FROM gui_start_checks
+                             WHERE scope=OLD.scope AND booking=OLD.booking)
+                    AND json_valid(NEW.data) AND json_extract(NEW.data,'$.phase')='started'
+                BEGIN SELECT RAISE(ABORT, 'start requires recheck'); END""")
             # An older receiver can open this ledger but cannot record receipt under the old source.
             db.execute("""CREATE TRIGGER IF NOT EXISTS gui_delegation_receipt
                 BEFORE UPDATE OF data ON gui_jobs
@@ -1039,6 +1046,8 @@ class Session:
                    and not any(r["blocked"] for r in rooms) for instant in dict.fromkeys((at, latest))):
                 _expect(at >= job.get("process_origin", at),
                         "host clock is before origin_ms: retry once it has passed, or correct a wrong origin_ms")
+                if prior:
+                    db.execute("DELETE FROM gui_start_checks WHERE scope=? AND booking=?", key)
                 job.update(phase="started", run=uuid.uuid4().hex, started=at)
                 _save(db, self.host.scope, job)
                 return dict(start=True, run=job["run"], phase=job["phase"])

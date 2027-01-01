@@ -489,6 +489,23 @@ class Relay(unittest.TestCase):
         self.now = 61
         self.assertEqual(ui.start(*args)["run"], first["run"])
 
+    def test_old_writer_cannot_start_after_rejected_observation(self):
+        import sqlite3
+
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 30, 60))
+        ui, args = self.check_start_boundary(30)
+        # The old writer saves the job without rechecking the observed boundary.
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "start requires recheck"):
+            with transaction(self.path) as db:
+                db.execute("""UPDATE gui_jobs SET data=json_set(data,'$.phase','started',
+                              '$.run','old','$.started',29) WHERE scope=? AND operation='one'""",
+                           (self.host.scope,))
+        self.host.ledger.observe(w, Reading(29, 60, 60))
+        self.assertTrue(ui.start(*args)["start"])
+        with transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM gui_start_checks").fetchone()[0], 0)
+
     def test_start_after_week_clock_rollback(self):
         with transaction(self.path) as db:
             db.execute("UPDATE gui_peers SET expires=800")

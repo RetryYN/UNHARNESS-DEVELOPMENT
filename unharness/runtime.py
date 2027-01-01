@@ -460,7 +460,7 @@ def _rows(db, me):
                 CASE WHEN rowid IN (SELECT value FROM json_each(?8)) THEN 0 ELSE actor=?2 AND ns=?1 END OR CASE
                 WHEN typeof(ticket)='text' AND typeof(actor)='text' AND typeof(op)='text'
                 AND substr(CAST(ticket AS BLOB),?4)=?5 AND {actor} AND {op} AND instr(ticket,?7) THEN 0 ELSE 1 END)""",
-                *me, ns, -len(end), end, f'", "contract": {contract}, "operation": ', f'", "project": {project}, "res',
+                *me, ns, -len(end), end, f'", "contract": {contract}, "operation": ', f'", "project": {project}, "reservation": "',
                 json.dumps([*hidden])):
             if (*owner,) == me and number not in hidden:
                 tasks.append((number, op, ticket))
@@ -539,19 +539,24 @@ def _receipt(t, evidence, now):
 
 def _supervised(state, started, finished, code, now, record):
     """Whether the supervisor's record is one that this receipt can leave behind."""
-    phase, child, began, ended, exit_code, outcome, reaped, *_ = record
+    phase, child, began, ended, exit_code, outcome, reaped, owner, receiver, expires = record
     phases, reapable = {"claimed": (("waiting", "permitted"), (None,)), "unused": (("waiting",), (-9,)),
                         "running": (("started", "exited"), (None,))}.get(state, (("exited",), (None, -9, 75)))
     numbers = child, began, ended, exit_code
     count = {"started": 2, "exited": 4}.get(phase, 0)
     if (phase not in phases or reaped not in reapable or began != started
             or any(type(v) is not int for v in numbers[:count]) or any(v is not None for v in numbers[count:])
-            or count and child <= 0):
+            or type(owner) is not str or not owner or type(receiver) is not int or type(expires) is not int
+            # The receiver is alive when it starts the child, so the two never share a number.
+            or receiver <= 0 or count and (child <= 0 or child == receiver)
+            or count == 4 and not -64 <= exit_code <= 255):  # Supervision runs on Linux only.
         return False
     if phase != "exited":
         return outcome is None
     if state == "running":  # The exit is observed, but not settled yet.
         return outcome in ("finished", "stopped", "timeout") and started <= ended <= now
+    if reaped is not None and not (state == outcome and finished == ended < expires):
+        return False  # Recovery copies the observed exit into the receipt while the grant is valid.
     return (outcome == ("finished" if state == "historical" else state) and exit_code == code
             and started <= ended <= finished)
 

@@ -853,6 +853,15 @@ class RunCase(unittest.TestCase):
         self.assertEqual(self.shared("UPDATE launches SET op=NULL WHERE op='secret'"), [stop, theirs])
         self.assertEqual(self.shared("UPDATE tasks SET ticket=replace(ticket,'\"secret\"','\"wait\"') WHERE op='secret'"),
                          [stop, theirs])
+        # A hidden operation that never started has no receipt to compare. Its reservation must still be a text.
+        for op, expected in (("secret", [stop, theirs]), ("hushed", [mine, stop])):
+            idle = f"DELETE FROM launches WHERE op='{op}'"
+            self.assertEqual(self.shared(idle), [mine, theirs])
+            for value in ("null", "5", "true", '["lease"]', '{"a": "lease"}'):
+                change = f"""UPDATE tasks SET ticket=replace(ticket,'"lease-{op}"','{value}') WHERE op='{op}'"""
+                self.assertEqual(self.shared(idle, change), expected, change)
+            lost = f"""UPDATE tasks SET ticket=replace(ticket,'"reservation": "lease-{op}", ','') WHERE op='{op}'"""
+            self.assertEqual(self.shared(idle, lost), [stop, stop])
 
     def test_operations_parses_only_what_it_shows_or_cannot_prove(self):
         """Time must depend neither on the contents of other rows nor on how many of them are hidden."""
@@ -1072,13 +1081,18 @@ class RunCase(unittest.TestCase):
         both, one = "UPDATE {side}.watch_record SET ", "UPDATE observer.watch_record SET "
         # Outcomes that the host and its recovery really record.
         reaped = both + "reaped=-9"
+        # Recovery copies the observed end into the receipt, before the grant expires.
+        recovered = "UPDATE launches SET finished=(SELECT ended FROM main.watch_record)"
         unused = "UPDATE launches SET state='unused',pool=NULL"
         for stage, state, statements in (
                 ("waiting", "unused", (unused, reaped)),
                 ("settled", "historical", ("UPDATE launches SET state='historical'",)),
-                ("settled", "stopped", ("UPDATE launches SET state='stopped',code=-9", both + "outcome='stopped',code=-9", reaped)),
-                ("settled", "timeout", ("UPDATE launches SET state='timeout'", both + "outcome='timeout',reaped=75"))):
+                ("settled", "stopped", ("UPDATE launches SET state='stopped',code=-9", both + "outcome='stopped',code=-9", reaped, recovered)),
+                ("settled", "timeout", ("UPDATE launches SET state='timeout'", both + "outcome='timeout',reaped=75", recovered))):
             self.assertEqual(listed(stage, *statements), unresolved(state), statements)
+        for statements in ((recovered, both + "reaped=75,expires=ended+1"), (recovered, reaped),
+                           ("UPDATE launches SET code=255", both + "code=255"), (both + "expires=started",)):
+            self.assertEqual(listed("settled", *statements), {"confirmed": [("op", "finished")], "unresolved": []}, statements)
 
         for stage, statements in (
                 *(("settled", (one + change,)) for change in (
@@ -1088,6 +1102,17 @@ class RunCase(unittest.TestCase):
                     "phase='started'", "phase=NULL", "phase=CAST(x'ff' AS TEXT)", "child=NULL", "child=0", "child='x'",
                     "started=NULL", "started=started-1", "ended=NULL", "ended='x'", "ended=started-1", "ended=ended+60000",
                     "code=1", "code=NULL", "outcome='stopped'", "outcome=NULL", "reaped=0")),
+                # The receiver is alive when it starts the check, so they never share a number.
+                *((stage, (both + "child=receiver",)) for stage in ("started", "exited", "settled")),
+                *((stage, (both + change,)) for stage in normal for change in (
+                    "receiver=NULL", "receiver=0", "receiver=-1", "receiver='x'", "receiver=receiver+0.5", "owner=NULL",
+                    "owner=''", "owner=CAST(owner AS BLOB)", "expires=NULL", "expires='x'", "expires=expires+0.5")),
+                # Supervision runs on Linux only, where no exit code exceeds 255.
+                ("settled", ("UPDATE launches SET code=256", both + "code=256")),
+                ("exited", (both + "code=256",)), ("exited", (both + "code=-65",)),
+                ("settled", (reaped, "UPDATE launches SET finished=(SELECT ended+1 FROM main.watch_record)")),
+                ("settled", (recovered, both + "reaped=75,expires=ended")),
+                ("settled", (recovered, reaped, "UPDATE launches SET state='historical'")),
                 ("settled", ("UPDATE launches SET code=1",)), ("settled", ("UPDATE launches SET started=started-1",)),
                 ("settled", ("UPDATE launches SET state='historical'", both + "outcome='stopped'")),
                 *(("exited", (both + change,)) for change in (

@@ -1253,6 +1253,13 @@ test("a failed save waits neither for another principal nor after a lost grant",
   }
 });
 
+const every = Array.from({length:0x110000},(_,code) => String.fromCodePoint(code));
+// Every space, control and invisible character, and every mark that changes the one before it.
+const unseen = every.filter(c => /[\s\p{Cc}\p{Cf}\p{DI}\p{M}]/u.test(c) && !/\p{Cn}/u.test(c));
+// All of Unicode in blocks, each with what a normal form or a change of case makes of it.
+const folded = Array.from({length:0x1100},(_,n) => every.slice(n*256,n*256+256).join("")).flatMap(block =>
+  [...["NFC","NFD","NFKC","NFKD"].map(form => block.normalize(form)),block.toLowerCase(),block.toUpperCase()]
+    .filter((changed,n,all) => changed !== block && all.indexOf(changed) === n).map(changed => [block,changed]));
 // Each pair is two questions, however a looser comparison would read it.
 const rewordings = [
   ["Which branch?","Another wording"],
@@ -1277,16 +1284,16 @@ const rewordings = [
   ["Cafe?","Caf\u00e9?"],
   ["A\ud800?","A\ufffd?"], // equal once encoded as UTF-8
   ["x".repeat(5000)+"1","x".repeat(5000)+"2"],
-  // Every space, control and invisible character: absent, as a space, doubled, or outside.
-  ...Array.from({length:0x10000},(_,code) => String.fromCharCode(code))
-    .filter(c => /[\s\p{Cc}\p{Cf}\p{DI}]/u.test(c))
-    .flatMap(c => [[`A${c}B?`,"AB?"],[`A${c}B?`,"A B?"],[`A${c}${c}B?`,`A${c}B?`],[c+"AB?","AB?"],["AB?"+c,"AB?"]])
+  ...folded,
+  // Absent, as a space, doubled, or outside.
+  ...unseen.flatMap(c => [[`A${c}B?`,"AB?"],[`A${c}B?`,"A B?"],[`A${c}${c}B?`,`A${c}B?`],[c+"AB?","AB?"],["AB?"+c,"AB?"]])
     .filter(([original,wording]) => original !== wording),
 ];
 // The text and a version of it that is easily taken for the same.
-const lookalikes = text => [[text,text.toUpperCase()],...[" ","\t","\n","\r\n","\0","\u00a0","\u200b","\ufeff"]
-  .flatMap(c => [c+text,text+c,text[0]+c+text.slice(1)].map(changed => [text,changed])),
-  ...[["\r\n","\n"],["\r","\n"],["\t"," "],["\u00a0"," "],["  "," "],["\n\n","\n"]]
+const lookalikes = text => [[text,text.toUpperCase()],...folded.map(pair => pair.map(c => text+c)),
+  ...unseen.map(c => [text,text[0]+c+text.slice(1)]),
+  ...[" ","\t","\n","\r\n","\0","\u00a0","\u200b","\ufeff"].flatMap(c => [[text,c+text],[text,text+c]]),
+  ...[["\r\n","\n"],["\r","\n"],["\t"," "],["\u00a0"," "],["  "," "],["\n\n","\n"],["\ud800","\ufffd"]]
     .map(pair => pair.map(c => text[0]+c+text.slice(1)))];
 test("a question reworded under one version is not the question that was answered", async () => {
   for (const settled of [false,true]) for (const [original,wording] of rewordings) {

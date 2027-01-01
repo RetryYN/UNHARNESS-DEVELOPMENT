@@ -619,6 +619,103 @@ class Recovery(unittest.TestCase):
         state.write_bytes(b"")  # An empty file, as made by a temporary file helper, is a new position.
         self.assertEqual(len(self.offered(state)[1]), 101)
 
+    def test_a_marked_file_without_tables_is_never_changed(self):
+        state = self.saved.with_name("position.sqlite3")
+        for script, blank in (("pragma application_id=7", False), ("pragma user_version=3", False),
+                              ("create view other as select 1", False), ("vacuum", True)):
+            state.unlink(missing_ok=True)
+            with closing(sqlite3.connect(state, isolation_level=None)) as db:
+                db.execute(script)
+            content = state.read_bytes()
+            self.assertTrue(content)
+            with self.subTest(script):
+                self.assertEqual(self.accept(state, "")[0], 1)
+                self.assertEqual(state.read_bytes(), content)
+                code, result = self.patrol(state=state)
+                self.assertEqual((code, "receipt" in result, state.read_bytes() != content),
+                                 (0, True, True) if blank else (1, False, False))
+
+    def test_failed_scan_leaves_an_empty_file_empty(self):
+        state = self.saved.with_name("position.sqlite3")
+        state.write_bytes(b"")
+        for faults in (dict(fail=0), dict(cut=(1,)), dict(no_pulls=True)):
+            with self.subTest(**faults):
+                self.assertEqual(self.patrol(state=state, **faults)[0], 1)
+                self.assertEqual(state.read_bytes(), b"")
+        self.assertEqual(self.accept(state, "")[0], 1)
+        self.assertEqual(state.read_bytes(), b"")
+        self.assertEqual(len(self.offered(state)[1]), 101)
+
+    def overlap(self, state, older, accept=False):
+        """Run a whole scan of the current rows inside one that reads `older`, in a fixed order."""
+        inner = []
+
+        def during():
+            if not inner:
+                inner.append(None)  # Entered once, before the outer scan reads anything.
+                inner[0] = self.offered(state)
+                if accept:
+                    self.assertEqual(self.accept(state, inner[0][0])[0], 0)
+        code, result = self.patrol(state=state, served=older, during=during)
+        return code, result, inner[0]
+
+    def test_an_older_scan_never_replaces_a_newer_unused_output(self):
+        for case in ("no file", "unused", "accepted"):  # The accepted one detects nothing and would move alone.
+            state = self.saved.with_name(case.replace(" ", "") + ".sqlite3")
+            with self.subTest(case):
+                mark = self.offered(state)[0] if case != "no file" else None
+                if case == "accepted":
+                    self.accept(state, mark)
+                older = deepcopy(self.rows)
+                self.change(1, self.rows[1]["comments"] + 9, body="edited", comments=self.rows[1]["comments"] + 1)
+                code, result, (newer, rows) = self.overlap(state, older)
+                self.assertEqual((code, result["status"], result["reason"], "receipt" in result),
+                                 (1, feed.UNKNOWN, "another output was saved during the scan; scan again", False))
+                self.assertIn(1, [n for n, _ in rows])
+                self.assertEqual(self.offered(state), (newer, rows))  # Scanning again returns every difference.
+                self.assertEqual(self.accept(state, newer)[0], 0)
+                self.assertEqual(self.offered(state), (newer, []))
+
+    def test_overlapping_scans_that_lose_nothing_still_succeed(self):
+        state = self.saved.with_name("position.sqlite3")
+        code, result, (mark, rows) = self.overlap(state, self.rows)  # Both saw the same.
+        self.assertEqual((code, result["receipt"], len(rows)), (0, mark, 101))
+        newest = deepcopy(self.rows)
+        newest[1].update(body="edited", updated_at="2026-12-28T02:00:09Z")
+        code, result, (again, _) = self.overlap(state, newest)  # The inner scan only repeated the known output.
+        self.assertEqual((code, again, result["receipt"] != mark), (0, mark, True))
+        self.rows = newest
+        later = deepcopy(newest)
+        later[2].update(body="edited", updated_at="2026-12-28T02:00:10Z")
+        code, result, _ = self.overlap(state, later, accept=True)  # The inner output was already used.
+        self.assertEqual((code, [row["number"] for row in result["detected"]]), (0, [2]))
+
+    def test_no_receipt_never_moves_or_drops_the_position(self):
+        for accepted in (False, True):
+            position = feed.Position(self.saved.with_name(f"{accepted}.sqlite3"), REPO)
+            position.offer(None, dict(repo=REPO, issues={}, last=0, gaps=[]), {}, accepted)
+            content = position.path.read_bytes()
+            with self.subTest(accepted=accepted), self.assertRaisesRegex(ValueError, "not the newest offered output"):
+                position.accept(None)
+            self.assertEqual(position.path.read_bytes(), content)
+
+    def test_receipt_ignores_key_order_only(self):
+        row = dict(url="u", state="open", updated=TIME, digest="d")
+        point = dict(repo=REPO, issues={"1": row, "2": row}, last=2, gaps=[])
+
+        def turned(value):
+            return {k: turned(value[k]) for k in reversed(value)} if isinstance(value, dict) else value
+        self.assertNotEqual(json.dumps(turned(point)), json.dumps(point))
+        self.assertEqual(feed.receipt(turned(point)), feed.receipt(point))
+        # Fixed, so that files saved by an earlier version stay readable.
+        self.assertEqual(feed.receipt(point), "c43803278ebb012ec7a9cc64b3ae8e3052e41d9f6438ad5e7d701d4f3aa9d542")
+        self.assertNotEqual(feed.receipt(dict(point, last=3)), feed.receipt(point))
+        position = feed.Position(self.saved.with_name("position.sqlite3"), REPO)
+        mark = position.offer(None, point, {}, False)
+        position.offer(None, turned(point), {}, False)
+        position.accept(mark)
+        self.assertEqual(position.load()[0], mark)
+
     def test_interrupted_change_leaves_the_position(self):
         position = feed.Position(self.saved.with_name("position.sqlite3"), REPO)
         mark = position.offer(None, dict(repo=REPO, issues={}, last=0, gaps=[]), {}, True)
@@ -629,6 +726,16 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             position._change(broken)
         self.assertEqual(position.load()[0], mark)
+
+    def test_a_change_locks_out_other_writers_before_it_reads(self):
+        position = feed.Position(self.saved.with_name("position.sqlite3"), REPO)
+        position.offer(None, dict(repo=REPO, issues={}, last=0, gaps=[]), {}, False)
+
+        def step(db, rows):
+            with closing(sqlite3.connect(position.path, timeout=0, isolation_level=None)) as other, \
+                    self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                other.execute("begin immediate")
+        position._change(step)
 
     def test_position_arguments_exclude_replay_and_hand_over(self):
         for extra in (["--state", "s", "--previous", "p"], ["--state", "s", "--snapshot", "p"], ["--accept", "r"],

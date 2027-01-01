@@ -18,9 +18,8 @@ from time import monotonic, sleep
 
 from allowance import count
 from gui_mail import ref
-from gui_relay import Brief, ReceiptDelegation, _encode, _expect, _load, _open, _released, _resume, _UNSTARTED
+from gui_relay import _any_text, _complete, _encode, _expect, _load, _open, _released, _resume, _UNSTARTED
 from ledger_copy import check_output
-from placement import _identity
 from runtime import now_ms
 
 STATE = {"prepared": "queued", "offered": "queued", "acknowledged": "assigned", "started": "running",
@@ -54,33 +53,15 @@ def _check_times(data, now):
     _expect(not late, "recorded time is later than the clock")
 
 
-def _check_whole(job):
-    """What the relay needs from unfinished work, also where the page does not show it. The host has to reconcile it."""
-    brief, phase, results = Brief(**job["brief"]), job["phase"], ("run", "submission", "report", "decision")
-    needed = results[:dict(started=1, submitted=3, confirmed=4).get(phase, 0)]
-    names = [brief.request, brief.reference, brief.remaining, brief.scope, brief.question, *brief.evidence]
-    names += (job[k] for k in ("source", "actor", "family", "target", *needed))
-    names += (job[k] for k in results if k in job)
-    if phase == "stopped":
-        names += (job["stop"][k] for k in ("reason", "evidence", "checkpoint", "remaining"))
-    times, grants = [job["epoch"], job["issued"], job["expires"], brief.deadline], job.get("receipt_delegations", [])
-    for entry in grants:
-        names.append(ReceiptDelegation.from_record(entry["grant"]).recipient.actor)
-        times.append(entry["granted"])
-    _expect(all(map(ref, names)) and all(map(count, times))
-            and all(isinstance(job[k], str) for k in ("channel", "route", "booking", "purpose", "stage", "fixed"))
-            and isinstance(grants, list) and isinstance(job["writers"], list)
-            and all(_identity(tuple(pair)) for pair in job["writers"]), "incomplete assignment")
-
-
 def _row(job, project, environment, connected, now, seals):
     phase = job["phase"]
     _expect(phase in (*STATE, "stopped", "expired"), "unknown phase")
     _expect(all(at is None or count(at) for at in _times(job)), "invalid time")
     for name in (job["actor"], *([job["run"]] if "run" in job else [])):
         ref(name)  # The page refuses the whole list for one value that is no text.
-    if not (phase in ("received", "expired") or job.get("successor") or _released(job)):
-        _check_whole(job)
+    # Where the relay tells its host to reconcile unfinished work, a normal row would mislead.
+    _expect(phase in ("received", "expired") or job.get("successor") or _released(job) or _complete(job),
+            "incomplete assignment")
     late = phase in _UNSTARTED and (not _open(job, now) or "expires" in seals)
     stop = None
     if phase == "stopped":
@@ -223,7 +204,7 @@ def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=
     with closing(sqlite3.connect(":memory:")) as db:
         db.deserialize(image)
         db.row_factory = sqlite3.Row
-        db.text_factory = lambda raw: str(raw, "utf-8")  # SQLite reports text it cannot decode as its own failure.
+        db.text_factory = _any_text
         _expect(not db.execute("SELECT 1 FROM sqlite_schema WHERE name='watch_pair'").fetchone(),
                 "paired ledger is not supported")
         sessions = [row for project in projects for row in

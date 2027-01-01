@@ -143,7 +143,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
         showResult(now.state);
         if (!check) root.querySelector("#result").textContent = value === "blocked"
           ? "送信していません。下書きは残しています。"
-          : (now.state === "pending" ? "別の画面で回答を送信中のため、" : "別の画面で送った回答の受理が未確認のため、") +
+          : (now.state === "pending" ? "別の画面で回答を送信中のため、" : "別の画面の回答の受理が未確認のため、") +
           "この内容は送れません。下書きは残しています。";
       } else if (value === "denied" || value === "blocked") {
         setReply(null);

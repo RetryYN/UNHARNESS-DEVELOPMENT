@@ -7,12 +7,35 @@ Configuration identifies the tool version, settings and roster. See the companio
 test for a complete synthetic input. Raw event references stay out of the report.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
 
 from design_views import read, require
 from process_plan import identifiers, names, text, waves
+
+
+class Unjudged(ValueError):
+    """Nothing shows that the record is what the recorder derived from this plan and its sources."""
+
+
+def fingerprint(plan, observations):
+    """Identify the plan and everything that the recorder derived, but not what its keeper adds later.
+
+    An edit afterwards shows, whatever it says. There is no secret in it, so it cannot stop a forgery.
+    """
+    def derived(value, *added):
+        return {k: v for k, v in value.items() if k not in added} if isinstance(value, dict) else value
+
+    runs = {}
+    for key, run in observations["changes"].items():
+        runs[key] = run = derived(run, "usage", "usage_complete")
+        if isinstance(run, dict) and isinstance(run.get("events"), list):
+            run["events"] = [derived(event, "investigation_started_ms") for event in run["events"]]
+    record = derived(observations, "receipts", "handoff") | dict(
+        changes=runs, windows=[derived(row, "serial_reason") for row in observations["windows"]])
+    return hashlib.sha256(json.dumps([plan, record], sort_keys=True).encode()).hexdigest()
 
 
 def stamp(value):
@@ -53,11 +76,65 @@ def capacity(windows, begin, end):
 
 
 def prerequisites(changes):
-    """Dependencies fixed with the plan. An undeclared one is missing, not empty."""
+    """Dependencies fixed with the plan, direct and indirect. An undeclared one is missing, not empty."""
     keys = [item["id"] for item in changes]
     after = {item["id"]: names(item["after"], keys, "after") for item in changes if "after" in item}
-    waves(after)
+    for wave in waves(after):
+        for key in wave:
+            if key in after:
+                after[key] = list(dict.fromkeys(
+                    need for direct in after[key] for need in (direct, *after.get(direct, []))))
     return after
+
+
+def received(results, needs):
+    """When the last prerequisite was received, infinity if never, and whether a receipt is unknown."""
+    known = [results[need]["received_ms"] for need in needs if "received_ms" in results[need]]
+    return float("inf") if None in known else max(known, default=0), len(known) < len(needs)
+
+
+def opportunities(windows, after, results):
+    """Work before the receipt of a prerequisite is no parallel opportunity, even if it was running.
+
+    Such work is blocked. If the receipt is unknown, the work is unsure instead: neither an
+    opportunity nor proof that there was none. Unsure maps it to whether it was running.
+    The recorder judged the same receipts to name idle work, so only running work is corrected.
+    """
+    rows, ordered = [], any(after.values())
+    for row in windows:
+        blocked, running = row.get("blocked", {}), set(row["running"])
+        require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
+                and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
+        idle = names(row.get("unsure", []), results, "unsure") if ordered else []  # Older records may use the name.
+        require(not set(idle) & (blocked.keys() | row["eligible"].keys()), "invalid unsure work")
+        ready = {key: received(results, after.get(key, [])) for key in running}
+        edges = sorted({row["begin"], row["end"],
+                        *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
+        for begin, end in zip(edges, edges[1:]):
+            early = {key for key, (at, _) in ready.items() if at > begin}
+            unsure = dict.fromkeys(idle, False) | {
+                key: True for key, (_, unknown) in ready.items() if unknown and key not in early}
+            left = row["eligible"].keys() - early - unsure.keys()
+            rows.append(row | dict(
+                begin=begin, end=end, running=[key for key in row["running"] if key in left],
+                eligible={key: worker for key, worker in row["eligible"].items() if key in left},
+                blocked=blocked | dict.fromkeys(early, "dependency"), unsure=unsure))
+    return rows
+
+
+def reconcile_order(results, after, runs):
+    """The plan fixes the order. Only a start after every receipt is a confirmed completion.
+
+    Only the recorder can order a start and a valid receipt within one millisecond.
+    """
+    for key, needs in after.items():
+        row = results[key]
+        if row["state"] in ("autonomous", "assisted"):
+            last, unknown = received(results, needs)
+            if row["started_ms"] < last or row["started_ms"] == last and runs[key].get("started_early") is True:
+                row["state"] = "started-before-prerequisite"
+            elif unknown:
+                row["state"] = "prerequisite-unknown"
 
 
 def parallel_use(windows, results, capacity):
@@ -68,21 +145,21 @@ def parallel_use(windows, results, capacity):
     records made before the reasons existed. Never read that time as no opportunity.
     """
     undecided = busy = 0
+    hidden = False
     for row in windows:
-        begin, end, blocked = row["begin"], row["end"], row.get("blocked", {})
-        require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
-                and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
-        latest = begin
+        begin, end, blocked, unsure = row["begin"], row["end"], row["blocked"], row["unsure"]
+        latest = end if unsure else begin
         for key, result in results.items():
             if key not in row["eligible"] and key not in blocked:
                 start = None if result["state"] == "unobserved" else result.get("started_ms")
                 latest = max(latest, end if start is None else min(start, end))
         undecided += latest - begin
         busy += end - begin if "worker" in blocked.values() else 0
-    if capacity["unknown_ms"]:
+        hidden |= any(unsure.values()) and len(row["running"]) + sum(unsure.values()) >= 2
+    if capacity["unknown_ms"] or hidden:
         use = "unknown"
     elif capacity["possible_ms"] and not capacity["parallel_ms"]:
-        use = "unused"  # Undecided time cannot hide parallel work, only more opportunities.
+        use = "unused"  # The remaining undecided time cannot hide parallel work, only more opportunities.
     elif undecided:
         use = "unknown"
     else:
@@ -280,9 +357,48 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
              else "assisted" if interventions else "autonomous")
     report = dict(state=state, started_ms=start, interventions=interventions, repair_ms=repairs,
                   pending_repair_ms=end - failed if failed is not None else None,
-                  receipt_ms=received - completed[1] if received else None,
+                  received_ms=received, receipt_ms=received - completed[1] if received else None,
                   pending_receipt_ms=end - completed[1] if completed and not received else None)
     return report, (completed[1], phases) if completed else None
+
+
+def collisions(claims):
+    """Different commits can carry identical content. Neither first nor last wins."""
+    owners = {}
+    for key, version in claims.items():
+        for identity in zip(("head", "tree"), version):
+            owners.setdefault(identity, set()).add(key)
+    return {key for keys in owners.values() if len(keys) > 1 for key in keys}
+
+
+def judge(plan, runs, end, timelines=None):
+    """Judge every change by its own events and the identity of its result, before any activity.
+
+    Only a valid receipt has a time in received_ms. None means not received, a missing one that it is unknown.
+    The recorder decides with the same judgment which work could start.
+    """
+    results, seen, completions, claims = {}, {}, {}, {}
+    for item in plan["changes"]:
+        key = item["id"]
+        try:
+            timeline = set()
+            results[key], completed = trace(plan, item, runs[key], end, seen, claims,
+                                            timeline if timelines is not None else None)
+            if results[key]["state"] == "unobserved":
+                del results[key]["received_ms"]  # A missing receipt may only be an incomplete record.
+            if timelines is not None:
+                # A later check can make a deferred objection relevant. Use
+                # its original position, before any subsequent revocation.
+                timelines[key] = [e for ref, (owner, e) in seen.items() if owner == key and ref in timeline]
+            if completed is not None:
+                completions[key] = completed
+        except (KeyError, TypeError):
+            results[key] = dict(state="unobserved")
+        except ValueError as exc:
+            results[key] = dict(state=str(exc))
+    for key in collisions(claims):
+        results[key].pop("received_ms", None)
+    return results, completions, claims
 
 
 def reconcile_activity(results, completions, claims, windows):
@@ -298,19 +414,13 @@ def reconcile_activity(results, completions, claims, windows):
         observed = row["phase_active_ms"] = [active(*phase) for phase in phases]
         if row["state"] in ("autonomous", "assisted") and not all(observed):
             row["state"] = "no-observed-work" if not observed[0] else "no-observed-repair"
-    # Different commits can carry identical content. Neither first nor last wins.
-    owners = {}
-    for key, version in claims.items():
-        for identity in zip(("head", "tree"), version):
-            owners.setdefault(identity, set()).add(key)
-    for keys in owners.values():
-        if len(keys) > 1:
-            for key in keys:
-                if results[key]["state"] in ("autonomous", "assisted"):
-                    results[key]["state"] = "duplicate-result"
+    for key in collisions(claims):
+        if results[key]["state"] in ("autonomous", "assisted"):
+            results[key]["state"] = "duplicate-result"
 
 
-def measure(plan, observations, *, timelines=None):
+def measure(plan, observations, *, timelines=None, corrected=None):
+    """Timelines and corrected receive the events and windows behind the score, for further reports."""
     begin, end = stamp(plan["fixed_ms"]), stamp(observations["through_ms"])
     changes = plan["changes"]
     require(begin < end and plan["mode"] in ("trial", "live") and text(plan["config"])
@@ -320,28 +430,21 @@ def measure(plan, observations, *, timelines=None):
     identifiers([item["request"] for item in changes], "distinct requests")
     require(all(text(item[k]) for item in changes for k in ("request", "target", "recipient")),
             "missing planned identity")
-    prerequisites(changes)
+    after = prerequisites(changes)
+    if ((any(after.values()) or "receipts" in observations)
+            and observations.get("receipts") != fingerprint(plan, observations)):
+        raise Unjudged("convert the source records again: the plan or these observations changed afterwards, "
+                       "or an older recorder derived them for a plan with prerequisites")
     runs = observations["changes"]
     require(runs.keys() <= set(keys), "unplanned change")
-    results, seen, completions, claims = {}, {}, {}, {}
-    for item in changes:
-        key = item["id"]
-        try:
-            timeline = set()
-            results[key], completed = trace(plan, item, runs[key], end, seen, claims,
-                                            timeline if timelines is not None else None)
-            if timelines is not None:
-                # A later check can make a deferred objection relevant. Use
-                # its original position, before any subsequent revocation.
-                timelines[key] = [e for ref, (owner, e) in seen.items() if owner == key and ref in timeline]
-            if completed is not None:
-                completions[key] = completed
-        except (KeyError, TypeError):
-            results[key] = dict(state="unobserved")
-        except ValueError as exc:
-            results[key] = dict(state=str(exc))
-    windows = capacity(observations["windows"], begin, end)
+    results, completions, claims = judge(plan, runs, end, timelines)
+    capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
+    rows = opportunities(observations["windows"], after, results)
+    if corrected is not None:
+        corrected.extend(rows)
+    windows = capacity(rows, begin, end)
+    reconcile_order(results, after, runs)
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]
@@ -355,7 +458,7 @@ def measure(plan, observations, *, timelines=None):
     return dict(mode=plan["mode"], changes=results, autonomous=count, planned=len(changes),
                 rate=count / len(changes), consecutive=consecutive, live_confirmed=plan["mode"] == "live" and consecutive,
                 capacity=windows, handoff_resume_ms=resume,
-                **parallel_use(observations["windows"], results, windows))
+                **parallel_use(rows, results, windows))
 
 
 def main():
@@ -365,6 +468,8 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(measure(read(args.plan), read(args.observations)), sort_keys=True))
+    except Unjudged as exc:
+        parser.error(str(exc))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
         parser.error("incomplete or invalid trial records")
 

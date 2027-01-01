@@ -268,6 +268,26 @@ test("A value from an old or cut-off observation is not shown as current", () =>
   }
 });
 
+test("The connection of the worker says nothing about work that has ended", () => {
+  const values = {next: {assigned: true, name: "bob"}, acceptance: {recorded: false}};
+  for (const connection of ["disconnected", null, "offline"]) {
+    for (const ended of [{state: "completed"}, {state: "failed"}, {state: "expired"},
+      {state: "stopped", stop: {reason: "x", resume: null, confirmed: true}}]) {
+      const s = one("run-101", {...values, ...ended, connection});
+      assert.equal(label(s, "次の担当"), "idle:bob");
+      assert.match(summary(page(s)), /要確認 0件/);
+      // The fact itself stays visible, and an old observation is still an old one.
+      if (connection === "disconnected") assert.match(section(page(s), "run-101", s).detail, /<dt>接続<\/dt><dd>[^/]*切断/);
+      s.sessions[0].observed_at = "2026-12-27T22:00:00Z";
+      assert.match(label(s, "次の担当"), /^missing:不明/);
+      assert.match(summary(page(s)), /要確認 1件/);
+    }
+    for (const open of [{state: "running"}, {state: "reconciling"}, {state: null},
+      {state: "stopped", stop: {reason: "x", resume: null, confirmed: false}}])
+      assert.match(label(one("run-101", {...values, ...open, connection}), "次の担当"), /^missing:不明/);
+  }
+});
+
 test("The acceptance section tells what was accepted apart from what it means now", () => {
   const section3 = patch => {
     const s = one("run-101", patch);

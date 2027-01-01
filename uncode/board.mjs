@@ -5,6 +5,8 @@ const RUN = {queued: ["待機中", "idle"], assigned: ["割当済み", "active"]
   completed: ["完了", "idle"], failed: ["実行失敗", "bad"], stopped: ["停止済み", "idle"],
   expired: ["期限切れ・未着手", "wait"]};
 const VERDICT = {pass: ["合格", "good"], fail: ["不合格", "bad"], pending: ["判定保留", "wait"]};
+// Nothing more comes from the worker in these states, so its connection says nothing about the row.
+const ENDED = ["completed", "failed", "stopped", "expired"];
 const CONNECTION = {connected: ["接続中", "idle"], disconnected: ["切断", "wait"]};
 const SOURCE = {official: "公式値", estimate: "推計"};
 const MISSING = ["未取得", "missing"];
@@ -125,14 +127,15 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   const notes = [];
   if (observed === null) notes.push("一度も観測できていません");
   else if (age > staleAfter) notes.push("観測が古く、現在の状態は未確認です。実行の停止を示すものではありません");
-  if (r.connection === "disconnected") notes.push("切断中です。実行の停止を示すものではありません");
+  const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
+  const ended = ENDED.includes(r.state) && !unverified;
+  if (r.connection === "disconnected" && !ended) notes.push("切断中です。実行の停止を示すものではありません");
   if (r.state === "waiting_reply" && r.question?.open !== true)
     notes.push(r.question === null ? "回答待ちですが、質問を取得できていません" : "回答待ちなのに質問がありません。照合が必要です");
   if (r.question?.open && r.state !== "waiting_reply") notes.push("質問が残っていますが、状態は回答待ちではありません");
-  const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
   if (unverified) notes.push("停止を確認できていません");
   const added = {};
-  if (extra.length) added.fresh = observed !== null && age <= staleAfter && r.connection === "connected";
+  if (extra.length) added.fresh = observed !== null && age <= staleAfter && (ended || r.connection === "connected");
   if (extra.includes("reply_to")) added.reply = replyStatus(r, viewer);
   if (extra.includes("acceptance")) {
     added.accepted = acceptanceStatus(r, observed);

@@ -93,11 +93,11 @@ try {
   }));
   for (const page of [a,b]) {
     assert.equal(await page.evaluate(() => store.status()),"version");
-    assert.equal(await state(page,"new"),undefined);
+    assert.equal(await state(page,"new"),"blocked");
     await page.reload();
     await load(page);
     assert.equal(await page.evaluate(() => store.status()),"version");
-    assert.equal(await state(page,"new"),undefined);
+    assert.equal(await state(page,"new"),"blocked");
   }
   assert.equal(sent.length,count);
   assert.deepEqual(errors,[]);

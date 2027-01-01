@@ -2,7 +2,8 @@
 
     python -B unharness/uncode_snapshot.py LEDGER OUTPUT TENANT CONTRACT PROJECT... --environment NAME
 
-Whatever the ledger does not establish is null. On any failure nothing is written and the exit code is not 0.
+Whatever the ledger does not establish is null. One unreadable assignment is a row of its own, with nothing but its
+operation and the reason. On any other failure nothing is written and the exit code is not 0.
 """
 import argparse
 from contextlib import closing, suppress
@@ -15,9 +16,11 @@ import sys
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 
+from allowance import count
 from gui_mail import ref
-from gui_relay import _encode, _expect, _load, _open, _resume, _UNSTARTED
+from gui_relay import Brief, ReceiptDelegation, _encode, _expect, _load, _open, _released, _resume, _UNSTARTED
 from ledger_copy import check_output
+from placement import _identity
 from runtime import now_ms
 
 STATE = {"prepared": "queued", "offered": "queued", "acknowledged": "assigned", "started": "running",
@@ -25,23 +28,59 @@ STATE = {"prepared": "queued", "offered": "queued", "acknowledged": "assigned", 
 JOURNAL = bytes.fromhex("d9d505f920a163d7")  # Without this header string SQLite ignores a rollback journal.
 TIMES = "issued", "sent", "acknowledged", "started", "submitted", "confirmed", "received", "stopped", "expired"
 
+DAMAGED = ValueError, TypeError, KeyError, AttributeError, RecursionError  # In one record. Never a database error.
+
 
 def _iso(ms, now):
     _expect(type(ms) is int and 0 <= ms <= now, "recorded time is later than the clock")
     return (datetime(1970, 1, 1) + timedelta(milliseconds=ms)).isoformat(timespec="milliseconds") + "Z"
 
 
-def _check_times(job, now):
-    """Under a clock behind the ledger, work that is still open would read as expired."""
-    grants = [grant.get(k) for grant in job.get("receipt_delegations", []) for k in ("granted", "revoked")]
-    for at in (*(job.get(k) for k in TIMES), *grants):
-        if at is not None:
-            _iso(at, now)
+def _times(job):
+    yield from (job.get(k) for k in TIMES)
+    for grant in job.get("receipt_delegations", []):
+        yield from (grant.get(k) for k in ("granted", "revoked"))
+
+
+def _check_times(data, now):
+    """Under a clock behind the ledger, work that is still open would read as expired.
+
+    That concerns every row, so each time that can be read counts, even in a damaged or earlier assignment.
+    What cannot be read proves nothing about the clock. It is left to the row of its own assignment.
+    """
+    late = False
+    with suppress(*DAMAGED):
+        late = any(count(at) and at > now for at in _times(json.loads(data)))
+    _expect(not late, "recorded time is later than the clock")
+
+
+def _check_whole(job):
+    """What the relay needs from unfinished work, also where the page does not show it. The host has to reconcile it."""
+    brief, phase, results = Brief(**job["brief"]), job["phase"], ("run", "submission", "report", "decision")
+    needed = results[:dict(started=1, submitted=3, confirmed=4).get(phase, 0)]
+    names = [brief.request, brief.reference, brief.remaining, brief.scope, brief.question, *brief.evidence]
+    names += (job[k] for k in ("source", "actor", "family", "target", *needed))
+    names += (job[k] for k in results if k in job)
+    if phase == "stopped":
+        names += (job["stop"][k] for k in ("reason", "evidence", "checkpoint", "remaining"))
+    times, grants = [job["epoch"], job["issued"], job["expires"], brief.deadline], job.get("receipt_delegations", [])
+    for entry in grants:
+        names.append(ReceiptDelegation.from_record(entry["grant"]).recipient.actor)
+        times.append(entry["granted"])
+    _expect(all(map(ref, names)) and all(map(count, times))
+            and all(isinstance(job[k], str) for k in ("channel", "route", "booking", "purpose", "stage", "fixed"))
+            and isinstance(grants, list) and isinstance(job["writers"], list)
+            and all(_identity(tuple(pair)) for pair in job["writers"]), "incomplete assignment")
 
 
 def _row(job, project, environment, connected, now, seals):
     phase = job["phase"]
     _expect(phase in (*STATE, "stopped", "expired"), "unknown phase")
+    _expect(all(at is None or count(at) for at in _times(job)), "invalid time")
+    for name in (job["actor"], *([job["run"]] if "run" in job else [])):
+        ref(name)  # The page refuses the whole list for one value that is no text.
+    if not (phase in ("received", "expired") or job.get("successor") or _released(job)):
+        _check_whole(job)
     late = phase in _UNSTARTED and (not _open(job, now) or "expires" in seals)
     stop = None
     if phase == "stopped":
@@ -65,6 +104,21 @@ def _row(job, project, environment, connected, now, seals):
         reply_to=None, next=None)
 
 
+def _is_ref(value):
+    with suppress(ValueError):
+        return bool(ref(value))
+    return False
+
+
+def _unreadable(operation, project, environment):
+    return dict(
+        project=project, environment=environment, session=f"{project} {operation}", title=operation,
+        # The relay names the same reason to its host.
+        stop=dict(reason="unreadable: reconcile the saved assignment", resume=None),
+        **dict.fromkeys(("run", "worker", "model", "state", "verdict", "revision", "acceptance", "connection",
+                         "observed_at", "question", "usage", "origin", "reply_to", "next")))
+
+
 def _seals(db, scope, job):
     """What ended this assignment for good, even if the clock goes back. Not every ledger records it."""
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='gui_job_seals'").fetchone():
@@ -77,13 +131,12 @@ def _seals(db, scope, job):
 def _read(db, scope, project, environment, now):
     _expect(db.execute("SELECT 1 FROM gui_peers WHERE scope=?", (scope,)).fetchone(),
             "no record for a requested project")
-    for data, in db.execute("SELECT data FROM gui_jobs WHERE scope=?", (scope,)):
-        _check_times(json.loads(data), now)  # An earlier assignment of the same operation counts too.
+    for data, in db.execute("SELECT CAST(data AS BLOB) FROM gui_jobs WHERE scope=?", (scope,)):
+        _check_times(data, now)
     for at, in db.execute("SELECT max(acknowledged) FROM gui_mail WHERE scope=?", (scope,)):
         if at is not None:
             _iso(at, now)
     operations = db.execute("SELECT DISTINCT operation FROM gui_jobs WHERE scope=? ORDER BY operation", (scope,))
-    jobs = [_load(db, scope, op) for op, in operations.fetchall()]
     peers = {r["actor"]: r for r in db.execute("SELECT actor,epoch,expires FROM gui_peers WHERE scope=?", (scope,))}
 
     def connected(actor, epoch):
@@ -91,7 +144,14 @@ def _read(db, scope, project, environment, now):
         peer = peers.get(actor)
         return None if peer is None else epoch == peer["epoch"] and now < peer["expires"]
 
-    return [_row(job, project, environment, connected, now, _seals(db, scope, job)) for job in jobs]
+    def row(operation):
+        try:
+            job = _load(db, scope, operation)  # Only the latest assignment. An earlier one is never shown instead.
+            return _row(job, project, environment, connected, now, _seals(db, scope, job))
+        except DAMAGED:
+            return _unreadable(operation if _is_ref(operation) else ascii(operation), project, environment)
+
+    return [row(operation) for operation, in operations.fetchall()]
 
 
 def _image(path, patience=3):
@@ -163,6 +223,7 @@ def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=
     with closing(sqlite3.connect(":memory:")) as db:
         db.deserialize(image)
         db.row_factory = sqlite3.Row
+        db.text_factory = lambda raw: str(raw, "utf-8")  # SQLite reports text it cannot decode as its own failure.
         _expect(not db.execute("SELECT 1 FROM sqlite_schema WHERE name='watch_pair'").fetchone(),
                 "paired ledger is not supported")
         sessions = [row for project in projects for row in

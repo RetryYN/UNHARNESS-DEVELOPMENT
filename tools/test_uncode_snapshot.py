@@ -60,7 +60,8 @@ class Page(unittest.TestCase):
         return rows, shown, text
 
 
-class Work(Page):
+class Steps(Page):
+    """Shared steps on one relay. It has no test of its own either."""
     def setUp(self):
         self.g = self.relay()
 
@@ -90,6 +91,15 @@ class Work(Page):
                                 actuals={replace(gui.WEEK, source="ag"): 1}, terminated=True,
                                 children_terminated=True, edits_saved=True)
 
+    def run_main(self, ledger, *projects, output=None):
+        output = output or self.g.path.with_name("out.json")
+        error = io.StringIO()
+        with redirect_stderr(error), patch.object(bridge, "now_ms", lambda: 11):
+            code = bridge.main([str(ledger), str(output), *IDS, *(projects or (PROJECT,)), "--environment", "pc-1"])
+        return code, error.getvalue(), output
+
+
+class Work(Steps):
     def test_phases_without_a_name_for_the_next_step(self):
         self.offer("prepared", defer=True)
         self.offer("offered")
@@ -508,13 +518,6 @@ class Work(Page):
         self.assertEqual([s["project"] for s in sessions], [PROJECT, "app-2"])
         self.page(self.g, PROJECT, "app-2")  # The reader rejects a duplicate session.
 
-    def run_main(self, ledger, *projects, output=None):
-        output = output or self.g.path.with_name("out.json")
-        error = io.StringIO()
-        with redirect_stderr(error), patch.object(bridge, "now_ms", lambda: 11):
-            code = bridge.main([str(ledger), str(output), *IDS, *(projects or (PROJECT,)), "--environment", "pc-1"])
-        return code, error.getvalue(), output
-
     def test_command_and_failures_never_look_like_an_empty_list(self):
         self.offer("one")
         ledger = self.g.path
@@ -555,15 +558,6 @@ class Work(Page):
         for name in ("", " pc-1", "\ufeffpc-1", "pc-1\ufeff", "\ufeff", "pc-1 \ufeff"):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "environment"):
                 bridge.snapshot(ledger, *IDS, [PROJECT], name)
-        for change in ("data='{\"secret'", "data=json_remove(data,'$.phase')", "data=json_set(data,'$.phase','secret-x')",
-                       "data=json_set(data,'$.generation',2)", "data='" + "[" * 100_000 + "'"):
-            with self.subTest(change):
-                broken.write_bytes(original)
-                with closing(sqlite3.connect(broken)) as db, db:
-                    db.execute("UPDATE gui_jobs SET " + change)
-                error, output = refused(broken)
-                self.assertNotIn("secret", error)
-                self.assertFalse(output.exists())
         code, error, output = self.run_main(ledger)
         self.assertEqual((code, error), (0, ""))
         self.assertEqual([s["title"] for s in json.loads(output.read_text())["sessions"]], ["one"])
@@ -582,18 +576,19 @@ class Work(Page):
         for value in (-1, True, 1.0, "1"):
             with self.subTest(value), self.assertRaisesRegex(ValueError, "recorded time"):
                 bridge._iso(value, 9)
+        check = lambda job, now: bridge._check_times(json.dumps(job), now)
         grants = dict(receipt_delegations=[dict(granted=5), dict(granted=6)])
         for key in ("issued", "sent", "acknowledged", "started", "submitted", "confirmed", "received",
                     "stopped", "expired"):
-            bridge._check_times({key: 9, **grants}, 9)
+            check({key: 9, **grants}, 9)
             with self.subTest(key), self.assertRaisesRegex(ValueError, "later than the clock"):
-                bridge._check_times({key: 9}, 8)
+                check({key: 9}, 8)
         for now in (4, 5):
             with self.assertRaisesRegex(ValueError, "later than the clock"):
-                bridge._check_times(grants, now)
+                check(grants, now)
         for withdrawn in (dict(granted=6), dict(granted=3, revoked=6)):  # An earlier delegation counts too.
             with self.assertRaisesRegex(ValueError, "later than the clock"):
-                bridge._check_times(dict(receipt_delegations=[withdrawn, dict(granted=5)]), 5)
+                check(dict(receipt_delegations=[withdrawn, dict(granted=5)]), 5)
         self.g.now = 100
         for op, defer in (("offered", False), ("prepared", True)):
             self.offer(op, defer=defer)
@@ -948,6 +943,176 @@ sys.exit(bridge.main(sys.argv[3:]))"""
         for projects, environment in ((PROJECT, "pc-1"), ([], "pc-1"), ((), "pc-1"), ("ab", "pc-1"), ([PROJECT], ["pc-1"]), ([PROJECT], "pc-1 ")):
             with self.subTest(projects), self.assertRaisesRegex(ValueError, "expected (distinct|an env)"):
                 bridge.snapshot(self.g.path, *IDS, projects, environment)
+
+
+class Damaged(Steps):
+    """One unreadable assignment between two good ones. The list names it and keeps the others unchanged."""
+    def setUp(self):
+        super().setUp()
+        for op in "abc":
+            self.offer(op)
+
+    def put(self, raw, op="b", generation=1):
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("DROP TRIGGER IF EXISTS gui_delegation_receipt")
+            self.assertEqual(db.execute("UPDATE gui_jobs SET data=? WHERE operation=? AND generation=?",
+                                        (raw, op, generation)).rowcount, 1)
+
+    def raw(self, op="b"):
+        with closing(sqlite3.connect(self.g.path)) as db:
+            return db.execute("SELECT data FROM gui_jobs WHERE operation=?", (op,)).fetchone()[0]
+
+    def rows(self):
+        return {r["title"]: r for r in self.snap(self.g)["sessions"]}
+
+    def unknown(self, op="b"):
+        row = dict.fromkeys(self.good["a"])
+        return dict(row, project=PROJECT, environment="pc-1", session=f"{PROJECT} {op}", title=op,
+                    stop=dict(reason="unreadable: reconcile the saved assignment", resume=None))
+
+    def check(self, *, damaged=True):
+        rows = self.rows()
+        self.assertEqual({k: rows[k] for k in "ac"}, {k: self.good[k] for k in "ac"})
+        self.assertEqual(rows["b"], self.unknown() if damaged else self.good["b"])
+
+    def stages(self):
+        """The saved record of `b` in every phase that the relay can leave it in."""
+        ag, result = self.g.ui["ag"], {"offered": self.raw()}
+        ag.ack(next(n["seq"] for n in ag.listen() if n["operation"] == "b"))
+        result["acknowledged"] = self.raw()
+        run = ag.start("b", 1, "tree1", gui.BRIEF.question)["run"]
+        result["started"] = self.raw()
+        ag.report("b", 1, run, "done", "proof")
+        result["submitted"] = self.raw()
+        self.g.host.confirm("b", 1, target="tree1", run=run, evidence="proof", observed=("ag", "gemini"),
+                            decision="done", actuals={replace(gui.WEEK, source="ag"): 2})
+        result["confirmed"] = self.raw()
+        self.g.source.receive("b", 1, run, "proof")
+        result["received"] = self.raw()
+        self.stop("s")
+        result["stopped"] = json.dumps(dict(json.loads(self.raw("s")), operation="b"))
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("DELETE FROM gui_jobs WHERE operation='s'")
+        return result
+
+    def test_every_missing_or_replaced_field_stays_in_its_own_row(self):
+        boards, expected = [], {"offered": "queued", "acknowledged": "assigned", "started": "running",
+                                "submitted": "reconciling", "confirmed": "completed", "received": "completed",
+                                "stopped": "stopped"}
+        needed = {"actor", "brief", "booking", "channel", "epoch", "expires", "family", "fixed", "generation",
+                  "issued", "operation", "phase", "purpose", "route", "source", "stage", "target", "writers"}
+        shown = {"actor", "epoch", "generation", "operation", "phase", "purpose"}
+        later = dict(started={"run", "started"}, submitted={"run", "report", "submission"},
+                     confirmed={"run", "report", "submission", "decision"}, stopped={"stop"})
+        for phase, raw in self.stages().items():
+            good = json.loads(raw)
+            self.put(raw)
+            self.good = self.rows()
+            self.assertEqual(self.good["b"]["state"], expected[phase])
+            for field in good:
+                for value in (..., None, {}, 2**70, " x"):
+                    with self.subTest(phase=phase, field=field, value=value):
+                        job = dict(good, **{field: value})
+                        if value is ...:
+                            del job[field]
+                        self.put(json.dumps(job))
+                        rows = self.rows()
+                        self.assertEqual({k: rows[k] for k in "ac"}, {k: self.good[k] for k in "ac"})
+                        if value is ... and phase != "received":
+                            damaged = field in needed | later.get(phase, set())
+                            self.assertEqual(rows["b"], self.unknown() if damaged else dict(
+                                self.good["b"], run=job.get("run")))
+                        elif value is ... and field in needed - shown:  # Finished work needs no more than that.
+                            self.assertEqual(rows["b"], self.good["b"])
+                        elif rows["b"]["state"] is None:
+                            self.assertEqual(rows["b"], self.unknown())
+                        boards.append(rows["b"])
+        # The page takes every one of these rows.
+        data = self.snap(self.g)
+        data["sessions"] = [dict(row, session=f"{i}") for i, row in enumerate(boards)]
+        rows, _ = json.loads(node("--input-type=module", "-e", READ, input=json.dumps(data).encode()))
+        self.assertEqual(len(rows), len(boards))
+
+    def test_a_record_that_is_no_readable_text_or_object(self):
+        self.good, good = self.rows(), json.loads(self.raw())
+        broken = ["{", '{"secret', "[]", "null", "7", "", "[" * 200_000, b"\xff", None]
+        broken += [json.dumps(dict(good, **change)) for change in (
+            dict(phase="secret-x"), dict(generation=2), dict(generation=True), dict(operation="a"),
+            dict(actor="\ud800"), dict(run="two words"), dict(receipt_delegations={}),
+            dict(receipt_delegations=[{}]), dict(acknowledged="1"), dict(writers=[["ag"]]),
+            dict(brief=dict(good["brief"], deadline="soon")), dict(brief=dict(good["brief"], other=1)))]
+        for raw in broken:
+            with self.subTest(raw=str(raw)[:60]):
+                self.put(raw)
+                self.check()
+                self.assertNotIn("secret", json.dumps(self.snap(self.g)))
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("UPDATE gui_jobs SET data=CAST(? AS TEXT) WHERE operation='b'",
+                       (json.dumps(dict(good, note="?")).encode().replace(b"?", b"\xff"),))
+        self.check()
+        code, error, output = self.run_main(self.g.path)
+        self.assertEqual((code, error, len(json.loads(output.read_text())["sessions"])), (0, "", 3))
+        self.put(json.dumps(good))
+        self.check(damaged=False)
+
+    def test_the_page_asks_to_check_the_unknown_row(self):
+        self.put("{")
+        rows, shown, text = self.page(self.g)
+        self.assertEqual([rows[op]["state"] for op in "abc"], ["queued", None, "queued"])
+        self.assertIn("3件　回答待ち 0件　要確認 1件", text)
+        for part in ('実行 <span class="badge missing">未取得<', '担当 <span class="missing">未取得<',
+                     "一度も観測できていません", '検収 <span class="badge missing">不明<'):
+            self.assertIn(part, shown["b"])
+        detail = text.split(f'id="run-{rows["b"]["key"]}"')[1].split("</article>")[0]
+        self.assertIn("<dt>理由</dt><dd>unreadable: reconcile the saved assignment</dd>", detail)
+
+    def test_an_unreadable_latest_assignment_never_falls_back_to_an_earlier_one(self):
+        before = self.raw()
+        self.g.offer(gui.task_for("b"), "claude", replace(gui.BRIEF, request="b", remaining="b"),
+                     switch=Transfer(1, "limit", "unused", "rest"))
+        self.good = self.rows()
+        self.assertEqual(self.good["b"]["worker"], "claude")
+        with closing(sqlite3.connect(self.g.path)) as db:
+            first, second = (raw for raw, in db.execute(
+                "SELECT data FROM gui_jobs WHERE operation='b' ORDER BY generation"))
+        self.put(before, generation=1)  # As tempting as it can be: readable and still open.
+        for raw in ("{", b"\xff", first, json.dumps({k: v for k, v in json.loads(second).items() if k != "actor"})):
+            with self.subTest(raw=raw[:20]):
+                self.put(raw, generation=2)
+                self.check()
+        self.put(second, generation=2)
+        for raw in ("{", b"\xff", None, "[]", json.dumps(dict(json.loads(first), issued="x"))):
+            with self.subTest(earlier=str(raw)[:20]):  # Nobody works by it any more.
+                self.put(raw, generation=1)
+                self.check(damaged=False)
+
+    def test_a_readable_time_counts_even_in_a_damaged_record(self):
+        """A clock that went back concerns every row. A time that cannot be read says nothing about it."""
+        self.good, good = self.rows(), json.loads(self.raw())
+        del good["actor"]
+        for change in (dict(issued=12), dict(issued="x", sent=12),
+                       dict(receipt_delegations=[dict(granted=12), {}])):
+            with self.subTest(change):
+                self.put(json.dumps(dict(good, **change)))
+                with self.assertRaisesRegex(ValueError, "later than the clock"):
+                    self.snap(self.g)
+        for value in ("12", 12.5, True, -1, 2**63, None, {}):
+            with self.subTest(value):
+                self.put(json.dumps(dict(good, issued=value)))
+                self.check()
+        self.put("{")  # The records beside it still tell.
+        with self.assertRaisesRegex(ValueError, "later than the clock"):
+            self.snap(self.g, now=10)
+
+    def test_an_operation_column_that_is_no_name_is_shown_quoted(self):
+        self.good = self.rows()
+        for name, shown in (("", "''"), (" b", "' b'"), ("b\n", "'b\\n'"), (None, "None"), (b"b", "b'b'")):
+            with self.subTest(name):
+                with closing(sqlite3.connect(self.g.path)) as db, db:
+                    db.execute("UPDATE gui_jobs SET operation=? WHERE json_extract(data,'$.operation')='b'", (name,))
+                rows = self.page(self.g)[0]
+                self.assertEqual(set(rows), {"a", "c", shown})
+                self.assertEqual(self.rows()[shown], self.unknown(shown))
 
 
 class Versions(Page):

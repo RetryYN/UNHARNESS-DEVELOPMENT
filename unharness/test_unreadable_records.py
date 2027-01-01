@@ -184,7 +184,7 @@ class Unreadable(Case):
             self.assertEqual([row for row in session.active() if row["operation"] != "b"], kept)
         self.assertEqual(self.other.active(), [])
         rows = self.host.holds()
-        self.assertLessEqual({row["operation"] for row in rows}, {"b"})
+        self.assertLessEqual({row["operation"] for row in rows}, {"b", "undecodable 62ff"})
         if held is not None:
             self.assertEqual(rows, [dict(operation="b", generation=1, reason=UNREADABLE)] if held else [])
 
@@ -374,6 +374,26 @@ class Unreadable(Case):
             self.put(json.dumps(job))
             with patch.object(self.host, "_verify", lambda job: check(job) is not None):
                 self.check((self.source, self.worker), held=True)
+
+    def test_an_undecodable_key_hides_no_other_work(self):
+        self.offer("b")
+        good = json.loads(self.raw())
+        for data in (json.dumps(good), "{"):
+            self.put(data)
+            with closing(sqlite3.connect(self.relay.path)) as db, db:
+                db.execute("UPDATE gui_jobs SET operation=CAST(x'62ff' AS TEXT) WHERE booking=?", (good["booking"],))
+            self.check((self.source, self.worker))
+            row, = self.host.holds()
+            self.assertEqual(row, dict(operation="undecodable 62ff", generation=1, reason=UNREADABLE))
+            self.assertEqual(self.dump_keys(), ["a", "c", "62FF"])
+            with closing(sqlite3.connect(self.relay.path)) as db, db:
+                db.execute("UPDATE gui_jobs SET operation='b' WHERE booking=?", (good["booking"],))
+
+    def dump_keys(self):
+        """A display repairs nothing."""
+        with closing(sqlite3.connect(self.relay.path)) as db:
+            return [key for key, in db.execute("""SELECT CASE WHEN hex(operation)='62FF' THEN hex(operation)
+                ELSE operation END AS name FROM gui_jobs ORDER BY length(name),name""")]
 
     def test_the_text_encoding_of_the_ledger_does_not_matter(self):
         self.offer("b")

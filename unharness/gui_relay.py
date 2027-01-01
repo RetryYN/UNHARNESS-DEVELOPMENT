@@ -153,9 +153,12 @@ def _load(db, scope, operation, generation=None, *, optional=False):
     return job
 
 
-def _strict_text(raw):
-    """Without this SQLite reports one undecodable record like a failure of the whole database."""
-    return str(raw, "utf-8")
+def _any_text(raw):
+    """Without this SQLite reports one undecodable value like a failure of the whole database."""
+    try:
+        return str(raw, "utf-8")
+    except UnicodeDecodeError:
+        return "undecodable " + raw.hex()  # Neither a reference nor JSON, so only this record is unreadable.
 
 
 def _complete(job):
@@ -544,7 +547,7 @@ class Supervisor:
                          for j in (data or {}).get("_jobs", ())
                          if j["phase"] == "confirmed" and states.get(j["operation"], ("",))[0] == "usable"}
         with transaction(self.path) as db:
-            db.text_factory = _strict_text
+            db.text_factory = _any_text
             result = []
             for op, gen in db.execute("""SELECT operation,max(generation) FROM gui_jobs
                 WHERE scope=? GROUP BY operation ORDER BY operation""", (self.scope,)):
@@ -1044,7 +1047,7 @@ class Session:
     def active(self):
         """Recover accepted work even after the last notification was acknowledged."""
         with transaction(self.host.path) as db:
-            db.text_factory = _strict_text
+            db.text_factory = _any_text
             _current(db, self.host.scope, self.peer, self.host.clock())
             result = []
             for op, gen in db.execute("""SELECT operation,max(generation) FROM gui_jobs

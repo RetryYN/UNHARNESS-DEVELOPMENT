@@ -2360,7 +2360,7 @@ class DevelopmentGUI(unittest.TestCase):
         self.assertEqual(self.g.host.holds(), [])
         stray = self.repo.root / "outside"
         stray.write_bytes(b"out of scope")
-        self.same_refusal(args)
+        self.same_refusal(args, "outside|scope")
         stray.unlink()
         self.live["reserved"] = dict(operation="build.1", generation=2, worker=self.g.host.status("build.1")["actor"])
         self.save()

@@ -7,6 +7,7 @@ Configuration identifies the tool version, settings and roster. See the companio
 test for a complete synthetic input. Raw event references stay out of the report.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -16,7 +17,25 @@ from process_plan import identifiers, names, text, waves
 
 
 class Unjudged(ValueError):
-    """The record does not say that the recorder confirmed receipts as the scorer does."""
+    """Nothing shows that the record is what the recorder derived from this plan and its sources."""
+
+
+def fingerprint(plan, observations):
+    """Identify the plan and everything that the recorder derived, but not what its keeper adds later.
+
+    An edit afterwards shows, whatever it says. There is no secret in it, so it cannot stop a forgery.
+    """
+    def derived(value, *added):
+        return {k: v for k, v in value.items() if k not in added} if isinstance(value, dict) else value
+
+    runs = {}
+    for key, run in observations["changes"].items():
+        runs[key] = run = derived(run, "usage", "usage_complete")
+        if isinstance(run, dict) and isinstance(run.get("events"), list):
+            run["events"] = [derived(event, "investigation_started_ms") for event in run["events"]]
+    record = derived(observations, "receipts", "handoff") | dict(
+        changes=runs, windows=[derived(row, "serial_reason") for row in observations["windows"]])
+    return hashlib.sha256(json.dumps([plan, record], sort_keys=True).encode()).hexdigest()
 
 
 def stamp(value):
@@ -74,22 +93,12 @@ def received(results, needs):
     return float("inf") if None in known else max(known, default=0), len(known) < len(needs)
 
 
-def lifespans(results, completions, runs):
-    """When each change started and was completed, as far as its record shows it."""
-    never = float("inf")
-    return {key: (never if row["state"] == "not-started" and runs[key]["complete"] is True  # A held one may have run.
-                  else row.get("started_ms") or 0, completions[key][0] if key in completions else never)
-            for key, row in results.items()}
-
-
-def opportunities(windows, after, results, spans):
+def opportunities(windows, after, results):
     """Work before the receipt of a prerequisite is no parallel opportunity, even if it was running.
 
     Such work is blocked. If the receipt is unknown, the work is unsure instead: neither an
     opportunity nor proof that there was none. Unsure maps it to whether it was running.
     The recorder judged the same receipts to name idle work, so only running work is corrected.
-    Work runs only after its start, and no window names it after its completion. Anything else is refused.
-    What happened in between, such as a wait for CI, is not compared. The recorder answers for that.
     """
     rows, ordered = [], any(after.values())
     for row in windows:
@@ -98,17 +107,6 @@ def opportunities(windows, after, results, spans):
                 and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
         idle = names(row.get("unsure", []), results, "unsure") if ordered else []  # Older records may use the name.
         require(not set(idle) & (blocked.keys() | row["eligible"].keys()), "invalid unsure work")
-        for key in (row["eligible"].keys() - running | blocked.keys()) if ordered else ():
-            last, unknown = received(results, after.get(key, []))
-            require(last >= row["end"] if blocked.get(key) == "dependency"
-                    else last <= row["begin"] and (key in blocked or not unknown), "idle work contradicts the receipts")
-        for key in idle:  # The others were received, so only the unknown receipt leaves the order open.
-            last, unknown = received(results, after.get(key, []))
-            require(unknown and last <= row["begin"], "idle work contradicts the receipts")
-        for key in {*row["eligible"], *blocked, *running, *idle} if ordered else ():
-            start, stop = spans.get(key, (0, float("inf")))
-            require((key not in running or start <= row["begin"]) and row["end"] <= stop,
-                    "work ran before its start or was left after its completion")
         ready = {key: received(results, after.get(key, [])) for key in running}
         edges = sorted({row["begin"], row["end"],
                         *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
@@ -433,15 +431,16 @@ def measure(plan, observations, *, timelines=None, corrected=None):
     require(all(text(item[k]) for item in changes for k in ("request", "target", "recipient")),
             "missing planned identity")
     after = prerequisites(changes)
-    if any(after.values()) and observations.get("receipts") != "judged":
-        raise Unjudged("convert the source records again: the plan declares prerequisites, "
-                       "and these observations come from an older recorder")
+    if ((any(after.values()) or "receipts" in observations)
+            and observations.get("receipts") != fingerprint(plan, observations)):
+        raise Unjudged("convert the source records again: the plan or these observations changed afterwards, "
+                       "or an older recorder derived them for a plan with prerequisites")
     runs = observations["changes"]
     require(runs.keys() <= set(keys), "unplanned change")
     results, completions, claims = judge(plan, runs, end, timelines)
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
-    rows = opportunities(observations["windows"], after, results, lifespans(results, completions, runs))
+    rows = opportunities(observations["windows"], after, results)
     if corrected is not None:
         corrected.extend(rows)
     windows = capacity(rows, begin, end)

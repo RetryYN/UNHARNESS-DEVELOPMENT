@@ -14,7 +14,7 @@ import re
 from design_views import read
 from merge_evidence import ABNORMAL, WORKFLOWS
 from process_plan import identifiers, text
-from supervisor_metrics import judge, prerequisites
+from supervisor_metrics import fingerprint, judge, prerequisites
 
 # Process order breaks ties between events at the same source instant.
 ORDER = ("reserved", "started", "intervention", "failed", "rejected", "revoked",
@@ -542,8 +542,9 @@ def build(plan, sources):
         ends = [receipts[need] for need in needs if receipts.get(need) is not None]
         if changes[key].first is not None and any(changes[key].first < at for at in ends):
             observed[key]["started_early"] = True
-    return dict(through_ms=end // 1000, changes=observed, receipts="judged",
-                windows=windows(changes, begin, end, after, busy, receipts))
+    result = dict(through_ms=end // 1000, changes=observed,
+                  windows=windows(changes, begin, end, after, busy, receipts))
+    return result | dict(receipts=fingerprint(plan, result))
 
 
 def main():

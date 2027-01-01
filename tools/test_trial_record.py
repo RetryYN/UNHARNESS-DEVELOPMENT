@@ -584,7 +584,7 @@ class TrialRecord(unittest.TestCase):
         self.assertEqual(len(seen), 7)
         self.assertGreater(min(seen.values()), 9, seen)
 
-    def test_a_plan_with_prerequisites_needs_a_record_with_judged_receipts(self):
+    def test_a_plan_with_prerequisites_needs_the_record_as_it_was_derived(self):
         """An older record does not say how it confirmed a receipt, so its reasons and its order prove nothing."""
         plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(32, 38, 57), C=(20, 30, 48))
         sources["busy"] = [dict(worker="private-worker-C", started=iso(0), completed=iso(20))]
@@ -595,9 +595,9 @@ class TrialRecord(unittest.TestCase):
         observed["windows"] = [row for row in observed["windows"] if row not in rows[1:]]
         rows[0].update(end=rows[-1]["end"], blocked={"B": "dependency"}, eligible={"C": rows[0]["eligible"]["C"]})
         for tool in (metrics, efficiency):
-            with self.assertRaisesRegex(ValueError, "contradicts"):
+            with self.assertRaises(metrics.Unjudged):
                 tool.measure(plan, observed)
-            for mark in ({}, dict(receipts=None), dict(receipts=True)):
+            for mark in ({}, dict(receipts=None), dict(receipts=True), dict(receipts="judged")):
                 old = {key: value for key, value in observed.items() if key != "receipts"} | mark
                 with self.subTest(tool=tool.__name__, mark=mark), self.assertRaises(metrics.Unjudged):
                     tool.measure(plan, old)
@@ -608,6 +608,50 @@ class TrialRecord(unittest.TestCase):
                     done = subprocess.run([sys.executable, "-B", tool.__file__, *files], capture_output=True, text=True)
                     self.assertEqual((done.returncode, done.stdout), (2, ""))
                     self.assertIn("convert the source records again", done.stderr)
+
+    def test_any_change_of_a_derived_record_is_refused(self):
+        """Every value replaced, every entry removed and one added to every object and list, one at a time."""
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(32, 38, 57), C=(20, 30, 48))
+        observed = json.loads(json.dumps(record.build(plan, sources)))
+        metrics.measure(plan, observed), efficiency.measure(plan, observed)
+
+        def edits(value):
+            if isinstance(value, dict):
+                yield value | {"X": "phantom"}
+                for key in value:
+                    yield {k: v for k, v in value.items() if k != key}
+                    yield from (value | {key: changed} for changed in edits(value[key]))
+            elif isinstance(value, list):
+                yield value + ["X"]
+                for n in range(len(value)):
+                    yield value[:n] + value[n + 1:]
+                    yield from (value[:n] + [changed] + value[n + 1:] for changed in edits(value[n]))
+            else:
+                yield "X" if value is None else not value if isinstance(value, bool) else value + type(value)(1)
+
+        cases = [(plan, changed) for changed in edits(observed)] + [(changed, observed) for changed in edits(plan)]
+        self.assertGreater(len(cases), 400)
+        for changed_plan, changed in cases:
+            for tool in (metrics, efficiency):
+                with self.subTest(tool=tool.__name__), self.assertRaises((ValueError, KeyError, TypeError, AttributeError)):
+                    tool.measure(changed_plan, changed)
+
+    def test_what_the_keeper_adds_later_does_not_change_the_record(self):
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(32, 38, 57), C=(20, 30, 48))
+        observed, report = self.score(plan, sources)
+        observed["handoff"] = dict(operation="X", switched_ms=1000, started_operation="X", started_ms=1030)
+        observed["windows"][-1]["serial_reason"] = "handoff"
+        for run in observed["changes"].values():
+            run.update(usage_complete=True, usage=[dict(ref=run["request"], unit="tokens", amount=1)])
+            run["events"][-1]["investigation_started_ms"] = None
+        self.assertEqual(metrics.measure(plan, observed), report | dict(handoff_resume_ms=30))
+        self.assertEqual(efficiency.measure(plan, observed)["accepted"], 3)
+        plan["changes"][0]["id"] = "usage"  # An identifier that looks like an addition is none.
+        sources["changes"]["usage"] = sources["changes"].pop("A")
+        plan["changes"][1]["after"] = ["usage"]
+        observed = record.build(plan, sources)
+        del observed["changes"]["usage"]
+        self.assertRaises(metrics.Unjudged, metrics.measure, plan, observed)
 
     def test_both_reports_use_the_same_corrected_windows(self):
         plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(26, 34, 48), C=(34.5, 42, 56))
@@ -698,6 +742,7 @@ class TrialRecord(unittest.TestCase):
             dict(begin=at(12), end=at(29), eligible={"B": "w", "C": workers["C"]}, running=["B"],
                  serial_reason="handoff")]
         observed["windows"].sort(key=lambda row: row["begin"])
+        observed["receipts"] = metrics.fingerprint(plan, observed)  # As if the recorder had joined the intervals.
         self.assertEqual(metrics.measure(plan, observed)["capacity"]["parallel_ms"], 0)
         self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"]["handoff"], 5000)
 

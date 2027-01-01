@@ -36,6 +36,41 @@ class Copies(unittest.TestCase):
             return tuple(db.execute("SELECT count(*) FROM " + table).fetchone()[0] for table in
                          ("tasks", "launches", "launches WHERE pool IS NOT NULL"))
 
+    def check_claim(self, paired):
+        c = self.run_case
+        original = rt.transaction
+        if paired:
+            self.pair()
+            c.rec.witness = supervised.Watch(self.db, "owner", 1)
+
+        def intercept(path, **kw):
+            if kw.get("short") and not self.archive.exists():
+                with original(path) as db:
+                    claimed = db.execute("SELECT 1 FROM launches WHERE state='claimed'").fetchone()
+                if claimed:
+                    copy.backup(self.db, self.archive)
+            return original(path, **kw)
+
+        with patch.object(rt, "transaction", intercept):
+            self.assertEqual(c.rec.dispatch("op")["state"], "finished")
+        report = copy.restore(self.archive, self.new)
+        with rt.transaction(self.new) as db:
+            self.assertEqual(db.execute("SELECT state FROM launches").fetchone()[0], "claimed")
+        self.assertEqual([row[2] for row in report["possibly_started_after_backup_reconcile"]], ["op"])
+
+    def test_claim_before_launch(self):
+        self.check_claim(False)
+
+    def test_supervised_claim_before_launch(self):
+        self.check_claim(True)
+
+    def test_reserved_output_aliases(self):
+        copy.backup(self.db, self.archive)
+        for suffix in (".watch", ".WATCH", "-wal", "-shm", "-journal", ".watch.", ".watch "):
+            path = Path(str(self.db) + suffix)
+            for action, source in (("backup", self.db), ("restore", self.archive)):
+                self.reject(action, source, path)
+
     def test_history_and_authority_are_independent(self):
         c = self.run_case
         self.assertEqual(c.rec.dispatch("op")["state"], "finished")

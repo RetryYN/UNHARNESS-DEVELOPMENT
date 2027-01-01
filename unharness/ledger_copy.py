@@ -22,9 +22,8 @@ def require(ok):
     if not ok:
         raise ValueError("invalid ledger or archive")
 
-
 def schema(db, name):
-    return dict(db.execute(f"SELECT name,sql FROM {name}.sqlite_schema WHERE sql IS NOT NULL"))
+    return sorted(tuple(r) for r in db.execute(f"SELECT name,sql FROM {name}.sqlite_schema WHERE sql IS NOT NULL"))
 
 
 def validate(db):
@@ -47,19 +46,20 @@ def validate(db):
         require((ns, actor, op) == (task.namespace, task.actor, task.operation) and task.encode() == ticket)
     return paired
 
-
 def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def check_output(path):
+    require(not os.path.lexists(path))
+    require(not path.name.lower().endswith((".", " ", ".watch", "-journal", "-wal", "-shm")))
+
+
 def backup(source, output):
     source, output = Path(source), Path(output)
     require(source.is_file() and not source.is_symlink() and source.stat().st_size > 0)
-    require(not os.path.lexists(output))
-    for db in (source.resolve(), Path(str(source.resolve()) + ".watch")):
-        for suffix in ("", "-journal", "-wal", "-shm"):
-            require(output.resolve() != Path(str(db) + suffix))
+    check_output(output)
     with TemporaryDirectory(dir=output.parent, prefix=".uh-copy-") as tmp:
         folder = Path(tmp)
         archive = folder / "archive"
@@ -89,6 +89,7 @@ def backup(source, output):
 
 def restore(source, output):
     output = Path(output)
+    check_output(output)
     side = Path(str(output) + ".watch")
     for target in (output, side):
         for suffix in ("", "-journal", "-shm", "-wal"):
@@ -99,6 +100,7 @@ def restore(source, output):
             names = bundle.namelist()
             require(names in (["ledger", "hidden"], ["ledger", "ledger.watch", "hidden"]))
             for name in names:
+                require(bundle.getinfo(name).compress_type == zipfile.ZIP_STORED)
                 bundle.extract(name, folder)
                 (folder / name).chmod(0o600)
             require(bundle.comment == json.dumps([digest(folder / n) for n in names]).encode())
@@ -106,13 +108,12 @@ def restore(source, output):
         with runtime.transaction(main) as db:
             paired = validate(db)
             require(paired == (len(names) == 3))
-            report = {"possibly_started_after_backup_reconcile": [], "previously_hidden": []}
+            report = {"possibly_started_after_backup_reconcile": []}
             for ns, actor, op, hidden, launched in db.execute("""
-                SELECT t.ns,t.actor,t.op,h.op IS NOT NULL,l.op IS NOT NULL FROM tasks t
+                SELECT t.ns,t.actor,t.op,h.op IS NOT NULL,l.started IS NOT NULL FROM tasks t
                 LEFT JOIN hidden_history h USING(ns,actor,op)
                 LEFT JOIN launches l USING(ns,actor,op) ORDER BY t.ns,t.actor,t.op"""):
-                require(all(isinstance(v, str) for v in (ns, actor, op)))
-                require(hidden)
+                require(hidden and all(isinstance(v, str) for v in (ns, actor, op)))
                 if not launched:
                     report["possibly_started_after_backup_reconcile"].append([ns, actor, op])
             report["previously_hidden"] = json.loads((folder / "hidden").read_text(encoding="ascii"))

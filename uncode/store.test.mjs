@@ -302,14 +302,20 @@ test("a deletion keeps to the run it was called with", async t => {
 test("a damaged record blocks its question only", async t => {
   const f = setup(t);
   await (await f.page()).open().submit("answer");
-  const [[slot,value]] = f.rows();
-  for (const damaged of [null,undefined,1,{},"","{",value.slice(0,-1)]) {
+  const [[slot,value]] = f.rows(), bytes = new TextEncoder().encode(value);
+  for (const damaged of [null,undefined,1,true,false,{},[],[value],[value,value],[value,value,value],"","{",value.slice(0,-1),
+    // Everything else that IndexedDB can hold and that a looser check could read as the record.
+    new String(value),new Number(1),new Boolean(true),0,NaN,1n,new Date(0),/x/,Error(value),
+    JSON.parse(value),{value},[...value],new Map([[slot,value]]),new Set([value]),
+    bytes,bytes.buffer,new DataView(bytes.buffer),Uint16Array.from(value,c => c.charCodeAt(0)),new Blob([value]),
+    "\ufeff"+value,JSON.stringify(value)].map(damaged => structuredClone(damaged))) {
     f.disk.tables.operations.delete(slot);
     const stale = (await f.page()).open();
     f.disk.tables.operations.set(slot,damaged);
     assert.equal(await stale.submit("answer"),"denied",String(damaged));
     const page = await f.page(), label = String(damaged);
     assert.equal(page.store.status(),"ready",label);
+    assert.equal(page.store.read(slot),typeof damaged === "string" ? damaged : "",label);
     assert.equal(page.open(),null,label);
     assert.equal(page.open({threadId:"other"}).state,"ready",label);
   }

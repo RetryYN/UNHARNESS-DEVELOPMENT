@@ -9,6 +9,8 @@ bound to the indicated event, attempt and version. See the companion test.
   changes[ID].usage_complete and .usage: verified, non-overlapping actuals
       for all attempts and overhead. Attribute each charge once, with a
       globally stable settlement ref, source-qualified unit and integer amount.
+trial_record.py derives requested_ms and merged_ms from the sources. Its record may
+only be extended by the others. Any further change is refused, see fingerprint().
 Missing timings remain null. Never sum overlapping waits to infer elapsed time.
 The observed section covers recorded intervals only. A serial reason identifies
 one active worker despite additional eligible work, not proof of fault. Accepted
@@ -157,10 +159,10 @@ def count_receipts(plan, observations, results):
 
 
 def measure(plan, observations):
-    # Reuse the scorer's event selection, including attempt binding. Only
-    # numeric aggregates may leave the recorder.
-    timelines = {}
-    score = metrics.measure(plan, observations, timelines=timelines)
+    # Reuse the scorer's event selection, including attempt binding, and its
+    # corrected windows. Only numeric aggregates may leave the recorder.
+    timelines, windows = {}, []
+    score = metrics.measure(plan, observations, timelines=timelines, corrected=windows)
     results, runs = score["changes"], observations["changes"]
     delays = dict.fromkeys(results)
     accepted = count_receipts(plan, observations, results)
@@ -173,7 +175,7 @@ def measure(plan, observations):
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         usage = None  # Ambiguous charges do not invalidate observed waits.
     return dict(mode=score["mode"], accepted=accepted, usage=usage, waits=delays,
-                observed=opportunities(observations["windows"], score))
+                observed=opportunities(windows, score))
 
 
 def main():
@@ -183,6 +185,8 @@ def main():
     args = parser.parse_args()
     try:
         print(json.dumps(measure(read(args.plan), read(args.observations)), sort_keys=True))
+    except metrics.Unjudged as exc:
+        parser.error(str(exc))
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RecursionError):
         parser.error("incomplete or invalid efficiency observations")
 

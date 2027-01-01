@@ -318,10 +318,11 @@ function nextView(parent,pack){
     add(f,'p',row.reason)
     add(f,'div',row.action)
   }
-  add(box,'h3','未実施の重点試験　'+pack.focus.length+'件','space')
+  add(box,'h3','重点試験　'+pack.focus.length+'件','space')
+  const execution={pending:'未実施',undecided:'期待未定',running:'実行中',observed:'結果受領・未判定',matched:'一致',mismatch:'不一致',held:'保留'}
   for(const r of pack.focus){
     const d=fold(box,r.id+'　'+(labels[r.status]??r.status))
-    fields(d,[['現象',r.tag],['操作',r.action],['期待',r.expect||'未確定。要件を確認します。'],['観測先',r.observe],['戻り先',step(r.back)]])
+    fields(d,[['実施',execution[r.execution]],['現象',r.tag],['操作',r.action],['期待',r.expect||'未確定。要件を確認します。'],['観測先',r.observe],['戻り先',step(r.back)]])
   }
 }
 function probeView(parent,probe,limit){

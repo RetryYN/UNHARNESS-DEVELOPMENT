@@ -298,11 +298,14 @@ def summary(rows):
                   f"代表例で検出 {tests['red']['examplesDetected']}　重点試験案 {len(item['focus'])}件")
         for row in item["feedback"]:
             print("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"])
+        done = [t["execution"] for t in item["focus"]]
+        if set(done) - {"pending"}:
+            print("  重点試験 " + "　".join(f"{k} {done.count(k)}件" for k in sorted(set(done))))
         if item["requestedProbe"]:
             print("  隔離照合 " + item["probe"]["status"])
     for key, err in rows["errors"].items():
         print(key + "  " + err, file=sys.stderr)
-    print("この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
+    print("この判定は選択したモデルの範囲です。製品の受入と配備は未実施です。重点試験案は、結果を渡さなければ未実施です。")
 
 
 def main():
@@ -312,11 +315,24 @@ def main():
     parser.add_argument("--risk", action="append", default=[])
     parser.add_argument("--precedents", action="store_true", help="compare scoped published design leads")
     parser.add_argument("--probes", action="store_true", help="also run registered isolated integrations")
+    parser.add_argument("--target", help="version under test, for --assign or --results")
+    parser.add_argument("--assign", action="store_true", help="print the focused tests without their expectation")
+    parser.add_argument("--results", type=Path, help="JSON list of observations of the focused tests")
     parser.add_argument("--json", action="store_true", help="including all derived inputs, expectations and results")
     parser.add_argument("--html", type=Path, help="create an offline report at a new path")
     args = parser.parse_args()
     rows = collect(args.pack, inputs=args.input, risks=args.risk, probes=args.probes,
                    precedents=args.precedents)
+    if args.assign or args.results:
+        import focus_results
+        try:
+            if args.results:
+                focus_results.settle(rows["items"], read(args.results), args.target)
+            if args.assign:
+                print(json.dumps(focus_results.assignments(rows["items"], args.target), ensure_ascii=False))
+                return 2 if rows["errors"] else 0
+        except (OSError, ValueError, RecursionError) as exc:
+            parser.error(str(exc))
     if args.html or args.json:
         raw = json.dumps(rows, ensure_ascii=False, allow_nan=False)
     if args.html:

@@ -290,6 +290,9 @@ class Supervisor:
             db.execute("""CREATE TABLE IF NOT EXISTS gui_peers(
                 scope TEXT, actor TEXT, epoch INTEGER, family TEXT, route TEXT, expires INTEGER, channel TEXT,
                 PRIMARY KEY(scope,actor), UNIQUE(scope,route))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS gui_start_checks(
+                scope TEXT, booking TEXT, observed INTEGER NOT NULL,
+                PRIMARY KEY(scope,booking))""")
             db.execute("""CREATE TABLE IF NOT EXISTS gui_jobs(
                 scope TEXT, operation TEXT, generation INTEGER, booking TEXT UNIQUE, data TEXT,
                 PRIMARY KEY(scope,operation,generation))""")
@@ -1027,14 +1030,22 @@ class Session:
             process(db, job)
             at = self.host.clock()
             _current(db, self.host.scope, self.peer, at)
-            rooms = _windows(db, job["booking"], at)
-            _expect(job["phase"] == "acknowledged" and _open(job, at) and
-                    rooms and not any(r["blocked"] for r in rooms), "not ready")
-            _expect(at >= job.get("process_origin", at),
-                    "host clock is before origin_ms: retry once it has passed, or correct a wrong origin_ms")
-            job.update(phase="started", run=uuid.uuid4().hex, started=at)
-            _save(db, self.host.scope, job)
-            return dict(start=True, run=job["run"], phase=job["phase"])
+            _expect(job["phase"] == "acknowledged", "not ready")
+            key = self.host.scope, job["booking"]
+            prior = db.execute("SELECT observed FROM gui_start_checks WHERE scope=? AND booking=?", key).fetchone()
+            latest = max(at, prior[0]) if prior else at
+            # Recheck current readings at both instants: no future or expired reading may authorize work.
+            if all(_open(job, instant) and (rooms := _windows(db, job["booking"], instant))
+                   and not any(r["blocked"] for r in rooms) for instant in dict.fromkeys((at, latest))):
+                _expect(at >= job.get("process_origin", at),
+                        "host clock is before origin_ms: retry once it has passed, or correct a wrong origin_ms")
+                job.update(phase="started", run=uuid.uuid4().hex, started=at)
+                _save(db, self.host.scope, job)
+                return dict(start=True, run=job["run"], phase=job["phase"])
+            if not prior or at > prior[0]:
+                db.execute("INSERT OR REPLACE INTO gui_start_checks VALUES (?,?,?)", (*key, at))
+        # Raise outside the transaction so a reconnect retains the rejected observation.
+        raise ValueError("not ready")
 
     def report(self, operation, generation, run, kind, evidence):
         """Report a progress pointer or submit one result. An identical replay is harmless."""

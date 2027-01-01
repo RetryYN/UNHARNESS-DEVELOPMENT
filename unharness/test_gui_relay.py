@@ -459,6 +459,44 @@ class Relay(unittest.TestCase):
         with self.assertRaises(ValueError):
             new.report("one", 2, run, "done", "diff")
 
+    def check_start_boundary(self, boundary):
+        ui = self.ui["ag"]
+        self.offer()
+        ui.ack(ui.listen()[0]["seq"])
+        self.now = boundary
+        args = ("one", 1, "tree1", "q1")
+        with self.assertRaises(ValueError):
+            ui.start(*args)
+        self.now -= 1
+        reopened = Session(self.reopen(), ui.peer)
+        with self.assertRaises(ValueError):
+            reopened.start(*args)
+        return reopened, args
+
+    def test_start_after_request_clock_rollback(self):
+        self.check_start_boundary(600)
+        other = task_for("two", target="tree2")
+        self.offer(other, "claude")
+        self.take("claude", other)
+
+    def test_start_after_reading_clock_rollback(self):
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 30, 60))
+        ui, args = self.check_start_boundary(30)
+        self.host.ledger.observe(w, Reading(29, 60, 60))
+        first = ui.start(*args)
+        self.assertTrue(first["start"])
+        self.now = 61
+        self.assertEqual(ui.start(*args)["run"], first["run"])
+
+    def test_start_after_week_clock_rollback(self):
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=800")
+        self.host.ledger.observe(replace(WEEK, source="ag"), Reading(10, 700, 60))
+        original = self.offer
+        self.offer = lambda: original(brief=replace(BRIEF, deadline=750))
+        self.check_start_boundary(700)
+
     def test_unauthorized_stale_and_expired(self):
         self.offer()
         ui = self.ui["ag"]

@@ -528,9 +528,16 @@ def materialize_permits(host, mandates, *, permits=None):
                 ).fetchall()
                 if has_done_table else ()
             )
+            observed_times = []
+
+            def transaction_clock():
+                value = host.clock()
+                observed_times.append(value)
+                return value
+
             done_to_delete = []
             if existing_done_rows or pending_done:
-                projected = dev.current(host, db)
+                projected = dev.current(host, db, clock=transaction_clock)
                 proj_live_map = projected.get("live", {})
                 proj_order_map = projected.get("orders", {})
                 proj_task_map = {
@@ -605,13 +612,15 @@ def materialize_permits(host, mandates, *, permits=None):
                             and isinstance(m.id, str) and m.id in selected_mandates]
 
                 candidates = selected_entries()
-                rechecked = _valid_mandates(candidates, host.clock())
+                rechecked = _valid_mandates(candidates, transaction_clock())
                 # A callback may block while another mandate is removed or replaced.
                 # Check identity and uniqueness again without repeating callbacks.
                 current = selected_entries()
                 counts = Counter(m.id for m in current)
                 unchanged = {m.id for m in current if selected_mandates[m.id] is m}
-                checked_at = host.clock()
+                checked_at = transaction_clock()
+                # A deadline reached before a callback stays expired if the clock rolls back.
+                deadline_at = max(observed_times)
                 valid_ids = {
                     m.id for m in rechecked
                     if selected_mandates[m.id] is m
@@ -626,7 +635,7 @@ def materialize_permits(host, mandates, *, permits=None):
                     fresh_grants = fresh_live.get("grants") if isinstance(fresh_live, dict) else None
                     if (
                         m.id not in valid_ids
-                        or not checked_at < generated[op].deadline
+                        or not deadline_at < generated[op].deadline
                         or not isinstance(fresh_live, dict)
                         or not isinstance(fresh_snap, dict)
                         or fresh_snap.get("run") != run

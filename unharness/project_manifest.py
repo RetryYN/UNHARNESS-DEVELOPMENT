@@ -51,7 +51,7 @@ def _open_windows(path, share, flags=0):
         raise
 
 
-def _windows_path(directory):
+def windows_path(directory):
     """Only a directory on a drive. Other forms can name a device, a pipe or one directory in two ways."""
     path = os.fspath(directory)
     if not path or "\0" in path:
@@ -63,7 +63,7 @@ def _windows_path(directory):
 
 
 def _open_windows_directory(directory):
-    path = "\\\\?\\" + _windows_path(directory)  # Lifts the 260 character limit.
+    path = "\\\\?\\" + windows_path(directory)  # Lifts the 260 character limit.
     # FILE_SHARE_READ | FILE_SHARE_WRITE: others may use the directory, not rename or delete it.
     fd, final = _open_windows(path, 3, 0x02000000)  # FILE_FLAG_BACKUP_SEMANTICS
     try:

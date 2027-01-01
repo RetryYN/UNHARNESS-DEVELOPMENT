@@ -2,12 +2,17 @@
 import argparse
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 
 import project_manifest as manifest
 import runtime
+
+
+ELSEWHERE = {"state": "held", "reason": "repository"}
 
 
 def report(ticket, receipt, quantity):
@@ -24,9 +29,35 @@ def report(ticket, receipt, quantity):
                 unverified=unknown, usage={"unit": ticket.unit, "quantity": quantity})
 
 
+def _location(directory):
+    if os.name == "nt":
+        manifest.windows_path(directory)  # Another spelling could resolve to a second name of one directory.
+    return os.path.normcase(os.path.realpath(directory))
+
+
+def _bound_directory(db, ns):
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='repository_bindings' AND type='table'").fetchone():
+        return None
+    row = db.execute("SELECT directory FROM repository_bindings WHERE ns=?", (ns,)).fetchone()
+    return row[0] if row else None
+
+
+def bind_repository(path, tenant, contract, project, directory):
+    """Host only. Fix where this project lives. Equal content elsewhere is another repository."""
+    ns, location = json.dumps([tenant, contract, project]), _location(directory)
+    with runtime.transaction(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS repository_bindings (ns TEXT PRIMARY KEY, directory TEXT NOT NULL)")
+        bound = _bound_directory(db, ns)
+        if bound is None:
+            db.execute("INSERT INTO repository_bindings VALUES(?,?)", (ns, location))
+        elif bound != location:
+            raise ValueError("project already bound to another directory")
+
+
 class ProjectReceiver(runtime.Receiver):
-    def __init__(self, path, tenant, contract, project, actor, *, directory):
+    def __init__(self, path, tenant, contract, project, actor, *, directory, require_binding=False):
         self.directory = Path(directory).absolute()
+        self.require_binding = require_binding
         super().__init__(path, tenant, contract, project, actor, verify=lambda: manifest.target(self.directory))
 
     def _command(self, t):
@@ -34,39 +65,85 @@ class ProjectReceiver(runtime.Receiver):
         # matches the input digest again, on the bytes it actually checks.
         return ("-I", "-S", str(Path(manifest.__file__).absolute()), str(self.directory), t.target)
 
-    def _read(self, operation):
+    def _elsewhere(self, db):
+        """Ledgers without a recorded location keep their original behavior."""
+        bound = _bound_directory(db, self.identity[0])
+        if bound is None:
+            return self.require_binding
+        try:
+            return bound != _location(self.directory)
+        except ValueError:
+            return True
+
+    def _receipt(self, db, operation):
         key = (*self.identity, operation)
+        row = runtime.available_task(db, key)
+        if not row:
+            return {"state": "not_found"}
+        t = runtime.Ticket(**json.loads(row["ticket"]))
+        if ((t.namespace, t.actor, t.operation) != key or t.step != "test"
+                or not re.fullmatch(manifest.CHECK + ":[a-f0-9]{64}", t.target)):
+            return {"state": "not_found"}
+        if self._elsewhere(db):
+            return dict(ELSEWHERE)
+        receipt = runtime.existing(db, key)
+        if not receipt or receipt["state"] in ("claimed", "running"):
+            return receipt
+        if receipt["state"] == "unused":
+            released = db.execute("""SELECT 1 FROM launches WHERE ns=? AND actor=? AND op=?
+                                     AND pool IS NULL AND reservation=? AND started IS NULL
+                                     AND finished IS NULL AND code IS NULL""",
+                                  (*key, t.reservation)).fetchone()
+            if not released or t.encode() != row["ticket"]:
+                return {"state": "reconcile"}
+            return report(t, receipt, 0)
+        count = db.execute("""SELECT count(*) FROM launches WHERE ns=? AND actor=? AND op=?
+                              AND pool=? AND reservation=?""", (*key, t.pool, t.reservation)).fetchone()[0]
+        if (count != 1 or t.encode() != row["ticket"] or type(receipt["started"]) is not int
+                or type(receipt["finished"]) is not int or type(receipt["code"]) is not int):
+            return {"state": "reconcile"}
+        return report(t, receipt, count)
+
+    def _read(self, operation):
         try:
             with closing(sqlite3.connect(self.path, timeout=3)) as db:
                 db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
                 runtime.check_pair(db)
-                row = runtime.available_task(db, key)
-                if not row:
-                    return {"state": "not_found"}
-                t = runtime.Ticket(**json.loads(row["ticket"]))
-                if ((t.namespace, t.actor, t.operation) != key or t.step != "test"
-                        or not re.fullmatch(manifest.CHECK + ":[a-f0-9]{64}", t.target)):
-                    return {"state": "not_found"}
-                receipt = runtime.existing(db, key)
-                if not receipt or receipt["state"] in ("claimed", "running"):
-                    return receipt
-                if receipt["state"] == "unused":
-                    released = db.execute("""SELECT 1 FROM launches WHERE ns=? AND actor=? AND op=?
-                                             AND pool IS NULL AND reservation=? AND started IS NULL
-                                             AND finished IS NULL AND code IS NULL""",
-                                          (*key, t.reservation)).fetchone()
-                    if not released or t.encode() != row["ticket"]:
-                        return {"state": "reconcile"}
-                    return report(t, receipt, 0)
-                count = db.execute("""SELECT count(*) FROM launches WHERE ns=? AND actor=? AND op=?
-                                      AND pool=? AND reservation=?""", (*key, t.pool, t.reservation)).fetchone()[0]
-                if (count != 1 or t.encode() != row["ticket"] or type(receipt["started"]) is not int
-                        or type(receipt["finished"]) is not int or type(receipt["code"]) is not int):
-                    return {"state": "reconcile"}
-                return report(t, receipt, count)
+                return self._receipt(db, operation)
         except (sqlite3.Error, OSError, TypeError, ValueError, KeyError):
             return {"state": "reconcile"}
+
+    def operations(self):
+        """Sort this actor's visible work for a new connection. Never starts or settles anything."""
+        groups = {"unprocessed": [], "confirmed": [], "unresolved": []}
+        try:
+            with closing(sqlite3.connect(self.path, timeout=3)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                runtime.check_pair(db)
+                if self._elsewhere(db):
+                    return dict(ELSEWHERE)
+                current = manifest.target(self.directory)
+                for row in db.execute("SELECT op,ticket FROM tasks WHERE ns=? AND actor=? ORDER BY op",
+                                      self.identity).fetchall():
+                    try:
+                        receipt = self._receipt(db, row["op"])
+                        if receipt and receipt["state"] == "not_found":
+                            continue  # As hidden as in status, even when its registration is damaged.
+                        target = json.loads(row["ticket"])["target"]
+                    except (TypeError, ValueError, KeyError):
+                        # One damaged registration must not hide the others.
+                        receipt, target = {"state": "reconcile"}, None
+                    if receipt is None:
+                        group, receipt = "unprocessed", {"state": "unprocessed"}
+                    else:
+                        group = "confirmed" if receipt.get("verdict") in ("pass", "fail") else "unresolved"
+                    groups[group].append(dict(receipt, operation=row["op"], target=target,
+                                              current=target is not None and target == current))
+        except (sqlite3.Error, OSError):
+            return {"state": "reconcile"}
+        return dict(groups, state="listed")
 
     def status(self, operation):
         return self._read(operation) or {"state": "not_found"}
@@ -87,7 +164,66 @@ class ProjectReceiver(runtime.Receiver):
         return self.status(operation)
 
 
+def _tool(name, description, *fields):
+    return dict(name=name, description=description,
+                parameters=dict(type="object", properties={field: {"type": "string"} for field in fields},
+                                required=list(fields), additionalProperties=False))
+
+
+class Repositories:
+    """One connection to several host-pinned repositories. Each keeps its own ledger, grants and failures."""
+    TOOLS = [
+        _tool("dispatch", "Request one registered check in the named repository. Reuse the operation ID on retry.",
+              "repository", "operation"),
+        _tool("status", "Read one receipt in the named repository without starting a check.",
+              "repository", "operation"),
+        _tool("operations", "List unprocessed, confirmed and unresolved work in the named repository. "
+              "Starts nothing.", "repository"),
+    ]
+    FIELDS = {"db", "directory", "tenant", "contract", "project", "actor"}
+
+    def __init__(self, entries):
+        self.receivers = {}
+        locations = set()
+        if not isinstance(entries, list) or not entries:
+            raise ValueError("expected a list of repositories")
+        for entry in entries:
+            if (not isinstance(entry, dict) or entry.keys() != self.FIELDS
+                    or any(not isinstance(v, str) or not v or v != v.strip() or not v.isprintable()
+                           for v in entry.values())
+                    or not os.path.isabs(entry["db"]) or not os.path.isabs(entry["directory"])):
+                raise ValueError("incomplete repository")
+            location = _location(entry["directory"])
+            if entry["project"] in self.receivers or location in locations:
+                raise ValueError("ambiguous repository")
+            locations.add(location)
+            self.receivers[entry["project"]] = ProjectReceiver(
+                entry["db"], entry["tenant"], entry["contract"], entry["project"], entry["actor"],
+                directory=entry["directory"], require_binding=True)
+
+    def _call(self, repository, method, *args):
+        receiver = self.receivers.get(repository)
+        result = getattr(receiver, method)(*args) if receiver else ELSEWHERE
+        return dict(result, repository=repository)
+
+    def dispatch(self, repository, operation):
+        return self._call(repository, "dispatch", operation)
+
+    def status(self, repository, operation):
+        return self._call(repository, "status", operation)
+
+    def operations(self, repository):
+        return self._call(repository, "operations")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--repositories"]:
+        parser = argparse.ArgumentParser(description=Repositories.__doc__)
+        parser.add_argument("--repositories", type=Path, required=True, help="host-owned JSON list")
+        repositories = Repositories(json.loads(parser.parse_args().repositories.read_text(encoding="utf-8")))
+        import mcp_stdio
+        mcp_stdio.serve(repositories, specs=Repositories.TOOLS)
+        sys.exit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("db", type=Path)
     parser.add_argument("directory", type=Path, help="host-pinned project containing manifest.json")

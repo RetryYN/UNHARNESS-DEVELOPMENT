@@ -528,9 +528,16 @@ def materialize_permits(host, mandates, *, permits=None):
                 ).fetchall()
                 if has_done_table else ()
             )
+            observed_times = []
+
+            def transaction_clock():
+                value = host.clock()
+                observed_times.append(value)
+                return value
+
             done_to_delete = []
             if existing_done_rows or pending_done:
-                projected = dev.current(host, db)
+                projected = dev.current(host, db, clock=transaction_clock)
                 proj_live_map = projected.get("live", {})
                 proj_order_map = projected.get("orders", {})
                 proj_task_map = {
@@ -600,11 +607,11 @@ def materialize_permits(host, mandates, *, permits=None):
                 # Re-read the authoritative collection after taking the write lock.
                 # A selected mandate is valid only if that same object is still present.
                 selected_mandates = {m.id: m for m in mandated_ops.values()}
-                recheck_at = host.clock()
+                recheck_at = transaction_clock()
                 rechecked = _valid_mandates(mandates, recheck_at)
-                checked_at = host.clock()
+                checked_at = transaction_clock()
                 # A deadline reached before a callback stays expired if the clock rolls back.
-                deadline_at = max(recheck_at, checked_at)
+                deadline_at = max(observed_times)
                 valid_ids = {
                     m.id for m in rechecked
                     if selected_mandates.get(m.id) is m

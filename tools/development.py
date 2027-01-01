@@ -462,7 +462,7 @@ def mandate_done_overlay(host, db, control, *, policy_path=None, catalog=None, d
     return dict(board, tasks=new_tasks) if changed else board
 
 
-def current(host, db, *, policy_path=None, catalog=None, design_dir=None):
+def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=None):
     """Project host-confirmed GUI receipts without letting workers advance their own steps."""
     path = host.development_path()
     require(control_path(path) == path, "changed control path")
@@ -587,7 +587,7 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None):
         )}
         tasks = data["board"].get("tasks")
         if done_pairs and isinstance(tasks, list):
-            now = host.clock()
+            now = host.clock() if clock is None else clock()
             for task in tasks:
                 if not isinstance(task, dict) or task.get("state") != "open":
                     continue

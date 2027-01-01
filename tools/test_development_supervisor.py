@@ -598,7 +598,12 @@ class HostLoop(unittest.TestCase):
         host = self.g.host
         mandates = (self.make_mandate(expires=400),
                     self.make_mandate(id="m2", features=("F-019",), expires=400))
-        with patch.object(host, "clock", side_effect=(11, 11, 20, 19)):
+        with transaction(host.path) as db:
+            supervisor._ensure_mandate_tables(db)
+            db.execute("INSERT INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                       (host.scope, "A", "previous-run"))
+        # Three reads precede the transaction. Inside the transaction only current() sees 20.
+        with patch.object(host, "clock", side_effect=(11, 11, 11, 20, 19, 19)):
             permits, _ = supervisor.materialize_permits(host, mandates)
         self.assertEqual([permit.deadline for permit in permits.values()], [21])
         with transaction(host.path) as db:

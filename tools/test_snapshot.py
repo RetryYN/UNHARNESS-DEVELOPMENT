@@ -186,8 +186,12 @@ class Snapshot(unittest.TestCase):
             hook = hooks / name
             hook.write_text(f"#!/bin/sh\necho x > '{marker}'\n", encoding="utf-8")
             hook.chmod(0o755)
+        fsmonitor_cmd = (
+            f"'{Path(sys.executable).as_posix()}' -c "
+            f"\"open('{marker.as_posix()}','w').write('x')\""
+        )
         self.git("config", "core.hooksPath", str(hooks))
-        self.git("config", "core.fsmonitor", f"{sys.executable} -c \"open({str(marker)!r},'w').write('x')\"")
+        self.git("config", "core.fsmonitor", fsmonitor_cmd)
         fake_cfg = self.root / "global.gitconfig"
         fake_cfg.write_text("[core]\n\thooksPath = " + str(hooks) + "\n", encoding="utf-8")
         with patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(fake_cfg), "GIT_CONFIG_SYSTEM": str(fake_cfg)}):
@@ -195,6 +199,10 @@ class Snapshot(unittest.TestCase):
             second = snapshot(self.repo, self.sha, self.root / "second")
         self.assertEqual(first, second)
         self.assertFalse(marker.exists())
+        # Counterexample: without isolation flags, git actually runs fsmonitor and creates the marker.
+        subprocess.run(["git", "-C", str(self.repo), "status"], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, env=self.env)
+        self.assertTrue(marker.exists())
 
     def test_block_case_collision(self):
         self.git("config", "core.ignorecase", "false")
@@ -221,39 +229,66 @@ class Snapshot(unittest.TestCase):
             git_options(self.repo, self.repo.parent)
 
     def test_snapshot_with_manifest_and_unverified_reasons(self):
-        result = snapshot_with_manifest(self.repo, self.sha, self.out)
+        summary, manifest = snapshot_with_manifest(self.repo, self.sha, self.out)
         other = self.root / "other"
-        self.assertEqual(result["summary"], snapshot(self.repo, self.sha, other))
-        manifest = result["manifest"]
+        self.assertEqual(summary, snapshot(self.repo, self.sha, other))
         self.assertEqual(manifest["schema"], "snapshot-manifest/v1")
         self.assertEqual(manifest["source_sha"], self.sha)
         self.assertEqual(manifest["tree_sha"], self.tree)
-        self.assertEqual(manifest["manifest_sha256"], result["summary"]["manifest_sha256"])
+        self.assertEqual(manifest["manifest_sha256"], summary["manifest_sha256"])
         self.assertEqual(manifest["problems"], [])
         self.assertEqual(len(manifest["files"]), len(self.contents))
         self.assertNotIn(str(self.repo), json.dumps(manifest))
+        for entry in manifest["files"]:
+            self.assertEqual(entry["size"], len(self.contents[entry["path"]]))
         if os.name == "posix":
             self.assertTrue(manifest["posix_modes_verified"])
             self.assertEqual(manifest["unverified"], [])
+            for entry in manifest["files"]:
+                self.assertEqual(entry["mode_status"], "verified")
         else:
             self.assertFalse(manifest["posix_modes_verified"])
-            self.assertEqual(len(manifest["unverified"]), len(self.contents))
-            self.assertTrue(any(d["kind"] == "posix_mode_unsupported" and d["executable_count"] == 1
-                                for d in manifest["environment_differences"]))
+            self.assertEqual(len(manifest["unverified"]), 1)
+            group = manifest["unverified"][0]
+            self.assertEqual(set(group.keys()), {"reason", "count", "paths"})
+            self.assertTrue(group["reason"])
+            self.assertEqual(group["count"], len(self.contents))
+            self.assertEqual(group["paths"], sorted(self.contents))
+            for entry in manifest["files"]:
+                self.assertEqual(entry["mode_status"], "unverified")
+            self.assertEqual(len(manifest["environment_differences"]), 1)
+            diff = manifest["environment_differences"][0]
+            self.assertEqual(diff["kind"], "posix_mode_unsupported")
+            self.assertEqual(diff["count"], len(self.contents))
+            self.assertEqual(diff["executable_count"], 1)
+            self.assertTrue(diff["reason"])
 
         entries = [(f["path"], f["git_mode"], f["sha256"]) for f in manifest["files"]]
         sim = verify_exported_attributes(entries, self.out, posix=False)
         self.assertFalse(sim["posix_modes_verified"])
         self.assertEqual(sim["problems"], [])
-        self.assertEqual(len(sim["unverified"]), len(self.contents))
+        self.assertEqual(len(sim["unverified"]), 1)
+        self.assertEqual(set(sim["unverified"][0].keys()), {"reason", "count", "paths"})
+        self.assertEqual(sim["unverified"][0]["count"], len(self.contents))
+        self.assertEqual(sim["unverified"][0]["paths"], sorted(self.contents))
+        for entry in sim["files"]:
+            self.assertEqual(entry["mode_status"], "unverified")
         self.assertEqual({d["kind"] for d in sim["environment_differences"]}, {"posix_mode_unsupported"})
+        self.assertEqual(sim["environment_differences"][0]["count"], len(self.contents))
 
     def test_verify_exported_attributes_rejects_faults(self):
         def make_export(name):
             out = self.root / name
-            result = snapshot_with_manifest(self.repo, self.sha, out)
-            entries = [(f["path"], f["git_mode"], f["sha256"]) for f in result["manifest"]["files"]]
+            _, manifest = snapshot_with_manifest(self.repo, self.sha, out)
+            entries = [(f["path"], f["git_mode"], f["sha256"]) for f in manifest["files"]]
             return out, entries
+
+        def make_link(path, target):
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(path))
+            else:
+                path.symlink_to(target, target_is_directory=True)
 
         # content
         out, entries = make_export("fault_content")
@@ -263,14 +298,54 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(checked["problems"], ["content"])
         by_path = {f["path"]: f for f in checked["files"]}
         self.assertFalse(by_path["dir/a.bin"]["content_verified"])
+        self.assertEqual(by_path["dir/a.bin"]["size"], len(data))
 
-        # missing
+        # missing (partial)
         out, entries = make_export("fault_missing")
         (out / "空.txt").unlink()
         checked = verify_exported_attributes(entries, out, posix=False)
         self.assertEqual(checked["problems"], ["missing"])
         by_path = {f["path"]: f for f in checked["files"]}
         self.assertEqual(by_path["空.txt"]["observed_kind"], "missing")
+        self.assertEqual(by_path["空.txt"]["mode_status"], "unverified")
+
+        # missing under posix=True: partial missing -> posix_modes_verified is False, missing file is unverified
+        actual_entries = [
+            (p, f"100{(out / p).stat().st_mode & 0o777:03o}", s) if (out / p).exists() else (p, m, s)
+            for p, m, s in entries
+        ]
+        checked = verify_exported_attributes(actual_entries, out, posix=True)
+        self.assertEqual(checked["problems"], ["missing"])
+        self.assertFalse(checked["posix_modes_verified"])
+        by_path = {f["path"]: f for f in checked["files"]}
+        self.assertEqual(by_path["空.txt"]["mode_status"], "unverified")
+        self.assertEqual(by_path["go"]["mode_status"], "verified")
+        self.assertEqual(len(checked["unverified"]), 1)
+        self.assertEqual(checked["unverified"][0]["paths"], ["空.txt"])
+        self.assertEqual(checked["unverified"][0]["count"], 1)
+        self.assertTrue(checked["unverified"][0]["reason"])
+
+        # missing output root under posix=True -> all files unverified, posix_modes_verified is False
+        missing_root = self.root / "does_not_exist"
+        checked = verify_exported_attributes(entries, missing_root, posix=True)
+        self.assertEqual(checked["problems"], ["missing"] * len(entries))
+        self.assertFalse(checked["posix_modes_verified"])
+        self.assertTrue(all(f["mode_status"] == "unverified" for f in checked["files"]))
+        self.assertEqual(len(checked["unverified"]), 1)
+        self.assertEqual(checked["unverified"][0]["count"], len(entries))
+        self.assertEqual(checked["unverified"][0]["paths"], sorted(p for p, _, _ in entries))
+        self.assertTrue(checked["unverified"][0]["reason"])
+
+        # all files deleted under posix=True -> all files unverified, posix_modes_verified is False
+        empty_out = self.root / "fault_all_missing"
+        empty_out.mkdir()
+        checked = verify_exported_attributes(entries, empty_out, posix=True)
+        self.assertEqual(checked["problems"], ["missing"] * len(entries))
+        self.assertFalse(checked["posix_modes_verified"])
+        self.assertTrue(all(f["mode_status"] == "unverified" for f in checked["files"]))
+        self.assertEqual(len(checked["unverified"]), 1)
+        self.assertEqual(checked["unverified"][0]["count"], len(entries))
+        self.assertEqual(checked["unverified"][0]["paths"], sorted(p for p, _, _ in entries))
 
         # type
         out, entries = make_export("fault_type")
@@ -280,41 +355,76 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(checked["problems"], ["type"])
         by_path = {f["path"]: f for f in checked["files"]}
         self.assertEqual(by_path["go"]["observed_kind"], "dir")
+        self.assertEqual(by_path["go"]["mode_status"], "unverified")
 
-        # mode mismatch -> posix_modes_verified must be False (and True when all modes match)
+        # mode mismatch -> posix_modes_verified must be False; full mode bits compared (not just exec bit)
         out, entries = make_export("fault_mode")
         actual_entries = [(p, f"100{(out / p).stat().st_mode & 0o777:03o}", s) for p, _, s in entries]
         ok_checked = verify_exported_attributes(actual_entries, out, posix=True)
         self.assertEqual(ok_checked["problems"], [])
         self.assertTrue(ok_checked["posix_modes_verified"])
+        # Non-mode problem (extra file) must NOT flip posix_modes_verified to False when all modes matched.
+        (out / "extra_top.txt").write_bytes(b"extra")
+        extra_ok = verify_exported_attributes(actual_entries, out, posix=True)
+        self.assertEqual(extra_ok["problems"], ["extra"])
+        self.assertTrue(extra_ok["posix_modes_verified"])
+        (out / "extra_top.txt").unlink()
+        # Non-exec bit difference must still be caught as mode mismatch.
         go_actual = (out / "go").stat().st_mode & 0o777
-        wrong_mode = f"100{go_actual ^ 0o100:03o}"
-        wrong_entries = [(p, wrong_mode if p == "go" else m, s) for p, m, s in actual_entries]
-        checked = verify_exported_attributes(wrong_entries, out, posix=True)
-        self.assertEqual(checked["problems"], ["mode"])
-        self.assertFalse(checked["posix_modes_verified"])
-        by_path = {f["path"]: f for f in checked["files"]}
-        self.assertEqual(by_path["go"]["mode_status"], "mismatch")
+        for bit in (0o100, 0o020, 0o004):
+            wrong_mode = f"100{go_actual ^ bit:03o}"
+            wrong_entries = [(p, wrong_mode if p == "go" else m, s) for p, m, s in actual_entries]
+            checked = verify_exported_attributes(wrong_entries, out, posix=True)
+            self.assertEqual(checked["problems"], ["mode"])
+            self.assertFalse(checked["posix_modes_verified"])
+            by_path = {f["path"]: f for f in checked["files"]}
+            self.assertEqual(by_path["go"]["mode_status"], "mismatch")
 
-        # extra file
+        # extra deep file and extra deep directory (plus sibling file in expected dir)
         out, entries = make_export("fault_extra")
-        (out / "extra.txt").write_bytes(b"extra")
+        (out / "dir/sub/extra.txt").parent.mkdir(parents=True)
+        (out / "dir/sub/extra.txt").write_bytes(b"extra")
         checked = verify_exported_attributes(entries, out, posix=False)
         self.assertEqual(checked["problems"], ["extra"])
+        (out / "dir/extra_sibling.txt").write_bytes(b"extra")
+        checked = verify_exported_attributes(entries, out, posix=False)
+        self.assertEqual(checked["problems"], ["extra", "extra"])
+        out2, entries2 = make_export("fault_extra_dir")
+        (out2 / "dir/sub/empty_dir").mkdir(parents=True)
+        checked = verify_exported_attributes(entries2, out2, posix=False)
+        self.assertEqual(checked["problems"], ["extra"])
 
-        # parent folder replaced by link/junction with matching content behind it
+        # parent folder replaced by link/junction with matching content behind it (posix=True)
         out, entries = make_export("fault_parent")
+        actual_entries = [(p, f"100{(out / p).stat().st_mode & 0o777:03o}", s) for p, _, s in entries]
         moved = self.root / "moved_dir"
         (out / "dir").rename(moved)
-        if os.name == "nt":
-            import _winapi
-            _winapi.CreateJunction(str(moved), str(out / "dir"))
-        else:
-            (out / "dir").symlink_to(moved, target_is_directory=True)
-        checked = verify_exported_attributes(entries, out, posix=False)
+        make_link(out / "dir", moved)
+        checked = verify_exported_attributes(actual_entries, out, posix=True)
         self.assertEqual(checked["problems"], ["type"])
+        self.assertFalse(checked["posix_modes_verified"])
         by_path = {f["path"]: f for f in checked["files"]}
         self.assertFalse(by_path["dir/a.bin"]["content_verified"])
+        self.assertEqual(by_path["dir/a.bin"]["mode_status"], "unverified")
+        self.assertEqual(checked["unverified"][0]["paths"], ["dir/a.bin"])
+        self.assertIn("parent directory replaced", checked["unverified"][0]["reason"])
+
+        # deep ancestor (non-immediate parent) replaced by link/junction
+        deep_out = self.root / "fault_deep_parent"
+        deep_leaf = deep_out / "deep/mid/leaf.txt"
+        deep_leaf.parent.mkdir(parents=True)
+        payload = b"deep"
+        deep_leaf.write_bytes(payload)
+        deep_mode = f"100{deep_leaf.stat().st_mode & 0o777:03o}"
+        deep_entries = [("deep/mid/leaf.txt", deep_mode, hashlib.sha256(payload).hexdigest())]
+        moved_deep = self.root / "moved_deep"
+        (deep_out / "deep").rename(moved_deep)
+        make_link(deep_out / "deep", moved_deep)
+        checked = verify_exported_attributes(deep_entries, deep_out, posix=True)
+        self.assertEqual(checked["problems"], ["type"])
+        self.assertFalse(checked["posix_modes_verified"])
+        self.assertEqual(checked["files"][0]["mode_status"], "unverified")
+        self.assertEqual(checked["unverified"][0]["paths"], ["deep/mid/leaf.txt"])
 
     def test_cli_manifest_flag_and_overwrite_refusal(self):
         manifest_path = self.root / "manifest.json"
@@ -325,8 +435,22 @@ class Snapshot(unittest.TestCase):
         run = subprocess.run(cmd, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr.decode("utf-8", errors="replace"))
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        summary = json.loads(run.stdout.decode("utf-8"))
         self.assertEqual(manifest["schema"], "snapshot-manifest/v1")
+        self.assertEqual(manifest["source_sha"], self.sha)
+        self.assertEqual(manifest["tree_sha"], self.tree)
+        self.assertEqual(manifest["manifest_sha256"], summary["manifest_sha256"])
         self.assertEqual(manifest["problems"], [])
+        self.assertEqual(len(manifest["files"]), len(self.contents))
+        self.assertIn("environment", manifest)
+        self.assertIn("posix_modes_verified", manifest)
+        self.assertIn("unverified", manifest)
+        self.assertIn("environment_differences", manifest)
+        if os.name == "nt":
+            self.assertFalse(manifest["posix_modes_verified"])
+            self.assertEqual(len(manifest["unverified"]), 1)
+            self.assertEqual(manifest["unverified"][0]["count"], len(self.contents))
+            self.assertTrue(manifest["unverified"][0]["reason"])
         # Existing manifest path must be refused.
         again = subprocess.run([sys.executable, "-B", "-X", "utf8", script,
                                 "--repo", str(self.repo), "--sha", self.sha,
@@ -334,6 +458,24 @@ class Snapshot(unittest.TestCase):
                                capture_output=True)
         self.assertNotEqual(again.returncode, 0)
         self.assertFalse((self.root / "out2").exists())
+        # Non-portable manifest filename must be refused before export.
+        bad_name = subprocess.run([sys.executable, "-B", "-X", "utf8", script,
+                                   "--repo", str(self.repo), "--sha", self.sha,
+                                   "--out", str(self.root / "out_bad_name"),
+                                   "--manifest", str(self.root / "NUL.txt")],
+                                  capture_output=True)
+        self.assertNotEqual(bad_name.returncode, 0)
+        self.assertFalse((self.root / "out_bad_name").exists())
+        # Unwritable long manifest filename (>300 chars) must fail without leaving --out behind.
+        long_out = self.root / "out_long_manifest"
+        long_man = self.root / ("m" * 300 + ".json")
+        long_res = subprocess.run([sys.executable, "-B", "-X", "utf8", script,
+                                   "--repo", str(self.repo), "--sha", self.sha,
+                                   "--out", str(long_out), "--manifest", str(long_man)],
+                                  capture_output=True)
+        self.assertNotEqual(long_res.returncode, 0)
+        self.assertFalse(long_man.exists())
+        self.assertFalse(long_out.exists())
         # Manifest path inside repo must be refused.
         inside = subprocess.run([sys.executable, "-B", "-X", "utf8", script,
                                  "--repo", str(self.repo), "--sha", self.sha,
@@ -342,6 +484,23 @@ class Snapshot(unittest.TestCase):
                                 capture_output=True)
         self.assertNotEqual(inside.returncode, 0)
         self.assertFalse((self.repo / "manifest.json").exists())
+        # Manifest path resolving into --out through a link/junction must be refused.
+        link_out = self.root / "overlap_link_out"
+        link_out.mkdir()
+        link_alias = self.root / "overlap_link_alias"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(link_out), str(link_alias))
+        else:
+            link_alias.symlink_to(link_out, target_is_directory=True)
+        via_link = subprocess.run([sys.executable, "-B", "-X", "utf8", script,
+                                   "--repo", str(self.repo), "--sha", self.sha,
+                                   "--out", str(link_out),
+                                   "--manifest", str(link_alias / "m.json")],
+                                  capture_output=True)
+        self.assertNotEqual(via_link.returncode, 0)
+        self.assertIn("重なっています", via_link.stderr.decode("utf-8", errors="replace"))
+        self.assertFalse((link_out / "m.json").exists())
         # Overlapping --out and --manifest must be refused before export leaves anything behind.
         for label, out_rel, man_rel in (
             ("same", "overlap_same", "overlap_same"),
@@ -362,11 +521,10 @@ class Snapshot(unittest.TestCase):
     def test_cli_manifest_problems_returns_nonzero(self):
         out_p = self.root / "out_problem"
         man_p = self.root / "man_problem.json"
-        fake_result = {
-            "schema": "snapshot-with-manifest/v1",
-            "summary": {"schema": "snapshot/v1", "manifest_sha256": "0" * 64},
-            "manifest": {"schema": "snapshot-manifest/v1", "problems": ["content"]},
-        }
+        fake_result = (
+            {"schema": "snapshot/v1", "manifest_sha256": "0" * 64},
+            {"schema": "snapshot-manifest/v1", "problems": ["content"]},
+        )
         from contextlib import redirect_stdout
         from io import StringIO
         buf = StringIO()

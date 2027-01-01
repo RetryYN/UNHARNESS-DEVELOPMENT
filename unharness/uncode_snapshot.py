@@ -1,0 +1,160 @@
+"""Write the GUI work ledger as input for uncode/view.mjs. Host only: reads the ledger, never changes it.
+
+    python -B unharness/uncode_snapshot.py LEDGER OUTPUT TENANT CONTRACT PROJECT... --environment NAME
+
+Whatever the ledger does not establish is null. On any failure nothing is written and the exit code is not 0.
+"""
+import argparse
+from contextlib import closing
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+from gui_mail import ref
+from gui_relay import _encode, _expect, _load, _open, _released, _resume, _UNSTARTED
+from runtime import now_ms
+
+STATE = {"prepared": "queued", "offered": "queued", "acknowledged": "assigned", "started": "running",
+         "submitted": "reconciling", "confirmed": "completed", "received": "completed"}
+
+
+def _iso(ms, now):
+    _expect(type(ms) is int and 0 <= ms <= now, "recorded time is later than the clock")
+    return (datetime(1970, 1, 1) + timedelta(milliseconds=ms)).isoformat(timespec="milliseconds") + "Z"
+
+
+def _links(jobs):
+    """Recorded output -> input of one request. Most work records no output version."""
+    links = {}
+    for job in jobs:
+        output = (job.get("stop") or {}).get("checkpoint", job.get("output_head"))
+        if job["purpose"] == "work" and output and output != job["target"]:
+            if links.setdefault(output, job["target"]) != job["target"]:
+                return {}  # Two inputs for one output: the line of versions is unknown.
+    return links
+
+
+def _version(links, head):
+    """A version and where its recorded line began, so that every version of a request has the same base."""
+    base, seen = links.get(head), {head}
+    while base in links:
+        if base in seen:
+            return None
+        seen.add(base)
+        base = links[base]
+    return base and dict(base=base, head=head)
+
+
+def _next(job, late, now):
+    """Who has to act on this operation. null if the ledger names nobody, unassigned only if nobody can act."""
+    phase = job["phase"]
+    name = None
+    if late or phase in ("submitted", "received"):
+        return None  # The host has to check, or the next step is decided outside this ledger.
+    if phase in ("offered", "acknowledged", "started"):
+        name = job["actor"]
+    elif phase == "prepared":
+        name = job["source"]
+    elif phase == "confirmed":
+        name = job["source"]
+        if job.get("receipt_delegations"):
+            last = job["receipt_delegations"][-1]
+            usable = "revoked" not in last and last["granted"] <= now < last["grant"]["expires"]
+            name = last["grant"]["recipient"]["actor"] if usable else None
+    elif phase == "stopped" and (job.get("successor") or _released(job)):
+        return None  # A successor has its own row, and a withdrawn result leaves no remainder.
+    return dict(assigned=True, name=name) if name else dict(assigned=False)
+
+
+def _acceptance(job, links, now):
+    if job["phase"] != "received":
+        return dict(recorded=False)
+    review = job["purpose"] == "review"
+    version = _version(links, job["target"] if review else job.get("output_head"))
+    # A receipt that names no version cannot be compared with the current one.
+    return version and dict(version, recorded=True, verdict=job["decision"] if review else None,
+                            at=_iso(job["received"], now))
+
+
+def _row(job, project, environment, links, leased, now):
+    phase = job["phase"]
+    _expect(phase in (*STATE, "stopped", "expired"), "unknown phase")
+    late = phase in _UNSTARTED and not _open(job, now)
+    tips = links.keys() - set(links.values())
+    revision = _version(links, *tips) if len(tips) == 1 else None
+    stop = None
+    if phase == "stopped":
+        stop = dict(reason=job["stop"]["reason"], resume=_resume(job, now), confirmed=True)
+    elif late:
+        stop = dict(reason="expired-unsettled", resume=None)
+    return dict(
+        project=project, environment=environment, session=f"{project} {job['operation']}", run=job.get("run"),
+        title=job["operation"], worker=None if phase == "expired" else job["actor"], model=None,
+        state="reconciling" if late else STATE.get(phase, phase),
+        verdict=job.get("decision") if job["purpose"] == "review" else None,
+        # Like Supervisor.holds: after submission the record no longer depends on the worker's connection.
+        connection="connected" if leased or phase not in (*_UNSTARTED, "started") else "disconnected",
+        # The ledger itself decides every phase except a run in progress, last seen when it started.
+        observed_at=_iso(job["started"] if phase == "started" else now, now),
+        question=None, stop=stop, revision=revision and dict(revision, files=None), usage=None, origin=None,
+        reply_to=None, next=_next(job, late, now), acceptance=_acceptance(job, links, now))
+
+
+def _read(db, scope, project, environment, now):
+    _expect(db.execute("SELECT 1 FROM gui_peers WHERE scope=?", (scope,)).fetchone(),
+            "no record for a requested project")
+    operations = db.execute("SELECT DISTINCT operation FROM gui_jobs WHERE scope=? ORDER BY operation", (scope,))
+    jobs = [_load(db, scope, op) for op, in operations.fetchall()]
+    peers = {(r["actor"], r["epoch"]): r["expires"] for r in
+             db.execute("SELECT actor,epoch,expires FROM gui_peers WHERE scope=?", (scope,))}
+    requests = {}
+    for job in jobs:
+        requests.setdefault(job["brief"]["request"], []).append(job)
+    links = {key: _links(group) for key, group in requests.items()}
+    return [_row(job, project, environment, links[job["brief"]["request"]],
+                 now < peers.get((job["actor"], job["epoch"]), 0), now) for job in jobs]
+
+
+def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=now_ms):
+    """Only the named projects of one contract are queried, so nothing else can reach the output or an error."""
+    path = Path(path).resolve()
+    _expect(projects and len(set(projects)) == len(projects), "expected distinct projects")
+    _expect(environment and environment == environment.strip(), "expected an environment name")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")  # Every project comes from the same state of the ledger.
+        # Checking the pair would open the second ledger for writing.
+        _expect(not os.path.lexists(f"{path}.watch") and not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='watch_pair'").fetchone(), "paired ledger is not supported")
+        now = clock()  # That read holds off writers, so no later record can appear below.
+        sessions = [row for project in projects for row in
+                    _read(db, _encode([ref(v) for v in (tenant, contract, project)]), project, environment, now)]
+    return dict(contract=contract, scope=dict(contract=contract, projects=list(projects)), now=_iso(now, now),
+                stale_after_seconds=stale, viewer=None, sessions=sessions)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("ledger", type=Path)
+    parser.add_argument("output", type=Path, help="new file, an existing one is never replaced")
+    parser.add_argument("tenant")
+    parser.add_argument("contract")
+    parser.add_argument("projects", nargs="+", metavar="project")
+    parser.add_argument("--environment", required=True, help="name of this ledger's environment on the page")
+    args = parser.parse_args(argv)
+    try:
+        data = json.dumps(snapshot(args.ledger, args.tenant, args.contract, args.projects, args.environment))
+        with args.output.open("x", encoding="utf-8") as stream:
+            stream.write(data)
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+        # Never repeat a stored value. Only messages raised here or by the relay are fixed text.
+        print("snapshot not written:", error if type(error) is ValueError else type(error).__name__, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

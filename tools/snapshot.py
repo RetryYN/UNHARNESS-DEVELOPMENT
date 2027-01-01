@@ -173,9 +173,16 @@ def verify_exported_attributes(entries, out, posix=None):
     root = Path(out)
     expected_map = {rel: (git_mode, sha256) for rel, git_mode, sha256 in sorted(entries)}
     expected_dirs = {parent.as_posix() for rel in expected_map for parent in Path(rel).parents}
-    files, unverified, problems = [], [], []
+    files, problems = [], []
+    unverified_by_reason = {}
+    modes_checked = 0
+
+    def record_unverified(reason, rel):
+        unverified_by_reason.setdefault(reason, []).append(rel)
+
     bad_parents = {}
-    if os.path.lexists(root):
+    root_exists = os.path.lexists(root)
+    if root_exists:
         pending = [root]
         while pending:
             current = pending.pop()
@@ -190,23 +197,34 @@ def verify_exported_attributes(entries, out, posix=None):
             elif rel not in expected_map:
                 problems.append("extra")
     for rel, (git_mode, expected_sha256) in expected_map.items():
+        if not root_exists:
+            problems.append("missing")
+            record_unverified("output root does not exist", rel)
+            files.append({
+                "path": rel, "git_mode": git_mode, "sha256": expected_sha256,
+                "size": None, "observed_kind": "missing", "observed_mode": None,
+                "content_verified": False, "mode_status": "unverified",
+            })
+            continue
         replaced_parent = next((bad_parents[p.as_posix()] for p in Path(rel).parents
                                 if p.as_posix() in bad_parents), None)
         if replaced_parent is not None:
             problems.append("type")
+            record_unverified(f"parent directory replaced by {replaced_parent}", rel)
             files.append({
                 "path": rel, "git_mode": git_mode, "sha256": expected_sha256,
                 "size": None, "observed_kind": replaced_parent, "observed_mode": None,
-                "content_verified": False, "mode_status": "mismatch",
+                "content_verified": False, "mode_status": "unverified",
             })
             continue
         path = root / rel
         if not os.path.lexists(path):
             problems.append("missing")
+            record_unverified("file missing", rel)
             files.append({
                 "path": rel, "git_mode": git_mode, "sha256": expected_sha256,
                 "size": None, "observed_kind": "missing", "observed_mode": None,
-                "content_verified": False, "mode_status": "mismatch",
+                "content_verified": False, "mode_status": "unverified",
             })
             continue
         info = path.lstat()
@@ -214,11 +232,12 @@ def verify_exported_attributes(entries, out, posix=None):
         observed_mode = f"0o{stat.S_IMODE(info.st_mode):03o}"
         if observed_kind != "file":
             problems.append("type")
+            record_unverified(f"entry is {observed_kind}, not a regular file", rel)
             files.append({
                 "path": rel, "git_mode": git_mode, "sha256": expected_sha256,
                 "size": info.st_size, "observed_kind": observed_kind,
                 "observed_mode": observed_mode, "content_verified": False,
-                "mode_status": "mismatch",
+                "mode_status": "unverified",
             })
             continue
         digest = hashlib.sha256()
@@ -230,6 +249,7 @@ def verify_exported_attributes(entries, out, posix=None):
             problems.append("content")
         expected_perm = int(git_mode, 8) & 0o777
         if posix:
+            modes_checked += 1
             if stat.S_IMODE(info.st_mode) == expected_perm:
                 mode_status = "verified"
             else:
@@ -237,33 +257,34 @@ def verify_exported_attributes(entries, out, posix=None):
                 problems.append("mode")
         else:
             mode_status = "unverified"
-            unverified.append({
-                "path": rel,
-                "attribute": "mode",
-                "git_mode": git_mode,
-                "observed_mode": observed_mode,
-                "status": "unverified",
-                "reason": "platform cannot represent POSIX mode bits",
-            })
+            record_unverified("platform cannot represent POSIX mode bits", rel)
         files.append({
             "path": rel, "git_mode": git_mode, "sha256": expected_sha256,
             "size": info.st_size, "observed_kind": observed_kind,
             "observed_mode": observed_mode, "content_verified": content_ok,
             "mode_status": mode_status,
         })
+    unverified = [
+        {"reason": reason, "count": len(paths), "paths": sorted(paths)}
+        for reason, paths in sorted(unverified_by_reason.items())
+    ]
     env_diffs = []
     if not posix:
-        env_diffs.append({
-            "kind": "posix_mode_unsupported",
-            "affected_count": len(unverified),
-            "executable_count": sum(1 for item in unverified if item["git_mode"] == "100755"),
-            "status": "unverified",
-            "reason": "platform cannot represent POSIX mode bits",
-        })
+        unsupported_paths = unverified_by_reason.get("platform cannot represent POSIX mode bits", [])
+        if unsupported_paths:
+            env_diffs.append({
+                "kind": "posix_mode_unsupported",
+                "count": len(unsupported_paths),
+                "executable_count": sum(1 for rel in unsupported_paths if expected_map[rel][0] == "100755"),
+                "reason": "platform cannot represent POSIX mode bits",
+            })
     return {
         "schema": "snapshot-manifest/v1",
         "environment": environment_info(),
-        "posix_modes_verified": bool(posix and "mode" not in problems),
+        "posix_modes_verified": bool(
+            posix and expected_map and modes_checked == len(expected_map)
+            and "mode" not in problems and not unverified
+        ),
         "files": files,
         "unverified": unverified,
         "environment_differences": env_diffs,
@@ -301,13 +322,13 @@ def snapshot(repo, sha, out):
 
 
 def snapshot_with_manifest(repo, sha, out):
-    """Export a commit and return both the snapshot/v1 summary and attribute manifest."""
+    """Export a commit and return (snapshot/v1 summary, snapshot-manifest/v1 manifest)."""
     summary, entries = _export(repo, sha, out, collect_entries=True)
     manifest = verify_exported_attributes(entries, out)
     manifest["source_sha"] = summary["source_sha"]
     manifest["tree_sha"] = summary["tree_sha"]
     manifest["manifest_sha256"] = summary["manifest_sha256"]
-    return {"schema": "snapshot-with-manifest/v1", "summary": summary, "manifest": manifest}
+    return summary, manifest
 
 
 def main():
@@ -330,14 +351,26 @@ def main():
             manifest_path = manifest_path.parent.resolve(strict=True) / manifest_path.name
             require(not os.path.lexists(manifest_path), "既存のマニフェスト出力先は使用できません")
             git_options(args.repo, manifest_path)
-            result = snapshot_with_manifest(args.repo, args.sha, args.out)
-            with manifest_path.open("x", encoding="utf-8") as stream:
-                json.dump(result["manifest"], stream, sort_keys=True, ensure_ascii=False)
-            summary = dict(result["summary"])
-            if result["manifest"]["problems"]:
-                summary["problems"] = result["manifest"]["problems"]
-            print(json.dumps(summary, sort_keys=True))
-            return 1 if result["manifest"]["problems"] else 0
+            manifest_stream = manifest_path.open("x", encoding="utf-8")
+            out_created = False
+            try:
+                summary, manifest = snapshot_with_manifest(args.repo, args.sha, args.out)
+                out_created = True
+                with manifest_stream:
+                    json.dump(manifest, manifest_stream, sort_keys=True, ensure_ascii=False)
+            except BaseException:
+                if not manifest_stream.closed:
+                    manifest_stream.close()
+                if manifest_path.exists():
+                    manifest_path.unlink()
+                if out_created and out_check.exists():
+                    shutil.rmtree(out_check)
+                raise
+            out_summary = dict(summary)
+            if manifest["problems"]:
+                out_summary["problems"] = manifest["problems"]
+            print(json.dumps(out_summary, sort_keys=True))
+            return 1 if manifest["problems"] else 0
         else:
             print(json.dumps(snapshot(args.repo, args.sha, args.out), sort_keys=True))
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError) as error:

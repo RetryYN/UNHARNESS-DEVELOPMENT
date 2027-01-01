@@ -12,7 +12,10 @@ VERSION = "io.modelcontextprotocol/protocolVersion"
 CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 
 
-def serve(receiver):
+def serve(receiver, *, specs=None):
+    """The host may supply other tool specs. Each name is a receiver method taking its required fields."""
+    expected = "Expected one operation ID for dispatch or status" if specs is None else "Expected the listed text fields"
+    specs = tools("openai") if specs is None else specs
     try:
         supported = version("mcp") == "2.0.0"
     except PackageNotFoundError:
@@ -38,20 +41,21 @@ def serve(receiver):
         check_envelope(ctx)
         return types.ListToolsResult(tools=[
             types.Tool(name=t["name"], description=t["description"], input_schema=t["parameters"])
-            for t in tools("openai")
+            for t in specs
         ])
 
     async def call_tool(ctx, params):
         check_envelope(ctx)
-        methods = {"dispatch": receiver.dispatch, "status": receiver.status}
+        fields = {t["name"]: t["parameters"]["required"] for t in specs}
         raw = ctx.params
         args = raw.get("arguments")
-        operation = args.get("operation") if isinstance(args, dict) else None
-        if (raw.keys() != {"_meta", "name", "arguments"} or raw["name"] not in methods
-                or not isinstance(operation, str) or args.keys() != {"operation"}
-                or not operation.isprintable() or not operation or operation.strip() != operation):
-            raise MCPError(-32602, "Expected one operation ID for dispatch or status")
-        result = await anyio.to_thread.run_sync(methods[raw["name"]], operation)
+        if (raw.keys() != {"_meta", "name", "arguments"} or raw["name"] not in fields
+                or not isinstance(args, dict) or args.keys() != set(fields[raw["name"]])
+                or any(not isinstance(value, str) or not value.isprintable() or not value
+                       or value.strip() != value for value in args.values())):
+            raise MCPError(-32602, expected)
+        result = await anyio.to_thread.run_sync(getattr(receiver, raw["name"]),
+                                                *(args[field] for field in fields[raw["name"]]))
         return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(result))],
                                     structured_content=result)
 

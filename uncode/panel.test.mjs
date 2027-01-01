@@ -1,12 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {readBoard} from "./board.mjs";
 import {project, mountPanel} from "./panel.mjs";
+import {createReplies} from "./reply.mjs";
 
 const key = {environmentId:"east", threadId:"same", projectId:"demo"};
 const row = {environmentId:"east", id:"same", projectId:"demo", title:"sensitive",
   updatedAt:"2026-01-01T00:00:00Z", latestRun:{runId:"secret", status:"running"}};
 const twin = {...row, environmentId:"west"};
-function fixture(t) {
+function fixture(t, options) {
   const elements = {};
   const root = {querySelector: name => elements[name] ??= {hidden:true, scrollTop:0,
     toggleAttribute(_, flag) { this.open = flag; },
@@ -16,7 +18,7 @@ function fixture(t) {
   const host = {append() {}, attachShadow: () => root, remove() { this.removed = true; }};
   globalThis.document = {createElement: () => host};
   t.after(() => delete globalThis.document);
-  const panel = mountPanel(host, key);
+  const panel = mountPanel(host, key, options);
   const content = elements["#content"];
   return {host, panel, content, elements, select: () => content.onclick({preventDefault() {},
     target:{closest: () => ({classList:{contains: () => true}})}})};
@@ -165,4 +167,85 @@ test("scope survives reordering and never falls back to another shell", () => {
     assert.equal(project(key, [candidate]), null);
   }
   assert.equal(project(key, [row,row]), null);
+});
+
+function asking(t, patch) {
+  t.mock.timers.enable({apis:["Date","setTimeout"], now:Date.parse(row.updatedAt)});
+  const grant = {...key, runId:"secret", contract:"local", actor:"owner", owner:"owner", device:"one",
+    generation:1, authorized:true, expiresAt:Date.now()+60000, open:true, kind:"user_input",
+    requestId:"req", questionId:"q", version:"v1", text:"Which branch?", ...patch};
+  const sent = [];
+  const replies = createReplies({current:() => grant, lookup:() => null,
+    async respondToUserInput(command) {
+      sent.push(command);
+      const {environmentId, input:{threadId,requestId,commandId}} = command;
+      return {environmentId,threadId,requestId,commandId,accepted:true};
+    }});
+  const f = fixture(t,{replies});
+  f.panel.update([row],true);
+  f.elements["#launch"].onclick();
+  f.select();
+  return {...f, grant, sent, replies, open: () => replies.open({...key,runId:"secret"})};
+}
+const spaces = {spaces:"  ", newline:"\n", crlf:"\r\n", tab:"\t", ideographic:"\u3000", bom:"\ufeff", nbsp:"\u00a0"};
+for (const [name,pad] of Object.entries(spaces))
+for (const field of ["text","questionId","version","requestId"])
+test(`a question with outer ${name} in ${field} is shown and answered unchanged`, async t => {
+  const plain = {text:"Which branch?", questionId:"q", version:"v1", requestId:"req"};
+  for (const value of [pad+plain[field],plain[field]+pad,pad+plain[field]+pad]) {
+    const f = asking(t,{[field]:value});
+    const shown = {...plain,[field]:value};
+    assert.equal(f.elements["#reply"].hidden,false);
+    assert.equal(f.elements["#prompt"].textContent,`質問（版 ${shown.version}） ${shown.text}`);
+    const {innerHTML} = f.content;
+    assert.ok(innerHTML.includes(`<p>${shown.text}</p>`));
+    assert.ok(innerHTML.includes(`<code>${shown.questionId}</code>`));
+    assert.ok(innerHTML.includes(`<code>${shown.version}</code>`));
+    assert.equal(JSON.parse(f.open().identity)[field],value);
+    f.elements.textarea.value = " main ";
+    await f.elements["#send"].onclick();
+    assert.match(f.elements["#result"].textContent,/受理しました/);
+    assert.equal(f.sent.length,1);
+    assert.equal(f.sent[0].input.requestId,shown.requestId);
+    assert.deepEqual(f.sent[0].input.answers,{[shown.questionId]:" main "});
+    f.panel.revoke();
+    t.mock.timers.reset();
+  }
+});
+test("a question that differs only in outer spaces is another question", t => {
+  for (const [field,value] of [["text","  Which branch?  "],["questionId"," q"],["version","v1\n"]]) {
+    const f = asking(t,{[field]:value});
+    f.elements.textarea.value = "draft";
+    f.panel.update([row],true);
+    assert.equal(f.elements.textarea.value,"draft");
+    f.grant[field] = value.trim();
+    f.panel.update([row],true);
+    assert.equal(f.elements["#reply"].hidden,false);
+    assert.equal(f.elements.textarea.value,"");
+    f.panel.revoke();
+    t.mock.timers.reset();
+  }
+});
+test("a blank question is refused by both sides and leaves the panel readable", t => {
+  for (const blank of ["",...Object.values(spaces),Object.values(spaces).join("")]) {
+    for (const field of ["text","questionId","version"]) {
+      const f = asking(t,{[field]:blank});
+      assert.equal(f.open(),null);
+      assert.equal(f.elements["#reply"].hidden,true);
+      assert.match(f.elements["#replyReason"].textContent,/返信できません/);
+      assert.match(f.content.innerHTML,/実行中/);
+      f.panel.revoke();
+      t.mock.timers.reset();
+    }
+    const now = row.updatedAt, {rows:[shown]} = project(key,[row]);
+    const {key:_, notes, ...session} = shown;
+    const board = patch => readBoard({contract:"local", scope:{contract:"local",projects:["demo"]}, now,
+      stale_after_seconds:60, sessions:[{...session, observed_at:now, ...patch}]}, id => id);
+    const question = {open:true, id:"q", version:"v1", text:"x"};
+    assert.deepEqual(board({question}).rows[0].question,question);
+    for (const field of ["id","version","text"])
+      assert.throws(() => board({question:{...question,[field]:blank}}),new RegExp(`question ${field}: expected text`));
+    // Only the question may carry outer spaces. The names of the work stay strict.
+    assert.throws(() => board({title:blank+" x"}),/title: expected text/);
+  }
 });

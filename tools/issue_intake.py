@@ -519,11 +519,15 @@ class Position:
         self.path, self.repo = path, repo
 
     def _rows(self, db):
-        db.execute("create table if not exists position(slot text primary key check(slot in ('accepted','offered')),"
-                   " receipt text not null, data text not null)")
+        """Read without creating anything. A file of another kind is refused, never extended."""
+        tables = [name for name, in db.execute("select name from sqlite_master where type='table'")]
+        require(tables in ([], ["position"]), "not a saved position")
         rows = {}
+        if not tables:
+            return rows
         for slot, mark, data in db.execute("select slot,receipt,data from position"):
             row = json.loads(data)
+            require(slot in ("accepted", "offered") and slot not in rows, "saved position")
             require(receipt(row["checkpoint"]) == mark and row["checkpoint"]["repo"] == self.repo, "saved position")
             rows[slot] = mark, row
         return rows
@@ -536,7 +540,7 @@ class Position:
 
     def load(self):
         """The accepted position, and the timing of the newest success even when that was never accepted."""
-        rows = self._change(lambda db, rows: rows)
+        rows = self._change(lambda db, rows: rows) if self.path.exists() else {}
         mark, row = rows.get("accepted", (None, None))
         newest = rows.get("offered", rows.get("accepted", (None, {})))[1]
         return mark, dict(row or {}, timing=newest.get("timing", {}))
@@ -547,7 +551,9 @@ class Position:
 
         def step(db, rows):
             require(rows.get("accepted", (None,))[0] == before, "position changed during the scan")
-            db.execute("delete from position where slot='offered'")
+            db.execute("create table if not exists position(slot text primary key check(slot in ('accepted','offered')),"
+                       " receipt text not null, data text not null)")
+            db.execute("delete from position")
             db.execute("insert or replace into position values(?,?,?)",
                        ("accepted" if accepted else "offered", mark, data))
             return mark

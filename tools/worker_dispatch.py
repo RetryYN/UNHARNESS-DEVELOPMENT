@@ -645,8 +645,9 @@ class Dispatch:
         host, _ = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job)
         session = self.session(host, job["actor"])
+        session.check_start(operation, job["generation"], job["target"], job["brief"]["question"])
+        self.ready(job)
         for notice in session.listen():
             if (notice["operation"], notice["kind"]) == (operation, "request"):
                 session.ack(notice["seq"])

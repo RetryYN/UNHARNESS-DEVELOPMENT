@@ -1024,8 +1024,44 @@ class Session:
                 _save(db, scope, job)
             return job["phase"]
 
+    def _start_ready(self, db, job, at):
+        """Remember a reached boundary even when an earlier dispatch check would refuse."""
+        key = self.host.scope, job["booking"]
+        prior = db.execute("SELECT observed FROM gui_start_checks WHERE scope=? AND booking=?", key).fetchone()
+        latest = max(at, prior[0]) if prior else at
+        expires = job["expires"]
+        if self.host._control:
+            import development as dev
+            try:
+                live = dev.read(self.host.development_path())["live"][job["brief"]["request"]]
+                if live["snapshot"]["run"] == job["brief"]["scope"] and type(live["expires"]) is int:
+                    expires = min(expires, live["expires"])
+            except dev.INVALID:
+                pass  # The mandatory process check handles missing or invalid control data.
+        if latest < expires and all(
+                _open(job, instant) and (rooms := _windows(db, job["booking"], instant))
+                and not any(r["blocked"] for r in rooms) for instant in dict.fromkeys((at, latest))):
+            return True
+        if not prior or at > prior[0]:
+            db.execute("INSERT OR REPLACE INTO gui_start_checks VALUES (?,?,?)", (*key, at))
+        return False
+
+    def check_start(self, operation, generation, target, question):
+        """Check before worker readiness, acknowledgement or development projection."""
+        with transaction(self.host.path) as db:
+            job = _load(db, self.host.scope, operation, generation)
+            if job["phase"] not in ("offered", "acknowledged") or "run" in job:
+                return
+            _expect(job["actor"] == self.peer.actor and job["epoch"] == self.peer.epoch
+                    and job["target"] == target and job["brief"]["question"] == question,
+                    "wrong actor, target or question")
+            if self._start_ready(db, job, self.host.clock()):
+                return
+        raise ValueError("expired or not ready")
+
     def start(self, operation, generation, target, question):
         """Exactly one caller gets a fresh start. On a lost response, reconcile the existing run."""
+        self.check_start(operation, generation, target, question)
         process = self.host._process(operation, starting=True)
         with transaction(self.host.path) as db:
             job = self._get(db, operation, generation)
@@ -1038,21 +1074,14 @@ class Session:
             at = self.host.clock()
             _current(db, self.host.scope, self.peer, at)
             _expect(job["phase"] == "acknowledged", "not ready")
-            key = self.host.scope, job["booking"]
-            prior = db.execute("SELECT observed FROM gui_start_checks WHERE scope=? AND booking=?", key).fetchone()
-            latest = max(at, prior[0]) if prior else at
-            # Recheck current readings at both instants: no future or expired reading may authorize work.
-            if all(_open(job, instant) and (rooms := _windows(db, job["booking"], instant))
-                   and not any(r["blocked"] for r in rooms) for instant in dict.fromkeys((at, latest))):
+            if self._start_ready(db, job, at):
                 _expect(at >= job.get("process_origin", at),
                         "host clock is before origin_ms: retry once it has passed, or correct a wrong origin_ms")
-                if prior:
-                    db.execute("DELETE FROM gui_start_checks WHERE scope=? AND booking=?", key)
+                db.execute("DELETE FROM gui_start_checks WHERE scope=? AND booking=?",
+                           (self.host.scope, job["booking"]))
                 job.update(phase="started", run=uuid.uuid4().hex, started=at)
                 _save(db, self.host.scope, job)
                 return dict(start=True, run=job["run"], phase=job["phase"])
-            if not prior or at > prior[0]:
-                db.execute("INSERT OR REPLACE INTO gui_start_checks VALUES (?,?,?)", (*key, at))
         # Raise outside the transaction so a reconnect retains the rejected observation.
         raise ValueError("not ready")
 

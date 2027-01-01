@@ -1637,6 +1637,18 @@ class DevelopmentGUI(unittest.TestCase):
         outside.unlink()
         self.assertEqual(self.g.offer(self.task, brief=self.brief)["state"], "reserved")
 
+    def test_live_deadline_survives_reconnect_after_rollback(self):
+        self.live["expires"] = 500
+        self.save()
+        self.reserve()
+        self.worker.ack(self.worker.listen()[0]["seq"])
+        args = ("A-scope", 1, self.task.target, self.brief.question)
+        for at in (500, 499):
+            self.g.now = at
+            with self.assertRaises(ValueError):
+                gui.Session(self.g.reopen(), self.worker.peer).start(*args)
+        self.assertNotIn("run", self.g.host.status("A-scope"))
+
     def test_old_and_reopened_sessions_recheck_before_first_start(self):
         self.reserve()
         notice, = self.worker.listen()

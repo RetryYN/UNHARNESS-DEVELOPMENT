@@ -620,6 +620,29 @@ class WorkerDispatch(unittest.TestCase):
         self.edited(lambda c: c["seats"]["dev"].pop("epoch"))
         self.assertIn("connection changed", self.ok("status")[0]["next"])
 
+    def check_start_rollback(self, until):
+        self.send()
+        args = self.reply("start", self.ack(), "m-start")
+        for at in (until, until - 1):
+            with patch.object(wd, "now_ms", return_value=at):
+                self.refused("expired", *args)
+        self.assertNotIn("run", wd.Dispatch(self.host).job(OP))
+
+    def test_permit_start_rollback(self):
+        self.check_start_rollback(self.config["permits"][OP]["deadline"])
+
+    def test_live_start_rollback(self):
+        data = wd.dev.read(self.control)
+        until = self.now + 600000
+        data["live"]["A"]["expires"] = until
+        self.write("control.json", data)
+        self.check_start_rollback(until)
+
+    def test_week_start_rollback(self):
+        until = self.now + 600000
+        self.edited(lambda c: c["window"].__setitem__(1, until))
+        self.check_start_rollback(until)
+
     def test_the_deadline_itself_is_too_late(self):
         until = self.config["permits"][OP]["deadline"]
 
@@ -636,7 +659,8 @@ class WorkerDispatch(unittest.TestCase):
         last_moment("letter", OP)
         last_moment("sending", OP)
         self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
-        run = last_moment(*self.reply("start", self.ack(), "m-start"))["run"]
+        with at(until - 1):
+            run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
         last_moment("sending", OP)
         self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
         last_moment(*self.reply("result", self.done(run, self.commit()), "m-result"))

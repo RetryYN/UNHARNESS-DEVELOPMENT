@@ -506,6 +506,45 @@ class Relay(unittest.TestCase):
         with transaction(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM gui_start_checks").fetchone()[0], 0)
 
+    def test_start_keeps_largest_rejected_time_and_checks_present(self):
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 30, 60))
+        ui, args = self.check_start_boundary(30)
+        for at in (50, 31):
+            self.now = at
+            with self.assertRaises(ValueError):
+                ui.start(*args)
+        self.host.ledger.observe(w, Reading(20, 45, 60))
+        with self.assertRaises(ValueError):
+            ui.start(*args)  # Valid at 31, expired at 50.
+        self.host.ledger.observe(w, Reading(40, 60, 60))
+        with self.assertRaises(ValueError):
+            ui.start(*args)  # Fresh at 50, still in the future at 31.
+        self.now = 40
+        self.assertTrue(ui.start(*args)["start"])
+
+    def test_start_guard_does_not_parse_damaged_json(self):
+        self.check_start_boundary(600)
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_jobs SET data='{' WHERE operation='one'")
+
+    def test_connection_and_request_expire_together(self):
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=600 WHERE actor='ag'")
+        self.check_start_boundary(600)
+
+    def test_start_boundary_before_acknowledgement(self):
+        self.offer()
+        ui = self.ui["ag"]
+        seq = ui.listen()[0]["seq"]
+        self.now = 600
+        with self.assertRaises(ValueError):
+            ui.start("one", 1, "tree1", "q1")
+        self.now = 599
+        ui.ack(seq)
+        with self.assertRaises(ValueError):
+            ui.start("one", 1, "tree1", "q1")
+
     def test_start_after_week_clock_rollback(self):
         with transaction(self.path) as db:
             db.execute("UPDATE gui_peers SET expires=800")

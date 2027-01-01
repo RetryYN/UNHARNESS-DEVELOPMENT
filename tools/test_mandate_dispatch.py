@@ -152,6 +152,9 @@ class MandateDispatch(Case):
             self.d.control.write_bytes(control)
         with self.at(self.until):
             for step in steps:
+                if step[0] == "start":
+                    self.d.refused("expired", *step)
+                    continue
                 with self.subTest("too late", step=step[0]):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
 
@@ -270,7 +273,8 @@ class MandateDispatch(Case):
         self.reserve()
         self.sent("m-sent")
         self.refuses_every_change(self.ack())
-        self.d.ok(*self.ack())
+        with self.at(self.until - 1):
+            self.d.refused("expired", *self.ack())
 
     def test_a_changed_mandate_stops_the_start_confirmation_and_the_result(self):
         self.reserve()

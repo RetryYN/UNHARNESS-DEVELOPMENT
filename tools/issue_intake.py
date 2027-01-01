@@ -1,10 +1,12 @@
 """Read-only Issue discovery and PR reconciliation. No receipts, checks, approvals or launches."""
 import argparse
 from collections import Counter
+from contextlib import closing
 from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import time
 
@@ -506,13 +508,84 @@ def incomplete(result):
             or bool(result["integration"]["missing_pulls"] or result["integration"]["invalid_rows"]))
 
 
+def receipt(checkpoint):
+    return sha256(json.dumps(checkpoint, sort_keys=True).encode()).hexdigest()
+
+
+class Position:
+    """Keep the accepted position apart from an offered one, so an output lost before its use is offered again."""
+
+    def __init__(self, path, repo):
+        self.path, self.repo = path, repo
+
+    def _rows(self, db):
+        db.execute("create table if not exists position(slot text primary key check(slot in ('accepted','offered')),"
+                   " receipt text not null, data text not null)")
+        rows = {}
+        for slot, mark, data in db.execute("select slot,receipt,data from position"):
+            row = json.loads(data)
+            require(receipt(row["checkpoint"]) == mark and row["checkpoint"]["repo"] == self.repo, "saved position")
+            rows[slot] = mark, row
+        return rows
+
+    def _change(self, step):
+        with closing(sqlite3.connect(self.path, timeout=30, isolation_level=None)) as db:
+            db.execute("begin immediate")
+            with db:  # Commits, or rolls back on any error.
+                return step(db, self._rows(db))
+
+    def load(self):
+        """The accepted position, and the timing of the newest success even when that was never accepted."""
+        rows = self._change(lambda db, rows: rows)
+        mark, row = rows.get("accepted", (None, None))
+        newest = rows.get("offered", rows.get("accepted", (None, {})))[1]
+        return mark, dict(row or {}, timing=newest.get("timing", {}))
+
+    def offer(self, before, checkpoint, timing, accepted):
+        """Save a success compared with `before`. Another acceptance during the scan makes it stale."""
+        mark, data = receipt(checkpoint), json.dumps(dict(checkpoint=checkpoint, timing=timing))
+
+        def step(db, rows):
+            require(rows.get("accepted", (None,))[0] == before, "position changed during the scan")
+            db.execute("delete from position where slot='offered'")
+            db.execute("insert or replace into position values(?,?,?)",
+                       ("accepted" if accepted else "offered", mark, data))
+            return mark
+        return self._change(step)
+
+    def accept(self, mark):
+        require(self.path.is_file(), "no saved position")
+
+        def step(db, rows):
+            if rows.get("accepted", (None,))[0] == mark:
+                return  # The reply to an earlier acceptance was lost.
+            require(rows.get("offered", (None,))[0] == mark, "not the newest offered output")
+            db.execute("delete from position where slot='accepted'")
+            db.execute("update position set slot='accepted'")
+        self._change(step)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("policy", type=Path, help="versioned classification and holds")
     parser.add_argument("--snapshot", type=Path, help="replay a previous snapshot without GitHub")
     parser.add_argument("--previous", type=Path, help="previous successful output")
     parser.add_argument("--report", type=Path, help="pr_check.py --json")
+    parser.add_argument("--state", type=Path, help="file that keeps the accepted position, instead of --previous")
+    parser.add_argument("--accept", metavar="RECEIPT", help="move the position of --state past a used output")
     args = parser.parse_args()
+    if args.state and (args.previous or args.snapshot):
+        parser.error("--state cannot be combined with --previous or --snapshot")
+    if args.accept is not None:
+        if not args.state or args.report:
+            parser.error("--accept needs --state and no --report")
+        try:
+            Position(args.state, read(args.policy)["repo"]).accept(args.accept)
+        except (*INVALID, sqlite3.Error) as error:
+            print(json.dumps(dict(status=UNKNOWN, reason=str(error) or type(error).__name__), ensure_ascii=False))
+            raise SystemExit(1)
+        print(json.dumps(dict(status="ok", accepted=args.accept)))
+        return
     calls = requests = 0
 
     def get(path, paginate):
@@ -531,15 +604,19 @@ def main():
     except INVALID as error:
         print(json.dumps(dict(status=UNKNOWN, reason=type(error).__name__, gh_calls=calls), ensure_ascii=False))
         raise SystemExit(1)
-    prior, report = {}, {}
+    prior, report, before = {}, {}, None
+    position = Position(args.state, snapshot["repo"]) if args.state else None
     try:
-        prior = read(args.previous) if args.previous else {}
+        if position:
+            before, prior = position.load()
+        else:
+            prior = read(args.previous) if args.previous else {}
         if args.previous and incomplete(prior):
             result.update(status=UNKNOWN, reason="previous output did not succeed")
         else:
-            previous = prior["checkpoint"] if args.previous else {}
+            previous = prior["checkpoint"] if args.previous or before else {}
             result.update(intake(snapshot, previous, policy.get("known_gaps")))
-    except INVALID as error:
+    except (*INVALID, sqlite3.Error) as error:
         result.update(status=UNKNOWN, reason=type(error).__name__)
     try:
         report = read(args.report) if args.report else {}
@@ -548,9 +625,16 @@ def main():
         result["integration"] = dict(status=UNKNOWN, reason=type(error).__name__)
     try:
         now = None if args.snapshot or result["status"] != "ok" else time.time_ns() // 1_000_000
-        result["timing"] = timing(snapshot["repo"], result["integration"], report, prior.get("timing") if args.previous else {}, now)
+        result["timing"] = timing(snapshot["repo"], result["integration"], report, prior.get("timing") if args.previous or position else {}, now)
     except INVALID:
         result["timing"] = dict(status=UNKNOWN)
+    if position and not incomplete(result):
+        # Nothing to use up means nothing to lose. A broken measurement never replaces a readable one.
+        kept = prior["timing"] if "status" in result["timing"] else result["timing"]
+        try:
+            result["receipt"] = position.offer(before, result["checkpoint"], kept, not result["detected"])
+        except (*INVALID, sqlite3.Error) as error:
+            result.update(status=UNKNOWN, reason=str(error) or type(error).__name__)
     print(json.dumps(dict(result, gh_calls=calls, api_pages=requests), ensure_ascii=False, indent=2))
     if incomplete(result):
         raise SystemExit(1)

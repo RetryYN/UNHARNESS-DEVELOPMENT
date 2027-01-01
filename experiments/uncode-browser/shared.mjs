@@ -87,12 +87,14 @@ try {
     await a.send.click();
     if (!lost) assert.match(await a.result.innerText(),/返信を受理/);
     if (mode === "race") {
-      // No update on the peer yet: its stale button is still clickable.
-      await b.send.click();
+      // No update() on the peer: the confirmed acceptance alone closes its editor.
+      // A retained stale handle is refused in fixture.test.mjs.
+      assert.match(await b.result.innerText(),/返信を受理/);
+      assert.ok(await b.input.isDisabled() && await b.send.isDisabled());
+      assert.equal(await b.input.inputValue(),"");
       assert.deepEqual((await checkDispatches([first])).lookups,[]);
-      assert.match(await b.frame.locator("#notice").innerText(),/返信できません/);
       assert.deepEqual(errors,[]);
-      console.log(screen,mode,"second dispatch denied");
+      console.log(screen,mode,"peer closed without update");
       continue;
     }
     if (lost) {

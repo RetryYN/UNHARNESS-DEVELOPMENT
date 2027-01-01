@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readBoard, render } from "./view.mjs";
 
 const sample = () => JSON.parse(readFileSync(new URL("./sample.json", import.meta.url), "utf8"));
@@ -239,13 +243,81 @@ test("An outdated acceptance leaves no current pass beside a completed run", () 
 
 test("A value from an old or cut-off observation is not shown as current", () => {
   const values = {reply_to: "alice", next: {assigned: false}, acceptance: accept()};
-  for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {observed_at: null}, {connection: "disconnected"}]) {
+  for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {observed_at: null}, {connection: "disconnected"},
+    {connection: null}, {connection: "offline"}, {connection: "connecting"}]) {
     const s = one("run-101", {...values, ...gap}, {viewer: "alice"});
-    assert.equal(label(s, "自分の回答"), "missing:不明（最終観測時は「不要」）");
-    assert.equal(label(s, "次の担当"), "missing:不明（最終観測時は「担当なし」）");
-    assert.equal(label(s, "検収"), "missing:不明（最終観測時は「合格」）");
+    const when = gap.observed_at === null ? "観測なし。渡された値は" : "最終観測時は";
+    assert.equal(label(s, "自分の回答"), `missing:不明（${when}「不要」）`);
+    assert.equal(label(s, "次の担当"), `missing:不明（${when}「担当なし」）`);
+    assert.equal(label(s, "検収"), `missing:不明（${when}「合格」）`);
     assert.match(summary(page(s)), /自分の回答が必要 不明 1件　検収後に版が変更 不明 1件$/);
   }
+});
+
+test("The acceptance section tells what was accepted apart from what it means now", () => {
+  const section3 = patch => {
+    const s = one("run-101", patch);
+    return part(section(page(s), "run-101", s).detail, "検収");
+  };
+  const entry = (html, name) => html.match(new RegExp(`<dt>${name}</dt><dd>(.*?)</dd>`))?.[1];
+  const only = html => plain(html).trim();
+  assert.equal(only(section3({acceptance: null})), "不明");
+  assert.equal(only(section3({acceptance: {recorded: false}})), "未検収");
+  assert.equal(only(section3({acceptance: {recorded: false}, connection: null})), "不明（最終観測時は「未検収」）");
+  const old = {observed_at: "2026-12-27T23:30:00Z"}, other = {head: SHA(9)};
+  const cases = [[accept(), {}, "合格（現在の版）", "合格"], [accept({verdict: "fail"}), {}, "不合格（現在の版）", "不合格"],
+    [accept({verdict: null}), {}, "未取得（現在の版）", "未取得"], [accept(other), {}, "検収後に版が変更", "合格"],
+    [accept({...other, at: null}), {}, "不明", "合格"], [accept(), old, "不明（最終観測時は「合格」）", "合格"],
+    [accept(other), old, "不明（最終観測時は「検収後に版が変更」）", "合格"]];
+  for (const [acceptance, patch, now, then] of cases) {
+    const html = section3({acceptance, ...patch});
+    assert.equal(plain(entry(html, "現在の版に対して")), now);
+    assert.equal(entry(html, "検収時の結果"), then);
+    assert.equal(entry(html, "検収した基準版"), `<code>${acceptance.base}</code>`);
+    assert.equal(entry(html, "検収した対象版"), `<code>${acceptance.head}</code>`);
+    if (acceptance.at === null) assert.equal(plain(entry(html, "検収時刻")), "未取得");
+    else assert.ok(entry(html, "検収時刻").startsWith(`<time datetime="${acceptance.at}">`));
+  }
+});
+
+test("The person asked is shown as current only on a current observation", () => {
+  const asked = (patch, viewer = "alice") => {
+    const s = one("run-102", patch, {viewer});
+    return section(page(s), "run-102", s).detail.match(/<dt>回答者<\/dt><dd>(.*?)<\/dd>/)?.[1];
+  };
+  assert.equal(asked({reply_to: "bob"}), "bob");
+  assert.equal(asked({reply_to: null}), `<span class="badge missing">不明</span>`);
+  assert.equal(asked({reply_to: "bob", question: {open: false}}), undefined);
+  for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {connection: "disconnected"}])
+    assert.equal(asked({reply_to: "bob", ...gap}), `<span class="badge missing">不明（最終観測時は「bob」）</span>`);
+  assert.equal(asked({reply_to: "bob", observed_at: null}),
+    `<span class="badge missing">不明（観測なし。渡された値は「bob」）</span>`);
+});
+
+test("A question last seen before a disconnection does not outrank a current one", () => {
+  const open = {state: "waiting_reply", question: {open: true, id: "q", version: "1", text: "x"}};
+  const s = {...change("run-102", {reply_to: "alice"}), viewer: "alice"};
+  const first = s.sessions.find(r => r.run === "run-101");
+  Object.assign(first, {...open, reply_to: "alice", connection: "disconnected"});
+  assert.deepEqual(runs(s).slice(0, 2), ["run-102", "run-101"]);
+  for (const connection of [null, "offline"]) {
+    first.connection = connection;
+    assert.deepEqual(runs(s).slice(0, 2), ["run-102", "run-101"]);
+  }
+  first.connection = "connected";
+  assert.deepEqual(runs(s).slice(0, 2), ["run-101", "run-102"]);
+});
+
+test("Times on the boundary are accepted and a longer name is another person", () => {
+  const observed = sample().sessions.find(r => r.run === "run-101").observed_at;
+  assert.equal(label(one("run-101", {acceptance: accept({head: SHA(9), at: observed})}), "検収"), "wait:検収後に版が変更");
+  assert.equal(label(one("run-101", {acceptance: accept({at: sample().now})}), "検収"), "good:合格（現在の版）");
+  const edge = new Date(Date.parse(sample().now) - sample().stale_after_seconds * 1000);
+  const at = ms => label(one("run-101", {next: {assigned: false}, observed_at: new Date(edge - ms).toISOString()}), "次の担当");
+  assert.equal(at(0), "idle:担当なし");
+  assert.equal(at(1), "missing:不明（最終観測時は「担当なし」）");
+  for (const [viewer, reply_to] of [["alice", "alice-2"], ["alice-2", "alice"]])
+    assert.equal(label(one("run-102", {reply_to}, {viewer}), "自分の回答"), "idle:自分以外が回答");
 });
 
 test("New items on work outside the scope change nothing on the page", () => {
@@ -273,7 +345,32 @@ test("New items add no action, and their text cannot become markup", () => {
 test("Malformed new items are rejected", () => {
   for (const patch of [{reply_to: ""}, {next: {}}, {next: {assigned: true}}, {next: {assigned: false, name: "x"}},
     {next: {assigned: true, name: " "}}, {acceptance: {recorded: true}}, {acceptance: {recorded: false, head: "x"}},
-    {acceptance: accept({head: ""})}, {acceptance: accept({at: "2026-12-28T00:00:01Z"})}, {owner: "x"}])
+    {acceptance: accept({head: ""})}, {acceptance: accept({base: ""})}, {acceptance: accept({verdict: ""})},
+    {next: {assigned: 0}}, {next: {assigned: 1, name: "x"}}, {acceptance: {recorded: 0}}, {acceptance: accept({recorded: 1})}, {acceptance: accept({at: "2026-12-28T00:00:01Z"})}, {owner: "x"}])
     assert.throws(() => page(change("run-101", patch)), undefined, JSON.stringify(patch));
   assert.throws(() => page({...sample(), viewer: ""}));
+  // A caller that passes objects, not JSON, gets the same message with or without the new items.
+  const listed = Object.assign([], sample().sessions[0]);
+  for (const viewer of [{}, {viewer: "alice"}]) {
+    assert.throws(() => page({...sample(), scope: {contract: sample().contract, projects: [undefined]}, sessions: [null], ...viewer}),
+      /session: expected project/);
+    assert.throws(() => page({...sample(), sessions: [listed], ...viewer}), /session: expected project/);
+  }
+});
+
+test("The command reads a snapshot with or without a leading byte order mark", t => {
+  const dir = mkdtempSync(join(tmpdir(), "uncode-view-"));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const text = readFileSync(new URL("./sample.json", import.meta.url), "utf8");
+  const run = (name, body) => {
+    const input = join(dir, name + ".json"), output = join(dir, name + ".html");
+    writeFileSync(input, body);
+    const done = spawnSync(process.execPath, [fileURLToPath(new URL("./view.mjs", import.meta.url)), input, output], {encoding: "utf8"});
+    return {status: done.status, html: () => readFileSync(output, "utf8")};
+  };
+  const plain = run("plain", text), marked = run("marked", "\uFEFF" + text);
+  assert.equal(plain.status, 0);
+  assert.equal(marked.status, 0);
+  assert.equal(marked.html(), plain.html());
+  assert.notEqual(run("twice", "\uFEFF\uFEFF" + text).status, 0);
 });

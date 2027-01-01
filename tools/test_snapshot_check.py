@@ -110,10 +110,47 @@ class SnapshotCheck(Fixture):
             work = self.root / name
             work.mkdir()
             with patch.object(snapshot_check, "os", type("Named", (), {"name": name, "fsdecode": os.fsdecode})):
-                self.assertEqual(snapshot_check.check(self.repo, self.sha, work)["modes_unverified"], unverified)
+                checked = snapshot_check.check(self.repo, self.sha, work)
+                self.assertEqual(checked["modes_unverified"], unverified)
+                self.assertEqual(
+                    checked["environment"]["posix_modes_verified"],
+                    name == "posix" and "mode" not in checked["problems"],
+                )
+                if name == "nt":
+                    self.assertEqual(len(checked["unverified"]), 1)
+                    entry = checked["unverified"][0]
+                    self.assertTrue(entry["reason"])
+                    self.assertEqual(entry["count"], len(self.contents))
+                    self.assertEqual(entry["paths"], sorted(self.contents))
+                    self.assertEqual(checked["environment_differences"][0]["kind"], "posix_mode_unsupported")
+                    self.assertEqual(checked["environment_differences"][0]["count"], len(self.contents))
+                    self.assertEqual(checked["environment_differences"][0]["executable_count"], 1)
+                else:
+                    self.assertEqual(checked["unverified"], [])
+                    self.assertEqual(checked["environment_differences"], [])
                 # The command checks modes only where the platform holds them. Windows keeps 0o666.
                 code, problems = self.verdict(lambda out: (out / "go").chmod(0o744))
             self.assertEqual((code, "mode" in problems), (1, True) if name == "posix" else (0, False))
+
+        # POSIX check with all exported files removed must not report posix_modes_verified as True.
+        def wiping_export(source, sha, out):
+            claim = snapshot(source, sha, out)
+            for rel in self.contents:
+                (out / rel).unlink()
+            return claim
+
+        wiped_work = self.root / "posix_wiped"
+        wiped_work.mkdir()
+        with patch.object(snapshot_check, "os", type("Named", (), {"name": "posix", "fsdecode": os.fsdecode})), \
+                patch.object(snapshot_check, "snapshot", wiping_export):
+            wiped = snapshot_check.check(self.repo, self.sha, wiped_work)
+        self.assertEqual(wiped["tracked_files"], 0)
+        self.assertFalse(wiped["environment"]["posix_modes_verified"])
+        self.assertEqual(wiped["modes_unverified"], len(self.contents))
+        self.assertEqual(len(wiped["unverified"]), 1)
+        self.assertEqual(wiped["unverified"][0]["count"], len(self.contents))
+        self.assertEqual(wiped["unverified"][0]["paths"], sorted(self.contents))
+        self.assertTrue(wiped["unverified"][0]["reason"])
 
     def test_unsupported_mode_stops(self):
         oid = self.git("hash-object", "-w", "--stdin", data=b"target")

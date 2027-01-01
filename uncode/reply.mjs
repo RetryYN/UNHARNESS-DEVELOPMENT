@@ -12,8 +12,9 @@ export function createReplies({current,respondToUserInput,lookup}) {
   // proves nothing, so it never reaches into another view through this path.
   const listeners = new Set();
   function watch(listener) {
-    listeners.add(listener);
-    return () => listeners.delete(listener);
+    const entry = () => listener();
+    listeners.add(entry);
+    return () => listeners.delete(entry);
   }
   function grant(target) {
     let q;

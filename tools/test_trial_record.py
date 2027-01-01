@@ -653,6 +653,37 @@ class TrialRecord(unittest.TestCase):
         del observed["changes"]["usage"]
         self.assertRaises(metrics.Unjudged, metrics.measure, plan, observed)
 
+    def test_no_single_addition_changes_a_judgment(self):
+        """A lists its first failure twice, and B delivers the output of A."""
+        plan, sources = repaired()
+        for item in plan["changes"]:
+            item["after"] = ["B"] if item["id"] == "C" else []
+        a, b = sources["changes"]["A"], sources["changes"]["B"]
+        a["checks"].insert(0, deepcopy(a["checks"][0]))
+        for row in (*b["checks"], b["reviews"][0], b["merge"], b["receipt"]):
+            row.update(head="e" * 40)
+        for row in (*b["checks"], *b["main_checks"], b["reviews"][0], b["merge"], b["receipt"]):
+            row.update(tree="e" * 40)
+        observed, report = self.score(plan, sources)
+        self.assertEqual([row["state"] for row in report["changes"].values()][1:], ["duplicate-result", "prerequisite-unknown"])
+        before = efficiency.measure(plan, observed)
+        for run in observed["changes"].values():
+            refs = [event["ref"] for event in run["events"]]
+            self.assertEqual(len(refs), len(set(refs)))
+        places = [(row, "serial_reason") for row in observed["windows"]]
+        for run in observed["changes"].values():
+            places += [(run, "usage"), (run, "usage_complete"), *((e, "investigation_started_ms") for e in run["events"])]
+        for row, name in places:
+            for value in (None, True, -1, row.get("at", 0), 10**15, "handoff", "x", [], [{}], {}):
+                row[name] = value
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(metrics.measure(plan, observed), report)
+                    after = efficiency.measure(plan, observed)
+                    self.assertEqual(after["accepted"], before["accepted"])
+                    self.assertEqual({k: v for k, v in after["observed"].items() if k != "serial_ms"},
+                                     {k: v for k, v in before["observed"].items() if k != "serial_ms"})
+                del row[name]
+
     def test_both_reports_use_the_same_corrected_windows(self):
         plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(26, 34, 48), C=(34.5, 42, 56))
         sources["changes"]["A"]["sources_complete"] = False

@@ -9,6 +9,8 @@ bound to the indicated event, attempt and version. See the companion test.
   changes[ID].usage_complete and .usage: verified, non-overlapping actuals
       for all attempts and overhead. Attribute each charge once, with a
       globally stable settlement ref, source-qualified unit and integer amount.
+trial_record.py derives requested_ms and merged_ms from the sources. Its record may
+only be extended by the others. Any further change is refused, see fingerprint().
 Missing timings remain null. Never sum overlapping waits to infer elapsed time.
 The observed section covers recorded intervals only. A serial reason identifies
 one active worker despite additional eligible work, not proof of fault. Accepted

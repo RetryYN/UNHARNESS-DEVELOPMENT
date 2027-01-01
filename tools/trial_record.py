@@ -387,7 +387,8 @@ def scored(change):
         for field in ("at", "requested_ms", "observed_ms", "merged_ms", "expires"):
             if field in event:
                 event[field] //= 1000
-    return rows
+    # A source listed twice is one event. A later addition to one of two copies would make them differ.
+    return [event for n, event in enumerate(rows) if event not in rows[:n]]
 
 
 def occupied(rows, begin, end):

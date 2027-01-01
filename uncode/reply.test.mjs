@@ -262,7 +262,7 @@ for (const lost of [false,true]) test("same cursor updates shared reply without 
   f.push(5);
   assert.equal(f.input.disabled,true);
   assert.equal(f.send.disabled,true);
-  assert.equal(f.input.value,"");
+  assert.equal(f.input.value,"unsent");
   assert.equal(f.result.textContent,"確認中");
   gate.resolve();
   await sending;
@@ -274,6 +274,7 @@ for (const lost of [false,true]) test("same cursor updates shared reply without 
     f.push(5);
   }
   assert.match(f.result.textContent,/受理しました/);
+  assert.equal(f.input.value,"");
   assert.equal(f.sent.length,1);
 });
 
@@ -300,7 +301,7 @@ for (const lost of [false,true]) test("shared reply state reaches the other pane
   await other.send.onclick();
   f.panel.update([row],true);
   assert.equal(f.input.disabled,true);
-  assert.equal(f.input.value,"");
+  assert.equal(f.input.value,lost ? "not sent" : "");
   assert.equal(f.send.disabled,!lost);
   assert.match(f.content.innerHTML,/照合中/);
   if (lost) {
@@ -309,6 +310,7 @@ for (const lost of [false,true]) test("shared reply state reaches the other pane
     await f.send.onclick();
   }
   assert.match(f.result.textContent,/受理しました/);
+  assert.equal(f.input.value,"");
   assert.equal(f.sent.length,1);
 });
 
@@ -476,7 +478,7 @@ test("a revoked screen leaves no subscription behind", async t => {
   assert.equal(live.size,0);
 });
 
-for (const lost of [false,true]) test("acceptance clears the refusal of a different answer, lost="+lost, async t => {
+for (const lost of [false,true]) test("acceptance clears a refusal from a lapse in the grant, lost="+lost, async t => {
   const f = screen(t), peer = screen(t,f.replies);
   const notice = peer.elements["#notice"];
   f.input.value = "main";
@@ -485,7 +487,10 @@ for (const lost of [false,true]) test("acceptance clears the refusal of a differ
   f.lost = f.offline = lost;
   const sending = f.send.onclick();
   peer.input.value = "different";
+  // A held answer explains itself beside the draft. Only a lost grant raises this notice.
+  f.grant.authorized = false;
   await peer.send.onclick();
+  f.grant.authorized = true;
   assert.match(notice.textContent,/返信できません/);
   assert.equal(notice.hidden,false);
   gate.resolve();
@@ -515,4 +520,190 @@ test("acceptance keeps the notice that the run was switched", async t => {
   assert.equal(await f.replies.open({...target,runId:"next"}).submit("elsewhere"),"accepted");
   assert.equal(notice.hidden,false);
   assert.match(notice.textContent,/実行が切り替わりました/);
+});
+
+// Another view holds the question: its send is pending, or its receipt was lost.
+async function held(t, phase) {
+  const f = screen(t), peer = screen(t,f.replies), gate = Promise.withResolvers();
+  peer.input.value = "peer draft";
+  f.input.value = "main";
+  if (phase === "pending") f.pending = gate.promise;
+  else f.lost = f.offline = true;
+  const sending = f.send.onclick();
+  if (phase === "unknown") await sending;
+  const finish = async () => {
+    gate.resolve();
+    await sending;
+    if (phase === "unknown") { f.offline = false; await f.send.onclick(); }
+  };
+  return {f,peer,finish};
+}
+const reopen = view => {
+  view.elements["nav button"].onclick();
+  view.elements["#launch"].onclick();
+  view.content.onclick({preventDefault() {},target:{closest:() => ({classList:{contains:() => true}})}});
+};
+const cleared = view => {
+  assert.equal(view.input.value,"");
+  assert.equal(view.input.disabled,true);
+  assert.equal(view.send.disabled,true);
+};
+
+for (const phase of ["pending","unknown"]) test("a refused second answer keeps its draft and says why, "+phase, async t => {
+  const {f,peer,finish} = await held(t,phase);
+  await peer.send.onclick();
+  assert.equal(peer.input.value,"peer draft");
+  assert.equal(peer.input.disabled,true);
+  assert.equal(peer.elements["#reply"].hidden,false);
+  assert.match(peer.result.textContent,/別の画面.*この内容は送れません/);
+  assert.equal(peer.send.disabled,phase === "pending");
+  assert.equal(peer.send.textContent,phase === "pending" ? "返信する" : "受理を照会");
+  const reason = peer.result.textContent;
+  peer.panel.update([row],true);
+  assert.equal(peer.input.value,"peer draft");
+  assert.equal(peer.result.textContent,reason);
+  // The refused text is still a draft after a reconnect, and after a lookup that settles nothing.
+  const reconnect = () => {
+    peer.panel.update([],false);
+    peer.panel.update([row],true);
+    assert.equal(peer.input.value,"peer draft");
+    assert.equal(peer.input.disabled,true);
+  };
+  reconnect();
+  if (phase === "unknown") {
+    await peer.send.onclick();
+    assert.match(peer.result.textContent,/受理は未確認です/);
+    reconnect();
+  }
+  assert.equal(f.sent.length,1);
+  await finish();
+  cleared(peer);
+  assert.match(peer.result.textContent,/受理しました/);
+  assert.equal(f.sent.length,1);
+});
+
+for (const phase of ["pending","unknown"]) test("the same view keeps a held draft across close and reconnect, "+phase, async t => {
+  const {f,peer,finish} = await held(t,phase);
+  peer.panel.update([row],true);
+  reopen(peer);
+  assert.equal(peer.input.value,"peer draft");
+  for (let i = 0; i < 2; i++) {
+    peer.panel.update([],false);
+    assert.equal(peer.input.value,"");
+    assert.equal(peer.elements["#reply"].hidden,true);
+  }
+  peer.panel.update([row],true);
+  assert.equal(peer.input.value,"peer draft");
+  assert.equal(peer.input.disabled,true);
+  // Drafts live in one mount. A newly mounted view starts empty.
+  assert.equal(screen(t,f.replies).input.value,"");
+  await finish();
+  cleared(peer);
+  peer.panel.update([],false);
+  peer.panel.update([row],true);
+  cleared(peer);
+  assert.equal(f.sent.length,1);
+});
+
+for (const phase of ["pending","unknown"]) test("a changed binding or lost grant never shows a held draft, "+phase, async t => {
+  for (const patch of [{version:"v2"},{actor:"new",owner:"new"},{device:"new"},{generation:2},
+    {runId:"other"},{authorized:false},{expiresAt:0}])
+  for (const disconnected of [false,true]) {
+    const {f,peer,finish} = await held(t,phase);
+    peer.panel.update([row],true);
+    assert.equal(peer.input.value,"peer draft");
+    if (disconnected) peer.panel.update([],false);
+    const original = {...f.grant};
+    Object.assign(f.grant,patch);
+    peer.panel.update([{...row,latestRun:{...row.latestRun,runId:f.grant.runId}}],true);
+    assert.equal(peer.input.value,"",JSON.stringify(patch));
+    Object.assign(f.grant,original);
+    peer.panel.update([row],true);
+    assert.equal(peer.input.value,"",JSON.stringify(patch));
+    await finish();
+  }
+});
+
+test("the sender's own answer is not restored as a draft after a reconnect", async t => {
+  for (const phase of ["pending","unknown"]) {
+    const {f,finish} = await held(t,phase);
+    f.panel.update([],false);
+    f.panel.update([row],true);
+    assert.equal(f.input.value,"",phase);
+    assert.equal(f.input.disabled,true);
+    await finish();
+    assert.equal(f.sent.length,1);
+  }
+});
+
+test("a refused view offers the lookup once the other send is unresolved", async t => {
+  const {f,peer,finish} = await held(t,"pending");
+  await peer.send.onclick();
+  assert.equal(peer.send.disabled,true);
+  f.lost = f.offline = true;
+  await finish();
+  peer.panel.update([row],true);
+  assert.equal(peer.send.textContent,"受理を照会");
+  assert.equal(peer.send.disabled,false);
+  assert.equal(peer.input.value,"peer draft");
+  assert.equal(f.sent.length,1);
+});
+
+test("a refusal without another view's send stays a plain denial", async t => {
+  const denied = f => {
+    assert.equal(f.elements["#reply"].hidden,true);
+    assert.match(f.elements["#notice"].textContent,/返信できません/);
+    assert.doesNotMatch(f.result.textContent,/別の画面/);
+  };
+  // The grant returns before the refusal is shown.
+  const blink = async (f,change) => {
+    const before = {...f.grant};
+    f.grant.authorized = false;
+    const clicked = f.send.onclick();
+    Object.assign(f.grant,before,change);
+    await clicked;
+    denied(f);
+  };
+  const ready = screen(t);
+  ready.input.value = "draft";
+  await blink(ready,{});
+  assert.equal(ready.sent.length,0);
+
+  const {f,peer} = await held(t,"unknown");
+  peer.panel.update([row],true);
+  assert.equal(peer.send.textContent,"受理を照会");
+  await blink(Object.assign(peer,{grant:f.grant}),{});
+
+  const replaced = screen(t);
+  replaced.lost = replaced.offline = true;
+  replaced.grant.requestId = "answered";
+  assert.equal(await replaced.replies.open(target).submit("other"),"unknown");
+  replaced.grant.requestId = "req";
+  replaced.input.value = "draft";
+  await blink(replaced,{requestId:"answered"});
+  assert.equal(replaced.sent.length,1);
+});
+
+test("text typed after a refused send is a draft again", async t => {
+  const f = screen(t);
+  f.input.value = "first";
+  f.grant.authorized = false;
+  await f.send.onclick();
+  f.grant.authorized = true;
+  f.panel.update([row],true);
+  f.input.value = "second";
+  f.panel.update([],false);
+  f.panel.update([row],true);
+  assert.equal(f.input.value,"second");
+  assert.equal(f.sent.length,0);
+});
+
+test("a second answer refused after the grant is lost hides the editor and drops the draft", async t => {
+  const {f,peer,finish} = await held(t,"pending");
+  f.grant.authorized = false;
+  await peer.send.onclick();
+  assert.equal(peer.input.value,"");
+  assert.equal(peer.elements["#reply"].hidden,true);
+  f.grant.authorized = true;
+  await finish();
 });

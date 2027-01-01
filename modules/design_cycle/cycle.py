@@ -257,7 +257,7 @@ def run(pack, *, risks=(), probes=False):
     return result
 
 
-def collect(names=(), *, directory=PACKS, inputs=(), risks=(), probes=False, precedents=False):
+def collect(names=(), *, directory=PACKS, inputs=(), risks=(), probes=False, precedents=False, packs=None):
     if not names and not inputs:
         names = sorted(p.stem for p in directory.glob("*.json"))
     rows = {"items": [], "errors": {}}
@@ -267,6 +267,8 @@ def collect(names=(), *, directory=PACKS, inputs=(), risks=(), probes=False, pre
             pack = read(key) if isinstance(key, Path) else engine.load_cartridge(key, directory)
             engine.validate(pack)
             require(pack["id"] not in seen, "duplicate model id")
+            if packs is not None:  # The definition as written, for callers that must identify it.
+                packs[pack["id"]] = deepcopy(pack)
             if precedents:
                 pack["plan"]["precedents"] = True
             result = run(pack, risks=risks, probes=probes)
@@ -325,6 +327,7 @@ def main():
     parser.add_argument("--precedents", action="store_true", help="compare scoped published design leads")
     parser.add_argument("--probes", action="store_true", help="also run registered isolated integrations")
     parser.add_argument("--target", help="version under test, for --assign or --results")
+    parser.add_argument("--key", type=Path, help="secret kept from the observer. --assign creates a missing file")
     parser.add_argument("--assign", action="store_true", help="print the focused tests without their expectation")
     parser.add_argument("--results", type=Path, help="JSON list of observations of the focused tests")
     parser.add_argument("--json", action="store_true", help="including all derived inputs, expectations and results")
@@ -332,20 +335,22 @@ def main():
     args = parser.parse_args()
     if args.assign and (args.results or args.json or args.html):
         parser.error("--assign prints only assignments. Run --results, --json or --html separately")
-    if args.target is not None and not (args.assign or args.results):
-        parser.error("--target needs --assign or --results")
+    focused = bool(args.assign or args.results)
+    if any((value is not None) != focused for value in (args.target, args.key)):
+        parser.error("--assign and --results need --target and --key, which have no other use")
+    packs = {} if focused else None
     rows = collect(args.pack, inputs=args.input, risks=args.risk, probes=args.probes,
-                   precedents=args.precedents)
-    if args.assign or args.results:
+                   precedents=args.precedents, packs=packs)
+    if focused:
         import focus_results
         try:
+            key = focus_results.read_key(args.key, create=args.assign)
+            seals = {item["id"]: focus_results.seal(packs[item["id"]], key) for item in rows["items"] if item["focus"]}
             if args.assign:
-                tasks, withheld = focus_results.assignments(rows["items"], args.target)
-                rows["errors"].update(withheld)
-                print(json.dumps(tasks, ensure_ascii=False))
+                print(json.dumps(focus_results.assignments(rows["items"], args.target, seals), ensure_ascii=False))
                 report_errors(rows)
                 return 2 if rows["errors"] else 0
-            rows["ignored"] = focus_results.settle(rows["items"], read(args.results), args.target)
+            rows["ignored"] = focus_results.settle(rows["items"], read(args.results), args.target, seals)
         except (OSError, ValueError, RecursionError) as exc:
             parser.error(str(exc))
     if args.html or args.json:

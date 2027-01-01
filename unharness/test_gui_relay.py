@@ -1271,3 +1271,291 @@ class Relay(unittest.TestCase):
         self.assertEqual(reconcile("review", 1, **facts), "merged-without-pass")
         self.assertEqual(reconcile("review", 1, **dict(facts, merged=False)), "submitted")
         self.assertEqual(self.host.status("review")["phase"], "submitted")
+
+
+class ExpirySeals(unittest.TestCase):
+    """Issue #122: once an unstarted assignment hits an expiry boundary, clock rollback must not revive it."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "ledger"
+        self.now, self.current = 11, True
+        self.host = Supervisor(Ledger(self.path), TASK.tenant, TASK.contract, TASK.project,
+                               verify=lambda j: self.current, clock=lambda: self.now)
+        self.ui = {}
+        for actor, (_, family) in ACTORS.items():
+            c = candidate(actor, TASK)
+            w = c.needs[0].window
+            self.host.ledger.configure(w, Policy(cap=60, protect=True))
+            self.host.ledger.observe(w, Reading(1, 650, 60))
+            self.ui[actor] = self.host.bind(Peer(actor, 1), c.route, family, 610)
+        self.source = self.ui["codex"]
+
+    def offer_and_ack(self, op, *, actor="ag", brief=BRIEF):
+        t = task_for(op)
+        self.host.schedule(self.source.peer, brief, t, [candidate(actor, t)])
+        notice, = [n for n in self.ui[actor].listen() if n["operation"] == op and n["kind"] == "request"]
+        self.ui[actor].ack(notice["seq"])
+        return t
+
+    def seal_rows(self):
+        with transaction(self.path) as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_job_seals'").fetchone()
+            if not exists:
+                return []
+            return db.execute(
+                "SELECT operation, generation, kind, subject, min_next FROM gui_job_seals "
+                "ORDER BY operation, generation, kind, subject").fetchall()
+
+    def test_window_end_seals_permanently_and_expire_allows_closure_after_rollback(self):
+        w_end = WEEK.end  # 700
+        # Keep peer lease past w.end and disable protect so only w.end triggers
+        c = candidate("ag", TASK)
+        w = c.needs[0].window
+        self.host.ledger.configure(w, Policy(cap=60, protect=False))
+        self.ui["ag"] = self.host.bind(Peer("ag", 2), c.route, "gemini", w_end + 100)
+        # 1ms before w.end succeeds
+        ok_task = self.offer_and_ack("before-wend", brief=replace(BRIEF, remaining="r1", deadline=w_end + 50))
+        self.now = w_end - 1
+        started = self.ui["ag"].start(ok_task.operation, 1, ok_task.target, BRIEF.question)
+        self.assertTrue(started["start"])
+
+        # At w.end start is refused and sealed; rollback to w.end - 1 still refuses
+        self.now = 11
+        t = self.offer_and_ack("at-wend", brief=replace(BRIEF, remaining="r2", deadline=w_end + 50))
+        self.now = w_end
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        self.now = w_end - 1
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        holds = [h for h in self.host.holds() if h["operation"] == t.operation]
+        self.assertEqual(holds, [])
+        with self.assertRaisesRegex(ValueError, "not an expired unstarted assignment"):
+            self.host.expire(t.operation, 1, unused_proof="unused-wend")
+
+    def test_job_expires_seals_permanently_and_read_only_ops_do_not_write(self):
+        deadline = 200
+        ok_task = self.offer_and_ack("before-exp", brief=replace(BRIEF, remaining="r1", deadline=deadline))
+        self.now = deadline - 1
+        self.assertTrue(self.ui["ag"].start(ok_task.operation, 1, ok_task.target, BRIEF.question)["start"])
+
+        self.now = 11
+        t = self.offer_and_ack("at-exp", brief=replace(BRIEF, remaining="r2", deadline=deadline))
+        # Read-only operations at deadline must not write to gui_job_seals
+        self.now = deadline
+        self.host.status(t.operation)
+        self.host.holds()
+        self.ui["ag"].view(t.operation, 1)
+        self.ui["ag"].listen()
+        self.ui["ag"].active()
+        self.assertEqual(self.seal_rows(), [])
+
+        # Start at deadline seals permanently
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        self.now = deadline - 1
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        self.assertFalse(any(a["operation"] == t.operation for a in self.ui["ag"].active()))
+        holds = [h for h in self.host.holds() if h["operation"] == t.operation]
+        self.assertEqual([h["reason"] for h in holds], ["expired-unsettled"])
+        self.assertEqual(self.host.expire(t.operation, 1, unused_proof="unused-exp"), "expired")
+
+    def test_reading_fresh_until_seals_until_new_observation(self):
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 100, 60))
+        t = self.offer_and_ack("fresh-op", brief=replace(BRIEF, remaining="rf", deadline=300))
+        self.now = 100
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Rollback without fresh observation is still refused
+        self.now = 99
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Low 4: newer checked with the SAME fresh_until=100 stays refused on rollback
+        self.host.ledger.observe(w, Reading(11, 100, 60))
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Extending fresh_until > 100 unblocks the same reservation
+        self.host.ledger.observe(w, Reading(12, 200, 60))
+        self.assertTrue(self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)["start"])
+
+    def test_worker_peer_expiry_seals_permanently(self):
+        c = candidate("ag", TASK)
+        self.ui["ag"] = self.host.bind(Peer("ag", 2), c.route, "gemini", 150)
+        t = self.offer_and_ack("peer-op", brief=replace(BRIEF, remaining="rp", deadline=300))
+        self.now = 150
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        self.now = 149
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        holds = [h for h in self.host.holds() if h["operation"] == t.operation]
+        self.assertEqual(holds, [])
+        with self.assertRaisesRegex(ValueError, "not an expired unstarted assignment"):
+            self.host.expire(t.operation, 1, unused_proof="unused-peer")
+
+    def test_started_timestamp_uses_actual_time_after_transient_future_failure(self):
+        t = self.offer_and_ack("clock-sep", brief=replace(BRIEF, remaining="rc", deadline=400))
+        self.now = 250
+        self.current = False
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Restore true earlier time (still within deadline and unsealed)
+        self.current = True
+        self.now = 120
+        out = self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        self.assertTrue(out["start"])
+        self.assertEqual(self.host.status(t.operation)["started"], 120)
+
+    def test_concurrent_start_does_not_outrun_committed_seal(self):
+        deadline = 200
+        t = self.offer_and_ack("race-op", brief=replace(BRIEF, remaining="rr", deadline=deadline))
+        # Simulate B completing _process at T-5, then A committing seal at T, then B entering tx at T-1
+        self.now = deadline - 5
+        proc_b = self.host._process(t.operation, starting=True)
+        # A arrives at deadline and seals
+        self.now = deadline
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Clock moves back to deadline - 1; B tries to start with its pre-built proc_b
+        self.now = deadline - 1
+        with patch.object(self.host, "_process", return_value=proc_b):
+            with self.assertRaises(ValueError):
+                self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+
+    def test_split_clock_in_session_start_cannot_start_at_live_expires(self):
+        deadline = 200
+        t = self.offer_and_ack("split-op", brief=replace(BRIEF, remaining="rs", deadline=deadline))
+        # Clock reads deadline - 1 on first call (process check) and deadline on second call (commit)
+        calls = [deadline - 1, deadline, deadline, deadline]
+        self.host.clock = lambda: calls.pop(0) if calls else deadline
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        self.assertEqual(self.host.status(t.operation)["phase"], "acknowledged")
+
+    def test_running_execution_reconcile_report_confirm_receive_unaffected(self):
+        t = self.offer_and_ack("run-ok", brief=replace(BRIEF, remaining="ro", deadline=200))
+        run = self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)["run"]
+        other = self.offer_and_ack("other-ok", brief=replace(BRIEF, remaining="ro2", deadline=300))
+        # Move past first job's deadline; running job can still replay start, report, confirm, receive
+        self.now = 250
+        self.assertEqual(self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)["run"], run)
+        self.assertEqual(self.ui["ag"].report(t.operation, 1, run, "done", "ev-1"), "submitted")
+        actuals = {replace(WEEK, source="ag"): 2}
+        self.assertEqual(self.host.confirm(t.operation, 1, target=t.target, run=run, evidence="ev-1",
+                                           actuals=actuals, decision="done", observed=("ag", "gemini")), "confirmed")
+        self.assertEqual(self.source.receive(t.operation, 1, run, "ev-1"), "done")
+        # Separate unexpired job still starts normally
+        self.assertTrue(self.ui["ag"].start(other.operation, 1, other.target, BRIEF.question)["start"])
+        self.assertEqual(self.seal_rows(), [])
+
+    def test_stale_reading_does_not_block_send_or_ack_and_unprotect_unblocks_start(self):
+        w = replace(WEEK, source="ag")
+        self.host.ledger.observe(w, Reading(10, 100, 60))
+        t = task_for("stale-send-ack")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rsa", deadline=300),
+                           t, [candidate("ag", t)], defer=True)
+        # Medium 1: stale reading must not block send or ack on normal clock
+        self.now = 100
+        self.assertEqual(self.source.send(t.operation, 1), "offered")
+        notice, = [n for n in self.ui["ag"].listen() if n["operation"] == t.operation and n["kind"] == "request"]
+        self.assertEqual(self.ui["ag"].ack(notice["seq"]), "acknowledged")
+        # start refuses while reading is stale and protect=True
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Rollback with protect=True still refuses with clear reason
+        self.now = 99
+        with self.assertRaisesRegex(ValueError, "stale balance reading"):
+            self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)
+        # Medium 3: disabling protect unblocks the same reservation without a new reading
+        self.host.ledger.configure(w, Policy(cap=60, protect=False))
+        self.now = 101
+        self.assertTrue(self.ui["ag"].start(t.operation, 1, t.target, BRIEF.question)["start"])
+
+    def test_send_epoch_int64_max_refuses_with_value_error_not_overflow(self):
+        # Low 7: epoch = 2**63 - 1 must raise ValueError, never OverflowError, and still seal
+        max_epoch = 2 ** 63 - 1
+        src_c = candidate("codex", TASK)
+        self.source = self.host.bind(Peer("codex", max_epoch), src_c.route, "openai", 150)
+        t = task_for("max-epoch-send")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rme", deadline=300),
+                           t, [candidate("ag", t)], defer=True)
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t.operation, 1)
+        rows = [tuple(r) for r in self.seal_rows() if r[0] == t.operation]
+        self.assertIn(("max-epoch-send", 1, "peer", "codex", 150), rows)
+
+    def test_peer_expiry_same_expires_next_epoch_stays_sealed_on_rollback(self):
+        # Low 4: peer seal stores row["expires"]; next epoch with same expires stays refused on rollback
+        src_c = candidate("codex", TASK)
+        self.source = self.host.bind(Peer("codex", 2), src_c.route, "openai", 150)
+        t = task_for("peer-same-exp-send")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rpse", deadline=300),
+                           t, [candidate("ag", t)], defer=True)
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t.operation, 1)
+        self.now = 149
+        self.source = self.host.bind(Peer("codex", 3), src_c.route, "openai", 150)
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t.operation, 1)
+        self.source = self.host.bind(Peer("codex", 4), src_c.route, "openai", 250)
+        self.assertEqual(self.source.send(t.operation, 1), "offered")
+
+    def test_window_end_refusal_keeps_active_and_listen_visible_before_deadline(self):
+        # Medium 3: window end must not hide unstarted job from active()/listen() before job expires
+        w_end = WEEK.end  # 700
+        c = candidate("ag", TASK)
+        w = c.needs[0].window
+        self.host.ledger.configure(w, Policy(cap=60, protect=False))
+        self.ui["ag"] = self.host.bind(Peer("ag", 2), c.route, "gemini", w_end + 100)
+        # (a) acknowledged
+        t_ack = self.offer_and_ack("wend-ack", brief=replace(BRIEF, remaining="rwa", deadline=w_end + 50))
+        self.now = w_end
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t_ack.operation, 1, t_ack.target, BRIEF.question)
+        self.now = w_end + 1
+        self.assertTrue(any(a["operation"] == t_ack.operation for a in self.ui["ag"].active()))
+        # (b) offered
+        self.now = 11
+        t_off = task_for("wend-off")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rwo", deadline=w_end + 50),
+                           t_off, [candidate("ag", t_off)])
+        self.now = w_end
+        with self.assertRaises(ValueError):
+            self.ui["ag"].start(t_off.operation, 1, t_off.target, BRIEF.question)
+        self.now = w_end + 1
+        self.assertTrue(any(a["operation"] == t_off.operation for a in self.ui["ag"].active()))
+        self.assertTrue(any(n["operation"] == t_off.operation and n["kind"] == "request"
+                            for n in self.ui["ag"].listen()))
+
+    def test_send_expiry_and_worker_peer_expiry_block_rollback(self):
+        # Low 8: send refused by job expires or worker peer expires must stay refused on rollback
+        deadline = 200
+        t1 = task_for("send-exp")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rse1", deadline=deadline),
+                           t1, [candidate("ag", t1)], defer=True)
+        self.now = deadline
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.source.send(t1.operation, 1)
+        self.now = deadline - 1
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.source.send(t1.operation, 1)
+
+        self.now = 11
+        c = candidate("ag", TASK)
+        self.ui["ag"] = self.host.bind(Peer("ag", 2), c.route, "gemini", 150)
+        t2 = task_for("send-worker-exp")
+        self.host.schedule(self.source.peer, replace(BRIEF, remaining="rse2", deadline=300),
+                           t2, [candidate("ag", t2)], defer=True)
+        self.now = 150
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t2.operation, 1)
+        self.now = 149
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.source.send(t2.operation, 1)

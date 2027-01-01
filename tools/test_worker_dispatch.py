@@ -401,7 +401,13 @@ class WorkerDispatch(unittest.TestCase):
         self.assertIn("withdrawn", wd.Dispatch(self.host).problem(dict(job, actor="check")))
         with patch.object(wd, "now_ms", return_value=self.now + 1_800_000):
             self.assertIn("expired", self.ok("status")[0]["next"])
+        # Seal an unstarted sending at the deadline on a saved copy, then verify rollback still refuses.
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+        with patch.object(wd, "now_ms", return_value=self.now + 1_800_000):
             self.refused("expired", "sending", OP)
+        self.refused("expired", "sending", OP)
+        ledger_path.write_bytes(saved_ledger)
         self.ok("sending", OP)
         self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         self.write("host.json", dict(self.config, permits={}))
@@ -460,15 +466,26 @@ class WorkerDispatch(unittest.TestCase):
                    grant(operation="A-other"), grant(question="q2"), grant(workers=["check"]), grant(previous="A-old"))
 
         def every_step_refuses(*steps, limit=5):
+            ledger_path = self.dir / "ledger.sqlite"
             for number, change in enumerate(changes[:limit]):
                 with self.subTest(number=number, steps=len(steps)):
+                    saved = ledger_path.read_bytes() if number == 15 else None
+                    before_snap = self.snapshot_all() if number == 15 else None
                     write(change)
                     before = self.records()
                     for step in steps:
                         self.refused("request changed or stopped", *step)
                     if number < 5:
                         self.assertIn("request changed or stopped", self.ok("status")[0]["next"])
-                    self.assertEqual(self.records(), before)
+                    if saved is not None:
+                        after_snap = self.snapshot_all()
+                        self.assertEqual(
+                            {k: v for k, v in after_snap["tables"].items() if k != "gui_job_seals"},
+                            {k: v for k, v in before_snap["tables"].items() if k != "gui_job_seals"})
+                        self.assertTrue(after_snap["tables"].get("gui_job_seals"))
+                        ledger_path.write_bytes(saved)
+                    else:
+                        self.assertEqual(self.records(), before)
             write(lambda d: None)
 
         every_step_refuses(("letter", OP), limit=None)
@@ -599,7 +616,17 @@ class WorkerDispatch(unittest.TestCase):
         def at(ms):
             return patch.object(wd, "now_ms", return_value=ms)
 
-        def last_moment(*args):
+        def last_moment(*args, unstarted=True):
+            if unstarted:
+                ledger_path = self.dir / "ledger.sqlite"
+                saved_ledger = ledger_path.read_bytes()
+                with at(until):
+                    self.refused("expired", *args)
+                with at(until - 1):
+                    self.refused("expired", *args)
+                ledger_path.write_bytes(saved_ledger)
+                with at(until - 1):
+                    return self.ok(*args)
             with at(until):
                 self.refused("expired", *args)
             with at(until - 1):
@@ -610,9 +637,9 @@ class WorkerDispatch(unittest.TestCase):
         last_moment("sending", OP)
         self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
         run = last_moment(*self.reply("start", self.ack(), "m-start"))["run"]
-        last_moment("sending", OP)
+        last_moment("sending", OP, unstarted=False)
         self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
-        last_moment(*self.reply("result", self.done(run, self.commit()), "m-result"))
+        last_moment(*self.reply("result", self.done(run, self.commit()), "m-result"), unstarted=False)
         # An approval of the worker can end before the work. It limits only the start.
         job = dict(phase="offered", expires=self.now, brief=dict(deadline=until))
         dispatch = wd.Dispatch(self.host)
@@ -1382,6 +1409,386 @@ class WorkerDispatch(unittest.TestCase):
                 before = self.snapshot_all()
                 self.refused(expected, "reserve")
                 self.assertEqual(self.snapshot_all(), before)
+
+    def test_live_expires_seals_permanently_even_when_control_board_is_broken(self):
+        data = json.loads(self.control.read_bytes())
+        live_exp = self.now + 600_000
+        data["live"]["A"]["expires"] = live_exp
+        self.write("control.json", data)
+        self.ok("reserve")
+        booked = json.loads(self.control.read_bytes())
+        # (a) Break control.json board so current() raises ValueError, advance to live["expires"]
+        broken = json.loads(self.control.read_bytes())
+        broken.pop("board")
+        self.write("control.json", broken)
+        with patch.object(wd, "now_ms", return_value=live_exp):
+            self.refused("", "sending", OP)
+        # Repair control.json and roll clock back 1ms before live["expires"]
+        self.write("control.json", booked)
+        with patch.object(wd, "now_ms", return_value=live_exp - 1):
+            self.refused("expired", "sending", OP)
+
+    def test_split_clock_in_session_start_cannot_start_at_live_expires(self):
+        data = json.loads(self.control.read_bytes())
+        live_exp = self.now + 600_000
+        data["live"]["A"]["expires"] = live_exp
+        self.write("control.json", data)
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        for notice in session.listen():
+            if (notice["operation"], notice["kind"]) == (OP, "request"):
+                session.ack(notice["seq"])
+        # (b) Split clock checks with live_exp < job["expires"]:
+        # (1) If the clock advances to live_exp right after _freeze_clock pins live_exp - 1,
+        #     commit tx stays pinned to live_exp - 1 so started >= live_exp never happens.
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+        orig_freeze = host._freeze_clock
+        freeze_count = [0]
+        tx_entered = [False]
+
+        @wd.contextmanager
+        def tracking_freeze(fixed=None):
+            with orig_freeze(fixed=fixed) as at:
+                freeze_count[0] += 1
+                if freeze_count[0] == 2:
+                    tx_entered[0] = True
+                yield at
+
+        host.clock = lambda: live_exp if tx_entered[0] else live_exp - 1
+        with patch.object(host, "_freeze_clock", tracking_freeze):
+            started = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(started["start"])
+        self.assertEqual(host.status(OP)["started"], live_exp - 1)
+        self.assertLess(host.status(OP)["started"], live_exp)
+
+        # (2) When prep_now is live_exp - 1 and commit tx reads live_exp, start is refused and sealed,
+        #     and rolling the clock back to live_exp - 1 keeps refusing.
+        ledger_path.write_bytes(saved_ledger)
+        tx_entered[0] = False
+        orig_process = host._process
+
+        def process_at_minus_one(operation, **kw):
+            host.clock = lambda: live_exp - 1
+            proc = orig_process(operation, **kw)
+            host.clock = lambda: live_exp
+            return proc
+
+        with patch.object(host, "_process", process_at_minus_one):
+            with self.assertRaises(ValueError):
+                session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertEqual(host.status(OP)["phase"], "acknowledged")
+        host.clock = lambda: live_exp - 1
+        with self.assertRaises(ValueError):
+            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertEqual(host.status(OP)["phase"], "acknowledged")
+
+    def test_kth_read_in_session_start_cannot_bypass_seal_via_verify(self):
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        deadline = job["expires"]
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        for notice in session.listen():
+            if (notice["operation"], notice["kind"]) == (OP, "request"):
+                session.ack(notice["seq"])
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+
+        # First measure total clock reads N during Session.start at deadline - 1.
+        reads = [0]
+
+        def count_clock():
+            reads[0] += 1
+            return deadline - 1
+
+        with patch.object(wd, "now_ms", side_effect=count_clock):
+            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        total = reads[0]
+        self.assertGreater(total, 0)
+
+        # For every k in 1..total, if k-th read hits deadline and refuses, retrying at deadline - 1 must fail.
+        for k in range(1, total + 1):
+            ledger_path.write_bytes(saved_ledger)
+            seen = [0]
+
+            def kth_clock():
+                seen[0] += 1
+                return deadline if seen[0] == k else deadline - 1
+
+            with patch.object(wd, "now_ms", side_effect=kth_clock):
+                try:
+                    out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+                    refused = False
+                except ValueError:
+                    refused = True
+            if refused:
+                with self.subTest(k=k, total=total):
+                    with patch.object(wd, "now_ms", return_value=deadline - 1):
+                        with self.assertRaises(ValueError):
+                            session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+            else:
+                self.assertTrue(out["start"])
+
+    def test_kth_read_in_dispatch_start_seals_job_and_lead_expiry(self):
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        ack_args = self.reply("start", self.ack(), "m-start")
+        ledger_path = self.dir / "ledger.sqlite"
+        base_ledger = ledger_path.read_bytes()
+
+        for axis in ("job_expires", "lead_peer", "worker_peer"):
+            ledger_path.write_bytes(base_ledger)
+            if axis == "job_expires":
+                deadline = job["expires"]
+            elif axis == "lead_peer":
+                deadline = self.now + 600_000
+                with wd.transaction(host.path) as db:
+                    db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                               (deadline, host.scope, self.config["lead"]))
+            else:
+                deadline = self.now + 600_000
+                with wd.transaction(host.path) as db:
+                    db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                               (deadline, host.scope, job["actor"]))
+            saved_ledger = ledger_path.read_bytes()
+
+            reads = [0]
+
+            def count_clock():
+                reads[0] += 1
+                return deadline - 1
+
+            with patch.object(wd, "now_ms", side_effect=count_clock):
+                code, out = self.run_cli(*ack_args)
+            self.assertEqual(code, 0, out)
+            total = reads[0]
+            self.assertGreater(total, 0)
+
+            for k in range(1, total + 1):
+                ledger_path.write_bytes(saved_ledger)
+                seen = [0]
+
+                def kth_clock():
+                    seen[0] += 1
+                    return deadline if seen[0] == k else deadline - 1
+
+                with patch.object(wd, "now_ms", side_effect=kth_clock):
+                    code, out = self.run_cli(*ack_args)
+                if code == 1:
+                    with self.subTest(axis=axis, k=k, total=total):
+                        with patch.object(wd, "now_ms", return_value=deadline - 1):
+                            retry_code, retry_out = self.run_cli(*ack_args)
+                        self.assertEqual(retry_code, 1, retry_out)
+                else:
+                    self.assertEqual(code, 0, out)
+                    self.assertTrue(out["start"])
+
+    def test_lead_expiry_in_precheck_seals_until_next_epoch_reconnect(self):
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        lead_exp = job["issued"] + 600_000
+        self.assertLess(lead_exp, job["expires"])
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        # Expire lead in _precheck, then roll clock back 1ms
+        with patch.object(wd, "now_ms", return_value=lead_exp):
+            self.refused("inactive connection", "sending", OP)
+        # Same lead expires stays refused via Dispatch even after rollback
+        with patch.object(wd, "now_ms", return_value=lead_exp - 1):
+            self.refused("inactive connection", "sending", OP)
+        # Low 4: epoch + 1 with the SAME expires stays refused on rollback
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET epoch=epoch+1, expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        self.edited(lambda c: c["seats"]["lead"].update(epoch=c["seats"]["lead"]["epoch"] + 1))
+        with patch.object(wd, "now_ms", return_value=lead_exp - 1):
+            self.refused("inactive connection", "sending", OP)
+        # Reconnect lead with epoch + 2 AND extended expires > lead_exp -> succeeds
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET epoch=epoch+1, expires=? WHERE scope=? AND actor=?",
+                       (self.config["window"][1], host.scope, self.config["lead"]))
+        self.edited(lambda c: c["seats"]["lead"].update(epoch=c["seats"]["lead"]["epoch"] + 2))
+        with patch.object(wd, "now_ms", return_value=lead_exp - 1):
+            self.ok("sending", OP)
+
+    def test_direct_session_ack_and_start_succeed_after_dispatch_lead_refusal_on_normal_clock(self):
+        # Medium 2: prior Dispatch.sending refusal on lead expiry must not block direct Session.ack/start
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        lead_exp = job["issued"] + 600_000
+        self.assertLess(lead_exp, job["expires"])
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        with patch.object(wd, "now_ms", return_value=lead_exp):
+            self.refused("inactive connection: lead", "sending", OP)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        host.clock = lambda: lead_exp + 1
+        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(session.ack(notices[0]["seq"]), "acknowledged")
+        host.clock = lambda: lead_exp + 2
+        out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(out["start"])
+
+    def test_live_expires_allows_normal_clock_session_ack_and_extend_start(self):
+        # Medium 1: live.expires must not refuse Session.ack on normal clock
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        booked = json.loads(self.control.read_bytes())
+        short_exp = job["issued"] + 600_000
+        self.assertLess(short_exp, job["expires"])
+        shortened = deepcopy(booked)
+        shortened["live"]["A"]["expires"] = short_exp
+        self.write("control.json", shortened)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        host.clock = lambda: short_exp + 1
+        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(session.ack(notices[0]["seq"]), "acknowledged")
+        self.write("control.json", booked)
+        host.clock = lambda: short_exp + 2
+        out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(out["start"])
+
+    def test_stale_reading_does_not_block_letter_or_sending(self):
+        # Medium 1: protect=True stale reading must not stop Dispatch.letter or Dispatch.sending
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        w = wd.Dispatch(self.host).window(job["actor"])
+        host.ledger.configure(w, wd.Policy(cap=self.config["runs"], protect=True))
+        from allowance import Reading
+        stale_at = self.now + 100
+        host.ledger.observe(w, Reading(1, stale_at, 60))
+        with patch.object(wd, "now_ms", return_value=stale_at):
+            self.ok("letter", OP)
+            self.ok("sending", OP)
+
+    def test_direct_session_start_succeeds_after_lead_expiry_on_normal_clock(self):
+        # Medium 2: Session.start must not seal lead itself on a normal clock
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        lead_exp = job["issued"] + 100
+        self.assertLess(lead_exp, job["expires"])
+        with wd.transaction(host.path) as db:
+            db.execute("UPDATE gui_peers SET expires=? WHERE scope=? AND actor=?",
+                       (lead_exp, host.scope, self.config["lead"]))
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        host.clock = lambda: lead_exp + 1
+        notices = [n for n in session.listen() if (n["operation"], n["kind"]) == (OP, "request")]
+        self.assertEqual(len(notices), 1)
+        self.assertEqual(session.ack(notices[0]["seq"]), "acknowledged")
+        out = session.start(OP, job["generation"], job["target"], job["brief"]["question"])
+        self.assertTrue(out["start"])
+
+    def test_shortened_live_expires_seals_rollback_and_recovers_when_extended(self):
+        # Medium 4 & Low 9: shorten live.A.expires < job["expires"] after reserve
+        self.ok("reserve")
+        self.ok("sending", OP)
+        self.ok("sent", OP, "--ticket", self.letter_ticket, "--message", "m-sent")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        booked = json.loads(self.control.read_bytes())
+        orig_exp = booked["live"]["A"]["expires"]
+        short_exp = job["issued"] + 600_000
+        self.assertLess(short_exp, job["expires"])
+        self.assertLess(short_exp, orig_exp)
+        shortened = deepcopy(booked)
+        shortened["live"]["A"]["expires"] = short_exp
+        self.write("control.json", shortened)
+        ack_args = self.reply("start", self.ack(), "m-start")
+        # Exact boundary refuses and seals ('live', 'A', short_exp)
+        with patch.object(wd, "now_ms", return_value=short_exp):
+            self.refused("", *ack_args)
+        # 1ms rollback still refuses while live.A.expires == short_exp
+        with patch.object(wd, "now_ms", return_value=short_exp - 1):
+            self.refused("live expires", *ack_args)
+        # Restoring original live.A.expires > short_exp lets start succeed
+        self.write("control.json", booked)
+        with patch.object(wd, "now_ms", return_value=short_exp + 1):
+            out = self.ok(*ack_args)
+        self.assertTrue(out["start"])
+
+    def test_sealed_assignment_hidden_from_listen_and_active_after_rollback(self):
+        # Low 10: permanently sealed job must not reappear in listen()/active() after clock rollback
+        self.ok("reserve")
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        session = wd.Dispatch(self.host).session(host, job["actor"])
+        deadline = job["expires"]
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.refused("expired", "sending", OP)
+        host.clock = lambda: deadline - 1
+        self.assertFalse(any(n["operation"] == OP for n in session.listen()))
+        self.assertFalse(any(a["operation"] == OP for a in session.active()))
+
+    def test_ticket_retry_and_sent_seal_expiry_before_ticket_check(self):
+        # Expiry must seal before ticket / undelivered / attempt checks, even when they fail.
+        self.ok("reserve")
+        first = self.ok("sending", OP)["ticket"]
+        host, _ = wd.Dispatch(self.host)._open()
+        deadline = host.status(OP)["expires"]
+        ledger_path = self.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+
+        # 1) Retry sending with wrong ticket at expiry: rejected as expired, sealed against rollback.
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", "wrong")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", first)
+
+        # 2) Retry sending when expiry is reached only between the first tx and observe():
+        #    second _tx seals and rejects as expired before ticket check runs.
+        ledger_path.write_bytes(saved_ledger)
+        dispatch = wd.Dispatch(self.host)
+        orig_observe = dispatch.observe
+        clock_now = [deadline - 1]
+
+        def expire_during_observe(job, **options):
+            check = orig_observe(job, **options)
+            clock_now[0] = deadline
+            return check
+
+        with patch.object(wd, "now_ms", side_effect=lambda: clock_now[0]):
+            with patch.object(dispatch, "observe", expire_during_observe):
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    dispatch.sending(OP, undelivered="checked", attempt=1, ticket="wrong")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", first)
+
+        # 3) sent() with wrong ticket at expiry: preserves "stale send ticket" error,
+        #    but still records the seal so subsequent rollback sending/start is rejected.
+        ledger_path.write_bytes(saved_ledger)
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.refused("stale send ticket", "sent", OP, "--ticket", "wrong", "--message", "m-bad")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", "sending", OP, "--undelivered", "checked", "--attempt", "1", "--ticket", first)
+
+        # 4) sent() with valid ticket at expiry: preserves normal-clock behavior (records sent),
+        #    and still records the seal so subsequent rollback start is rejected.
+        ledger_path.write_bytes(saved_ledger)
+        with patch.object(wd, "now_ms", return_value=deadline):
+            self.assertEqual(self.ok("sent", OP, "--ticket", first, "--message", "m-sent")["recorded"], "letter sent")
+        with patch.object(wd, "now_ms", return_value=deadline - 1):
+            self.refused("expired", *self.reply("start", self.ack(), "m-start"))
 
 
 if __name__ == "__main__":

@@ -25,7 +25,8 @@ from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
-from gui_relay import Peer, Session, Supervisor, _current, _encode, _load
+from gui_relay import (Peer, Session, Supervisor, _UNSTARTED, _current, _encode, _load,
+                       _sealed_tx, job_seal_error, seal_job_in)
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
 
@@ -45,7 +46,8 @@ def _has_table(db, name):
 
 
 class Dispatch:
-    def __init__(self, path):
+    def __init__(self, path, *, clock=None):
+        self._clock = clock
         path = Path(path).resolve(strict=True)
         self.path, self.config = path, dev.read(path)
         control = dev.check_location(path.parent / self.config["control"])
@@ -59,6 +61,9 @@ class Dispatch:
         self._ids = tuple(ref(v) for v in ids)
         self._scope = _encode(self._ids)
         self.configured, self._ledger_path, self.seats = control, ledger, self.config["seats"]
+
+    def _now(self):
+        return self._clock() if self._clock is not None else now_ms()
 
     def _connect_ro(self):
         return sqlite3.connect(self._ledger_path.as_uri() + "?mode=ro", uri=True)
@@ -111,7 +116,7 @@ class Dispatch:
         Policy(cap=runs)
         window = self.config["window"]
         dev.require(isinstance(window, list) and len(window) == 2, "invalid window")
-        now = now_ms()
+        now = self._now()
         dev.require(count(window[1]) and window[1] > now, "unknown identity or lease")
         self.window(self.config["lead"]).key()
         for stage in self.config["suites"]:
@@ -166,6 +171,15 @@ class Dispatch:
                         f"the seat of {actor} changed: raise its epoch")
         return fresh
 
+    def _make_supervisor(self, ledger):
+        holder = []
+        host = Supervisor(
+            ledger, *self._ids,
+            verify=lambda job: self.verify(job, now=holder[0].clock() if holder else None),
+            clock=lambda: self._now())
+        holder.append(host)
+        return host
+
     def _open(self, *, allow_register=False) -> tuple[Supervisor, Path]:
         configured = self._check_control()
         if not allow_register:
@@ -176,20 +190,38 @@ class Dispatch:
             self._validate_config(configured)
             self._check_registration(configured)
         ledger = Ledger(self._ledger_path)
-        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+        host = self._make_supervisor(ledger)
         if allow_register and host._control is None:
             try:
                 host.use_development(configured)
             except (sqlite3.IntegrityError, ValueError):
-                host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+                host = self._make_supervisor(ledger)
                 dev.require(host._control is not None, "development scope not enabled")
         dev.require(host.development_path() == configured, "changed control path")
         return host, configured
 
     @contextmanager
-    def _tx(self, host=None, configured=None):
+    def _tx(self, host=None, configured=None, *, seal_operation=None, prep_now=None):
         if host is None or configured is None:
             host, configured = self._open(allow_register=False)
+        if seal_operation is not None:
+            def seal(db, at):
+                try:
+                    job = _load(db, self._scope, seal_operation, optional=True)
+                except ValueError:
+                    return
+                if job and job.get("phase") in _UNSTARTED and "run" not in job:
+                    lead = self.config.get("lead")
+                    check_peers = (lead,) if isinstance(lead, str) else ()
+                    seal_at = max(prep_now, at) if prep_now is not None else at
+                    seal_job_in(db, host, job, seal_at, check_live=True, check_peers=check_peers)
+
+            with _sealed_tx(host, seal_fn=seal) as (db, _):
+                bound = host._bound_path(db)
+                dev.require(bound is not None, "development scope not enabled")
+                dev.require(bound == configured, "changed control path")
+                yield db, host, configured
+            return
         with transaction(host.path) as db:
             bound = host._bound_path(db)
             dev.require(bound is not None, "development scope not enabled")
@@ -239,13 +271,14 @@ class Dispatch:
                 "SELECT grant_json FROM gui_mandate_grants WHERE scope=?", (self._scope,)))
         return found
 
-    def _covered(self, job, db):
+    def _covered(self, job, db, now=None):
         """Read the file again at every check: it may have changed since this command started."""
         same = [json.dumps(value, sort_keys=True) for value in (dev.read(self.path), self.config)]
         dev.require(same[0] == same[1], "the configuration changed")
         mandate, brief = self.mandate(job["operation"].split(":")[1]), job["brief"]
+        at = self._now() if now is None else now
         return ds.mandate_covers(self.configured, (mandate,), mandate, brief["request"], brief["scope"],
-                                 job["process_step"], self._operations(db) | {job["operation"]}, now_ms())
+                                 job["process_step"], self._operations(db) | {job["operation"]}, at)
 
     def _bound_ro_or_db(self, db=None):
         configured = self._check_control()
@@ -261,7 +294,7 @@ class Dispatch:
         dev.require(bound == configured, "changed control path")
         return configured
 
-    def problem(self, job, *, _db=None):
+    def problem(self, job, *, _db=None, now=None):
         """What the configuration alone decides. The supervisor asks again inside its own transactions."""
         limit = PHASES.get(job["phase"], ("unknown phase",))[0]
         try:
@@ -270,6 +303,7 @@ class Dispatch:
             return f"{exc}: restore it"
         if limit == "closed":  # The supervisor checks how it ends. Closing work needs no live permit.
             return None
+        at = self._now() if now is None else now
         mandated = job["operation"].startswith(MANDATED)
         try:
             permit, seat = self._permission(job["operation"]), self.seats[job["actor"]]
@@ -278,7 +312,7 @@ class Dispatch:
             same = (job["actor"] == permit["worker"] and booked == [self.terms(job["operation"], permit)]
                     and (job["actor"], job["family"]) == _identity((job["actor"], seat["family"]))
                     and job["route"] == self.route(job["actor"]).key()
-                    and (not mandated or self._covered(job, _db)))
+                    and (not mandated or self._covered(job, _db, now=at)))
         except dev.INVALID:
             same = False
         if not same:
@@ -289,19 +323,21 @@ class Dispatch:
             return None
         if limit not in ("offer", "work"):
             return limit
-        if now_ms() >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
+        if at >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
             return "expired: not handled by this command, close the work with the supervisor"
         return None
 
-    def observe(self, job, *, unsent=False):
+    def observe(self, job, *, unsent=False, host=None):
         """The supervisor's own judgement of the request, for blocked(). It reads Git, so never under the lock."""
-        host, _ = self._open()
-        operation, why = job["operation"], None
+        if host is None:
+            host, _ = self._open()
+        operation, why, prep_now = job["operation"], None, None
         offer = PHASES[job["phase"]][0] == "offer"
         try:
             if offer:  # Nothing was handed over yet, so check as if starting.
                 return host._process(operation, starting=True)
-            state, reason = dev.judge(host)[1].get(operation, ("usable", None))
+            with host._freeze_clock() as prep_now:
+                state, reason = dev.judge(host)[1].get(operation, ("usable", None))
             if state != "usable":
                 why = reason
             elif unsent:
@@ -312,10 +348,12 @@ class Dispatch:
         def check(db, job):
             dev.require(why is None, why)
 
+        check.prep_now = prep_now
         return check
 
-    def _precheck(self, db, job):
-        why = self.problem(job, _db=db)
+    def _precheck(self, db, job, host=None):
+        at = host.clock() if host is not None else self._now()
+        why = self.problem(job, _db=db, now=at)
         if why:
             return why
         if PHASES[job["phase"]][0] == "closed":
@@ -325,33 +363,48 @@ class Dispatch:
                     "with the supervisor first")
         try:
             for actor in (job["actor"], self.config["lead"]):
-                _current(db, self._scope, self.peer(actor), now_ms())
+                _current(db, self._scope, self.peer(actor), at)
         except dev.INVALID as exc:  # A missing seat must not hide the state of the other work.
             return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
+        if host is not None and _has_table(db, "gui_job_seals"):
+            lead = self.config.get("lead")
+            check_peers = (lead,) if isinstance(lead, str) else ()
+            sealed = job_seal_error(db, host, job, at, check_live=False, check_peers=check_peers)
+            if sealed:
+                return (f"{sealed}: not handled by this command, close the work with the supervisor"
+                        if sealed == "expired" else sealed)
         return None
 
-    def blocked(self, db, job, check):
+    def blocked(self, db, job, check, host=None):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
-        why = self._precheck(db, job)
+        why = self._precheck(db, job, host=host)
         if why:
             return why
         try:
             check(db, deepcopy(job))
         except ValueError as exc:
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
+        if host is not None and _has_table(db, "gui_job_seals"):
+            sealed = job_seal_error(db, host, job, host.clock(), check_live=True)
+            if sealed:
+                return sealed
         return None
 
-    def ready(self, job):
-        with self._tx() as (db, _, _):
-            why = self._precheck(db, job)
+    def ready(self, job, *, seal=False, host=None, configured=None):
+        seal_op = job["operation"] if seal else None
+        if host is None or configured is None:
+            host, configured = self._open()
+        with self._tx(host, configured, seal_operation=seal_op) as (db, host, _):
+            why = self._precheck(db, job, host=host)
         dev.require(why is None, why)
-        check = self.observe(job)
-        with self._tx() as (db, _, _):
-            why = self.blocked(db, job, check)
+        check = self.observe(job, host=host)
+        with self._tx(host, configured, seal_operation=seal_op,
+                      prep_now=getattr(check, "prep_now", None)) as (db, host, _):
+            why = self.blocked(db, job, check, host=host)
         dev.require(why is None, why)
 
-    def verify(self, job):
-        return self.problem(job) is None
+    def verify(self, job, *, now=None):
+        return self.problem(job, now=now) is None
 
     def peer(self, actor):
         return Peer(actor, self.seats[actor]["epoch"])
@@ -401,7 +454,7 @@ class Dispatch:
         self._validate_config(configured)
         self._check_registration(configured)
         ledger = Ledger(self._ledger_path)
-        host = Supervisor(ledger, *self._ids, verify=self.verify, clock=lambda: now_ms())
+        host = self._make_supervisor(ledger)
         with transaction(host.path) as db:
             bound_in_tx = host._bound_path(db)
             if bound_in_tx is None:
@@ -483,7 +536,7 @@ class Dispatch:
     def letter(self, operation):
         job = self.job(operation)
         dev.require(self.part(job) == "letter", "the letter was already accepted")
-        self.ready(job)
+        self.ready(job, seal=True)
         brief, order, generation = job["brief"], self.order(job), job["generation"]
 
         def at(ms):
@@ -540,17 +593,19 @@ class Dispatch:
         return sha256(_encode(key).encode()).hexdigest()
 
     def sending(self, operation, undelivered=None, attempt=None, ticket=None):
-        with self._tx() as (db, _, _):
+        host, configured = self._open()
+        with self._tx(host, configured, seal_operation=operation) as (db, host, _):
             job = _load(db, self._scope, operation)
             part = self.part(job)
-            why = self._precheck(db, job)
+            why = self._precheck(db, job, host=host)
             dev.require(why is None, why)
         generation = job["generation"]
-        check = self.observe(job, unsent=True)
-        with self._tx() as (db, _, _):
+        check = self.observe(job, unsent=True, host=host)
+        with self._tx(host, configured, seal_operation=operation,
+                      prep_now=getattr(check, "prep_now", None)) as (db, host, _):
             job = _load(db, self._scope, operation)
             dev.require(job["generation"] == generation and self.part(job) == part, "send target changed")
-            why = self.blocked(db, job, check)
+            why = self.blocked(db, job, check, host=host)
             dev.require(why is None, why)
             sends = self.sends(db, job, part)
             dev.require(part + " sent" not in sends, "already sent")
@@ -570,7 +625,8 @@ class Dispatch:
 
     def sent(self, operation, message, ticket=None):
         dev.require(dev.text(message), "no message ID")
-        with self._tx() as (db, _, _):
+        host, configured = self._open()
+        with self._tx(host, configured, seal_operation=operation) as (db, _, _):
             job = _load(db, self._scope, operation)
             part = self.part(job)
             old = (db.execute("SELECT operation,generation,kind FROM dispatch_log WHERE scope=? AND message=?",
@@ -620,15 +676,40 @@ class Dispatch:
                 self.log(db, job["operation"], job["generation"], kind, message, body)
 
     def start(self, operation, path, sender, message):
-        host, _ = self._open()
+        host, configured = self._open()
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
-        self.ready(job)
+        self.ready(job, seal=True, host=host, configured=configured)
         session = self.session(host, job["actor"])
-        for notice in session.listen():
+        with host._freeze_clock() as listen_at:
+            try:
+                notices = session.listen()
+            except ValueError:
+                with self._tx(host, configured, seal_operation=operation, prep_now=listen_at):
+                    pass
+                raise
+        for notice in notices:
             if (notice["operation"], notice["kind"]) == (operation, "request"):
                 session.ack(notice["seq"])
-        out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
+        max_at = [listen_at]
+        orig_clock = host._raw_clock
+
+        def tracking_clock():
+            val = orig_clock()
+            if val > max_at[0]:
+                max_at[0] = val
+            return val
+
+        host._raw_clock = tracking_clock
+        try:
+            out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
+        except ValueError:
+            host._raw_clock = orig_clock
+            with self._tx(host, configured, seal_operation=operation, prep_now=max_at[0]):
+                pass
+            raise
+        finally:
+            host._raw_clock = orig_clock
         self.keep(job, "start", message, body)  # Only an accepted reply uses up its message ID.
         return dict(out, next="sending, for the start confirmation")
 
@@ -744,13 +825,13 @@ class Dispatch:
                 continue
             with self._tx(host, configured) as (db, _, _):
                 sends = {part: self.sends(db, job, part) for part in ("letter", "run")}
-                pre_why = self._precheck(db, job)
+                pre_why = self._precheck(db, job, host=host)
             if pre_why:
                 why = pre_why
             else:
                 check = self.observe(job, unsent=phase == "started" and not sends["run"])
                 with self._tx(host, configured) as (db, _, _):
-                    why = self.blocked(db, job, check)
+                    why = self.blocked(db, job, check, host=host)
             row = dict(operation=operation, generation=job["generation"], phase=phase)
 
             def after(part, step):

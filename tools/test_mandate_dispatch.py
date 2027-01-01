@@ -150,10 +150,28 @@ class MandateDispatch(Case):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
             self.d.write("host.json", config)
             self.d.control.write_bytes(control)
-        with self.at(self.until):
-            for step in steps:
-                with self.subTest("too late", step=step[0]):
-                    self.unchanged("mandate expired, withdrawn or changed", *step)
+        ledger_path = self.d.dir / "ledger.sqlite"
+        saved_ledger = ledger_path.read_bytes()
+        unstarted = wd.Dispatch(self.d.host).job(self.op)["phase"] in wd._UNSTARTED
+        before_snap = self.d.snapshot_all() if unstarted else None
+        for step in steps:
+            with self.subTest("too late", step=step[0]):
+                if not unstarted:
+                    with self.at(self.until):
+                        self.unchanged("mandate expired, withdrawn or changed", *step)
+                else:
+                    ledger_path.write_bytes(saved_ledger)
+                    with self.at(self.until):
+                        self.d.refused("mandate expired, withdrawn or changed", *step)
+                    after_snap = self.d.snapshot_all()
+                    self.assertEqual(after_snap["control"], before_snap["control"])
+                    self.assertEqual(
+                        {k: v for k, v in after_snap["tables"].items() if k != "gui_job_seals"},
+                        {k: v for k, v in before_snap["tables"].items() if k != "gui_job_seals"})
+                    self.assertTrue(after_snap["tables"].get("gui_job_seals"))
+                    self.d.refused("expired", *step)
+        if unstarted:
+            ledger_path.write_bytes(saved_ledger)
 
     def test_an_unreadable_control_file_is_not_covered(self):
         dispatch, control = wd.Dispatch(self.d.host), self.d.control
@@ -531,6 +549,25 @@ class Receipt(Case):
         data["board"]["tasks"].append(dict(id="B", title="broken"))
         self.d.write("control.json", data)
         self.assertEqual(self.d.ok("state", self.op)["board"], data["board"])
+
+    def test_host_verify_passes_frozen_clock_to_mandate_covers(self):
+        self.reserve()
+        dispatch = wd.Dispatch(self.d.host)
+        host, _ = dispatch._open()
+        job = host.status(self.op)
+        pinned = self.now + 1234
+        seen = []
+        orig_covers = ds.mandate_covers
+
+        def spy_covers(*args):
+            seen.append(args[-1])
+            return orig_covers(*args)
+
+        with patch.object(ds, "mandate_covers", side_effect=spy_covers):
+            with host._freeze_clock(fixed=pinned):
+                with patch.object(wd, "now_ms", return_value=self.until + 9999):
+                    self.assertTrue(host.verify(job))
+        self.assertEqual(seen, [pinned])
 
 
 if __name__ == "__main__":

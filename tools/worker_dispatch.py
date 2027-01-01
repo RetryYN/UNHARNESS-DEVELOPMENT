@@ -45,6 +45,15 @@ def _has_table(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
+class _Host(Supervisor):
+    """Checks each job at its own clock, so a copy does not follow the clock of the original."""
+    def verify(self, job):
+        try:
+            return self._verify(job, now=self.clock()) is True
+        except OSError:
+            return False
+
+
 class Dispatch:
     def __init__(self, path, *, clock=None):
         self._clock = clock
@@ -172,13 +181,7 @@ class Dispatch:
         return fresh
 
     def _make_supervisor(self, ledger):
-        holder = []
-        host = Supervisor(
-            ledger, *self._ids,
-            verify=lambda job: self.verify(job, now=holder[0].clock() if holder else None),
-            clock=lambda: self._now())
-        holder.append(host)
-        return host
+        return _Host(ledger, *self._ids, verify=self.verify, clock=lambda: self._now())
 
     def _open(self, *, allow_register=False) -> tuple[Supervisor, Path]:
         configured = self._check_control()

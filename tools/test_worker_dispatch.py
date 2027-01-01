@@ -1,7 +1,7 @@
 """Real Git and SQLite in temporary folders. Seats, threads and replies are synthetic."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
-from copy import deepcopy
+from copy import copy, deepcopy
 import io
 import json
 import os
@@ -1534,6 +1534,23 @@ class WorkerDispatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             session.start(OP, job["generation"], job["target"], job["brief"]["question"])
         self.assertEqual(host.status(OP)["phase"], "acknowledged")
+
+    def test_a_copied_supervisor_checks_work_at_its_own_clock(self):
+        self.ok("reserve")
+        self.ok("sending", OP)
+        host, _ = wd.Dispatch(self.host)._open()
+        job = host.status(OP)
+        deadline = job["expires"]
+        for make in (copy, deepcopy):
+            with self.subTest(make.__name__):
+                other = make(host)
+                host.clock, other.clock = lambda: deadline, lambda: deadline - 1
+                self.assertEqual([host.verify(job), other.verify(job)], [False, True])
+                host.clock, other.clock = other.clock, host.clock
+                self.assertEqual([host.verify(job), other.verify(job)], [True, False])
+                with host._freeze_clock(deadline):
+                    other.clock = lambda: deadline - 1
+                    self.assertEqual([host.verify(job), other.verify(job)], [False, True])
 
     def test_kth_read_in_session_start_cannot_bypass_seal_via_verify(self):
         self.ok("reserve")

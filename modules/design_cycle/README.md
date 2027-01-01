@@ -21,6 +21,12 @@ python3 -B modules/design_cycle/cycle.py --probes
 python3 -B modules/design_cycle/cycle.py --input docs/design/cartridge.template.json
 ~~~
 
+### 選択工程だけの純粋関数入口
+
+[design_verify.py](../../tools/design_verify.py) の `run_selected(plan, ...)` は、展開済み `steps` 配列（文字列または `id`/`phase`/`name` 付き辞書）から工程 05〜07（`simulate` / `incident` / `derive`）だけを抽出します。未選択時は `modules.design_cycle` と案件 JSON を読み込まずにスキップし、未展開・不正な計画や案件計画との食い違いは `ValueError` で拒否します。
+
+選択時は [verify_focus.py](verify_focus.py) へ委譲し、選択された工程だけを実行します。観測側へ渡す `tickets`（`expect` を含まず、`expectation_pending` を付与）と採点側が保持する `grading` を別リストに分離し、状態管理・台帳保存は持ちません（既存台帳への接続は後続 PR で行います）。
+
 ## 試した範囲と結果
 
 | 定義と問い | 隔離先で確認した結果 | 未確認の例 |

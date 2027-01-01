@@ -450,14 +450,76 @@ test("an acceptance notice leaves another question's draft, disconnected and rev
 
 test("a failing listener cannot turn an accepted reply into an unknown one", async () => {
   const f = fixture();
-  let calls = 0;
+  let calls = 0, later = 0, stopped = 0, shared = 0;
   f.replies.watch(() => { calls++; throw Error("private"); });
-  const stop = f.replies.watch(() => assert.fail("unsubscribed"));
-  stop();
+  f.replies.watch(() => { later++; });
+  f.replies.watch(() => { stopped++; })();
+  const both = () => { shared++; };
+  f.replies.watch(both);
+  f.replies.watch(both)();
   const view = f.replies.open(target);
   assert.equal(await view.submit("answer"),"accepted");
   assert.equal(await view.check(),"accepted");
-  assert.equal(calls,1);
+  assert.deepEqual({calls,later,stopped,shared},{calls:1,later:1,stopped:0,shared:1});
+});
+
+test("a revoked screen leaves no subscription behind", async t => {
+  const f = fixture(), live = new Set();
+  const replies = {...f.replies, watch(listener) {
+    const stop = f.replies.watch(listener);
+    live.add(listener);
+    return () => { live.delete(listener); stop(); };
+  }};
+  const kept = screen(t,replies), gone = screen(t,replies);
+  assert.equal(live.size,2);
+  gone.panel.revoke();
+  assert.equal(live.size,1);
+  kept.panel.revoke();
+  assert.equal(live.size,0);
+});
+
+for (const lost of [false,true]) test("acceptance clears a refusal from a lapse in the grant, lost="+lost, async t => {
+  const f = screen(t), peer = screen(t,f.replies);
+  const notice = peer.elements["#notice"];
+  f.input.value = "main";
+  const gate = Promise.withResolvers();
+  f.pending = gate.promise;
+  f.lost = f.offline = lost;
+  const sending = f.send.onclick();
+  peer.input.value = "different";
+  // A held answer explains itself beside the draft. Only a lost grant raises this notice.
+  f.grant.authorized = false;
+  await peer.send.onclick();
+  f.grant.authorized = true;
+  assert.match(notice.textContent,/返信できません/);
+  assert.equal(notice.hidden,false);
+  gate.resolve();
+  await sending;
+  if (lost) {
+    f.perThread = true;
+    f.offline = false;
+    // Another question's acceptance makes this view recheck, but settles nothing here.
+    f.lost = false;
+    assert.equal(await f.replies.open({...target,threadId:"second"}).submit("elsewhere"),"accepted");
+    assert.equal(notice.hidden,false,"this question is not accepted yet");
+    f.sent.pop();
+    f.offline = false;
+    await f.send.onclick();
+  }
+  assert.match(peer.result.textContent,/受理しました/);
+  assert.equal(notice.hidden,true);
+  assert.equal(notice.textContent,"");
+  assert.equal(f.sent.length,1);
+});
+
+test("acceptance keeps the notice that the run was switched", async t => {
+  const f = screen(t), notice = f.elements["#notice"];
+  f.grant.runId = "next";
+  f.panel.update([{...row,latestRun:{...row.latestRun,runId:"next"}}],true);
+  assert.match(notice.textContent,/実行が切り替わりました/);
+  assert.equal(await f.replies.open({...target,runId:"next"}).submit("elsewhere"),"accepted");
+  assert.equal(notice.hidden,false);
+  assert.match(notice.textContent,/実行が切り替わりました/);
 });
 
 // Another view holds the question: its send is pending, or its receipt was lost.

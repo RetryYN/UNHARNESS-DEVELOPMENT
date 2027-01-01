@@ -695,6 +695,54 @@ class WorkerDispatch(unittest.TestCase):
         self.write("host.json", self.config)
         self.refused("only the build step", "reserve")
 
+    def test_reserve_reloads_mandate_revocation_after_grant_lock(self):
+        import runtime
+
+        mandate = dict(step="build", features=["F-009"], targets=[self.repo.base], question="q1",
+                       expires=self.now + 1_800_000, max_operations=1, worker="dev", reviewer="check",
+                       contributors=[], revoked=False)
+        config = deepcopy(self.config)
+        config["permits"] = {}
+        config["mandates"] = {"m1": mandate}
+        control = json.loads(self.control.read_text(encoding="utf-8"))
+        mandate["targets"] = [wd.dev.target(control["orders"]["A"], control["live"]["A"])]
+        control["board"]["tasks"][0]["feature"] = "F-009"
+        control["live"]["A"]["snapshot"]["attempts"] = []
+        control["live"]["A"]["grants"].pop("build", None)
+        identity = wd.dev.identity(control["board"]["tasks"][0], control["orders"]["A"])
+        control["live"]["A"]["snapshot"].update(plan=identity["plan"], run=identity["run"],
+                                                 covered=identity["steps"])
+        cases.receipts(control, "scope", "spec", "red")
+        self.write("control.json", control)
+        self.write("host.json", config)
+        original_lock = runtime.lock_step
+        changed = False
+
+        def acquire(db, *args, **kwargs):
+            nonlocal changed
+            result = original_lock(db, *args, **kwargs)
+            if permit_candidate.called and not changed:
+                changed = True
+                current = json.loads(self.host.read_text(encoding="utf-8"))
+                current["mandates"]["m1"]["revoked"] = True
+                self.write("host.json", current)
+            return result
+
+        with patch.object(wd.ds, "Permit", wraps=wd.ds.Permit) as permit_candidate, \
+                patch.object(runtime, "lock_step", acquire):
+            result = self.ok("reserve")
+        self.assertTrue(changed, result)
+        self.assertEqual(result["assigned"], {})
+        dispatch = wd.Dispatch(self.host)
+        with wd.transaction(dispatch._ledger_path) as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+            ).fetchone()
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (dispatch._scope,)
+            ).fetchall() if exists else []
+        self.assertEqual(rows, [])
+
     def test_configuration_and_records_stay_outside_worktrees(self):
         inside = self.repo.root / "area" / "host.json"
         config = dict(self.config, control=str(self.control), ledger=str(self.dir / "ledger.sqlite"))

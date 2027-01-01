@@ -482,7 +482,7 @@ class HostLoop(unittest.TestCase):
         permit = next(iter(auto.values()))
         self.assertEqual([peer.actor for peer, _ in permit.routes], ["claude"])
 
-        # (f) max_operations cap across restart (separate fixture to avoid double use_development).
+    # (f) max_operations cap across restart (separate fixture to avoid double use_development).
     def test_mandate_max_operations_cap_across_restart(self):
         self._setup_roadmap_five_tasks()
         before_bytes = self.case.path.read_bytes()
@@ -496,6 +496,96 @@ class HostLoop(unittest.TestCase):
         snap = fixture.dev.snapshot(self.g.host)
         granted_keys = [k for k in ("A", "C") if snap["live"][k]["grants"]]
         self.assertEqual(len(granted_keys), 1)
+
+    def test_mandate_withdrawn_revoked_or_shortened_at_grant_lock_leaves_no_permit_or_row(self):
+        import runtime
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        original_lock = runtime.lock_step
+        for change in ("withdrawn", "revoked", "shortened"):
+            with self.subTest(change=change):
+                mandates = [self.make_mandate(id=f"m-{change}")]
+                changed = False
+
+                def acquire(db, *args, **kwargs):
+                    nonlocal changed
+                    result = original_lock(db, *args, **kwargs)
+                    if permit_candidate.called and not changed:
+                        changed = True
+                        if change == "withdrawn":
+                            mandates.clear()
+                        elif change == "revoked":
+                            mandates[0] = replace(mandates[0], revoked=True)
+                        else:
+                            mandates[0] = replace(mandates[0], expires=11)
+                    return result
+
+                with patch.object(supervisor, "Permit", wraps=supervisor.Permit) as permit_candidate, \
+                        patch.object(runtime, "lock_step", acquire):
+                    result = supervisor.materialize_permits(host, mandates)
+                self.assertTrue(changed)
+                self.assertEqual(result, ({}, {}))
+                from runtime import transaction
+                with transaction(host.path) as db:
+                    exists = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+                    ).fetchone()
+                    rows = db.execute(
+                        "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+                    ).fetchall() if exists else []
+                self.assertEqual(rows, [])
+
+    def test_serve_does_not_keep_grant_when_mandate_is_removed_at_lock(self):
+        import runtime
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.reopen()
+        mandates = [self.make_mandate()]
+        original_lock = runtime.lock_step
+        changed = False
+
+        def acquire(db, *args, **kwargs):
+            nonlocal changed
+            result = original_lock(db, *args, **kwargs)
+            if permit_candidate.called and not changed:
+                changed = True
+                mandates.clear()
+            return result
+
+        with patch.object(supervisor, "Permit", wraps=supervisor.Permit) as permit_candidate, \
+                patch.object(runtime, "lock_step", acquire):
+            result = next(supervisor.serve(host, self.g.source.peer, self.permits, self.stop,
+                                           interval=1, mandates=mandates))
+        self.assertTrue(changed)
+        self.assertEqual(self.new(result), {})
+        from runtime import transaction
+        with transaction(host.path) as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+            ).fetchone()
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall() if exists else []
+        self.assertEqual(rows, [])
+
+    def test_mandate_recheck_rejects_clock_regression_and_expired_permit(self):
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(expires=400)
+        host = self.g.host
+
+        with self.subTest(case="clock regression"), patch.object(
+                host, "clock", side_effect=(20, 20, 11, 11)):
+            permits, _ = supervisor.materialize_permits(host, (mandate,))
+            self.assertEqual(permits, {})
+
+        self.case.data["live"]["A"]["expires"] = 20
+        self.case.save()
+        mandate = self.make_mandate(expires=400)
+        with self.subTest(case="permit deadline"), patch.object(
+                host, "clock", side_effect=(11, 11, 11, 20)):
+            permits, _ = supervisor.materialize_permits(host, (mandate,))
+            self.assertEqual(permits, {})
 
     def test_external_atomic_control_json_replace_never_lost(self):
         self._setup_roadmap_five_tasks()

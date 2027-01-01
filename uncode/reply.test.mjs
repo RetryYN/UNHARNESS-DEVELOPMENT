@@ -1308,3 +1308,201 @@ test("another person's save neither delays nor answers a submit", async () => {
     assert.equal(await Promise.race([asking,new Promise(resolve => setImmediate(resolve,"waits"))]),"denied");
   assert.equal(f.sent.length+f.checked.length,0);
 });
+
+test("after another page saved first, the remaining views look up its operation", async t => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  const slow = f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }});
+  const one = screen(t,slow), two = screen(t,slow), view = slow.open(target);
+  one.input.value = two.input.value = "main";
+  const clicked = [one.send.onclick(),two.send.onclick()], same = view.submit("main");
+  one.panel.revoke();
+  f.lost = true;
+  f.offline = true;
+  assert.equal(await f.load().open(target).submit("other"),"unknown");
+  f.lost = f.offline = false;
+  gate.resolve();
+  await Promise.all(clicked);
+  assert.equal(await same,"denied"); // The accepted answer is not this one.
+  two.panel.update([row],true);
+  assert.equal(two.send.textContent,"受理を照会");
+  assert.equal(two.input.value,"main");
+  f.checked.length = 0;
+  await two.send.onclick();
+  assert.match(two.result.textContent,/受理しました/);
+  assert.deepEqual(f.checked,[f.sent[0].input.commandId]);
+  assert.equal(f.sent.length,1);
+});
+
+test("a reloaded screen offers the lookup only, and another page's answer keeps a draft", async t => {
+  const f = await unresolved();
+  const reloaded = screen(t,f.load());
+  assert.equal(reloaded.send.textContent,"受理を照会");
+  assert.equal(reloaded.input.disabled,true);
+  assert.equal(reloaded.input.value,"");
+  await reloaded.send.onclick();
+  assert.match(reloaded.result.textContent,/受理しました/);
+  assert.equal(f.sent.length,1);
+
+  const shared = pages(), here = screen(t,shared.load());
+  here.input.value = "kept";
+  shared.lost = shared.offline = true;
+  assert.equal(await shared.load().open(target).submit("elsewhere"),"unknown");
+  await here.send.onclick();
+  assert.equal(here.input.value,"kept");
+  assert.match(here.result.textContent,/別の画面.*未確認/);
+  shared.offline = false;
+  await here.send.onclick();
+  assert.match(here.result.textContent,/受理しました/);
+  assert.equal(here.input.value,"");
+  assert.equal(shared.sent.length,1);
+});
+
+test("text that another page kept from being saved is a draft again", async t => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  const view = screen(t,f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }}));
+  view.input.value = "mine";
+  const clicked = view.send.onclick();
+  f.lost = f.offline = true;
+  assert.equal(await f.load().open(target).submit("other"),"unknown");
+  gate.resolve();
+  await clicked;
+  assert.match(view.result.textContent,/別の画面.*送れません/);
+  view.panel.update([],false);
+  view.panel.update([row],true);
+  assert.equal(view.input.value,"mine");
+  assert.equal(view.send.textContent,"受理を照会");
+  assert.equal(f.sent.length,1);
+});
+
+// The connection drops while the answer is being saved, and returns before or after the end.
+for (const end of ["failed","refused","saved"]) for (const early of [true,false])
+  test(`a disconnect during a save keeps only text that was never sent, ${end}, early=${early}`, async t => {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    const view = screen(t,f.load({...f.store,claim:async (...args) => {
+      await gate.promise;
+      if (end === "failed") throw Error("private");
+      return claim(...args);
+    }}));
+    view.input.value = "mine";
+    const clicked = view.send.onclick();
+    f.lost = f.offline = true;
+    if (end === "refused") assert.equal(await f.load().open(target).submit("other"),"unknown");
+    view.panel.update([],false);
+    assert.equal(view.input.value,"");
+    if (early) {
+      view.panel.update([row],true);
+      assert.deepEqual([view.input.value,view.input.disabled,view.send.disabled],["mine",true,true]);
+    }
+    gate.resolve();
+    await clicked;
+    if (!early) view.panel.update([row],true);
+    assert.equal(view.input.value,end === "saved" ? "" : "mine");
+    assert.equal(view.input.disabled,end !== "failed");
+    assert.equal(view.send.textContent,end === "failed" ? "返信する" : "受理を照会");
+    assert.equal(f.sent.length,end === "failed" ? 0 : 1);
+  });
+
+test("an answer already sent does not cost the next question its draft", async t => {
+  const f = screen(t);
+  f.input.value = "first";
+  await f.send.onclick();
+  f.grant.version = "v2";
+  f.panel.update([row],true);
+  f.input.value = "next draft";
+  f.panel.update([],false);
+  f.panel.update([row],true);
+  assert.equal(f.input.value,"next draft");
+  assert.equal(f.sent.length,1);
+});
+
+// The connection stays up. The store fails once and recovers.
+for (const broken of ["claim","read","refused"]) for (const lasting of [true,false])
+  test(`a failed ${broken} on a connected screen keeps the text, lasting=${lasting}`, async t => {
+    const f = pages(), store = {...f.store};
+    const view = screen(t,f.load(f.store));
+    view.input.value = "never sent";
+    f.store[broken === "read" ? "read" : "claim"] = broken === "refused" ? async () => false
+      : () => { throw Error("private"); };
+    const clicked = view.send.onclick();
+    if (!lasting) Object.assign(f.store,store);
+    await clicked;
+    assert.match(view.result.textContent,/送信していません.*下書きは残しています/);
+    assert.equal(view.input.value,"never sent");
+    assert.equal(view.elements["#reply"].hidden,false);
+    view.panel.update([row],true);
+    const unreadable = broken === "read" && lasting;
+    assert.equal(view.input.value,"never sent");
+    assert.deepEqual([view.input.disabled,view.send.disabled],[unreadable,unreadable]);
+    if (unreadable) {
+      const fresh = screen(t,f.load());
+      assert.match(fresh.result.textContent,/記録を確認できない/);
+      assert.deepEqual([fresh.input.disabled,fresh.send.disabled],[true,true]);
+    }
+    Object.assign(f.store,store);
+    view.panel.update([row],true);
+    assert.equal(view.input.value,"never sent");
+    assert.equal(view.input.disabled,false);
+    await view.send.onclick();
+    assert.match(view.result.textContent,/受理しました/);
+    assert.equal(view.input.value,"");
+    assert.equal(f.sent.length,1);
+  });
+
+for (const offline of [true,false]) for (const patch of [{open:false},{authorized:false}])
+  test(`text stopped after its save, offline=${offline} ${JSON.stringify(patch)}`, async t => {
+    const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+    const view = screen(t,f.load({...f.store,claim:async (...args) => { await gate.promise; return claim(...args); }}));
+    view.input.value = "never sent";
+    const clicked = view.send.onclick(), original = {...f.grant};
+    if (offline) view.panel.update([],false);
+    Object.assign(f.grant,patch);
+    gate.resolve();
+    await clicked;
+    if (!offline && "open" in patch) assert.match(view.result.textContent,/送信していません.*下書きは残しています/);
+    Object.assign(f.grant,original);
+    view.panel.update([row],true);
+    // A live screen that lost its grant drops the draft, as without a store.
+    const dropped = !offline && "authorized" in patch;
+    assert.equal(view.input.value,dropped ? "" : "never sent");
+    assert.equal(view.send.textContent,"受理を照会");
+    assert.equal(f.sent.length,0);
+  });
+
+test("a failed save keeps the text when another view starts its own at once", async t => {
+  const f = pages(), gate = Promise.withResolvers(), {claim} = f.store;
+  let claims = 0, other;
+  const shared = f.load({...f.store,claim:async (...args) => {
+    if (!claims++) throw Error("private");
+    await gate.promise;
+    return claim(...args);
+  }});
+  const view = screen(t,{...shared,open:(...args) => {
+    const reply = shared.open(...args);
+    return reply && {...reply,submit:async text => {
+      const value = await reply.submit(text);
+      other = shared.open(target).submit("other");
+      return value;
+    }};
+  }});
+  view.input.value = "mine";
+  await view.send.onclick();
+  assert.equal(shared.open(target).state,"pending");
+  assert.match(view.result.textContent,/送信していません.*下書きは残しています/);
+  assert.deepEqual([view.input.value,view.input.disabled,view.send.disabled],["mine",true,true]);
+  gate.resolve();
+  assert.equal(await other,"accepted");
+  assert.equal(f.sent.length,1);
+});
+
+test("a failed save for a question that closed meanwhile closes the editor", async t => {
+  const f = pages(), gate = Promise.withResolvers();
+  const view = screen(t,f.load({...f.store,claim:async () => { await gate.promise; return false; }}));
+  view.input.value = "late";
+  const clicked = view.send.onclick();
+  f.grant.open = false;
+  gate.resolve();
+  await clicked;
+  assert.equal(view.elements["#reply"].hidden,true);
+  assert.match(view.elements["#notice"].textContent,/返信できません/);
+  assert.equal(f.sent.length,0);
+});

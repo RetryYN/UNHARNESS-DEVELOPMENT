@@ -1,5 +1,5 @@
 // Synthetic pages and the complete network surface of both browser trials.
-const modules = ["board.mjs","panel.mjs","reply.mjs","subscription.mjs"];
+const modules = ["board.mjs","panel.mjs","reply.mjs","store.mjs","subscription.mjs"];
 export const origin = "https://fixture.invalid";
 
 // The demo page lives in a template literal without escapes or substitutions.
@@ -8,7 +8,7 @@ export function demoPage(source) {
   if (!page?.startsWith("<!doctype html>") || /\\|\$\{/.test(page)) throw Error("unexpected demo page");
   return page;
 }
-// null means blocked. Only named pages and the four UNCODE modules are served.
+// null means blocked. Only named pages and the five UNCODE modules are served.
 export function answer(input, pages, read) {
   const url = new URL(input), name = url.pathname.slice(1);
   if (url.origin !== origin) return null;
@@ -109,4 +109,24 @@ window.mount = generation => {
 mount(1);
 window.old = push;
 push(1);
+</script></html>`;
+
+// A page whose only memory across reloads is the store. The trial provides the
+// receiver as respond() and lookup(), outside every page.
+export const stored = `<!doctype html><html lang="ja"><title>合成の保存先</title>
+<script type="module">
+import {createReplies} from "./reply.mjs";
+import {openReplyStore} from "./store.mjs";
+window.store = await openReplyStore();
+const replies = createReplies({
+  current: target => ({...target, contract:"demo", actor:"owner", owner:"owner", device:"test",
+    generation:1, authorized:true, expiresAt:Date.now()+60000, kind:"user_input", open:true,
+    requestId:"request-"+target.threadId, questionId:"color", version:"1", text:"合成の質問"}),
+  respondToUserInput: command => window.respond(command),
+  lookup: id => window.lookup(id),
+  store: window.store
+});
+window.target = threadId => ({environmentId:"east",projectId:"demo",threadId,runId:"one"});
+window.reply = threadId => replies.open(target(threadId));
+window.ready = true;
 </script></html>`;

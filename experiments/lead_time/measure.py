@@ -3,6 +3,7 @@
 A window includes its begin and excludes its end, so the merge that opens a window counts in it.
 """
 import argparse
+from collections import Counter, defaultdict
 from datetime import datetime
 import json
 from pathlib import Path
@@ -10,6 +11,7 @@ from statistics import median
 
 HERE = Path(__file__).resolve().parent
 RULES = ("github", "earliest")
+PHASES = ("review_wait", "review", "rework", "ci", "merge_permission_wait")
 
 
 def load(name):
@@ -18,6 +20,47 @@ def load(name):
 
 def sec(at):
     return None if at is None else datetime.fromisoformat(at).timestamp()
+
+
+def timestamp(at):
+    value = datetime.fromisoformat(at)
+    if value.utcoffset() is None:
+        raise ValueError("expected a timestamp with a UTC offset")
+    return value.timestamp()
+
+
+def phase_times(phases, begin, end):
+    """Count wall time across a cohort, showing exactly which known phases overlap."""
+    if phases.keys() - set(PHASES):
+        raise ValueError("unknown phase")
+    events = defaultdict(Counter, {begin: Counter(), end: Counter()})
+    missing = []
+    for phase in PHASES:
+        spans = phases.get(phase)
+        if spans is None:
+            missing.append(phase)
+            continue
+        for start, stop in spans:
+            start, stop = timestamp(start), timestamp(stop)
+            if start >= stop:
+                raise ValueError("phase interval must be nonempty")
+            start, stop = max(start, begin), min(stop, end)
+            if start < stop:
+                events[start][phase] += 1
+                events[stop][phase] -= 1
+    active, elapsed = Counter(), Counter()
+    previous = begin
+    for at, changes in sorted(events.items()):
+        # Multiple PRs or CI jobs in the same phase count only once in wall time.
+        if at > previous:
+            elapsed[tuple(p for p in PHASES if active[p])] += at - previous
+        active.update(changes)
+        previous = at
+    return dict(by_phase_seconds={p: None if p in missing else sum(s for ps, s in elapsed.items() if p in ps)
+                                  for p in PHASES},
+                overlaps=[dict(phases=list(ps), seconds=s) for ps, s in sorted(elapsed.items()) if len(ps) > 1],
+                covered_seconds=sum(s for ps, s in elapsed.items() if ps),
+                unclassified_seconds=elapsed[()], missing=missing)
 
 
 def verdict_time(v, rule):

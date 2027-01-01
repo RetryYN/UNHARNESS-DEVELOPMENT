@@ -161,7 +161,7 @@ function overview(pack){
   metric(m,'導出試験の一致',derived?derived.passed+' / '+derived.total:'計画外')
   metric(m,'重点試験の候補',focus.length+'件')
   metric(m,'次の差し戻し',feedback.length+'件')
-  add(box,'p','試験の一致は今回の仮定と入力の範囲です。重点試験の候補は未実施です。')
+  add(box,'p','試験の一致は今回の仮定と入力の範囲です。'+(data.ignored?'重点試験は渡された結果を反映しています。':'重点試験の候補は未実施です。'))
 }
 function processView(pack){
   const {plan,changes,trace,executed}=pack
@@ -311,17 +311,19 @@ function testView(pack){
 function nextView(parent,pack){
   const box=section(parent,'feedback','重点試験と差し戻し')
   const step=id=>pack.plan.steps[id]?.name??id
-  add(box,'p','以下は次に確かめる内容です。未解決の問いと、すでに反映した変更を分けて記録します。')
+  add(box,'p',data.ignored?'残る差し戻しと、渡された結果を反映した重点試験です。':'以下は次に確かめる内容です。未解決の問いと、すでに反映した変更を分けて記録します。')
   for(const row of pack.feedback){
     const f=add(box,'div',null,'fact')
     add(f,'h3','戻り先　'+step(row.step),'warn')
     add(f,'p',row.reason)
     add(f,'div',row.action)
   }
-  add(box,'h3','未実施の重点試験　'+pack.focus.length+'件','space')
+  add(box,'h3',(data.ignored?'重点試験　':'未実施の重点試験　')+pack.focus.length+'件','space')
+  const execution={pending:'未実施',undecided:'期待未定',running:'実行中',observed:'結果受領・未判定',matched:'一致',mismatch:'不一致',held:'保留'}
   for(const r of pack.focus){
-    const d=fold(box,r.id+'　'+(labels[r.status]??r.status))
-    fields(d,[['現象',r.tag],['操作',r.action],['期待',r.expect||'未確定。要件を確認します。'],['観測先',r.observe],['戻り先',step(r.back)]])
+    const origin=labels[r.status]??r.status
+    const d=fold(box,r.id+'　'+(data.ignored?execution[r.execution]:origin))
+    fields(d,[...(data.ignored?[['導出時の分類',origin]]:[]),['現象',r.tag],['操作',r.action],['期待',r.expect||'未確定。要件を確認します。'],['観測先',r.observe],['戻り先',step(r.back)]])
   }
 }
 function probeView(parent,probe,limit){
@@ -350,6 +352,7 @@ function render(pack){
   probeView(last,pack.probe,pack.limit)
 }
 for(const [id,reason] of Object.entries(data.errors))add($('errors'),'p',id+'　'+reason,'alert')
+for(const [reason,count] of Object.entries(data.ignored??{}))add($('errors'),'p','使わなかった結果　'+reason+'　'+count+'件')
 for(const pack of data.items){
   const button=add($('picker'),'button',pack.title)
   button.value=pack.id

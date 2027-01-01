@@ -60,6 +60,38 @@ def prerequisites(changes):
     return after
 
 
+def opportunities(windows, after, results):
+    """Work before the receipt of a prerequisite is no parallel opportunity, even if it was running.
+
+    Without a valid trace of the prerequisite its receipt is unknown, so nothing is changed.
+    """
+    def ready(key):
+        known = [results[need]["received_ms"] for need in after.get(key, []) if "received_ms" in results[need]]
+        return float("inf") if None in known else max(known, default=0)
+
+    rows = []
+    for row in windows:
+        held = {key: ready(key) for key in row["eligible"] if ready(key) > row["begin"]}
+        edges = sorted({row["begin"], row["end"], *(at for at in held.values() if at < row["end"])})
+        for begin, end in zip(edges, edges[1:]):
+            early = {key for key, at in held.items() if at > begin}
+            rows.append(row | dict(
+                begin=begin, end=end, running=[key for key in row["running"] if key not in early],
+                eligible={key: worker for key, worker in row["eligible"].items() if key not in early}))
+    return rows
+
+
+def reconcile_order(results, after):
+    """The plan fixes the order. Starting before a prerequisite is received is no confirmed completion."""
+    for key, needs in after.items():
+        row = results[key]
+        if row["state"] in ("autonomous", "assisted") and any(
+                "received_ms" in results[need]
+                and (results[need]["received_ms"] is None or row["started_ms"] < results[need]["received_ms"])
+                for need in needs):
+            row["state"] = "started-before-prerequisite"
+
+
 def parallel_use(windows, results, capacity):
     """Whether parallel opportunities were used, apart from autonomous completion.
 
@@ -280,7 +312,7 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
              else "assisted" if interventions else "autonomous")
     report = dict(state=state, started_ms=start, interventions=interventions, repair_ms=repairs,
                   pending_repair_ms=end - failed if failed is not None else None,
-                  receipt_ms=received - completed[1] if received else None,
+                  received_ms=received, receipt_ms=received - completed[1] if received else None,
                   pending_receipt_ms=end - completed[1] if completed and not received else None)
     return report, (completed[1], phases) if completed else None
 
@@ -320,7 +352,7 @@ def measure(plan, observations, *, timelines=None):
     identifiers([item["request"] for item in changes], "distinct requests")
     require(all(text(item[k]) for item in changes for k in ("request", "target", "recipient")),
             "missing planned identity")
-    prerequisites(changes)
+    after = prerequisites(changes)
     runs = observations["changes"]
     require(runs.keys() <= set(keys), "unplanned change")
     results, seen, completions, claims = {}, {}, {}, {}
@@ -330,6 +362,8 @@ def measure(plan, observations, *, timelines=None):
             timeline = set()
             results[key], completed = trace(plan, item, runs[key], end, seen, claims,
                                             timeline if timelines is not None else None)
+            if results[key]["state"] == "unobserved":
+                del results[key]["received_ms"]  # A missing receipt may only be an incomplete record.
             if timelines is not None:
                 # A later check can make a deferred objection relevant. Use
                 # its original position, before any subsequent revocation.
@@ -340,8 +374,10 @@ def measure(plan, observations, *, timelines=None):
             results[key] = dict(state="unobserved")
         except ValueError as exc:
             results[key] = dict(state=str(exc))
-    windows = capacity(observations["windows"], begin, end)
+    capacity(observations["windows"], begin, end)  # The record itself has to be valid.
+    windows = capacity(opportunities(observations["windows"], after, results), begin, end)
     reconcile_activity(results, completions, claims, observations["windows"])
+    reconcile_order(results, after)
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]

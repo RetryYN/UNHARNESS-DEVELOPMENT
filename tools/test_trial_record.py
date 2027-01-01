@@ -8,6 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+import supervisor_efficiency as efficiency
 import supervisor_metrics as metrics
 import trial_record as record
 
@@ -396,6 +397,42 @@ class TrialRecord(unittest.TestCase):
         _, report = self.planned({"C": ["A"]}, None)
         self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 38000)
 
+    def test_starting_before_a_prerequisite_is_received_is_neither_complete_nor_parallel(self):
+        def scored(after, move=0, edit=lambda sources: None):
+            plan, sources = example()
+            for item in plan["changes"]:
+                item["after"] = after.get(item["id"], [])
+            text = json.dumps(sources["changes"]["B"])
+            for second in range(60, 7, -1):
+                text = text.replace(iso(second), iso(second + move))
+            sources["changes"]["B"] = json.loads(text)
+            sources["changes"]["A"]["runs"][0]["completed"] = iso(14)  # Overlaps with B, which starts at 10.
+            edit(sources)
+            observed, report = self.score(plan, sources)
+            self.assertTrue(all(row["complete"] for row in observed["changes"].values()))
+            return report, efficiency.measure(plan, observed)["observed"]
+
+        free, _ = scored({})
+        self.assertEqual((free["parallel_use"], free["autonomous"]), ("used", 3))
+        early, observed = scored({"B": ["A"]})
+        self.assertEqual((early["changes"]["B"]["state"], early["autonomous"], early["live_confirmed"]),
+                         ("started-before-prerequisite", 2, False))
+        self.assertEqual(early["capacity"]["parallel_ms"], 0)
+        # C is free all the time, so working on A alone is serial, not parallel with B.
+        self.assertEqual((early["parallel_use"], observed["parallel_rate"]), ("unused", 0))
+        alone, observed = scored({"B": ["A"], "C": ["B"]})
+        self.assertEqual((alone["parallel_use"], observed["parallel_rate"], observed["serial_ms"]), ("none", None, {}))
+        self.assertEqual(alone["autonomous"], 2)
+        self.assertEqual(alone["undecided_ms"], 0)
+        # The receipt of A is at 24. The same instant is late enough, one second less is not.
+        for move, state in ((13, "started-before-prerequisite"), (14, "autonomous"), (15, "autonomous")):
+            with self.subTest(start=10 + move):
+                self.assertEqual(scored({"B": ["A"]}, move)[0]["changes"]["B"]["state"], state)
+        # Every prerequisite counts, and one that was never received was not received in time.
+        self.assertEqual(scored({"C": ["A", "B"]})[0]["changes"]["C"]["state"], "autonomous")
+        never = scored({"C": ["A", "B"]}, 0, lambda sources: sources["changes"]["B"].update(receipt=None))[0]
+        self.assertEqual(never["changes"]["C"]["state"], "started-before-prerequisite")
+
     def test_a_held_prerequisite_leaves_its_dependent_undecided(self):
         plan, sources = example()
         for item in plan["changes"]:
@@ -405,6 +442,9 @@ class TrialRecord(unittest.TestCase):
         self.assertFalse(any("C" in row.get("blocked", {}) for row in observed["windows"]))
         self.assertNotIn("C", report["capacity"]["dispatch_wait_ms"])
         self.assertGreaterEqual(report["undecided_ms"], 62000)
+        sources["changes"]["A"]["receipt"] = None  # Perhaps received, perhaps not recorded.
+        _, report = self.score(plan, sources)
+        self.assertEqual([report["changes"][key]["state"] for key in "ABC"], ["unobserved", "autonomous", "autonomous"])
 
     def test_a_worker_on_other_work_is_not_free(self):
         def busy(*rows):

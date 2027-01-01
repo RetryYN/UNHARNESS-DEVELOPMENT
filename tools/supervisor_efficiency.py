@@ -173,7 +173,8 @@ def measure(plan, observations):
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         usage = None  # Ambiguous charges do not invalidate observed waits.
     return dict(mode=score["mode"], accepted=accepted, usage=usage, waits=delays,
-                observed=opportunities(observations["windows"], score))
+                observed=opportunities(metrics.opportunities(
+                    observations["windows"], metrics.prerequisites(plan["changes"]), score["changes"]), score))
 
 
 def main():

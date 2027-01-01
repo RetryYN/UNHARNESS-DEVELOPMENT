@@ -432,6 +432,40 @@ class Metrics(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.measure(plan, records)
 
+    def test_work_before_a_prerequisite_is_received_is_no_opportunity(self):
+        row = dict(begin=10, end=50, eligible={"A": "w1", "B": "w2", "C": "w3"}, running=["A", "B"])
+
+        def split(after, **received):
+            results = {key: dict(received_ms=at) for key, at in received.items()}
+            return metrics.opportunities([row], after, {"A": {}, "B": {}, "C": {}} | results)
+
+        self.assertEqual(split({"A": [], "B": []}, A=99), [row])
+        self.assertEqual(split({"B": ["A"]}), [row])  # Without a valid trace of A, nobody knows.
+        self.assertEqual(split({"B": ["A"]}, A=10), [row])
+        early = row | dict(eligible={"A": "w1", "C": "w3"}, running=["A"])
+        for at in (50, 51, None):
+            self.assertEqual(split({"B": ["A"]}, A=at), [early])
+        self.assertEqual(split({"B": ["A"]}, A=30), [early | dict(end=30), row | dict(begin=30)])
+        # The last of several receipts decides, and each dependent has its own.
+        self.assertEqual(split({"C": ["A", "B"]}, A=20, B=40),
+                         [row | dict(end=40, eligible={"A": "w1", "B": "w2"}), row | dict(begin=40)])
+        self.assertEqual(split({"B": ["A"], "C": ["B"]}, A=20, B=40), [
+            row | dict(end=20, eligible={"A": "w1"}, running=["A"]),
+            row | dict(begin=20, end=40, eligible={"A": "w1", "B": "w2"}), row | dict(begin=40)])
+
+    def test_reversed_windows_are_refused_with_dependencies(self):
+        plan, records = example()
+        records["windows"] = [dict(begin=9, end=3, eligible={}, running=[])]
+        with self.assertRaisesRegex(ValueError, "invalid windows"):
+            metrics.measure(plan, records)
+
+    def test_an_assisted_change_out_of_order_is_named_as_well(self):
+        results = {"A": dict(state="autonomous", received_ms=9),
+                   **{key: dict(state=key, started_ms=8, received_ms=20) for key in ("assisted", "repair")}}
+        metrics.reconcile_order(results, {"A": [], "assisted": ["A"], "repair": ["A"]})
+        self.assertEqual([row["state"] for row in results.values()],
+                         ["autonomous", "started-before-prerequisite", "repair"])
+
     def test_unexplained_waiting_is_undecided(self):
         plan, records = example("live")
         # C starts at 62, but the earlier rows do not say why it was not eligible.

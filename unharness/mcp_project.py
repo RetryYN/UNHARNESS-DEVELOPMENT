@@ -122,14 +122,14 @@ class ProjectReceiver(runtime.Receiver):
                                       self.identity).fetchall():
                     try:
                         receipt = self._receipt(db, row["op"])
+                        if receipt and receipt["state"] == "not_found":
+                            continue  # As hidden as in status, even when its registration is damaged.
                         target = json.loads(row["ticket"])["target"]
                     except (TypeError, ValueError, KeyError):
                         # One damaged registration must not hide the others.
                         receipt, target = {"state": "reconcile"}, None
                     if receipt is None:
                         group, receipt = "unprocessed", {"state": "unprocessed"}
-                    elif receipt["state"] == "not_found":
-                        continue
                     else:
                         group = "confirmed" if receipt.get("verdict") in ("pass", "fail") else "unresolved"
                     groups[group].append(dict(receipt, operation=row["op"], target=target,

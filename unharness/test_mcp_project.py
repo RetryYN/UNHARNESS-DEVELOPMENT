@@ -256,6 +256,14 @@ class TwoRepositories(RepositoryCase):
         self.assertEqual(self.groups(self.connect(), "alpha"),
                          {"unprocessed": ["same-op"], "confirmed": [], "unresolved": ["later"]})
 
+    def test_hidden_work_stays_hidden_when_its_registration_is_damaged(self):
+        self.control("alpha").set_history(self.issue("alpha", "hidden", run="second"), readable=False)
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("UPDATE tasks SET ticket='{' WHERE op='hidden'")
+        wire = self.connect()
+        self.assertEqual(wire.call("status", repository="alpha", operation="hidden")["state"], "not_found")
+        self.assertEqual(self.groups(wire, "alpha"), {"unprocessed": ["same-op"], "confirmed": [], "unresolved": []})
+
     def test_revocation_and_ledger_failure_stay_on_one_side(self):
         wire = self.connect()
         self.control("alpha").revoke(self.alpha)

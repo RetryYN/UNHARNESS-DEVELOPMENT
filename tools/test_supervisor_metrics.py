@@ -459,13 +459,16 @@ class Metrics(unittest.TestCase):
                 (30, 50, ["A"], "dependency", False), (30, 50, ["A"], "worker", True), (29, 50, ["A"], "worker", False),
                 (30, 50, ["A"], "eligible", True), (29, 50, ["A"], "eligible", False), (10, 50, ["D"], "eligible", False),
                 (10, 50, ["D"], "worker", True), (10, 50, ["D"], "dependency", False), (10, 30, ["A", "D"], "dependency", True),
-                (10, 50, [], "eligible", True), (10, 50, [], "dependency", False)):
+                (10, 50, [], "eligible", True), (10, 50, [], "dependency", False),
+                (10, 50, ["D"], "unsure", True), (10, 30, ["A"], "unsure", False), (30, 50, ["A"], "unsure", False),
+                (30, 50, ["A", "D"], "unsure", True), (29, 50, ["A", "D"], "unsure", False), (10, 50, [], "unsure", False)):
             row = dict(begin=begin, end=end, eligible={"C": "w"}, running=["C"])
-            row.update(dict(eligible={"B": "v", "C": "w"}) if name == "eligible" else dict(blocked={"B": name}))
+            row.update(dict(eligible={"B": "v", "C": "w"}) if name == "eligible" else
+                       dict(unsure=["B"]) if name == "unsure" else dict(blocked={"B": name}))
             with self.subTest(begin=begin, end=end, needs=needs, name=name):
                 call = lambda: metrics.opportunities([row], {"B": needs, "D": ["A"]}, results)
                 if valid:
-                    self.assertEqual(call(), [dict(blocked={}) | row | dict(unsure={})])
+                    self.assertEqual(call(), [dict(blocked={}) | row | dict(unsure=dict.fromkeys(row.get("unsure", ()), False))])
                 else:
                     self.assertRaisesRegex(ValueError, "contradicts", call)
 
@@ -504,14 +507,22 @@ class Metrics(unittest.TestCase):
 
     def test_the_recorder_can_name_idle_work_of_unknown_order(self):
         plan, records = example()
-        row = dict(begin=0, end=100, eligible={"A": "w1"}, running=["A"], blocked={"B": "dependency"})
-        for extra, expected in ((dict(blocked=row["blocked"] | {"C": "dependency"}), ("none", 0)),
-                                (dict(unsure=["C"]), ("unknown", 100))):
-            report = metrics.measure(plan, records | dict(windows=[row | extra]))
-            self.assertEqual((report["parallel_use"], report["undecided_ms"]), expected)
+        for item, needs in zip(plan["changes"], ([], [], ["A"])):
+            item["after"] = needs
+        records["receipts"] = "judged"
+        records["changes"]["A"]["complete"] = False
+        row = dict(begin=0, end=100, eligible={"B": "w2"}, running=["B"], blocked={"A": "worker"})
+        for extra, expected in ((dict(blocked={"A": "worker", "C": "worker"}), ("none", 0)), (dict(unsure=["C"]), ("unknown", 100))):
+            with self.subTest(extra=extra):
+                report = metrics.measure(plan, records | dict(windows=[row | extra]))
+                self.assertEqual((report["parallel_use"], report["undecided_ms"]), expected)
         for unsure in (["A"], ["B"], ["X"], ["C", "C"], "C", None):
-            with self.subTest(unsure=unsure), self.assertRaises(ValueError):
+            with self.subTest(unsure=unsure), self.assertRaisesRegex(ValueError, "unsure"):
                 metrics.measure(plan, records | dict(windows=[row | dict(unsure=unsure)]))
+        for item in plan["changes"]:  # Without prerequisites no order can be unknown.
+            item["after"] = []
+        with self.assertRaisesRegex(ValueError, "contradicts"):
+            metrics.measure(plan, records | dict(windows=[row | dict(unsure=["C"])]))
 
     def test_an_assisted_change_out_of_order_is_named_as_well(self):
         results = {"A": dict(state="autonomous", started_ms=1, received_ms=9),

@@ -92,6 +92,9 @@ def opportunities(windows, after, results):
             last, unknown = received(results, after.get(key, []))
             require(last >= row["end"] if blocked.get(key) == "dependency"
                     else last <= row["begin"] and (key in blocked or not unknown), "idle work contradicts the receipts")
+        for key in idle:  # The others were received, so only the unknown receipt leaves the order open.
+            last, unknown = received(results, after.get(key, []))
+            require(unknown and last <= row["begin"], "idle work contradicts the receipts")
         ready = {key: received(results, after.get(key, [])) for key in running}
         edges = sorted({row["begin"], row["end"],
                         *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})

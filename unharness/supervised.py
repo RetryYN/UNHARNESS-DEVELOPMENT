@@ -184,6 +184,8 @@ class Watch:
 
 
 def receive(owner):
+    if sys.argv[6:7] == ["operations"]:
+        return rt.main()  # Nothing to supervise. Watch would reject a missing ledger before the list can answer.
     path = sys.argv[1]
     watch = Watch(path, owner, os.getpid())
     if len(sys.argv) == 7 and sys.argv[-1] == "stdio-v2":

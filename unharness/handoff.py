@@ -62,6 +62,11 @@ def observe(path, ticket, scope, generation):
 def binding(db, t, base):
     row = db.execute("SELECT seq,data FROM observed WHERE ns=? AND run=? AND step=?",
                      (t.namespace, t.run, t.step)).fetchone()
+    return bound(row, t, base)
+
+
+def bound(row, t, base):
+    """Compare an observation already read from the ledger."""
     if not row:
         return None, None
     obj = json.loads(row["data"])

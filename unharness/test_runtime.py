@@ -782,10 +782,11 @@ class RunCase(unittest.TestCase):
         now = r.now_ms()
         ended = ("finished", "historical", "stopped", "timeout")
         good = [("claimed", None, None, None), ("unused", None, None, None), ("running", 0, None, None),
-                ("running", now, None, None), *((state, *v) for state in ended for v in ((0, now, 0), (5, 5, -9)))]
+                ("running", now, None, None), *((state, *v) for state in ended for v in ((0, now, 0), (5, 5, -9), (1, 2, -64), (1, 2, 2**32 - 1)))]
         bad = [(state, *v) for state in ended for v in (
                    (None, 2, 0), (1, None, 0), (1, 2, None), (None, None, None), (2, 1, 0), (-5, -1, 0), (-1, 2, 0),
-                   (1, now + 1, 0), (now + 1, now + 2, 0), ("x", 2, 0), (1, 2, b"0"), (1.5, 2, 0))]
+                   (1, now + 1, 0), (now + 1, now + 2, 0), ("x", 2, 0), (1, 2, b"0"), (1.5, 2, 0),
+                   (1, 2, -65), (1, 2, 2**32), (1, 2, 2**62))]
         bad += [(state, *v) for state in ("claimed", "unused") for v in ((1, None, None), (None, 2, None), (None, None, 0))]
         bad += [("running", *v) for v in ((None, None, None), (1, 2, None), (1, None, 0), (None, 2, 0),
                                           (-1, None, None), (now + 1, None, None))]
@@ -805,6 +806,207 @@ class RunCase(unittest.TestCase):
                                       launch=(state, *((1, 2, 0) if state == "finished" else (None,) * 3)))
                 self.assertEqual(self.summary(listed), {"unprocessed": [("wait", "unprocessed")], "confirmed": [],
                                                         "unresolved": [("done", "reconcile")]}, (state, pool))
+
+    def test_operations_rejects_repeated_or_detached_records_in_any_row_order(self):
+        def unkeyed(table, *more):
+            return (f"CREATE TABLE loose AS SELECT * FROM {table}", f"DROP TABLE {table}",
+                    f"ALTER TABLE loose RENAME TO {table}", *more)
+
+        copy = "INSERT INTO launches SELECT ns,actor,op,pool,reservation,{} FROM launches WHERE op='done'"
+        start = "INSERT INTO pending_starts SELECT ns,reservation,x'00' FROM launches WHERE op='done'"
+        running, finished = "'running',1,NULL,NULL", "'finished',1,2,0"
+        cases = [(unkeyed("launches", copy.format(finished)), ("running", 1, None, None)),
+                 (unkeyed("launches", copy.format(running)), ("finished", 1, 2, 0)),
+                 (unkeyed("launches", copy.format(finished)), ("finished", 1, 2, 0)),
+                 # Two operations may be registered for one reservation, but only one can have used it.
+                 (unkeyed("launches", "UPDATE tasks SET ticket=replace(ticket,'lease-wait','lease-done') WHERE op='wait'",
+                          copy.replace("actor,op", "actor,'wait'").format(finished)), ("finished", 1, 2, 0)),
+                 (unkeyed("tasks", "INSERT INTO tasks SELECT * FROM tasks WHERE op='done'"), ("finished", 1, 2, 0)),
+                 (unkeyed("hidden_history", "INSERT INTO hidden_history SELECT * FROM hidden_history"), ("finished", 1, 2, 0)),
+                 (unkeyed("pending_starts", start, start), ("claimed", None, None, None)),
+                 *(((start, f"UPDATE pending_starts SET {change}"), ("claimed", None, None, None))
+                   for change in ("reservation='x'", "reservation=NULL", "ns='x'", "ns=NULL", "reservation='lease-wait'",
+                                  "reservation=CAST(reservation AS BLOB)", "reservation=CAST(x'ff' AS TEXT)")),
+                 ((start, "DELETE FROM launches WHERE op='done'"), ("claimed", None, None, None)),
+                 (("CREATE TABLE watch_record(ns)",), ("finished", 1, 2, 0))]
+        for statements, launch in cases:
+            self.assertEqual(self.damaged(*statements, launch=launch), {"state": "reconcile"}, (statements, launch))
+
+        # A pending start belongs to an unsettled claim and to nothing else.
+        for launch in (("claimed", None, None, None), ("running", 1, None, None), ("unused", None, None, None),
+                       *((state, 1, 2, 0) for state in ("finished", "historical", "stopped", "timeout"))):
+            self.assertEqual(self.summary(self.damaged(start, launch=launch)), {
+                "unprocessed": [("wait", "unprocessed")], "confirmed": [],
+                "unresolved": [("done", "claimed" if launch[0] == "claimed" else "reconcile")]}, launch)
+        self.assertEqual(self.summary(self.damaged("DROP TABLE pending_starts"))["confirmed"], [("done", "finished")])
+
+    def supervised_stages(self):
+        """Run one supervised check and keep a copy of both ledgers after every step."""
+        from supervised import Watch
+        watch = Watch(self.path, "owner", r.os.getpid())
+        receiver = r.Receiver(self.path, *self.ids, witness=watch)
+        stages = {}
+
+        def keep(name):
+            stages[name] = self.path.read_bytes(), watch.side.read_bytes()
+
+        def around(call, before=None, after=None):
+            def run(*args):
+                if before:
+                    keep(before)
+                result = call(*args)
+                if after:
+                    keep(after)
+                return result
+            return run
+
+        self.ctrl.register(replace(self.t, operation="idle", reservation="lease-idle"))
+        with (patch.object(watch, "permit", around(watch.permit, "waiting", "permitted")),
+              patch.object(receiver, "_wait", around(receiver._wait, "started")),
+              patch.object(receiver, "_record_exit", around(receiver._record_exit, "exited", "settled")),
+              patch.dict(r.COMMANDS, test=("-c", "pass"))):
+            self.assertEqual(receiver.dispatch("op")["state"], "finished")
+        return stages
+
+    def paired_list(self, stage, *statements):
+        """List a copied pair after the same damage to both sides, or to the named side only."""
+        self.copies = getattr(self, "copies", 0) + 1
+        path = self.path.with_name(f"paired-{self.copies}.sqlite")
+        files = {"main": path, "observer": path.with_name(path.name + ".watch")}
+        for file, data in zip(files.values(), stage):
+            file.write_bytes(data)
+        with r.closing(r.sqlite3.connect(path)) as db:
+            db.execute("ATTACH DATABASE ? AS observer", (str(files["observer"]),))
+            for statement in statements:
+                for side in files if "{side}" in statement else (None,):
+                    db.execute(statement.format(side=side))
+            db.commit()
+        return r.Receiver(path, *self.ids)
+
+    def test_operations_confirms_only_an_exit_that_both_supervision_records_describe(self):
+        stages = self.supervised_stages()
+        normal = {"waiting": "claimed", "permitted": "claimed", "started": "running", "exited": "running",
+                  "settled": "finished"}
+        self.assertEqual(list(stages), list(normal))
+
+        def listed(stage, *statements):
+            result = self.summary(self.paired_list(stages[stage], *statements).operations())
+            self.assertEqual(result.pop("unprocessed"), [("idle", "unprocessed")])
+            return result
+
+        def unresolved(state):
+            return {"confirmed": [], "unresolved": [("op", state)]}
+
+        for stage, state in normal.items():
+            self.assertEqual(listed(stage), {"confirmed": [("op", state)], "unresolved": []} if stage == "settled"
+                             else unresolved(state), stage)
+            # Only the receipt claims another outcome.
+            for change in ("state='finished',started=1,finished=2,code=0", "state='stopped',started=1,finished=2,code=0",
+                           "state='running',started=1,finished=NULL,code=NULL",
+                           "state='unused',pool=NULL,started=NULL,finished=NULL,code=NULL",
+                           *(("state='claimed',started=NULL,finished=NULL,code=NULL",) if state != "claimed" else ())):
+                self.assertEqual(listed(stage, "UPDATE launches SET " + change), unresolved("reconcile"), (stage, change))
+
+        both, one = "UPDATE {side}.watch_record SET ", "UPDATE observer.watch_record SET "
+        # Outcomes that the host and its recovery really record.
+        reaped = both + "reaped=-9"
+        unused = "UPDATE launches SET state='unused',pool=NULL"
+        for stage, state, statements in (
+                ("waiting", "unused", (unused, reaped)),
+                ("settled", "historical", ("UPDATE launches SET state='historical'",)),
+                ("settled", "stopped", ("UPDATE launches SET state='stopped',code=-9", both + "outcome='stopped',code=-9", reaped)),
+                ("settled", "timeout", ("UPDATE launches SET state='timeout'", both + "outcome='timeout',reaped=75"))):
+            self.assertEqual(listed(stage, *statements), unresolved(state), statements)
+
+        for stage, statements in (
+                *(("settled", (one + change,)) for change in (
+                    "phase='started'", "child=child+1", "started=started-1", "ended=ended-1", "code=1", "outcome='stopped'",
+                    "reaped=-9", "owner='other'", "receiver=receiver+1", "expires=expires+1")),
+                *(("settled", (both + change,)) for change in (
+                    "phase='started'", "phase=NULL", "phase=CAST(x'ff' AS TEXT)", "child=NULL", "child=0", "child='x'",
+                    "started=NULL", "started=started-1", "ended=NULL", "ended='x'", "ended=started-1", "ended=ended+60000",
+                    "code=1", "code=NULL", "outcome='stopped'", "outcome=NULL", "reaped=0")),
+                ("settled", ("UPDATE launches SET code=1",)), ("settled", ("UPDATE launches SET started=started-1",)),
+                ("settled", ("UPDATE launches SET state='historical'", both + "outcome='stopped'")),
+                *(("exited", (both + change,)) for change in (
+                    "ended=ended+60000", "ended=started-1", "outcome='other'", "code=NULL", "reaped=-9")),
+                *(("started", (both + change,)) for change in (
+                    "ended=started", "code=0", "outcome='finished'", "child=-1", "reaped=-9", "started=started+1")),
+                *(("permitted", (both + change,)) for change in ("child=1", "started=1", "outcome='finished'", "reaped=-9")),
+                ("waiting", (unused,)), ("permitted", (unused, reaped)),
+                ("waiting", ("INSERT INTO pending_starts SELECT ns,reservation,x'00' FROM launches",))):
+            self.assertEqual(listed(stage, *statements), unresolved("reconcile"), (stage, statements))
+
+        repeated = ("CREATE TABLE {side}.loose AS SELECT * FROM {side}.watch_record", "DROP TABLE {side}.watch_record",
+                    "ALTER TABLE {side}.loose RENAME TO watch_record",
+                    "INSERT INTO {side}.watch_record SELECT * FROM {side}.watch_record")
+        self.assertEqual(self.paired_list(stages["settled"], *repeated).operations(), {"state": "reconcile"})
+        for statement in (*(target + change for target in (both, one, "UPDATE main.watch_record SET ") for change in (
+                              "reservation='x'", "reservation=NULL", "ticket=ticket||' '", "ticket=NULL", "op='x'",
+                              "op='idle'", "op=NULL", "actor='x'", "ns=CAST(ns AS BLOB)")),
+                          "DELETE FROM observer.watch_record", "DELETE FROM main.watch_record", "DELETE FROM launches",
+                          "DROP TABLE observer.watch_record"):
+            host = self.paired_list(stages["settled"], statement)
+            for actor in ("worker", "peer"):  # Nobody sees a list, not even without operations.
+                self.assertEqual(r.Receiver(host.path, *self.ids[:3], actor).operations(), {"state": "reconcile"}, statement)
+
+    def test_operations_leaves_no_file_when_the_supervision_ledger_disappears(self):
+        from supervised import Watch
+        host = self.paired_list(self.supervised_stages()["settled"])
+        side = Watch(host.path, "owner", 1).side
+
+        def vanish(*_):
+            side.unlink()
+            return False
+
+        with patch.object(r.os.path, "samefile", side_effect=vanish):
+            self.assertEqual(host.operations(), {"state": "reconcile"})
+        self.assertFalse(side.exists())
+
+    def test_operations_recovers_both_ledgers_from_an_interrupted_write(self):
+        host = self.paired_list(self.supervised_stages()["settled"])
+        expected = host.operations()
+        subprocess.run([sys.executable, "-c", """import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("ATTACH DATABASE ? AS observer", (sys.argv[1] + ".watch",))
+db.execute("PRAGMA main.cache_size=1")
+db.execute("PRAGMA observer.cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("DELETE FROM tasks")
+for i in range(300):
+    db.execute("INSERT INTO plans VALUES(?,'r',?,'')", (str(i), "x" * 2000))
+    db.execute("INSERT INTO observer.watch_pair VALUES(?)", (str(i) + "x" * 2000,))
+os._exit(0)""", str(host.path)], check=True)
+        for name in (host.path.name, host.path.name + ".watch"):
+            self.assertTrue(host.path.with_name(name + "-journal").exists())
+        self.assertEqual(host.operations(), expected)
+
+    def test_operations_lets_writers_commit_while_it_compares_records(self):
+        self.ctrl.register(replace(self.t, operation="late", reservation="lease-late"))
+        ticket, commits = r.Ticket, []
+
+        def compare(**fields):
+            with r.closing(r.sqlite3.connect(self.path, timeout=0)) as db:
+                db.execute("UPDATE budgets SET capacity=capacity+1")
+                db.commit()
+            commits.append(fields["operation"])
+            return ticket(**fields)
+
+        with patch.object(r, "Ticket", compare):
+            listed = self.rec.operations()
+        self.assertEqual(self.summary(listed)["unprocessed"], [("late", "unprocessed"), ("op", "unprocessed")])
+        self.assertEqual(sorted(commits), ["late", "op"])
+
+    def test_supervised_entry_lists_or_reconciles_like_the_direct_entry(self):
+        folder = Path(r.__file__).resolve().parent
+        missing = self.path.with_name("missing.sqlite")
+        for path, state in ((self.path, "listed"), (missing, "reconcile")):
+            direct, supervised = [subprocess.run(
+                [sys.executable, "-B", str(folder / name), *host, str(path), *self.ids, "operations"],
+                capture_output=True, text=True) for name, host in (("runtime.py", ()), ("supervised.py", ("--receiver", "owner")))]
+            self.assertEqual((supervised.returncode, supervised.stdout), (0, direct.stdout), supervised.stderr)
+            self.assertEqual(json.loads(direct.stdout)["state"], state)
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), [self.path.name])
 
     def test_operations_lists_ledgers_that_normal_use_leaves_behind(self):
         """Shared and released reservations, other scopes and withdrawn history are no damage."""
@@ -844,6 +1046,12 @@ class RunCase(unittest.TestCase):
             listed = r.Receiver(self.path, *self.ids, verify=lambda: base).operations()
             self.assertEqual({x["operation"]: x["current"] for x in listed["unprocessed"]},
                              {"op": False, "scoped": current})
+        with r.closing(r.sqlite3.connect(self.path)) as db:  # Which of two observations is current depends on row order.
+            for statement in ("CREATE TABLE loose AS SELECT * FROM observed", "INSERT INTO loose SELECT * FROM observed",
+                              "DROP TABLE observed", "ALTER TABLE loose RENAME TO observed"):
+                db.execute(statement)
+            db.commit()
+        self.assertEqual(r.Receiver(self.path, *self.ids, verify=lambda: "host-base").operations(), {"state": "reconcile"})
 
     def test_operations_reconciles_any_verifier_failure_or_unusable_ledger(self):
         for error in (IndexError, LookupError, ZeroDivisionError, OverflowError, AssertionError, ImportError, MemoryError):
@@ -933,8 +1141,10 @@ os._exit(0)""", str(path)], check=True)
         with r.closing(r.sqlite3.connect(self.path)) as db:
             db.execute("PRAGMA journal_mode=WAL")
         orig_check_pair = r.check_pair
-        def inject_commit(db):
-            res = orig_check_pair(db)
+        def inject_commit(db, **options):
+            res = orig_check_pair(db, **options)
+            with self.assertRaises(r.OperationalError):
+                db.execute("DELETE FROM tasks")  # The list cannot write, even by mistake.
             late = replace(self.t, operation="late-commit", reservation="lease-late")
             with r.closing(r.sqlite3.connect(self.path, isolation_level=None, timeout=3)) as other:
                 other.execute("INSERT INTO tasks VALUES(?,?,?,?)",

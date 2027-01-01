@@ -207,6 +207,8 @@ class PushPrivacy(unittest.TestCase):
             "author domain suffix": dict(old=author, new=author + ".example.invalid"),
             "author subdomain": dict(old=at + "users.", new=at + "x.users."),
             "author without account ID": dict(old="123+", new=""),
+            "author account ID with a letter": dict(old="123+", new="12a+"),
+            "author without login": dict(old="+example-user", new="+"),
             "author is the service": dict(old=author, new=hosted),
             "real committer": dict(old=hosted, new=self.address),
             "committer domain suffix": dict(old=hosted, new=hosted + ".example.invalid"),

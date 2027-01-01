@@ -238,6 +238,7 @@ class Dispatch:
     def mandate(self, name):
         """One standing permission from the configuration, for one worker. Seats and suites are shared."""
         rule = self.config["mandates"][name]
+        original_rule = deepcopy(rule)
         dev.require(set(rule) == MANDATE, f"mandate {name}: expected fields {sorted(MANDATE)}")
         for field in ("features", "targets"):
             dev.require(isinstance(rule[field], list), f"mandate {name}: {field} is not a list")
@@ -249,7 +250,17 @@ class Dispatch:
             self.config["suites"]["implementation"]["min_correct"])
         return ds.Mandate(name, frozenset(rule["features"]), frozenset(rule["targets"]), frozenset({rule["step"]}),
                           frozenset({worker}), (route,), rule["question"], rule["expires"], rule["max_operations"],
-                          revoked=rule["revoked"])
+                          revoked=rule["revoked"],
+                          is_revoked=lambda: self._mandate_changed(name, original_rule))
+
+    def _mandate_changed(self, name, original_rule):
+        """Check the persisted dispatch configuration, not the cached startup copy."""
+        try:
+            current = dev.read(self.path)
+        except Exception:
+            return True
+        mandates = current.get("mandates") if isinstance(current, dict) else None
+        return not isinstance(mandates, dict) or mandates.get(name) != original_rule
 
     def _permission(self, operation):
         """The only source of this operation's permission. A mandate and a permit never replace each other."""

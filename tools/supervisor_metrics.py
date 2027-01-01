@@ -75,12 +75,15 @@ def opportunities(windows, after, results):
 
     Such work is blocked. If the receipt is unknown, the work is unsure instead: neither an
     opportunity nor proof that there was none. Unsure maps it to whether it was running.
+    The recorder names idle work of this kind itself.
     """
     rows = []
     for row in windows:
         blocked = row.get("blocked", {})
         require(isinstance(blocked, dict) and not blocked.keys() & row["eligible"].keys()
                 and all(reason in ("dependency", "worker") for reason in blocked.values()), "invalid blocked work")
+        idle = names(row.get("unsure", []), results, "unsure")
+        require(not set(idle) & (blocked.keys() | row["eligible"].keys()), "invalid unsure work")
         busy = [key for key, reason in blocked.items() if reason == "worker"]
         ready = {key: received(results, after.get(key, [])) for key in (*row["eligible"], *busy)}
         edges = sorted({row["begin"], row["end"],
@@ -93,6 +96,7 @@ def opportunities(windows, after, results):
             if any(key not in row["running"] for key in row["eligible"].keys() - left):
                 # The matching gave a worker to work that could not use it. Others may have had it instead.
                 unsure.update((key, False) for key in busy if key not in early)
+            unsure.update(dict.fromkeys(idle, False))
             rows.append(row | dict(
                 begin=begin, end=end, running=[key for key in row["running"] if key in left],
                 eligible={key: worker for key, worker in row["eligible"].items() if key in left},
@@ -103,13 +107,13 @@ def opportunities(windows, after, results):
 def reconcile_order(results, after, early=()):
     """The plan fixes the order. Only a start after every receipt is a confirmed completion.
 
-    Early names changes that the recorder saw starting too soon within one millisecond.
+    Early names changes that the recorder saw starting before a receipt within the same millisecond.
     """
     for key, needs in after.items():
         row = results[key]
         if row["state"] in ("autonomous", "assisted"):
             last, unknown = received(results, needs)
-            if row["started_ms"] < last or needs and key in early:
+            if row["started_ms"] < last or row["started_ms"] == last and key in early:
                 row["state"] = "started-before-prerequisite"
             elif unknown:
                 row["state"] = "prerequisite-unknown"
@@ -340,47 +344,23 @@ def trace(plan, item, run, end, seen, claims, timeline=None):
     return report, (completed[1], phases) if completed else None
 
 
-def reconcile_activity(results, completions, claims, windows):
-    """Match actual execution to each change, then disqualify every colliding claim."""
-    for key, (stop, phases) in completions.items():
-        row = results[key]
-        running = [(w["begin"], w["end"]) for w in windows if key in w["running"]]
-
-        def active(start, end):
-            return sum(max(0, min(end, right) - max(start, left)) for left, right in running)
-
-        row["active_ms"] = active(row["started_ms"], stop)
-        observed = row["phase_active_ms"] = [active(*phase) for phase in phases]
-        if row["state"] in ("autonomous", "assisted") and not all(observed):
-            row["state"] = "no-observed-work" if not observed[0] else "no-observed-repair"
-    # Different commits can carry identical content. Neither first nor last wins.
+def collisions(claims):
+    """Different commits can carry identical content. Neither first nor last wins."""
     owners = {}
     for key, version in claims.items():
         for identity in zip(("head", "tree"), version):
             owners.setdefault(identity, set()).add(key)
-    for keys in owners.values():
-        if len(keys) > 1:
-            for key in keys:
-                results[key].pop("received_ms", None)  # Nor does it show that any dependent work could start.
-                if results[key]["state"] in ("autonomous", "assisted"):
-                    results[key]["state"] = "duplicate-result"
+    return {key for keys in owners.values() if len(keys) > 1 for key in keys}
 
 
-def measure(plan, observations, *, timelines=None):
-    begin, end = stamp(plan["fixed_ms"]), stamp(observations["through_ms"])
-    changes = plan["changes"]
-    require(begin < end and plan["mode"] in ("trial", "live") and text(plan["config"])
-            and isinstance(changes, list) and len(changes) == 3, "expected three planned changes")
-    keys = [item["id"] for item in changes]
-    identifiers(keys, "changes")
-    identifiers([item["request"] for item in changes], "distinct requests")
-    require(all(text(item[k]) for item in changes for k in ("request", "target", "recipient")),
-            "missing planned identity")
-    after = prerequisites(changes)
-    runs = observations["changes"]
-    require(runs.keys() <= set(keys), "unplanned change")
+def judge(plan, runs, end, timelines=None):
+    """Judge every change by its own events and the identity of its result, before any activity.
+
+    Only a valid receipt has a time in received_ms. None means not received, a missing one that it is unknown.
+    The recorder decides with the same judgment which work could start.
+    """
     results, seen, completions, claims = {}, {}, {}, {}
-    for item in changes:
+    for item in plan["changes"]:
         key = item["id"]
         try:
             timeline = set()
@@ -398,6 +378,43 @@ def measure(plan, observations, *, timelines=None):
             results[key] = dict(state="unobserved")
         except ValueError as exc:
             results[key] = dict(state=str(exc))
+    for key in collisions(claims):
+        results[key].pop("received_ms", None)
+    return results, completions, claims
+
+
+def reconcile_activity(results, completions, claims, windows):
+    """Match actual execution to each change, then disqualify every colliding claim."""
+    for key, (stop, phases) in completions.items():
+        row = results[key]
+        running = [(w["begin"], w["end"]) for w in windows if key in w["running"]]
+
+        def active(start, end):
+            return sum(max(0, min(end, right) - max(start, left)) for left, right in running)
+
+        row["active_ms"] = active(row["started_ms"], stop)
+        observed = row["phase_active_ms"] = [active(*phase) for phase in phases]
+        if row["state"] in ("autonomous", "assisted") and not all(observed):
+            row["state"] = "no-observed-work" if not observed[0] else "no-observed-repair"
+    for key in collisions(claims):
+        if results[key]["state"] in ("autonomous", "assisted"):
+            results[key]["state"] = "duplicate-result"
+
+
+def measure(plan, observations, *, timelines=None):
+    begin, end = stamp(plan["fixed_ms"]), stamp(observations["through_ms"])
+    changes = plan["changes"]
+    require(begin < end and plan["mode"] in ("trial", "live") and text(plan["config"])
+            and isinstance(changes, list) and len(changes) == 3, "expected three planned changes")
+    keys = [item["id"] for item in changes]
+    identifiers(keys, "changes")
+    identifiers([item["request"] for item in changes], "distinct requests")
+    require(all(text(item[k]) for item in changes for k in ("request", "target", "recipient")),
+            "missing planned identity")
+    after = prerequisites(changes)
+    runs = observations["changes"]
+    require(runs.keys() <= set(keys), "unplanned change")
+    results, completions, claims = judge(plan, runs, end, timelines)
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
     rows = opportunities(observations["windows"], after, results)

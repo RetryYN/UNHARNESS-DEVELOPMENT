@@ -524,8 +524,39 @@ class TrialRecord(unittest.TestCase):
         for row in (*c["checks"], *c["reviews"], *c["main_checks"], c["merge"], c["receipt"]):
             row["tree"] = "a" * 40
         _, report = self.score(plan, sources)
-        self.assertEqual((report["worker_wait_ms"], report["undecided_ms"]), (8000, 46000))  # 38 s without work and 8 s of B, which may have been early.
-        self.assertEqual(report["capacity"]["dispatch_wait_ms"]["C"], 39000)
+        self.assertEqual((report["worker_wait_ms"], report["undecided_ms"]), (8000, 73000))
+        # The shared worker was free for C until B started, and again after B ended.
+        self.assertEqual((report["capacity"]["dispatch_wait_ms"]["C"], report["capacity"]["unassigned_ms"]), (77000, 77000))
+        sources["changes"]["A"]["sources_complete"] = False  # Another reason for an unknown receipt changes nothing.
+        _, report = self.score(plan, sources)
+        self.assertEqual((report["worker_wait_ms"], report["capacity"]["dispatch_wait_ms"]["C"]), (8000, 77000))
+
+    def test_a_receipt_that_the_scorer_rejects_decides_nothing(self):
+        def invalid(sources):
+            sources["changes"]["A"]["receipt"]["head"] = "9" * 40
+
+        def duplicate(sources):
+            c = sources["changes"]["C"]
+            for row in (*c["checks"], *c["reviews"], *c["main_checks"], c["merge"], c["receipt"]):
+                row["tree"] = "a" * 40
+
+        def states(*damages, start=10):
+            plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(start, start + 8, start + 22), C=(62, 70, 84))
+            for damage in damages:
+                damage(sources)
+            observed, report = self.score(plan, sources)
+            return ("started_early" in observed["changes"]["B"], report["changes"]["A"]["state"],
+                    report["changes"]["B"]["state"], report["undecided_ms"])
+
+        self.assertEqual(states(), (True, "autonomous", "started-before-prerequisite", 0))
+        self.assertEqual(states(start=23.9999), (True, "autonomous", "started-before-prerequisite", 0))
+        self.assertEqual(states(start=24), (False, "autonomous", "autonomous", 0))
+        # Nothing is known of B from the start of the plan until its run ends, and never of A with a broken record.
+        for damage, state, times in ((duplicate, "duplicate-result", (18000, 32000)),
+                                     (invalid, "recheck", (100000, 100000))):
+            for start, undecided in zip((10, 24), times):
+                with self.subTest(state=state, start=start):
+                    self.assertEqual(states(damage, start=start), (False, state, "prerequisite-unknown", undecided))
 
     def test_a_receipt_and_the_end_of_its_review_within_one_millisecond(self):
         plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 27.0002), B=(30, 40, 55), C=(60, 70, 85))
@@ -577,8 +608,8 @@ class TrialRecord(unittest.TestCase):
         self.assertEqual((report["parallel_use"], report["capacity"]["parallel_ms"]), ("unused", 0))
         plan["changes"][2]["after"] = ["B"]  # Now nothing can run in parallel.
         observed, report = self.score(plan, sources)
-        working = [row["eligible"].keys() for row in observed["windows"] if row["running"] == ["A"]]
-        self.assertEqual(working, [{"A"}, {"A", "B"}])  # B works elsewhere until 4, then waits.
+        working = [(list(row["eligible"]), row.get("unsure", [])) for row in observed["windows"] if row["running"] == ["A"]]
+        self.assertEqual(working, [(["A"], []), (["A"], ["B"])])  # The worker of B is busy until 4, then B waits.
         self.assertEqual((report["parallel_use"], report["capacity"]["possible_ms"]), ("unknown", 0))
 
     def test_a_held_prerequisite_leaves_its_dependent_undecided(self):
@@ -622,7 +653,9 @@ class TrialRecord(unittest.TestCase):
             _, report = self.planned({}, booked, shared)
             self.assertEqual((report["parallel_use"], report["worker_wait_ms"]), ("none", 18000))
         observed, _ = self.planned(None, None, shared)
-        self.assertEqual(observed["windows"][1]["blocked"], {"B": "worker", "C": "worker"})
+        # Before the bookings nothing is known. The worker is only busy once A runs.
+        self.assertEqual([row.get("unsure") for row in observed["windows"][:3]], [["A", "B", "C"], ["B", "C"], None])
+        self.assertEqual(observed["windows"][2]["blocked"], {"B": "worker", "C": "worker"})
 
     def test_irrelevant_occupation_does_not_split_windows(self):
         plan, sources = example()

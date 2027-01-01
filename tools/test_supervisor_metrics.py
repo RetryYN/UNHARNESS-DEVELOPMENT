@@ -437,7 +437,7 @@ class Metrics(unittest.TestCase):
 
         def split(after, **received):
             results = {key: dict(received_ms=at) for key, at in received.items()}
-            return metrics.opportunities([row], after, {"A": {}, "B": {}, "C": {}} | results)
+            return metrics.opportunities([row | dict(unsure=[])], after, {"A": {}, "B": {}, "C": {}} | results)
 
         row.update(blocked={}, unsure={})
         self.assertEqual(split({"A": [], "B": []}, A=99), [row])
@@ -515,6 +515,31 @@ class Metrics(unittest.TestCase):
         records["changes"]["B"]["started_early"] = True
         self.assertEqual(metrics.measure(plan, records)["autonomous"], 3)
 
+    def test_an_early_start_counts_only_in_the_millisecond_of_a_valid_receipt(self):
+        for at, damage, expected in ((62, {}, "started-before-prerequisite"), (61, {}, "autonomous"),
+                                     (62, dict(tree="9" * 40), "prerequisite-unknown")):
+            plan, records = example()
+            for item, needs in zip(plan["changes"], ([], [], ["A"])):
+                item["after"] = needs
+            records["changes"]["A"]["events"][-1].update(at=at, **damage)
+            records["changes"]["A"]["events"][5]["expires"] = 99
+            records["changes"]["C"]["started_early"] = True  # It starts at 62.
+            with self.subTest(at=at, damage=damage):
+                self.assertEqual(metrics.measure(plan, records)["changes"]["C"]["state"], expected)
+
+    def test_the_recorder_can_name_idle_work_of_unknown_order(self):
+        plan, records = example()
+        for item in plan["changes"]:
+            item["after"] = []
+        row = dict(begin=0, end=100, eligible={"A": "w1"}, running=["A"], blocked={"B": "dependency"})
+        for extra, expected in ((dict(blocked=row["blocked"] | {"C": "dependency"}), ("none", 0)),
+                                (dict(unsure=["C"]), ("unknown", 100))):
+            report = metrics.measure(plan, records | dict(windows=[row | extra]))
+            self.assertEqual((report["parallel_use"], report["undecided_ms"]), expected)
+        for unsure in (["A"], ["B"], ["X"], ["C", "C"], "C", None):
+            with self.subTest(unsure=unsure), self.assertRaises(ValueError):
+                metrics.measure(plan, records | dict(windows=[row | dict(unsure=unsure)]))
+
     def test_waiting_for_a_receipt_is_no_waiting_for_a_worker(self):
         plan, records = example()
         for item, needs in zip(plan["changes"], ([], ["A"], [])):
@@ -546,6 +571,8 @@ class Metrics(unittest.TestCase):
         for running, expected in ((["A"], ("unknown", 100)), (["A", "B"], ("none", 0))):
             report = metrics.measure(plan, records | dict(windows=[row | dict(running=running)]))
             self.assertEqual((report["parallel_use"], report["undecided_ms"]), expected)
+            # The worker is known to be busy only if B really ran.
+            self.assertEqual(report["worker_wait_ms"], 100 if "B" in running else 0)
 
     def test_reversed_windows_are_refused_with_dependencies(self):
         plan, records = example()

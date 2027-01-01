@@ -14,7 +14,7 @@ import re
 from design_views import read
 from merge_evidence import ABNORMAL, WORKFLOWS
 from process_plan import identifiers, text
-from supervisor_metrics import prerequisites
+from supervisor_metrics import judge, prerequisites
 
 # Process order breaks ties between events at the same source instant.
 ORDER = ("reserved", "started", "intervention", "failed", "rejected", "revoked",
@@ -402,7 +402,7 @@ def occupied(rows, begin, end):
     return [(worker, start, stop) for worker, start, stop in result if start < stop]
 
 
-def assignable(c, changes, needs, at):
+def assignable(c, receipts, needs, at):
     """Could this idle change be assigned? None if the records cannot tell.
 
     A late booking is the supervisor's own delay, so it never decides this when the
@@ -410,24 +410,24 @@ def assignable(c, changes, needs, at):
     """
     if needs is None:
         return True if c.booked <= at else None
-    known = [changes[key].received for key in needs if not changes[key].reasons]
+    known = [receipts[key] for key in needs if key in receipts]
     if any(received is None or received > at for received in known):
         return False
     return True if len(known) == len(needs) else None
 
 
-def windows(changes, begin, end, after, busy):
+def windows(changes, begin, end, after, busy, receipts):
     """Work can be assigned until it starts and from a failure until its repair, not during CI or review.
 
     A held change appears only while actually observed running, never as idle.
-    Unstarted work that could not be assigned is blocked. If that is uncertain, it is left out.
+    Idle work that could not be assigned is blocked. If its order cannot be confirmed, it is unsure,
+    unless its worker was observed on other work.
     """
     busy = busy + [row for c in changes.values() for row in c.others]
     workers = {c.worker for c in changes.values()}
     edges = {begin, end}
     limits = {t for worker, *span in busy if worker in workers for t in span}
-    limits.update(changes[key].received for needs in after.values() for key in needs
-                  if changes[key].received is not None)
+    limits.update(receipts[key] for needs in after.values() for key in needs if receipts.get(key) is not None)
     for c in changes.values():
         edges.update(t for span in c.spans + c.waits for t in span)
         edges.update(t for t in (c.booked, c.done) if t is not None)
@@ -447,29 +447,30 @@ def windows(changes, begin, end, after, busy):
             elif c.reasons:
                 continue
             elif left < c.first or any(a <= left and right <= b for a, b in c.waits):
-                ready = assignable(c, changes, after.get(key), left)
+                ready = assignable(c, receipts, after.get(key), left)
                 if ready is None:
                     unsure.append(key)
-                if ready or ready is None and left >= c.first:
-                    matched[key] = c.worker  # The scorer needs to see a started change that it cannot decide.
-                elif ready is False:
+                elif ready:
+                    matched[key] = c.worker
+                else:
                     blocked[key] = "dependency"
         elsewhere = {worker for worker, a, b in busy if a <= left and right <= b}
-        # One worker takes one change: the running one, else the earliest booking that is known to be ready.
+        # One worker takes one change: the running one, else the earliest booking.
         eligible = {}
-        for key in sorted(matched, key=lambda k: (k not in running, k in unsure, changes[k].booked, k)):
+        for key in sorted(matched, key=lambda k: (k not in running, changes[k].booked, k)):
             worker = digest(matched[key])
             if worker not in eligible.values() and (key in running or matched[key] not in elsewhere):
                 eligible[key] = worker
             elif key not in running:
                 blocked[key] = "worker"
-        for key in unsure:
-            worker = changes[key].worker
-            if key not in matched and (worker in elsewhere or digest(worker) in eligible.values()):
-                blocked[key] = "worker"
+        occupants = elsewhere | {changes[key].worker for key in running}
+        for key in [key for key in unsure if changes[key].worker in occupants]:
+            unsure.remove(key)
+            blocked[key] = "worker"
         row = dict(begin=left // 1000, end=right // 1000, eligible=eligible,
                    running=sorted(running & eligible.keys()))
         row.update(dict(blocked=blocked) if blocked else {})
+        row.update(dict(unsure=sorted(unsure)) if unsure else {})
         if left in limits and result and result[-1] | dict(begin=row["begin"], end=row["end"]) == row:
             result[-1]["end"] = row["end"]  # A limit without any effect does not split the interval.
         else:
@@ -530,12 +531,16 @@ def build(plan, sources):
                           mode=plan["mode"], complete=not c.reasons, reasons=sorted(c.reasons),
                           events=scored(c))
                 for key, c in changes.items()}
+    results = judge(plan, observed, end // 1000)[0]
+    # The scorer confirms a receipt, and only the source has its exact time.
+    receipts = {key: None if row["received_ms"] is None else changes[key].received
+                for key, row in results.items() if "received_ms" in row}
     for key, needs in after.items():
-        # The scorer cannot order two events within one millisecond. A held receipt proves nothing.
-        ends = [changes[need].received for need in needs if not changes[need].reasons]
-        if changes[key].first is not None and any(at is not None and changes[key].first < at for at in ends):
+        # The scorer cannot order two events within one millisecond.
+        ends = [receipts[need] for need in needs if receipts.get(need) is not None]
+        if changes[key].first is not None and any(changes[key].first < at for at in ends):
             observed[key]["started_early"] = True
-    return dict(through_ms=end // 1000, changes=observed, windows=windows(changes, begin, end, after, busy))
+    return dict(through_ms=end // 1000, changes=observed, windows=windows(changes, begin, end, after, busy, receipts))
 
 
 def main():

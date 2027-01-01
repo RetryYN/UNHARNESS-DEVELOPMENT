@@ -18,6 +18,7 @@ from test_development_gui import gui
 with patch("sys.path", [str(Path(gui.__file__).parent), *__import__("sys").path]):
     import supervised
     import uncode_snapshot as bridge
+from allowance import Reading
 from gui_relay import ReceiptDelegation, Session, Supervisor, Transfer
 from runtime import transaction
 
@@ -89,7 +90,7 @@ class Work(Page):
                                 actuals={replace(gui.WEEK, source="ag"): 1}, terminated=True,
                                 children_terminated=True, edits_saved=True)
 
-    def test_phases_and_who_acts_next(self):
+    def test_phases_without_a_name_for_the_next_step(self):
         self.offer("prepared", defer=True)
         self.offer("offered")
         ag = self.g.ui["ag"]
@@ -101,10 +102,12 @@ class Work(Page):
         self.g.source.receive("received", 1, self.confirm("received"), "proof")
         self.stop("stopped")
         rows, shown, text = self.page(self.g)
-        self.assertEqual({k: (r["state"], r["next"] and r["next"].get("name", "-")) for k, r in rows.items()}, {
-            "prepared": ("queued", "codex"), "offered": ("queued", "ag"), "acknowledged": ("assigned", "ag"),
-            "started": ("running", "ag"), "submitted": ("reconciling", None), "confirmed": ("completed", "codex"),
-            "received": ("completed", None), "stopped": ("stopped", "-")})
+        self.assertEqual({k: (r["state"], r["next"]) for k, r in rows.items()}, {
+            "prepared": ("queued", None), "offered": ("queued", None), "acknowledged": ("assigned", None),
+            "started": ("running", None), "submitted": ("reconciling", None), "confirmed": ("completed", None),
+            "received": ("completed", None), "stopped": ("stopped", dict(assigned=False))})
+        for op in rows.keys() - {"stopped"}:
+            self.assertIn('次の担当 <span class="badge missing">不明<', shown[op])
         for op, label in (("offered", "待機中"), ("started", "実行中"), ("stopped", "停止済み")):
             self.assertIn(label, shown[op])
         self.assertIn("担当なし", shown["stopped"])
@@ -150,7 +153,7 @@ class Work(Page):
         run = self.confirm(phase)
         return "codex", lambda who: who.receive(phase, 1, run, "proof")
 
-    def test_next_is_named_only_if_that_person_can_really_act(self):
+    def test_next_is_unassigned_only_if_nobody_can_really_act(self):
         for phase in ("prepared", "offered", "acknowledged", "started", "confirmed"):
             for actor, change in (("codex", "same"), *((a, c) for a in ("codex", "ag") for c in ("revoked", "replaced"))):
                 with self.subTest(phase, actor=actor, change=change):
@@ -167,8 +170,75 @@ class Work(Page):
                         able = True
                     except ValueError:
                         able = False
-                    self.assertEqual(row["next"], dict(assigned=True, name=name) if able else dict(assigned=False))
+                    self.assertEqual(row["next"], None if able else dict(assigned=False))
                     self.assertEqual(row["connection"], "disconnected" if actor == "ag" else "connected")
+
+    def test_next_is_unknown_when_the_evidence_no_longer_holds(self):
+        """Nothing in the ledger changes, so neither a name nor "unassigned" would be right."""
+        for phase in ("prepared", "offered", "acknowledged", "started", "confirmed"):
+            with self.subTest(phase):
+                self.g = g = self.relay()
+                name, act = self.reach(phase)
+                g.current = False
+                with self.assertRaisesRegex(ValueError, "changed evidence or authority"):
+                    act(g.ui[name])
+                row, = self.snap(g)["sessions"]
+                self.assertEqual((row["next"], row["connection"]), (None, "connected"))
+                g.current = True
+                act(g.ui[name])
+
+    def test_next_is_unknown_while_the_budget_is_blocked(self):
+        name, act = self.reach("acknowledged")
+        week = replace(gui.WEEK, source="ag")
+        self.g.host.ledger.observe(week, Reading(11, 650, 0, blocked=True))
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            act(self.g.ui[name])
+        self.assertIsNone(self.who())
+        self.g.now = 12
+        self.g.host.ledger.observe(week, Reading(12, 650, 60))
+        act(self.g.ui[name])
+
+    def review(self, phase):
+        """A review by claude in this phase, and the real operation that comes next."""
+        g, claude, task = self.g, self.g.ui["claude"], gui.task_for("judge", "review")
+        g.offer(task, "claude", replace(gui.BRIEF, request="judge", remaining="judge"),
+                contributors=(("ag", "gemini"),), defer=phase == "prepared")
+        if phase == "prepared":
+            return lambda: g.source.send("judge", 1)
+        if phase != "confirmed":
+            seq = next(n["seq"] for n in claude.listen() if n["operation"] == "judge")
+            if phase == "offered":
+                return lambda: claude.ack(seq)
+            claude.ack(seq)
+            return lambda: claude.start("judge", 1, "tree1", gui.BRIEF.question)
+        run = g.take("claude", task)
+        claude.report("judge", 1, run, "pass", "proof")
+        g.host.confirm("judge", 1, target="tree1", run=run, evidence="proof", observed=("claude", "claude"),
+                       decision="pass", actuals={replace(gui.WEEK, source="claude"): 2}, blind=True,
+                       contributors=(("ag", "gemini"),))
+        return lambda: g.source.receive("judge", 1, run, "proof")
+
+    def test_next_is_unknown_when_the_reviewer_is_no_longer_independent(self):
+        for phase in ("prepared", "offered", "acknowledged", "confirmed"):
+            for related, refusal in ((None, None), ("open", "unconfirmed-authors"),
+                                     ("received", "reviewer not independent")):
+                with self.subTest(phase, related=related):
+                    self.g = g = self.relay()
+                    act = self.review(phase)
+                    if related:  # The reviewer then works on the version under review.
+                        task = gui.task_for("change")
+                        g.offer(task, "claude", replace(gui.BRIEF, request="change", remaining="change"))
+                        if related == "open":
+                            g.take("claude", task)
+                        else:
+                            g.complete("claude", task, "done", contributors=())
+                    rows = {r["title"]: r["next"] for r in self.snap(g)["sessions"]}
+                    self.assertEqual(rows, dict.fromkeys(rows))
+                    if refusal:
+                        with self.assertRaisesRegex(ValueError, refusal):
+                            act()
+                    else:
+                        act()
 
     def test_next_ends_with_the_lease(self):
         for actor in ("codex", "ag"):  # Here the lease ends before the deadline of the work.
@@ -179,8 +249,8 @@ class Work(Page):
             self.reach(phase)
         for now, live in ((299, True), (300, False)):
             for row in self.snap(self.g, now=now)["sessions"]:
-                self.assertEqual((row["next"]["assigned"], row["connection"]),
-                                 (live, "connected" if live else "disconnected"), row["title"])
+                self.assertEqual((row["next"], row["connection"]),
+                                 (None, "connected") if live else (dict(assigned=False), "disconnected"), row["title"])
 
     def test_connection_is_the_workers_in_every_phase(self):
         for phase in ("prepared", "offered", "acknowledged", "started", "confirmed"):
@@ -196,13 +266,16 @@ class Work(Page):
         rows, shown, text = self.page(self.g)
         self.assertEqual((len(rows), {r["connection"] for r in rows.values()}), (9, {"disconnected"}))
         # Once the work has ended, it no longer depends on that connection. Until then no value counts as current.
-        self.assertIn("次の担当 <span class=\"badge idle\">codex<", shown["confirmed"])
+        self.assertIn("次の担当 <span class=\"badge idle\">担当なし<", shown["stopped"])
+        self.assertIn("検収 <span class=\"badge idle\">未検収<", shown["confirmed"])
         self.assertIn("次の担当 <span class=\"badge missing\">不明（最終観測時は「担当なし」）", shown["offered"])
         self.assertEqual(text.count("<dt>接続</dt><dd><span class=\"badge wait\">切断<"), 9)
         with closing(sqlite3.connect(self.g.path)) as db, db:
             db.execute("DELETE FROM gui_peers WHERE actor='ag'")
         rows, _, text = self.page(self.g)
         self.assertEqual({r["connection"] for r in rows.values()}, {None})
+        self.assertEqual({k for k, r in rows.items() if r["next"]},
+                         {"prepared", "offered", "acknowledged", "started", "stopped", "expired"})
         self.assertEqual(text.count("<dt>接続</dt><dd><span class=\"badge missing\">未取得<"), 9)
 
     def test_unstarted_work_past_its_deadline(self):
@@ -218,6 +291,8 @@ class Work(Page):
         for row in self.page(self.g)[0].values():
             self.assertEqual((row["state"], row["next"], row["stop"]),
                              ("reconciling", None, dict(reason="expired-unsettled", resume=None)))
+        self.g.host.revoke(ag.peer)  # The host still has to check whether it was used.
+        self.assertEqual([r["next"] for r in self.snap(self.g)["sessions"]], [None] * 3)
         self.g.host.expire("one", 1, unused_proof="unused")
         rows, shown, text = self.page(self.g)
         self.assertEqual((rows["one"]["worker"], rows["one"]["next"]), (None, dict(assigned=False)))
@@ -226,6 +301,51 @@ class Work(Page):
             self.assertIn('badge wait">期限切れ・未着手<', part)
             self.assertNotIn("未対応の値", part)
         self.assertIn("担当なし", shown["one"])
+
+    def seal(self, *rows):
+        """Records of refusals, as a relay that keeps them across a clock change writes them."""
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("DROP TABLE IF EXISTS gui_job_seals")
+            db.execute("""CREATE TABLE gui_job_seals(scope TEXT NOT NULL, operation TEXT NOT NULL,
+                generation INTEGER NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL, min_next INTEGER NOT NULL,
+                PRIMARY KEY(scope,operation,generation,kind,subject))""")
+            db.executemany("INSERT INTO gui_job_seals VALUES(?,?,?,?,?,0)", rows)
+
+    def test_recorded_refusal_outlasts_a_clock_that_went_back(self):
+        unstarted = "prepared", "offered", "acknowledged"
+        for op in (*unstarted, "started", "confirmed"):
+            self.reach(op)
+        scope, ops = self.g.host.scope, (*unstarted, "started", "confirmed")
+        rows = lambda: {r["title"]: r for r in self.snap(self.g)["sessions"]}
+        plain = rows()
+        self.assertEqual([r["next"] for r in plain.values()], [None] * 5)
+        for other in ([], [("other", 1, "start", "expires")], [(scope, 2, "start", "expires")],
+                      [(scope, 1, kind, "expires") for kind in ("live", "peer", "reading")],
+                      [(scope, 1, "start", "unknown")]):
+            with self.subTest(other):
+                self.seal(*((s, op, *rest) for op in ops for s, *rest in other))
+                self.assertEqual(rows(), plain)
+        for subject, ended in (("expires", unstarted), ("worker", unstarted), ("window", ("acknowledged",))):
+            with self.subTest(subject):
+                self.seal(*((scope, op, 1, "start", subject) for op in ops))
+                late = dict(state="reconciling", stop=dict(reason="expired-unsettled", resume=None))
+                changed = late if subject == "expires" else dict(next=dict(assigned=False))
+                self.assertEqual(rows(), {op: {**r, **changed} if op in ended else r for op, r in plain.items()})
+                self.seal((scope, "offered", 1, "start", subject))  # It says nothing about its neighbours.
+                self.assertEqual({k: r for k, r in rows().items() if k != "offered"},
+                                 {k: r for k, r in plain.items() if k != "offered"})
+        self.seal((scope, "offered", 1, "start", "expires"))
+        _, shown, _ = self.page(self.g)
+        self.assertIn("照合中", shown["offered"])
+        self.assertIn("待機中", shown["prepared"])
+
+    def test_refusal_of_an_earlier_assignment_does_not_count(self):
+        self.offer("one")
+        self.seal((self.g.host.scope, "one", 1, "start", "expires"))
+        self.g.offer(gui.task_for("one"), "claude", replace(gui.BRIEF, request="one", remaining="one"),
+                     switch=Transfer(1, "limit", "unused", "rest"))
+        row, = self.snap(self.g)["sessions"]
+        self.assertEqual((row["worker"], row["state"], row["stop"]), ("claude", "queued", None))
 
     def test_switch_shows_only_the_current_assignment(self):
         self.offer("one")
@@ -267,12 +387,12 @@ class Work(Page):
         data = bridge.snapshot(self.g.path, *IDS, [PROJECT], "pc-2", clock=lambda: 11)
         self.assertEqual([r["environment"] for r in data["sessions"]], ["pc-2"])
 
-    def test_assigned_remainder_names_nobody_twice(self):
+    def test_assigned_remainder_is_not_unassigned(self):
         self.stop("one")
         self.g.offer(gui.task_for("two"), "claude",
                      replace(gui.BRIEF, request="one", remaining="one-rest", previous="one"))
         rows, _, _ = self.page(self.g)
-        self.assertEqual((rows["one"]["next"], rows["two"]["next"]), (None, dict(assigned=True, name="claude")))
+        self.assertEqual((rows["one"]["next"], rows["two"]["next"], rows["two"]["worker"]), (None, None, "claude"))
 
     def delegated(self):
         """A confirmed result whose receipt is delegated, and what the real receive answers."""
@@ -379,7 +499,9 @@ class Work(Page):
             return error, output
         original = ledger.read_bytes()
         broken = ledger.with_name("broken")
-        cases = {"text": b"not a ledger" * 100, "empty": b"", "cut": original[:len(original) // 2]}
+        cases = {"text": b"not a ledger" * 100, "empty": b"", "short": original[:19], "header": original[:100],
+                 "cut": original[:len(original) // 2], "last page": original[:-4096],
+                 "pages": original[:4096] + b"\xff" * (len(original) - 4096)}
         for name, content in cases.items():
             with self.subTest(name):
                 broken.write_bytes(content)
@@ -420,6 +542,7 @@ class Work(Page):
         self.assertEqual((code, error), (0, ""))
         self.assertEqual([s["title"] for s in json.loads(output.read_text())["sessions"]], ["one"])
         html = output.with_suffix(".html")
+        html.write_text("earlier page")  # As the README says, only the page is replaced.
         node("uncode/view.mjs", str(output), str(html))
         self.assertIn("1件　回答待ち", html.read_text(encoding="utf-8"))
         refused(ledger)  # An earlier page input is kept, not silently replaced.
@@ -470,7 +593,7 @@ class Work(Page):
         names = [name for c in map(chr, [*range(0xd800), *range(0xf900, 0x10000)])
                  if c.isspace() or c == "\ufeff" or not c.isprintable() for name in (c + "pc", "pc" + c, c + " pc")]
         accepted = []
-        with patch.object(bridge, "_check_files", side_effect=OSError):  # It comes after the name.
+        with patch.object(bridge, "_image", side_effect=OSError):  # It comes after the name.
             for name in names:
                 try:
                     bridge.snapshot(self.g.path, *IDS, [PROJECT], name)
@@ -483,6 +606,126 @@ class Work(Page):
             for (const name of names) { s.sessions[0].environment = name; readBoard(s); }"""
         self.assertIn("\u200bpc", accepted)
         node("--input-type=module", "-e", script, input=json.dumps([self.snap(self.g), accepted]).encode())
+
+    def after_read(self, *steps):
+        """Run one step after each reading of the ledger file, as another process could."""
+        steps, read = list(steps), Path.read_bytes
+        def reading(path):
+            data = read(path)
+            if path == self.g.path.resolve() and steps:
+                steps.pop(0)()
+            return data
+        return patch.object(Path, "read_bytes", reading)
+
+    def change(self, title):
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("UPDATE gui_jobs SET operation=?,data=json_set(data,'$.operation',?)", (title, title))
+
+    def titles(self):
+        data = bridge.snapshot(self.g.path, *IDS, [PROJECT], "pc-1", clock=lambda: 11)
+        return [r["title"] for r in data["sessions"]]
+
+    def test_ledger_that_turns_into_wal_gets_no_files_beside_it(self):
+        connect = sqlite3.connect
+        for moment in ("first reading", "last moment"):
+            with self.subTest(moment):
+                self.g = self.relay()
+                self.offer("one")
+                seen = []
+                def turn():
+                    with closing(connect(self.g.path)) as db:
+                        db.execute("PRAGMA journal_mode=WAL")
+                    seen.append(self.files())
+                def late(*args, **kw):
+                    if not seen:
+                        turn()
+                    return connect(*args, **kw)
+                if moment == "first reading":
+                    with self.after_read(turn), self.assertRaisesRegex(ValueError, "WAL ledger is not supported"):
+                        self.titles()
+                else:  # The list is then of the moment before.
+                    with patch.object(bridge.sqlite3, "connect", late):
+                        self.assertEqual(self.titles(), ["one"])
+                self.assertEqual(seen, [self.files()])
+                self.assertEqual(list(seen[0]), ["ledger"])
+
+    def test_change_while_reading_is_read_again(self):
+        self.offer("one")
+        with self.after_read(lambda: self.change("two")):
+            self.assertEqual(self.titles(), ["two"])
+        with self.after_read(lambda: self.change("three"), lambda: None, lambda: self.change("four")):
+            self.assertEqual(self.titles(), ["four"])
+
+    def test_unfinished_change_is_waited_for_and_never_read(self):
+        self.offer("one")
+        before, time, waits = self.g.path.read_bytes(), [100.0], []
+        writer = sqlite3.connect(self.g.path, isolation_level=None)
+        self.addCleanup(writer.close)
+        def begin():
+            writer.execute("PRAGMA cache_size=1")  # It writes pages long before it commits.
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("UPDATE gui_jobs SET operation='two',data=json_set(data,'$.operation','two')")
+            writer.execute("CREATE TABLE filler(x)")
+            writer.executemany("INSERT INTO filler VALUES(zeroblob(4000))", [()] * 50)
+        def wait(seconds):
+            waits.append(seconds)
+            time[0] += seconds
+            if end and len(waits) == 3:
+                writer.execute(end)
+        with patch.object(bridge, "sleep", wait), patch.object(bridge, "monotonic", lambda: time[0]):
+            for end, title in (("ROLLBACK", "one"), ("COMMIT", "two")):
+                with self.subTest(end):
+                    waits.clear()
+                    begin()
+                    self.assertNotEqual(self.g.path.read_bytes(), before)
+                    self.assertEqual(self.titles(), [title])
+                    self.assertEqual(len(waits), 3)
+            writer.execute("DROP TABLE filler")
+            end = None
+            waits.clear()
+            begin()
+            files = self.files()
+            with self.assertRaisesRegex(ValueError, "being written or was left unfinished"):
+                self.titles()
+            self.assertAlmostEqual(sum(waits), 3, delta=0.05)
+            self.assertEqual(self.files(), files)
+            writer.execute("ROLLBACK")
+            self.assertEqual(self.titles(), ["two"])
+
+    def test_change_cut_off_by_a_crash_is_refused_until_it_is_undone(self):
+        self.offer("one")
+        script = """import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE gui_jobs SET operation='two'")
+db.execute("CREATE TABLE filler(x)")
+db.executemany("INSERT INTO filler VALUES(zeroblob(4000))", [()] * 50)
+os._exit(17)"""
+        self.assertEqual(subprocess.run([sys.executable, "-B", "-c", script, str(self.g.path)]).returncode, 17)
+        before = self.files()
+        self.assertEqual(sorted(before), ["ledger", "ledger-journal"])
+        with patch.object(bridge, "monotonic", iter((0, 2.9, 3)).__next__):
+            code, error, _ = self.run_main(self.g.path)
+        self.assertEqual((code, error.strip()),
+                         (1, "snapshot not written: ledger is being written or was left unfinished"))
+        self.assertEqual(self.files(), before)
+        with transaction(self.g.path):
+            pass  # The host opens it, and SQLite undoes the change.
+        self.assertEqual(self.titles(), ["one"])
+
+    def test_empty_journal_is_no_unfinished_change(self):
+        self.offer("one")
+        self.g.path.with_name("ledger-journal").touch()
+        with patch.object(bridge, "sleep", side_effect=AssertionError("waited")):
+            self.assertEqual(self.titles(), ["one"])
+
+    def test_ledger_that_gets_a_second_one_while_waiting_is_refused(self):
+        self.offer("one")
+        self.g.path.with_name("ledger-journal").write_bytes(b"x")
+        with patch.object(bridge, "sleep", lambda _: self.g.path.with_name("ledger.watch").touch()), \
+                self.assertRaisesRegex(ValueError, "paired ledger"):
+            self.titles()
 
     def test_wal_ledger_is_refused_before_it_is_opened(self):
         """Reading it would update the files beside it, and create them again once the writer has closed."""

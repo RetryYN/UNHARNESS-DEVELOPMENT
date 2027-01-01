@@ -288,6 +288,17 @@ test("The connection of the worker says nothing about work that has ended", () =
   }
 });
 
+test("Input without the optional fields still reports a lost connection in every state", () => {
+  for (const state of ["completed","failed","stopped","running"]) {
+    const s = one("run-101", {state, connection: "disconnected",
+      stop: state === "stopped" ? {reason: "x", resume: null, confirmed: true} : null});
+    for (const session of s.sessions) for (const key of ["reply_to","next","acceptance"]) delete session[key];
+    delete s.viewer;
+    assert.match(section(page(s), "run-101", s).detail, /切断中です/);
+    assert.match(summary(page(s)), /要確認 1件/);
+  }
+});
+
 test("The acceptance section tells what was accepted apart from what it means now", () => {
   const section3 = patch => {
     const s = one("run-101", patch);

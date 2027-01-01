@@ -13,6 +13,7 @@ from pathlib import Path
 import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
+from time import monotonic, sleep
 
 from gui_mail import ref
 from gui_relay import _encode, _expect, _load, _open, _released, _resume, _UNSTARTED
@@ -37,32 +38,34 @@ def _check_times(job, now):
             _iso(at, now)
 
 
-def _next(job, late, connected, now):
-    """Who has to act on this operation. null if the ledger cannot tell, unassigned only if nobody can act."""
+def _next(job, connected, now, seals):
+    """Unassigned only if the ledger proves that nobody can act. It never proves that somebody can:
+    evidence, authority, limits and the independence of a review are checked again by each operation."""
     phase, source, worker = job["phase"], job["source"], (job["actor"], job["epoch"])
-    if late or phase in ("submitted", "received"):
-        return None  # The host has to check, or the next step is decided outside this ledger.
-    name = None
-    if phase == "prepared":
-        name = source if connected(source) and connected(*worker) else None  # Sending needs both.
+    if phase in _UNSTARTED and ("worker" in seals or phase == "acknowledged" and "window" in seals):
+        possible = False  # Only the start needs the budget period.
+    elif phase == "prepared":
+        possible = connected(source) and connected(*worker)  # Sending needs both.
     elif phase in ("offered", "acknowledged", "started"):
-        name = job["actor"] if connected(*worker) else None
+        possible = connected(*worker)
     elif phase == "confirmed" and job.get("receipt_delegations"):
         last = job["receipt_delegations"][-1]
         recipient = last["grant"]["recipient"]
-        if "revoked" not in last and now < last["grant"]["expires"] and connected(recipient["actor"], recipient["epoch"]):
-            return None  # Only the host can tell whether its reason for the delegation still holds.
+        possible = ("revoked" not in last and now < last["grant"]["expires"]
+                    and connected(recipient["actor"], recipient["epoch"]))
     elif phase == "confirmed":
-        name = source if connected(source) else None
-    elif phase == "stopped" and (job.get("successor") or _released(job)):
-        return None  # A successor has its own row, and a withdrawn result leaves no remainder.
-    return dict(assigned=True, name=name) if name else dict(assigned=False)
+        possible = connected(source)
+    elif phase == "stopped":  # A successor has its own row, and a withdrawn result leaves no remainder.
+        possible = job.get("successor") or _released(job)
+    else:  # The host has to check, or the next step is decided outside this ledger.
+        possible = phase != "expired"
+    return None if possible else dict(assigned=False)
 
 
-def _row(job, project, environment, connected, now):
+def _row(job, project, environment, connected, now, seals):
     phase = job["phase"]
     _expect(phase in (*STATE, "stopped", "expired"), "unknown phase")
-    late = phase in _UNSTARTED and not _open(job, now)
+    late = phase in _UNSTARTED and (not _open(job, now) or "expires" in seals)
     stop = None
     if phase == "stopped":
         stop = dict(reason=job["stop"]["reason"], resume=_resume(job, now), confirmed=True)
@@ -79,7 +82,18 @@ def _row(job, project, environment, connected, now):
         # The ledger itself decides every phase except a run in progress, last seen when it started.
         observed_at=_iso(job["started"] if phase == "started" else now, now),
         question=None, stop=stop, usage=None, origin=None,
-        reply_to=None, next=_next(job, late, connected, now))
+        reply_to=None, next=None if late else _next(job, connected, now, seals))
+
+
+def _seals(db, scope, job):
+    """What ended this assignment for good, even if the clock goes back. Not every ledger records it.
+
+    Other kinds end with a renewal, which the ledger alone cannot rule out."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='gui_job_seals'").fetchone():
+        return ()
+    return {subject for subject, in db.execute("""SELECT subject FROM gui_job_seals
+        WHERE scope=? AND operation=? AND generation=? AND kind='start'""",
+                                               (scope, job["operation"], job["generation"]))}
 
 
 def _read(db, scope, project, environment, now):
@@ -99,16 +113,31 @@ def _read(db, scope, project, environment, now):
         peer = peers.get(actor)
         return None if peer is None else epoch in (None, peer["epoch"]) and now < peer["expires"]
 
-    return [_row(job, project, environment, connected, now) for job in jobs]
+    return [_row(job, project, environment, connected, now, _seals(db, scope, job)) for job in jobs]
 
 
-def _check_files(path):
-    """Before SQLite opens it: even a read-only connection can add or change files beside a WAL ledger."""
-    with path.open("rb") as stream:
-        wal = 2 in stream.read(20)[18:]
-    _expect(not wal, "WAL ledger is not supported")  # Either the write or the read version.
-    # Checking the pair would open the second ledger for writing.
-    _expect(not os.path.lexists(f"{path}.watch"), "paired ledger is not supported")
+def _image(path, patience=3):
+    """The ledger of one moment, read without SQLite: its connection can add or change files beside a WAL ledger.
+
+    A writer keeps a journal until its changes are complete. Two equal readings around a moment without
+    one are the ledger of that moment. Run this in a process without connections to this ledger, because
+    closing a file on Linux drops the locks of its process.
+    """
+    limit = monotonic() + patience
+    while True:
+        # Checking the pair would open the second ledger for writing.
+        _expect(not os.path.lexists(f"{path}.watch"), "paired ledger is not supported")
+        data = path.read_bytes()
+        _expect(data.startswith(b"SQLite format 3\0"), "not a ledger")  # Some versions fail on empty input in other ways.
+        _expect(2 not in data[18:20], "WAL ledger is not supported")  # Either the write or the read version.
+        try:
+            idle = os.stat(f"{path}-journal").st_size == 0
+        except FileNotFoundError:
+            idle = True
+        if idle and path.read_bytes() == data:
+            return data
+        _expect(monotonic() < limit, "ledger is being written or was left unfinished")
+        sleep(0.02)
 
 
 def _check_output(path):
@@ -142,13 +171,13 @@ def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=
             and environment == environment.strip().strip("\ufeff"),  # The page refuses that mark at either end.
             "expected an environment name")
     _expect(type(stale) is int and stale >= 0, "expected whole seconds")
-    _check_files(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3, isolation_level=None)) as db:
+    image = _image(path)
+    now = clock()  # Later than every record in the image, unless the clock went back.
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.deserialize(image)
         db.row_factory = sqlite3.Row
-        db.execute("BEGIN")  # Every project comes from the same state of the ledger.
         _expect(not db.execute("SELECT 1 FROM sqlite_schema WHERE name='watch_pair'").fetchone(),
                 "paired ledger is not supported")
-        now = clock()  # That read holds off writers, so no later record can appear below.
         sessions = [row for project in projects for row in
                     _read(db, _encode([ref(v) for v in (tenant, contract, project)]), project, environment, now)]
     return dict(contract=contract, scope=dict(contract=contract, projects=list(projects)), now=_iso(now, now),

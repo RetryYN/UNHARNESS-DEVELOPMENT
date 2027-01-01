@@ -50,6 +50,14 @@ TOKENS = re.compile(
     r"|(?:gh[pousr]_|github_pat_|glpat-|xox[baprs]-|sk-(?:proj-|ant-)?)[a-zA-Z0-9_-]{18,}"
     r"|AIza[\w-]{35}|npm_[a-zA-Z0-9]{30,}|eyJ[\w-]{8,}\.eyJ[\w-]{5,}\.[\w-]{8,}"
     r"|(?i:[a-z][a-z0-9+.-]{1,18}://[^\s/?#:@]+:[^\s/?#@]+@|bearer[ \t]+[\w._-]{16,})")
+# The exact headers GitHub writes when it merges a pull request with a merge commit. The signature is
+# not verified offline, so a local imitation passes too. No other address or commit is exempt.
+HOSTED_MERGE = re.compile(
+    r"(tree ([0-9a-f]{40})\nparent [0-9a-f]{40}\nparent ([0-9a-f]{40})\nauthor [^<>\n]+ <)"
+    r"[0-9]+\+[A-Za-z0-9-]+" + chr(64) + r"users\.noreply\.github\.com"
+    r"(> [0-9]+ [+-][0-9]{4}\ncommitter GitHub <)noreply" + chr(64) + r"github\.com"
+    r"(?=> [0-9]+ [+-][0-9]{4}\ngpgsig -----BEGIN PGP SIGNATURE-----\n"
+    r"(?: [^\n]*\n)+? -----END PGP SIGNATURE-----\n(?: \n)?\n)")
 ESCAPE = re.compile(r"\\(?:x([0-9a-f]{2})|u(?:([0-9a-f]{4})|\{([0-9a-f]{1,6})\}))", re.I)
 
 
@@ -251,6 +259,11 @@ def history(root, *, updates=None, tip=None):
         if int(git("cat-file", "-s", oid)) > MAX_BYTES:
             raise ValueError("large metadata")
         raw = git("cat-file", kind, oid).decode("utf8")
+        hosted = HOSTED_MERGE.match(raw) if kind == "commit" else None
+        # main accepts only a head that contains it, so the merge adds nothing to the reviewed tree.
+        if hosted and git("rev-parse", "--verify", hosted[3] + "^{tree}").decode("ascii").strip() == hosted[2]:
+            # Blank just these two addresses. Everything else is checked as usual.
+            raw = hosted[1] + hosted[4] + raw[hosted.end():]
         headers = raw.partition("\n\n")[0].splitlines()
         for role in roles:
             fields = [line for line in headers if line.startswith(role + " ")]

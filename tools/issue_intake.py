@@ -523,7 +523,9 @@ class Position:
         tables = [name for name, in db.execute("select name from sqlite_master where type='table'")]
         require(tables in ([], ["position"]), "not a saved position")
         rows = {}
-        if not tables:
+        if not tables:  # Only an unmarked blank file may become a new position.
+            marks = [db.execute(f"pragma {name}").fetchone()[0] for name in ("application_id", "user_version")]
+            require(not any(marks) and not db.execute("select 1 from sqlite_master").fetchone(), "not a saved position")
             return rows
         for slot, mark, data in db.execute("select slot,receipt,data from position"):
             row = json.loads(data)
@@ -532,25 +534,37 @@ class Position:
             rows[slot] = mark, row
         return rows
 
-    def _change(self, step):
+    def _change(self, step, begin="begin immediate"):
         with closing(sqlite3.connect(self.path, timeout=30, isolation_level=None)) as db:
-            db.execute("begin immediate")
+            db.execute(begin)
             with db:  # Commits, or rolls back on any error.
                 return step(db, self._rows(db))
 
+    def _read(self):
+        """A write transaction would turn an empty file into a database, even when the scan then fails."""
+        return self._change(lambda db, rows: rows, "begin") if self.path.exists() else {}
+
+    def unused(self):
+        """The receipt of the output not accepted yet. Read before a scan, it lets offer() notice a newer one."""
+        return self._read().get("offered", (None,))[0]
+
     def load(self):
         """The accepted position, and the timing of the newest success even when that was never accepted."""
-        rows = self._change(lambda db, rows: rows) if self.path.exists() else {}
+        rows = self._read()
         mark, row = rows.get("accepted", (None, None))
         newest = rows.get("offered", rows.get("accepted", (None, {})))[1]
         return mark, dict(row or {}, timing=newest.get("timing", {}))
 
-    def offer(self, before, checkpoint, timing, accepted):
-        """Save a success compared with `before`. Another acceptance during the scan makes it stale."""
+    def offer(self, before, checkpoint, timing, accepted, seen=...):
+        """Save a success compared with `before`. Another acceptance during the scan makes it stale.
+
+        So does another output saved since `seen`, the unused() of the scan start, unless it says the same."""
         mark, data = receipt(checkpoint), json.dumps(dict(checkpoint=checkpoint, timing=timing))
 
         def step(db, rows):
             require(rows.get("accepted", (None,))[0] == before, "position changed during the scan")
+            require(seen is ... or rows.get("offered", (seen,))[0] in (seen, mark),
+                    "another output was saved during the scan; scan again")
             db.execute("create table if not exists position(slot text primary key check(slot in ('accepted','offered')),"
                        " receipt text not null, data text not null)")
             db.execute("delete from position where slot='offered'")
@@ -561,6 +575,7 @@ class Position:
 
     def accept(self, mark):
         require(self.path.is_file(), "no saved position")
+        require(mark is not None, "not the newest offered output")  # None is also how an empty slot reads.
 
         def step(db, rows):
             if rows.get("accepted", (None,))[0] == mark:
@@ -593,6 +608,7 @@ def main():
         print(json.dumps(dict(status="ok", accepted=args.accept)))
         return
     calls = requests = 0
+    position = seen = None
 
     def get(path, paginate):
         nonlocal calls, requests
@@ -605,13 +621,18 @@ def main():
 
     try:
         policy = read(args.policy)
+        if args.state:
+            position = Position(args.state, policy["repo"])
+            try:
+                seen = position.unused()
+            except (*INVALID, sqlite3.Error):
+                pass  # load() reports it after the scan. Until then no unused output counts as seen.
         snapshot = read(args.snapshot)["snapshot"] if args.snapshot else collect(policy["repo"], get, partial=True)
         result = dict(snapshot=snapshot)
     except INVALID as error:
         print(json.dumps(dict(status=UNKNOWN, reason=type(error).__name__, gh_calls=calls), ensure_ascii=False))
         raise SystemExit(1)
     prior, report, before = {}, {}, None
-    position = Position(args.state, snapshot["repo"]) if args.state else None
     try:
         if position:
             before, prior = position.load()
@@ -638,7 +659,7 @@ def main():
         # Nothing to use up means nothing to lose. A broken measurement never replaces a readable one.
         kept = prior["timing"] if "status" in result["timing"] else result["timing"]
         try:
-            result["receipt"] = position.offer(before, result["checkpoint"], kept, not result["detected"])
+            result["receipt"] = position.offer(before, result["checkpoint"], kept, not result["detected"], seen)
         except (*INVALID, sqlite3.Error) as error:
             result.update(status=UNKNOWN, reason=str(error) or type(error).__name__)
     print(json.dumps(dict(result, gh_calls=calls, api_pages=requests), ensure_ascii=False, indent=2))

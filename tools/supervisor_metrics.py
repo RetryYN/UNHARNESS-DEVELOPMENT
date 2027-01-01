@@ -70,12 +70,13 @@ def received(results, needs):
     return float("inf") if None in known else max(known, default=0), len(known) < len(needs)
 
 
-def opportunities(windows, after, results):
+def opportunities(windows, after, results, judged=False):
     """Work before the receipt of a prerequisite is no parallel opportunity, even if it was running.
 
     Such work is blocked. If the receipt is unknown, the work is unsure instead: neither an
     opportunity nor proof that there was none. Unsure maps it to whether it was running.
-    The recorder names idle work of this kind itself.
+    The recorder names idle work of this kind itself and says so with judged. An older record may
+    explain the waiting of such work by a receipt that does not count, so those reasons prove nothing.
     """
     rows = []
     for row in windows:
@@ -85,7 +86,8 @@ def opportunities(windows, after, results):
         idle = names(row.get("unsure", []), results, "unsure")
         require(not set(idle) & (blocked.keys() | row["eligible"].keys()), "invalid unsure work")
         busy = [key for key, reason in blocked.items() if reason == "worker"]
-        ready = {key: received(results, after.get(key, [])) for key in (*row["eligible"], *busy)}
+        doubtful = [] if judged else [key for key in blocked if received(results, after.get(key, []))[1]]
+        ready = {key: received(results, after.get(key, [])) for key in (*row["eligible"], *busy, *doubtful)}
         edges = sorted({row["begin"], row["end"],
                         *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
         for begin, end in zip(edges, edges[1:]):
@@ -96,7 +98,7 @@ def opportunities(windows, after, results):
             if any(key not in row["running"] for key in row["eligible"].keys() - left):
                 # The matching gave a worker to work that could not use it. Others may have had it instead.
                 unsure.update((key, False) for key in busy if key not in early)
-            unsure.update(dict.fromkeys(idle, False))
+            unsure.update((key, False) for key in (*idle, *doubtful) if key not in early)
             rows.append(row | dict(
                 begin=begin, end=end, running=[key for key in row["running"] if key in left],
                 eligible={key: worker for key, worker in row["eligible"].items() if key in left},
@@ -417,7 +419,7 @@ def measure(plan, observations, *, timelines=None):
     results, completions, claims = judge(plan, runs, end, timelines)
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
-    rows = opportunities(observations["windows"], after, results)
+    rows = opportunities(observations["windows"], after, results, observations.get("receipts") == "judged")
     windows = capacity(rows, begin, end)
     reconcile_order(results, after, {key for key, run in runs.items() if isinstance(run, dict) and run.get("started_early") is True})
     count = sum(r["state"] == "autonomous" for r in results.values())

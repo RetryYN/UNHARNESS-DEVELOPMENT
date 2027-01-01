@@ -465,7 +465,15 @@ class Metrics(unittest.TestCase):
     def test_a_busy_worker_is_known_whatever_the_work_waits_for(self):
         results = {"A": {}, "B": dict(received_ms=99), "C": {}, "D": {}}
         row = dict(begin=10, end=50, eligible={"A": "w1"}, running=["A"], blocked={"C": "worker"})
-        self.assertEqual(metrics.opportunities([row], {"C": ["D"]}, results), [row | dict(unsure={})])
+        self.assertEqual(metrics.opportunities([row], {"C": ["D"]}, results, True), [row | dict(unsure={})])
+        for reason in ("worker", "dependency"):  # An older record may have trusted a receipt that does not count.
+            old = row | dict(blocked={"C": reason})
+            self.assertEqual(metrics.opportunities([old], {"C": ["D"]}, results), [old | dict(unsure={"C": False})])
+            # Another receipt still to come proves the waiting. After it, nothing does.
+            self.assertEqual(metrics.opportunities([old], {"C": ["D", "B"]}, results | {"B": dict(received_ms=30)}), [
+                old | dict(end=30, blocked={"C": "dependency"}, unsure={}), old | dict(begin=30, unsure={"C": False})])
+            for known in ({"C": []}, {}):
+                self.assertEqual(metrics.opportunities([old], known, results), [old | dict(unsure={})])
         # Nothing is known about A, so its worker may have been free for D, but C had to wait anyway.
         row = row | dict(running=[], blocked={"C": "worker", "D": "worker"})
         self.assertEqual(metrics.opportunities([row], {"A": ["D"], "C": ["B"]}, results), [
@@ -555,9 +563,12 @@ class Metrics(unittest.TestCase):
             records["changes"]["A"]["complete"] = False
             rows = [dict(begin=0, end=50, eligible={"A": "w1", "C": "w3"}, running=["C"], blocked={"B": "dependency"}),
                     dict(begin=50, end=100, eligible={"B": "w2", "C": "w3"}, running=running, blocked={}) | extra]
-            report = metrics.measure(plan, records | dict(windows=rows))
+            report = metrics.measure(plan, records | dict(windows=rows, **marks))
             return report["parallel_use"], report["undecided_ms"]
 
+        marks = {}
+        self.assertEqual([use(running) for running in (["B", "C"], ["C"])], [("unknown", 100), ("unused", 100)])
+        marks = dict(receipts="judged")  # Now the waiting of B until 50 is certain.
         self.assertEqual(use(["B", "C"]), ("unknown", 50))
         for running in (["C"], ["B"], []):
             self.assertEqual(use(running), ("unused", 50))

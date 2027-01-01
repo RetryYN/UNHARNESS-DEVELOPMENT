@@ -540,7 +540,8 @@ def build(plan, sources):
         ends = [receipts[need] for need in needs if receipts.get(need) is not None]
         if changes[key].first is not None and any(changes[key].first < at for at in ends):
             observed[key]["started_early"] = True
-    return dict(through_ms=end // 1000, changes=observed, windows=windows(changes, begin, end, after, busy, receipts))
+    return dict(through_ms=end // 1000, changes=observed, receipts="judged",
+                windows=windows(changes, begin, end, after, busy, receipts))
 
 
 def main():

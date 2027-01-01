@@ -531,6 +531,23 @@ class TrialRecord(unittest.TestCase):
         _, report = self.score(plan, sources)
         self.assertEqual((report["worker_wait_ms"], report["capacity"]["dispatch_wait_ms"]["C"]), (8000, 77000))
 
+    def test_an_older_record_keeps_no_reason_from_a_receipt_that_does_not_count(self):
+        """Records made before the scorer judged the receipts for the recorder. Only the windows differ."""
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(10, 18, 32), C=(62, 70, 84))
+        c = sources["changes"]["C"]
+        for row in (*c["checks"], *c["reviews"], *c["main_checks"], c["merge"], c["receipt"]):
+            row["tree"] = "a" * 40
+        observed, report = self.score(plan, sources)
+        self.assertEqual((observed.pop("receipts"), report["undecided_ms"]), ("judged", 18000))
+        for reason in ("dependency", "worker"):
+            old = json.loads(json.dumps(observed))
+            for row in old["windows"]:
+                if row.pop("unsure", None):
+                    row["blocked"] = {"B": reason}
+            scores = metrics.measure(plan, old), efficiency.measure(plan, old)["observed"]
+            for score in scores:
+                self.assertEqual((score["undecided_ms"], score["worker_wait_ms"]), (18000, 0))
+
     def test_a_receipt_that_the_scorer_rejects_decides_nothing(self):
         def invalid(sources):
             sources["changes"]["A"]["receipt"]["head"] = "9" * 40

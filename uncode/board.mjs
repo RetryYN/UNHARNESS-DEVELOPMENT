@@ -10,6 +10,10 @@ const MISSING = ["未取得", "missing"];
 export const t3State = status => ["queued", "running", "completed", "failed"].includes(status) ? status : null;
 const FIELDS = ["project", "environment", "session", "run", "title", "worker", "model", "state", "verdict", "connection",
   "observed_at", "question", "stop", "revision", "usage", "origin"];
+// Optional. A host that omits them all gets the same page as before. null means "not observed".
+const EXTRA = ["reply_to", "next", "acceptance"];
+const UNKNOWN = ["不明", "missing"];
+const REPLY = {mine: ["必要", "wait"], other: ["自分以外が回答", "idle"], none: ["不要", "idle"]};
 
 function requireValue(condition, message) {
   if (!condition) throw new Error(message);
@@ -38,8 +42,24 @@ function instant(value, name) {
 const named = (table, code) => code === null ? MISSING
   : Object.hasOwn(table, code) ? table[code] : [`未対応の値（${code}）`, "missing"];
 
-function readRow(raw, now, staleAfter, keyFor) {
-  const r = fields(raw, FIELDS, "session");
+// Only a current observation that covers both versions can tell whether an acceptance still applies.
+function acceptanceStatus({acceptance: a, revision: v}, observed) {
+  if (a === null) return null;
+  if (!a.recorded) return "none";
+  if (v === null) return null;
+  if (a.base === v.base && a.head === v.head) return "current";
+  // An acceptance newer than the observation may belong to a version not seen yet.
+  // A missing time parses to NaN, so the comparison is false and the order stays unknown.
+  return Date.parse(a.at) <= Date.parse(observed) ? "changed" : null;
+}
+function replyStatus({question: q, state, reply_to}, viewer) {
+  if (q === null) return null;
+  if (!q.open) return state === "waiting_reply" ? null : "none";
+  return viewer === null || reply_to === null ? null : reply_to === viewer ? "mine" : "other";
+}
+
+function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
+  const r = fields(raw, [...FIELDS, ...extra], "session");
   // The host's own IDs identify the work. A run ID is shown only when the host has matched it.
   for (const k of ["project", "environment", "session"]) text(r[k], k);
   const id = `${r.environment}/${r.session}`;
@@ -85,6 +105,21 @@ function readRow(raw, now, staleAfter, keyFor) {
   });
   // The return link opens the screen that owns the session. Other schemes could run something.
   optional(r.origin, v => requireValue(/^(t3-thread|https):\/\/[^\s]+$/.test(v), `${id}: unsupported origin`));
+  if (extra.includes("reply_to")) optional(r.reply_to, v => text(v, `${id} reply_to`));
+  if (extra.includes("next")) optional(r.next, v => {
+    requireValue(typeof v.assigned === "boolean", `${id} next: expected assigned`);
+    fields(v, v.assigned ? ["assigned", "name"] : ["assigned"], `${id} next`);
+    if (v.assigned) text(v.name, `${id} next name`);
+  });
+  if (extra.includes("acceptance")) optional(r.acceptance, v => {
+    requireValue(typeof v.recorded === "boolean", `${id} acceptance: expected recorded`);
+    fields(v, v.recorded ? ["recorded", "verdict", "base", "head", "at"] : ["recorded"], `${id} acceptance`);
+    if (!v.recorded) return;
+    optional(v.verdict, c => text(c, `${id} acceptance verdict`));
+    for (const k of ["base", "head"]) text(v[k], `${id} acceptance ${k}`);
+    optional(v.at, t => requireValue(Date.parse(instant(t, `${id} acceptance at`)) <= Date.parse(now),
+      `${id}: accepted after the snapshot`));
+  });
   // Old or missing observation says nothing about whether the run itself has stalled.
   const notes = [];
   if (observed === null) notes.push("一度も観測できていません");
@@ -95,14 +130,25 @@ function readRow(raw, now, staleAfter, keyFor) {
   if (r.question?.open && r.state !== "waiting_reply") notes.push("質問が残っていますが、状態は回答待ちではありません");
   const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
   if (unverified) notes.push("停止を確認できていません");
-  return {...r, state:unverified ? null : r.state, key: keyFor(JSON.stringify([r.environment, r.session])), notes};
+  const added = {};
+  if (extra.length) added.fresh = observed !== null && age <= staleAfter && r.connection !== "disconnected";
+  if (extra.includes("reply_to")) added.reply = replyStatus(r, viewer);
+  if (extra.includes("acceptance")) {
+    added.accepted = acceptanceStatus(r, observed);
+    if (added.fresh && added.accepted === "changed")
+      notes.push("検収後に版が変わりました。完了や合格の表示は、現在の版の検収を示すものではありません");
+  }
+  return {...r, state:unverified ? null : r.state, key: keyFor(JSON.stringify([r.environment, r.session])), notes, ...added};
 }
 
-const urgency = r => r.state === "waiting_reply" || r.question?.open ? 0 : r.state === "failed" ? 1 : r.notes.length ? 2 : 3;
+const urgency = r => r.reply === "mine" ? -1 : r.state === "waiting_reply" || r.question?.open ? 0 : r.state === "failed" ? 1 : r.notes.length ? 2 : 3;
 const order = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 export function readBoard(snapshot, keyFor) {
-  const s = fields(snapshot, ["contract", "scope", "now", "stale_after_seconds", "sessions"], "snapshot");
+  const names = ["contract", "scope", "now", "stale_after_seconds", "sessions"];
+  const identified = Object.hasOwn(snapshot ?? {}, "viewer");
+  const s = fields(snapshot, identified ? [...names, "viewer"] : names, "snapshot");
+  const viewer = identified ? optional(s.viewer, v => text(v, "viewer")) : null;
   const now = instant(s.now, "now"), staleAfter = count(s.stale_after_seconds, "stale_after_seconds");
   fields(s.scope, ["contract", "projects"], "scope");
   requireValue(Array.isArray(s.scope.projects), "scope: expected projects");
@@ -111,7 +157,12 @@ export function readBoard(snapshot, keyFor) {
   if (s.sessions === null) return {now, rows: null};
   requireValue(Array.isArray(s.sessions), "sessions: expected a list, or null if unavailable");
   // Rows outside the scope are dropped before any count or message can mention them.
-  const rows = s.sessions.filter(r => s.scope.projects.includes(r?.project)).map(r => readRow(r, now, staleAfter, keyFor));
+  const visible = s.sessions.filter(r => s.scope.projects.includes(r?.project));
+  // Look at visible rows only, so a hidden row cannot make a column appear. A visible row
+  // that lacks an item its neighbours have is unknown, not empty.
+  const extra = EXTRA.filter(k => (k === "reply_to" && identified) || visible.some(r => Object.hasOwn(r, k)));
+  const blank = Object.fromEntries(extra.map(k => [k, null]));
+  const rows = visible.map(r => readRow(extra.length ? {...blank, ...r} : r, now, staleAfter, keyFor, extra, viewer));
   requireValue(new Set(rows.map(r => r.key)).size === rows.length, "duplicate session");
   rows.sort((a, b) => urgency(a) - urgency(b) || order(a.project, b.project) ||
     order(a.environment, b.environment) || order(a.session, b.session));
@@ -155,9 +206,37 @@ export function render(board, {timeZone, locale = "ja-JP", embedded = false, rep
   const notes = r => r.notes.map(n => `<p class="wait">${escape(n)}</p>`).join("");
   const remaining = u => u === null || u.remaining === null ? missing : `${u.remaining.toLocaleString(locale)} ${escape(u.unit)}`;
 
+  // A value from an old observation is a past value, never the current one.
+  const seen = (r, value) => badge(r.fresh ? value : [`不明（最終観測時は「${value[0]}」）`, "missing"]);
+  const reply = r => r.reply === null ? badge(UNKNOWN) : seen(r, REPLY[r.reply]);
+  const next = r => r.next === null ? badge(UNKNOWN) : seen(r, [r.next.assigned ? r.next.name : "担当なし", "idle"]);
+  const accepted = r => {
+    if (r.accepted === null) return badge(UNKNOWN);
+    if (r.accepted === "none") return seen(r, ["未検収", "idle"]);
+    if (r.accepted === "changed") return seen(r, ["検収後に版が変更", "wait"]);
+    const [label, tone] = named(VERDICT, r.acceptance.verdict);
+    return seen(r, [r.fresh ? `${label}（現在の版）` : label, tone]);
+  };
+  // The verdict carries no version. Do not colour it as a pass beside an outdated acceptance.
+  const verdict = r => r.accepted === "changed" && r.verdict !== null
+    ? badge([`${named(VERDICT, r.verdict)[0]}（対象の版は未確認）`, "missing"]) : badge(named(VERDICT, r.verdict));
+  const added = (r, show) => [r.reply !== undefined && show("自分の回答", reply(r)),
+    r.next !== undefined && show("次の担当", next(r)),
+    r.accepted !== undefined && show("検収", accepted(r))].filter(Boolean).join("");
+  const addedRow = r => {
+    const items = added(r, (label, value) => `<span>${label} ${value}</span>`);
+    return items && `\n<span class="meta">${items}</span>`;
+  };
+  const addedDetail = r => added(r, pair) + (r.reply !== undefined && r.question?.open
+    ? pair("回答者", r.reply_to === null ? badge(UNKNOWN) : escape(r.reply_to)) : "");
+  const acceptance = r => r.accepted === undefined ? "" : `<h3>検収</h3>${r.acceptance === null ? `<p>${badge(UNKNOWN)}</p>`
+    : !r.acceptance.recorded ? `<p>${accepted(r)}</p>`
+    : `<dl>${pair("現在の版に対して", accepted(r))}${pair("検収時の結果", escape(named(VERDICT, r.acceptance.verdict)[0]))}
+${pair("検収した基準版", `<code>${escape(r.acceptance.base)}</code>`)}${pair("検収した対象版", `<code>${escape(r.acceptance.head)}</code>`)}${pair("検収時刻", time(r.acceptance.at))}</dl>`}`;
+
   const row = r => `<li><a class="row" id="row-${r.key}" href="#run-${r.key}"><strong>${escape(r.title)}</strong>
-<span class="meta"><span>実行 ${badge(named(RUN, r.state))}</span><span>判定 ${badge(named(VERDICT, r.verdict))}</span>
-<span>残枠 ${remaining(r.usage)}</span></span>
+<span class="meta"><span>実行 ${badge(named(RUN, r.state))}</span><span>判定 ${verdict(r)}</span>
+<span>残枠 ${remaining(r.usage)}</span></span>${addedRow(r)}
 <span class="meta dim"><span>${escape(r.project)}</span><span>${escape(r.environment)}</span><span>担当 ${shown(r.worker)}</span><span>最終観測 ${time(r.observed_at)}</span></span>
 ${r.notes.length ? `<span class="meta wait">${r.notes.map(escape).join("。")}</span>` : ""}</a></li>`;
 
@@ -174,22 +253,29 @@ ${interactive ? "" : '<p class="dim">この画面からは返信できません�
 
   const detail = r => `<article class="detail" id="run-${r.key}" tabindex="-1" aria-labelledby="title-${r.key}">
 <p><a href="#row-${r.key}">一覧へ戻る</a></p><h2 id="title-${r.key}">${escape(r.title)}</h2>${notes(r)}
-<dl>${pair("実行状態", badge(named(RUN, r.state)))}${pair("検査判定", badge(named(VERDICT, r.verdict)))}
+<dl>${pair("実行状態", badge(named(RUN, r.state)))}${pair("検査判定", verdict(r))}
 ${pair("接続", badge(named(CONNECTION, r.connection)))}${pair("最終観測", time(r.observed_at))}
 ${pair("案件", escape(r.project))}${pair("担当", shown(r.worker))}${pair("実モデル", shown(r.model))}
 ${pair("環境", `<code>${escape(r.environment)}</code>`)}${pair("セッション", `<code>${escape(r.session)}</code>`)}
-${pair("実行ID", r.run === null ? '<span class="missing">未確認</span>' : `<code>${escape(r.run)}</code>`)}</dl>
+${pair("実行ID", r.run === null ? '<span class="missing">未確認</span>' : `<code>${escape(r.run)}</code>`)}${addedDetail(r)}</dl>
 <h3>質問</h3>${question(r.question)}
 <h3>停止理由と再開条件</h3>${r.stop === null ? `<p>${missing}</p>` : `<dl>${pair("理由", shown(r.stop.reason))}${pair("再開条件", shown(r.stop.resume))}</dl>`}
-<h3>差分</h3>${revision(r.revision)}<h3>残枠</h3>${usage(r.usage)}
+<h3>差分</h3>${revision(r.revision)}${acceptance(r)}<h3>残枠</h3>${usage(r.usage)}
 ${embedded ? "" : `<h3>元の画面</h3><p>${r.origin === null ? missing : `<a href="${escape(r.origin)}" rel="noreferrer">元の画面で開く</a>`}</p>`}</article>`;
 
   const {rows} = board;
   const waiting = rows?.filter(r => r.state === "waiting_reply" || r.question?.open).length;
   const unsure = rows?.filter(r => r.state === null || r.notes.length).length;
+  // Unknown rows are counted apart, so that "none found" is never read as "none".
+  const tally = (label, field, code) => {
+    if (!rows?.length || rows[0][field] === undefined) return "";
+    const known = rows.filter(r => r.fresh && r[field] !== null);
+    const found = known.filter(r => r[field] === code).length, unknown = rows.length - known.length;
+    return `　${label} ${!unknown ? `${found}件` : found ? `${found}件以上（不明 ${unknown}件）` : `不明 ${unknown}件`}`;
+  };
   const summary = board.switched ? "実行が切り替わりました。対象を確認して開き直してください。"
     : rows === null ? "一覧を取得できませんでした。作業がないことを示すものではありません。"
-    : `${rows.length}件　回答待ち ${waiting}件　要確認 ${unsure}件`;
+    : `${rows.length}件　回答待ち ${waiting}件　要確認 ${unsure}件${tally("自分の回答が必要", "reply", "mine")}${tally("検収後に版が変更", "accepted", "changed")}`;
   const list = board.switched ? "" : !rows?.length ? `<p class="empty">${rows ? "表示できる作業はありません。" : "一覧は未取得です。"}</p>`
     : `<ul>${rows.map(row).join("\n")}</ul>`;
   // Mark the open row too, so the list and the detail can be matched on a wide screen.

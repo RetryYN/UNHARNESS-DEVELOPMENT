@@ -1,12 +1,22 @@
 """Replay a repository scan without network access or changes to the real host ledger."""
+from contextlib import closing, redirect_stderr, redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from design_views import ROOT, read
 from instruction_watch import Watch, instant
 import issue_intake as feed
+from inbox import Inbox, Notice, next_check
+from issue_feed import pickup
 from test_instruction_watch import BOTH, Case
 
 REPO = "example/project"
@@ -267,6 +277,321 @@ class Scan(unittest.TestCase):
             watch.started(f"op-{delta}", "fix-61", "worker", c.now + delta)
         task = watch.report()["instructions"][0]["tasks"]["fix-61"]
         self.assertEqual((task["started_display"], task["receipt_to_start_ms"]), (str(c.now + 10), 10))
+
+
+class Recovery(unittest.TestCase):
+    """One run of the documented loop through main(): only a zero exit replaces the previous output."""
+
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.policy, self.saved = Path(folder.name)/"policy.json", Path(folder.name)/"previous.json"
+        self.policy.write_text(json.dumps(dict(repo=REPO, rules=[])), encoding="utf-8")
+        self.rows = {n: issue(n) for n in range(1, 102)}
+        self.known = {}  # Built from detected differences only, never from a checkpoint.
+
+    def change(self, n, second, **values):
+        self.rows.setdefault(n, issue(n)).update(values, updated_at=f"2026-12-28T02:00:{second:02}Z")
+
+    def patrol(self, fail=None, cut=(), served=None, no_pulls=False, state=None, report=None, during=None):
+        """fail and cut name the capture whose Issue pages break off with an error or end early."""
+        rows, turns = served or self.rows, []
+
+        def gh(argv, **options):
+            path = argv[-1]
+            if during and not turns:
+                during()
+            if "/git/ref/" in path:
+                data = {"object": {"sha": BASE}}
+            elif "/pulls?" in path:
+                if no_pulls:
+                    raise subprocess.CalledProcessError(1, argv)
+                data = [[]]
+            elif "--paginate" not in argv:
+                data = [rows[max(rows)]]
+            else:
+                turns.append(path)
+                ordered = [rows[n] for n in sorted(rows)]
+                if fail == len(turns) - 1:
+                    raise subprocess.CalledProcessError(1, argv, output=json.dumps([ordered[:100]]))
+                data = [ordered[:100]] if len(turns) - 1 in cut else [ordered[:100], ordered[100:]]
+            return SimpleNamespace(stdout=json.dumps(data).encode())
+
+        previous = ["--state", str(state)] if state else ["--previous", str(self.saved)] if self.saved.exists() else []
+        previous += ["--report", str(report)] if report else []
+        output, code = StringIO(), 0
+        with patch.object(subprocess, "run", gh), redirect_stdout(output), \
+                patch.object(sys, "argv", ["issue_intake.py", str(self.policy), *previous]):
+            try:
+                feed.main()
+            except SystemExit as stop:
+                code = stop.code
+        self.output = output.getvalue()
+        result = json.loads(self.output)
+        if code == 0 and not state:
+            self.saved.write_text(output.getvalue(), encoding="utf-8")
+            for row in result["detected"]:
+                self.known[str(row["number"])] = {k: row[k] for k in ("url", "state", "updated", "digest")}
+        return code, result
+
+    def events(self, **faults):
+        code, result = self.patrol(**faults)
+        self.assertEqual(code, 0)
+        return [(row["number"], row["event"]) for row in result["detected"]]
+
+    def full(self):
+        rows = [self.rows[n] for n in sorted(self.rows)]
+        snapshot = feed.collect(REPO, lambda path, paged: {"object": {"sha": BASE}} if "/git/ref/" in path
+                                else [[]] if "/pulls?" in path else [rows[-1]] if not paged
+                                else [rows[:100], rows[100:]])
+        return feed.intake(snapshot, {})["checkpoint"]["issues"]
+
+    def test_requests_survive_lost_resent_reversed_and_interrupted_delivery(self):
+        self.assertEqual(self.events(), [(n, "new") for n in range(1, 102)])
+        self.assertEqual(self.known, self.full())
+        self.change(2, 1, state="closed")
+        self.assertEqual(self.events(), [(2, "updated")])
+
+        # No notice reaches the host for a reopening, an edit on page two or an unregistered request.
+        self.change(2, 2, state="open")
+        self.change(101, 3, body="edited")
+        self.change(102, 4)
+        saved = self.saved.read_bytes()
+        for faults in (dict(fail=0), dict(fail=1), dict(cut=(0,)), dict(cut=(1,)), dict(cut=(0, 1))):
+            with self.subTest(**faults):
+                code, result = self.patrol(**faults)
+                self.assertEqual((code, result["status"]), (1, feed.UNKNOWN))
+                self.assertFalse({"checkpoint", "detected", "watch_args"} & result.keys())
+                self.assertEqual(self.saved.read_bytes(), saved)
+        self.assertEqual(self.events(), [(2, "reopened"), (101, "updated"), (102, "new")])
+        self.assertEqual(self.known, self.full())
+
+        # A repeated notice only repeats the patrol. An older response cannot move the position back.
+        self.assertEqual(self.events(), [])
+        older = {**self.rows, 101: issue(101)}
+        saved = self.saved.read_bytes()
+        code, result = self.patrol(served=older)
+        self.assertEqual((code, result["invalid_issues"], result["detected"]), (1, [101], []))
+        self.assertEqual(self.saved.read_bytes(), saved)
+        self.assertEqual(self.events(), [])
+
+        # The notice feed refuses reverse order until it is rebuilt; the host's deadline stays.
+        ask, answer = Notice("ask", 10, "owner", ("worker",)), Notice("answer", 20, "worker", answers=("ask",))
+        inbox = Inbox("request 2")
+        inbox.push("request 2", 0, ask)
+        self.assertEqual(inbox.push("request 2", 0, ask), ())
+        inbox = Inbox("request 2")
+        for cursor, event in ((1, answer), (0, ask)):
+            with self.assertRaises(ValueError):
+                inbox.push("request 2", cursor, event)
+        with self.assertRaises(ValueError):
+            inbox.snapshot()
+        self.assertEqual(next_check(60), 60)
+        inbox = Inbox("request 2")
+        inbox.push("request 2", 0, ask)
+        self.assertEqual(inbox.waiting(30), {("ask", "worker"): 20})
+        self.assertEqual(inbox.push("request 2", 1, answer), (("ask", "worker"),))
+        self.assertEqual(inbox.push("request 2", 1, answer), ())
+        self.assertEqual(inbox.waiting(30), {})
+
+        # Comments stay unread until the host records them, however they are delivered.
+        url = self.rows[2]["html_url"]
+        first, second = (dict(id=n, html_url=f"{url}#issuecomment-{n}", user={"login": "owner"},
+                              created_at=f"2026-12-28T02:01:0{n}Z", body=f"request {n}") for n in (1, 2))
+        seen = pickup(url, self.rows[2], [first])["unread"]
+        missed = pickup(url, self.rows[2], [first, second], seen=seen)["unread"]
+        self.assertEqual(list(missed), [second["html_url"]])
+        self.assertEqual(pickup(url, self.rows[2], [second, first, second], seen=seen)["unread"], missed)
+        with self.assertRaises(ValueError):  # Two versions of one comment across pages.
+            pickup(url, self.rows[2], [first, second, dict(second, body="edited")], seen=seen)
+        self.assertEqual(pickup(url, self.rows[2], [first, second], seen=seen)["unread"], missed)
+        edited = pickup(url, self.rows[2], [dict(first, body="edited"), second], seen={**seen, **missed})
+        self.assertEqual(list(edited["unread"]), [first["html_url"]])
+
+
+    def refused(self, previous):
+        """Offer an output as the position: nothing may be detected from it or saved."""
+        self.saved.write_text(previous, encoding="utf-8")
+        code, result = self.patrol()
+        self.assertEqual((code, result["status"], result.get("reason")),
+                         (1, feed.UNKNOWN, "previous output did not succeed"))
+        self.assertFalse({"checkpoint", "detected", "watch_args"} & result.keys())
+        self.assertEqual(self.saved.read_text(encoding="utf-8"), previous)
+
+    def test_failed_intake_output_is_not_a_position(self):
+        self.events()
+        success = self.saved.read_text(encoding="utf-8")
+        self.change(1, 9, body="edited")
+        code, result = self.patrol(served={**self.rows, 2: dict(issue(2), updated_at="2026-12-28T01:11:08Z")})
+        self.assertEqual((code, result["invalid_issues"], [r["number"] for r in result["detected"]]), (1, [2], [1]))
+        failed = self.output
+        self.refused(failed)
+        self.refused(self.output)  # The refusal itself is not a position either.
+        self.saved.write_text(success, encoding="utf-8")
+        self.assertEqual(self.events(), [(1, "updated")])
+
+    def test_failed_pull_reconciliation_output_is_not_a_position(self):
+        self.events()
+        success = self.saved.read_text(encoding="utf-8")
+        self.change(1, 9, body="edited")
+        code, result = self.patrol(no_pulls=True)
+        self.assertEqual((code, result["status"], [r["number"] for r in result["detected"]]), (1, "ok", [1]))
+        self.refused(self.output)
+        for field in ("missing_pulls", "invalid_rows"):
+            with self.subTest(field=field):
+                output = json.loads(success)
+                output["integration"][field] = [3]
+                self.refused(json.dumps(output))
+        self.saved.write_text(success, encoding="utf-8")
+        self.assertEqual(self.events(), [(1, "updated")])
+
+    def accept(self, state, mark):
+        output, code = StringIO(), 0
+        argv = ["issue_intake.py", str(self.policy), "--state", str(state), "--accept", mark]
+        with patch.object(subprocess, "run", side_effect=AssertionError("network")), redirect_stdout(output), \
+                patch.object(sys, "argv", argv):
+            try:
+                feed.main()
+            except SystemExit as stop:
+                code = stop.code
+        return code, json.loads(output.getvalue())
+
+    def offered(self, state, **faults):
+        code, result = self.patrol(state=state, **faults)
+        self.assertEqual(code, 0)
+        return result["receipt"], [(row["number"], row["event"]) for row in result["detected"]]
+
+    def test_saved_position_offers_a_lost_output_again_until_it_is_accepted(self):
+        state = self.saved.with_name("position.sqlite3")
+        everything = [(n, "new") for n in range(1, 102)]
+        first, rows = self.offered(state)
+        self.assertEqual(rows, everything)
+        self.assertEqual(self.offered(state), (first, everything))  # Lost before use, so nothing is skipped.
+        self.change(2, 1, body="edited")
+        newer, rows = self.offered(state)
+        self.assertEqual(rows, [(1, "new"), (2, "new"), *everything[2:]])
+        code, result = self.accept(state, first)  # It never showed the edit of #2.
+        self.assertEqual((code, result["status"], result["reason"]), (1, feed.UNKNOWN, "not the newest offered output"))
+        self.assertEqual(self.offered(state), (newer, everything))
+        for _ in range(2):  # The reply to the first acceptance may be lost.
+            self.assertEqual(self.accept(state, newer), (0, dict(status="ok", accepted=newer)))
+        self.assertEqual(self.offered(state), (newer, []))
+        self.change(2, 2, state="closed")
+        last, rows = self.offered(state)
+        self.assertEqual(rows, [(2, "updated")])
+        self.assertEqual(self.accept(state, newer)[0], 0)  # A repeat neither moves nor drops the newer offer.
+        self.assertEqual(self.accept(state, last)[0], 0)
+        self.assertEqual(self.offered(state), (last, []))
+
+    def test_saved_position_matches_handing_over_outputs(self):
+        state = self.saved.with_name("position.sqlite3")
+        for step in (None, (2, 1, dict(state="closed")), (2, 2, dict(state="open")), (102, 3, {}), None):
+            if step:
+                self.change(step[0], step[1], **step[2])
+            _, by_hand = self.patrol()
+            _, kept = self.patrol(state=state)
+            self.accept(state, kept.pop("receipt"))
+            self.assertEqual({k: v for k, v in kept.items() if k != "timing"},
+                             {k: v for k, v in by_hand.items() if k != "timing"})
+
+    def test_saved_position_survives_failures(self):
+        state = self.saved.with_name("position.sqlite3")
+        mark, _ = self.offered(state)
+        self.change(1, 9, body="edited")
+        stale = {**self.rows, 2: dict(issue(2), updated_at="2026-12-28T01:11:08Z")}
+        for faults in (dict(fail=0), dict(cut=(1,)), dict(no_pulls=True)):
+            with self.subTest(**faults):
+                code, result = self.patrol(state=state, **faults)
+                self.assertEqual((code, "receipt" in result), (1, False))
+        self.assertEqual(self.accept(state, mark)[0], 0)  # A failure keeps the earlier offer.
+        code, result = self.patrol(state=state, served=stale)
+        self.assertEqual((code, "receipt" in result), (1, False))
+        self.assertEqual(self.offered(state)[1], [(1, "updated")])
+
+    def test_acceptance_during_a_scan_is_not_undone(self):
+        state = self.saved.with_name("position.sqlite3")
+        mark, _ = self.offered(state)
+        code, result = self.patrol(state=state, during=lambda: self.accept_once(state, mark))
+        self.assertEqual((code, result["status"], "receipt" in result), (0, "ok", True))
+        self.assertEqual(self.offered(state), (mark, []))
+        self.change(1, 9, body="edited")
+        code, result = self.patrol(state=state)
+        taken = result["receipt"]
+        with patch.object(feed.Position, "load", lambda p: (None, dict(timing={}))):
+            code, result = self.patrol(state=state)  # It read the position before the first acceptance.
+        self.assertEqual((code, result["status"], result["reason"]),
+                         (1, feed.UNKNOWN, "position changed during the scan"))
+        self.assertNotIn("receipt", result)
+        self.assertEqual(self.accept(state, taken)[0], 0)
+
+    def accept_once(self, state, mark):
+        position = feed.Position(state, REPO)
+        if position.load()[0] is None:
+            position.accept(mark)
+
+    def test_damaged_or_foreign_position_is_refused_and_kept(self):
+        state = self.saved.with_name("position.sqlite3")
+        mark, _ = self.offered(state)
+        good = state.read_bytes()
+        with closing(sqlite3.connect(state)) as db, db:
+            db.execute("update position set data=replace(data,'\"last\": 101','\"last\": 1')")
+        edited = state.read_bytes()
+        self.assertNotEqual(edited, good)
+        for content in (b"not a database, and long enough to be read as one" * 30, edited):
+            state.write_bytes(content)
+            code, result = self.patrol(state=state)
+            self.assertEqual((code, result["status"]), (1, feed.UNKNOWN))
+            self.assertFalse({"detected", "checkpoint", "receipt"} & result.keys())
+            self.assertEqual(self.accept(state, mark)[0], 1)
+            self.assertEqual(state.read_bytes(), content)
+        state.write_bytes(good)
+        self.policy.write_text(json.dumps(dict(repo="example/other", rules=[])), encoding="utf-8")
+        self.assertEqual(self.accept(state, mark)[0], 1)
+        missing = state.with_name("missing.sqlite3")
+        self.assertEqual((self.accept(missing, mark)[0], missing.exists()), (1, False))
+
+    def test_timing_is_kept_without_acceptance_and_survives_a_broken_measurement(self):
+        position = feed.Position(self.saved.with_name("position.sqlite3"), REPO)
+        point = dict(repo=REPO, issues={}, last=0, gaps=[])
+        mark = position.offer(None, point, dict(observed_ms=5), False)
+        self.assertEqual(position.load(), (None, dict(timing=dict(observed_ms=5))))
+        position.accept(mark)
+        self.assertEqual(position.load(), (mark, dict(checkpoint=point, timing=dict(observed_ms=5))))
+        state = self.saved.with_name("live.sqlite3")
+        with patch.object(feed, "timing", lambda *args: dict(repo=REPO, observed_ms=7)):
+            self.offered(state)
+        with patch.object(feed, "timing", return_value=dict(status=feed.UNKNOWN)) as measure:
+            self.offered(state)
+        self.assertEqual(measure.call_args.args[3], dict(repo=REPO, observed_ms=7))
+        self.assertEqual(feed.Position(state, REPO).load()[1]["timing"], dict(repo=REPO, observed_ms=7))
+
+    def test_position_moves_alone_when_nothing_is_detected(self):
+        state = self.saved.with_name("position.sqlite3")
+        first, _ = self.offered(state)
+        self.accept(state, first)
+        self.rows[102] = dict(issue(102), state="closed", pull_request={}, html_url=f"https://github.com/{REPO}/pull/102")
+        mark, rows = self.offered(state)
+        self.assertNotEqual(mark, first)
+        self.assertEqual((rows, feed.Position(state, REPO).load()[0]), ([], mark))
+
+    def test_interrupted_change_leaves_the_position(self):
+        position = feed.Position(self.saved.with_name("position.sqlite3"), REPO)
+        mark = position.offer(None, dict(repo=REPO, issues={}, last=0, gaps=[]), {}, True)
+
+        def broken(db, rows):
+            db.execute("delete from position")
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            position._change(broken)
+        self.assertEqual(position.load()[0], mark)
+
+    def test_position_arguments_exclude_replay_and_hand_over(self):
+        for extra in (["--state", "s", "--previous", "p"], ["--state", "s", "--snapshot", "p"], ["--accept", "r"],
+                      ["--state", "s", "--accept", "r", "--report", "p"]):
+            with self.subTest(extra), patch.object(sys, "argv", ["issue_intake.py", str(self.policy), *extra]), \
+                    redirect_stderr(StringIO()), self.assertRaises(SystemExit) as stop:
+                feed.main()
+            self.assertEqual(stop.exception.code, 2)
 
 
 class Integration(unittest.TestCase):

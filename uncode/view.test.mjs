@@ -140,3 +140,140 @@ test("Ambiguous or inconsistent input is rejected", () => {
     change("run-102", {question: {open: true, id: "question-7", text: "x"}})];
   for (const s of bad) assert.throws(() => page(s));
 });
+
+const SHA = n => String(n).repeat(40);
+const accept = patch => ({recorded: true, verdict: "pass", base: SHA(1), head: SHA(2), at: "2026-12-27T23:00:00Z", ...patch});
+const summary = html => html.match(/<h1>作業一覧<\/h1><p>([^<]*)/)[1];
+const plain = html => html.replace(/<[^>]*>/g, "");
+const item = (html, run, snapshot, label) => {
+  const {row, detail} = section(html, run, snapshot);
+  const inRow = row.match(new RegExp(`<span>${label} <span class="badge (\\w+)">([^<]*)`));
+  const inDetail = detail.match(new RegExp(`<dt>${label}</dt><dd><span class="badge (\\w+)">([^<]*)`));
+  assert.deepEqual(inRow?.slice(1), inDetail?.slice(1));
+  return inRow && `${inRow[1]}:${inRow[2]}`;
+};
+const one = (run, patch, top = {}) => {
+  const s = {...change(run, patch), ...top};
+  s.sessions = s.sessions.filter(r => r.run === run);
+  return s;
+};
+const label = (s, name) => item(page(s), s.sessions[0].run, s, name);
+
+test("Input without the new items shows none of them", () => {
+  const html = page(sample());
+  assert.doesNotMatch(html, /自分の回答|次の担当|検収|不明/);
+  assert.equal(summary(html), "4件　回答待ち 1件　要確認 1件");
+  for (const r of readBoard(sample()).rows)
+    for (const k of ["fresh", "reply", "reply_to", "next", "acceptance", "accepted"]) assert.ok(!Object.hasOwn(r, k));
+});
+
+test("Only a question addressed to the viewer needs the viewer's reply", () => {
+  const cases = [["run-102", {reply_to: "alice"}, "alice", "wait:必要"],
+    ["run-102", {reply_to: "bob"}, "alice", "idle:自分以外が回答"],
+    ["run-102", {reply_to: null}, "alice", "missing:不明"], ["run-102", {reply_to: "alice"}, null, "missing:不明"],
+    ["run-102", {reply_to: null}, null, "missing:不明"], ["run-102", {}, "alice", "missing:不明"],
+    ["run-102", {reply_to: "alice", question: null}, "alice", "missing:不明"],
+    ["run-102", {reply_to: "alice", question: {open: false}}, "alice", "missing:不明"],
+    ["run-101", {reply_to: "alice"}, "alice", "idle:不要"]];
+  for (const [run, patch, viewer, expected] of cases)
+    assert.equal(label(one(run, patch, {viewer}), "自分の回答"), expected, JSON.stringify([patch, viewer]));
+  assert.equal(label(one("run-102", {reply_to: "alice"}), "自分の回答"), "missing:不明");
+});
+
+test("The viewer's own questions come first and unknown ones are counted apart", () => {
+  const s = {...change("run-102", {reply_to: "bob"}), viewer: "alice"};
+  const mine = s.sessions.find(r => r.run === "run-201");
+  Object.assign(mine, {state: "waiting_reply", question: {open: true, id: "q", version: "1", text: "x"}, reply_to: "alice"});
+  assert.deepEqual(runs(s).slice(0, 2), ["run-201", "run-102"]);
+  assert.match(summary(page(s)), /自分の回答が必要 1件以上（不明 1件）$/);
+  mine.reply_to = "bob";
+  assert.match(summary(page(s)), /自分の回答が必要 不明 1件$/);
+  s.sessions = s.sessions.filter(r => r.run !== "run-202");
+  assert.match(summary(page(s)), /自分の回答が必要 0件$/);
+});
+
+test("An unknown item on a current observation is counted as unknown", () => {
+  const s = one("run-102", {reply_to: null, acceptance: null}, {viewer: "alice"});
+  assert.match(summary(page(s)), /自分の回答が必要 不明 1件　検収後に版が変更 不明 1件$/);
+});
+
+test("The next owner, no owner and an unknown owner are distinct", () => {
+  const cases = [[{assigned: true, name: "claude"}, "idle:claude"], [{assigned: false}, "idle:担当なし"], [null, "missing:不明"]];
+  for (const [next, expected] of cases) assert.equal(label(one("run-101", {next}), "次の担当"), expected);
+  // A row that lacks an item its neighbour has is unknown.
+  const s = change("run-101", {next: {assigned: false}});
+  assert.equal(item(page(s), "run-201", s, "次の担当"), "missing:不明");
+});
+
+test("An acceptance counts for the current version only when both versions match", () => {
+  const cases = [[accept(), "good:合格（現在の版）"], [accept({verdict: "fail"}), "bad:不合格（現在の版）"],
+    [accept({verdict: null}), "missing:未取得（現在の版）"], [accept({at: null}), "good:合格（現在の版）"],
+    [accept({head: SHA(9)}), "wait:検収後に版が変更"], [accept({base: SHA(9)}), "wait:検収後に版が変更"],
+    // The order of the two versions is not known.
+    [accept({head: SHA(9), at: null}), "missing:不明"],
+    [accept({head: SHA(9), at: "2026-12-27T23:59:50Z"}), "missing:不明"],
+    [{recorded: false}, "idle:未検収"], [null, "missing:不明"]];
+  for (const [acceptance, expected] of cases)
+    assert.equal(label(one("run-101", {acceptance}), "検収"), expected, JSON.stringify(acceptance));
+  assert.equal(label(one("run-101", {acceptance: accept(), revision: null}), "検収"), "missing:不明");
+  assert.equal(label(one("run-101", {acceptance: accept({head: SHA(9)}), observed_at: null}), "検収"), "missing:不明");
+});
+
+test("An outdated acceptance leaves no current pass beside a completed run", () => {
+  const s = one("run-101", {state: "completed", verdict: "pass", acceptance: accept({head: SHA(9)})});
+  const html = page(s), {row, detail} = section(html, "run-101", s);
+  for (const shown of [row, detail]) {
+    assert.doesNotMatch(shown, /badge good|現在の版）/);
+    assert.match(shown, /合格（対象の版は未確認）/);
+    assert.match(shown, /検収後に版が変わりました/);
+  }
+  assert.ok(part(detail, "検収").includes(SHA(9)));
+  assert.match(summary(html), /要確認 1件　検収後に版が変更 1件$/);
+  // A missing verdict stays missing, and an old observation cannot say what the current version is.
+  s.sessions[0].verdict = null;
+  assert.match(section(page(s), "run-101", s).row, /判定 <span class="badge missing">未取得</);
+  s.sessions[0].observed_at = "2026-12-27T23:30:00Z";
+  assert.equal(label(s, "検収"), "missing:不明（最終観測時は「検収後に版が変更」）");
+  assert.doesNotMatch(page(s), /検収後に版が変わりました/);
+});
+
+test("A value from an old or cut-off observation is not shown as current", () => {
+  const values = {reply_to: "alice", next: {assigned: false}, acceptance: accept()};
+  for (const gap of [{observed_at: "2026-12-27T22:00:00Z"}, {observed_at: null}, {connection: "disconnected"}]) {
+    const s = one("run-101", {...values, ...gap}, {viewer: "alice"});
+    assert.equal(label(s, "自分の回答"), "missing:不明（最終観測時は「不要」）");
+    assert.equal(label(s, "次の担当"), "missing:不明（最終観測時は「担当なし」）");
+    assert.equal(label(s, "検収"), "missing:不明（最終観測時は「合格」）");
+    assert.match(summary(page(s)), /自分の回答が必要 不明 1件　検収後に版が変更 不明 1件$/);
+  }
+});
+
+test("New items on work outside the scope change nothing on the page", () => {
+  const s = sample();
+  s.scope.projects = ["demo-app"];
+  const expected = page(s);
+  Object.assign(s.sessions.find(r => r.run === "run-201"),
+    {reply_to: "secret", next: {assigned: true, name: "secret"}, acceptance: "invalid"});
+  assert.equal(page(s), expected);
+});
+
+test("New items add no action, and their text cannot become markup", () => {
+  const evil = `"><img src=x onerror="a()"><script>`;
+  const s = one("run-102", {reply_to: evil, next: {assigned: true, name: evil},
+    acceptance: accept({verdict: evil, base: evil, head: evil})}, {viewer: evil});
+  for (const revision of [s.sessions[0].revision, {base: evil, head: evil, files: null}]) {
+    s.sessions[0].revision = revision;
+    const html = page(s);
+    assert.doesNotMatch(html, /<(script|form|button|input|textarea|iframe|img|link)\b/i);
+    assert.ok(!plain(html).includes("onerror=\""));
+    assert.deepEqual([...html.matchAll(/href="([^#"][^"]*)"/g)].map(m => m[1]), ["https://example.invalid/session-2"]);
+  }
+});
+
+test("Malformed new items are rejected", () => {
+  for (const patch of [{reply_to: ""}, {next: {}}, {next: {assigned: true}}, {next: {assigned: false, name: "x"}},
+    {next: {assigned: true, name: " "}}, {acceptance: {recorded: true}}, {acceptance: {recorded: false, head: "x"}},
+    {acceptance: accept({head: ""})}, {acceptance: accept({at: "2026-12-28T00:00:01Z"})}, {owner: "x"}])
+    assert.throws(() => page(change("run-101", patch)), undefined, JSON.stringify(patch));
+  assert.throws(() => page({...sample(), viewer: ""}));
+});

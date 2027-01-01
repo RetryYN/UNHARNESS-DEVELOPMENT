@@ -569,6 +569,44 @@ class HostLoop(unittest.TestCase):
             ).fetchall() if exists else []
         self.assertEqual(rows, [])
 
+    def test_permit_deadline_seen_during_recheck_cannot_be_undone(self):
+        from runtime import transaction
+        self._setup_roadmap_five_tasks()
+        self.case.data["live"]["A"]["expires"] = 20
+        self.case.save()
+        host = self.g.host
+        mandate = self.make_mandate(expires=400)
+        with patch.object(host, "clock", side_effect=(11, 11, 20, 19)):
+            result = supervisor.materialize_permits(host, (mandate,))
+        with transaction(host.path) as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+            ).fetchone()
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall() if exists else []
+        self.assertEqual(rows, [])
+        self.assertEqual(result, ({}, {}))
+
+    def test_recheck_rollback_keeps_unexpired_request(self):
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        self.case.data["live"]["A"]["expires"] = 20
+        self.case.data["live"]["C"]["expires"] = 21
+        self.case.save()
+        host = self.g.host
+        mandates = (self.make_mandate(expires=400),
+                    self.make_mandate(id="m2", features=("F-019",), expires=400))
+        with patch.object(host, "clock", side_effect=(11, 11, 20, 19)):
+            permits, _ = supervisor.materialize_permits(host, mandates)
+        self.assertEqual([permit.deadline for permit in permits.values()], [21])
+        with transaction(host.path) as db:
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall()
+        self.assertEqual([row[0] for row in rows], ["C"])
+
     def test_mandate_recheck_rejects_clock_regression_and_expired_permit(self):
         self._setup_roadmap_five_tasks()
         mandate = self.make_mandate(expires=400)

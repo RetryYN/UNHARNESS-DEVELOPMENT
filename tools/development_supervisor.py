@@ -600,8 +600,11 @@ def materialize_permits(host, mandates, *, permits=None):
                 # Re-read the authoritative collection after taking the write lock.
                 # A selected mandate is valid only if that same object is still present.
                 selected_mandates = {m.id: m for m in mandated_ops.values()}
-                rechecked = _valid_mandates(mandates, host.clock())
+                recheck_at = host.clock()
+                rechecked = _valid_mandates(mandates, recheck_at)
                 checked_at = host.clock()
+                # A deadline reached before a callback stays expired if the clock rolls back.
+                deadline_at = max(recheck_at, checked_at)
                 valid_ids = {
                     m.id for m in rechecked
                     if selected_mandates.get(m.id) is m
@@ -615,7 +618,7 @@ def materialize_permits(host, mandates, *, permits=None):
                     fresh_grants = fresh_live.get("grants") if isinstance(fresh_live, dict) else None
                     if (
                         m.id not in valid_ids
-                        or not checked_at < generated[op].deadline
+                        or not deadline_at < generated[op].deadline
                         or not isinstance(fresh_live, dict)
                         or not isinstance(fresh_snap, dict)
                         or fresh_snap.get("run") != run

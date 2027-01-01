@@ -1,0 +1,329 @@
+"""Synthetic GUI ledger to the real UNCODE page. Needs Node.js, no browser, network or account."""
+from contextlib import closing, redirect_stderr
+from dataclasses import replace
+from hashlib import sha256
+import io
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import test_development_gui as development
+from test_development_gui import gui
+
+with patch("sys.path", [str(Path(gui.__file__).parent), *__import__("sys").path]):
+    import uncode_snapshot as bridge
+from gui_relay import ReceiptDelegation, Supervisor, Transfer
+from runtime import transaction
+
+ROOT = Path(__file__).resolve().parents[1]
+IDS = gui.TASK.tenant, gui.TASK.contract
+PROJECT = gui.TASK.project
+# The real reader and page in one process. test_command also runs the two commands of the README.
+READ = """import {readFileSync} from "node:fs"; import {readBoard, render} from "./uncode/view.mjs";
+const board = readBoard(JSON.parse(readFileSync(0, "utf8")));
+console.log(JSON.stringify([board.rows, render(board)]));"""
+
+
+def node(*args, **kw):
+    return subprocess.run(["node", *args], cwd=ROOT, check=True, capture_output=True, **kw).stdout
+
+
+class Page(unittest.TestCase):
+    """Shared steps. It has no test of its own."""
+    def relay(self):
+        g = gui.Relay()
+        self.addCleanup(g.doCleanups)
+        g.setUp()
+        return g
+
+    def snap(self, g, *projects, now=None):
+        before = sha256(g.path.read_bytes()).digest(), sorted(p.name for p in g.path.parent.iterdir())
+        data = bridge.snapshot(g.path, *IDS, projects or (PROJECT,), "pc-1",
+                               clock=lambda: g.now if now is None else now)
+        self.assertEqual((sha256(g.path.read_bytes()).digest(),
+                          sorted(p.name for p in g.path.parent.iterdir())), before)
+        return data
+
+    def page(self, g, *projects, now=None):
+        """Rows by title and the list part of each row in the HTML."""
+        source = json.dumps(self.snap(g, *projects, now=now)).encode()
+        rows, text = json.loads(node("--input-type=module", "-e", READ, input=source))
+        rows = {r["title"]: r for r in rows}
+        shown = {title: text.split(f'id="row-{row["key"]}"')[1].split("</li>")[0] for title, row in rows.items()}
+        return rows, shown, text
+
+
+class Work(Page):
+    def setUp(self):
+        self.g = self.relay()
+
+    def offer(self, op, **kw):
+        task = gui.task_for(op)
+        self.g.offer(task, brief=replace(gui.BRIEF, request=op, remaining=op), **kw)
+        return task
+
+    def submit(self, op):
+        task = self.offer(op)
+        run = self.g.take("ag", task)
+        self.g.ui["ag"].report(op, 1, run, "done", "proof")
+        return run
+
+    def confirm(self, op):
+        run = self.submit(op)
+        self.g.host.confirm(op, 1, target="tree1", run=run, evidence="proof", observed=("ag", "gemini"),
+                            decision="done", actuals={replace(gui.WEEK, source="ag"): 2})
+        return run
+
+    def stop(self, op):
+        run = self.g.take("ag", self.offer(op))
+        self.g.host.record_stop(op, 1, target="tree1", run=run, observed=("ag", "gemini"), reason="limit",
+                                evidence="sealed", checkpoint="tree1", remaining=op + "-rest", contributors=(),
+                                actuals={replace(gui.WEEK, source="ag"): 1}, terminated=True,
+                                children_terminated=True, edits_saved=True)
+
+    def test_phases_and_who_acts_next(self):
+        self.offer("prepared", defer=True)
+        self.offer("offered")
+        ag = self.g.ui["ag"]
+        self.offer("acknowledged")
+        ag.ack(next(n["seq"] for n in ag.listen() if n["operation"] == "acknowledged"))
+        self.g.take("ag", self.offer("started"))
+        self.submit("submitted")
+        run = self.confirm("confirmed")
+        self.g.source.receive("received", 1, self.confirm("received"), "proof")
+        self.stop("stopped")
+        rows, shown, text = self.page(self.g)
+        self.assertEqual({k: (r["state"], r["next"] and r["next"].get("name", "-")) for k, r in rows.items()}, {
+            "prepared": ("queued", "codex"), "offered": ("queued", "ag"), "acknowledged": ("assigned", "ag"),
+            "started": ("running", "ag"), "submitted": ("reconciling", None), "confirmed": ("completed", "codex"),
+            "received": ("completed", None), "stopped": ("stopped", "-")})
+        for op, label in (("offered", "待機中"), ("started", "実行中"), ("stopped", "停止済み")):
+            self.assertIn(label, shown[op])
+        self.assertIn("担当なし", shown["stopped"])
+        self.assertEqual(rows["confirmed"]["run"], run)
+        self.assertEqual(rows["stopped"]["stop"], dict(reason="limit", resume="handoff", confirmed=True))
+        self.assertTrue(all(r["fresh"] and r["worker"] == "ag" for r in rows.values()))
+        # Receipt alone names no version, so it is neither accepted nor unaccepted.
+        self.assertEqual({k for k, r in rows.items() if r["accepted"] is None}, {"received"})
+        self.assertEqual({r["accepted"] for k, r in rows.items() if k != "received"}, {"none"})
+        # The ledger never records a question to a person. It must not read as "no reply needed".
+        self.assertEqual({(r["question"], r["reply"], r["model"], r["usage"]) for r in rows.values()},
+                         {(None, None, None, None)})
+        self.assertIn("自分の回答が必要 不明 8件", text)
+
+    def test_run_in_progress_is_only_as_fresh_as_its_start(self):
+        self.g.take("ag", self.offer("started"))
+        self.offer("offered")
+        rows, shown, _ = self.page(self.g, now=609)
+        self.assertEqual({r["connection"] for r in rows.values()}, {"connected"})
+        self.assertEqual(rows["started"]["observed_at"], "1970-01-01T00:00:00.011Z")
+        rows, shown, _ = self.page(self.g, now=11 + 900_001)
+        self.assertIn("観測が古く", shown["started"])
+        self.assertEqual(rows["started"]["connection"], "disconnected")
+
+    def test_a_replaced_connection_is_disconnected_until_submission(self):
+        self.g.take("ag", self.offer("started"))
+        self.confirm("confirmed")
+        self.g.host.bind(gui.Peer("ag", 2), gui.candidate("ag", gui.TASK).route, "gemini", 610)
+        rows, _, _ = self.page(self.g)
+        self.assertEqual({k: r["connection"] for k, r in rows.items()},
+                         {"started": "disconnected", "confirmed": "connected"})
+
+    def test_unstarted_work_past_its_deadline(self):
+        self.offer("one")
+        self.g.now = 600
+        row = self.page(self.g)[0]["one"]
+        self.assertEqual((row["state"], row["next"], row["stop"]["reason"]), ("reconciling", None, "expired-unsettled"))
+        self.g.host.expire("one", 1, unused_proof="unused")
+        rows, shown, _ = self.page(self.g)
+        self.assertEqual((rows["one"]["worker"], rows["one"]["next"]), (None, dict(assigned=False)))
+        self.assertIn("未対応の値（expired）", shown["one"])
+        self.assertIn("担当なし", shown["one"])
+
+    def test_switch_shows_only_the_current_assignment(self):
+        self.offer("one")
+        self.g.offer(gui.task_for("one"), "claude", replace(gui.BRIEF, request="one", remaining="one"),
+                     switch=Transfer(1, "limit", "unused", "rest"))
+        rows, _, _ = self.page(self.g)
+        self.assertEqual({k: r["worker"] for k, r in rows.items()}, {"one": "claude"})
+
+    def test_assigned_remainder_names_nobody_twice(self):
+        self.stop("one")
+        self.g.offer(gui.task_for("two"), "claude",
+                     replace(gui.BRIEF, request="one", remaining="one-rest", previous="one"))
+        rows, _, _ = self.page(self.g)
+        self.assertEqual((rows["one"]["next"], rows["two"]["next"]), (None, dict(assigned=True, name="claude")))
+
+    def test_delegated_receipt(self):
+        run = self.confirm("one")
+        recipient = self.g.ui["claude"].peer
+        grant = ReceiptDelegation(self.g.host.ids, "one", "codex", "one", 1, "tree1", run, "proof",
+                                  recipient, "owner", "approval", 90)
+        host = self.g.reopen(verify_receipt_delegation=(grant,).__contains__)
+        self.g.now = 12
+        host.delegate_receipt(grant)
+        who = lambda **kw: self.page(self.g, **kw)[0]["one"]["next"]
+        self.assertEqual(who(), dict(assigned=True, name="claude"))
+        self.assertEqual(who(now=11), dict(assigned=False))  # Not active before it was granted.
+        self.assertEqual(who(now=90), dict(assigned=False))  # Never back to the former receiver.
+        host.revoke_receipt(grant)
+        self.assertEqual(who(), dict(assigned=False))
+
+    def test_outside_the_scope_leaves_no_trace(self):
+        self.offer("one")
+        for ids in (("other-org", IDS[1], PROJECT), (IDS[0], "other-plan", PROJECT), (*IDS, "secret-app")):
+            host = Supervisor(self.g.host.ledger, *ids, verify=lambda j: True, clock=lambda: 11)
+            for actor, (_, family) in gui.ACTORS.items():
+                host.bind(gui.Peer(actor, 1), gui.candidate(actor, gui.TASK).route, family, 610)
+            with transaction(self.g.path) as db:  # Same record under another scope, with an unreadable detail.
+                data = json.loads(db.execute("SELECT data FROM gui_jobs WHERE operation='one'").fetchone()[0])
+                data.update(operation="secret-op", phase="broken")
+                db.execute("INSERT INTO gui_jobs VALUES(?,?,1,?,?)",
+                           (host.scope, "secret-op", "-".join(ids), json.dumps(data)))
+        expected = self.snap(self.g)
+        self.assertEqual([s["title"] for s in expected["sessions"]], ["one"])
+        self.assertNotRegex(json.dumps(expected), "secret|other")
+        _, _, text = self.page(self.g)
+        self.assertIn("1件　回答待ち", text)
+        self.assertNotRegex(text, "secret|other-")
+        self.g.host.revoke(self.g.ui["ag"].peer)  # The same worker is still connected elsewhere.
+        self.assertEqual(self.snap(self.g)["sessions"][0]["connection"], "disconnected")
+
+    def test_same_operation_name_in_two_projects(self):
+        self.offer("one")
+        host = Supervisor(self.g.host.ledger, *IDS, "app-2", verify=lambda j: True, clock=lambda: 11)
+        for actor, (_, family) in gui.ACTORS.items():
+            host.bind(gui.Peer(actor, 1), gui.candidate(actor, gui.TASK).route, family, 610)
+        self.assertEqual(len(self.snap(self.g, PROJECT, "app-2")["sessions"]), 1)
+        task = replace(gui.task_for("one"), project="app-2")
+        host.schedule(self.g.source.peer, gui.BRIEF, task, [gui.candidate("ag", task)])
+        sessions = self.snap(self.g, PROJECT, "app-2")["sessions"]
+        self.assertEqual([s["project"] for s in sessions], [PROJECT, "app-2"])
+        self.page(self.g, PROJECT, "app-2")  # The reader rejects a duplicate session.
+
+    def run_main(self, ledger, *projects, output=None):
+        output = output or self.g.path.with_name("out.json")
+        error = io.StringIO()
+        with redirect_stderr(error), patch.object(bridge, "now_ms", lambda: 11):
+            code = bridge.main([str(ledger), str(output), *IDS, *(projects or (PROJECT,)), "--environment", "pc-1"])
+        return code, error.getvalue(), output
+
+    def test_command_and_failures_never_look_like_an_empty_list(self):
+        self.offer("one")
+        ledger = self.g.path
+        def refused(path, *projects, **kw):
+            code, error, output = self.run_main(path, *projects, **kw)
+            self.assertEqual(code, 1)
+            self.assertIn("snapshot not written", error)
+            return error, output
+        original = ledger.read_bytes()
+        broken = ledger.with_name("broken")
+        cases = {"text": b"not a ledger" * 100, "empty": b"", "cut": original[:len(original) // 2]}
+        for name, content in cases.items():
+            with self.subTest(name):
+                broken.write_bytes(content)
+                self.assertFalse(refused(broken)[1].exists())
+                self.assertEqual(broken.read_bytes(), content)
+        missing = ledger.with_name("missing")
+        refused(missing)
+        self.assertFalse(missing.exists())
+        error, output = refused(ledger, PROJECT, "unknown-app")  # A misspelled project is not an empty one.
+        self.assertFalse(output.exists())
+        refused(ledger, output=ledger)  # The output can never replace the ledger.
+        self.assertEqual(ledger.read_bytes(), original)
+        side = ledger.with_name(ledger.name + ".watch")
+        side.touch()
+        refused(ledger)
+        side.unlink()
+        broken.write_bytes(original)
+        with closing(sqlite3.connect(broken)) as db, db:
+            db.execute("CREATE TABLE watch_pair(id)")  # Its second ledger is gone.
+        refused(broken)
+        refused(ledger, PROJECT, PROJECT)
+        for name in ("", " pc-1"):
+            with self.assertRaisesRegex(ValueError, "environment"):
+                bridge.snapshot(ledger, *IDS, [PROJECT], name)
+        for change in ("data='{\"secret'", "data=json_remove(data,'$.phase')", "data=json_set(data,'$.phase','secret-x')",
+                       "data=json_set(data,'$.generation',2)"):
+            with self.subTest(change):
+                broken.write_bytes(original)
+                with closing(sqlite3.connect(broken)) as db, db:
+                    db.execute("UPDATE gui_jobs SET " + change)
+                error, output = refused(broken)
+                self.assertNotIn("secret", error)
+                self.assertFalse(output.exists())
+        code, error, output = self.run_main(ledger)
+        self.assertEqual((code, error), (0, ""))
+        self.assertEqual([s["title"] for s in json.loads(output.read_text())["sessions"]], ["one"])
+        html = output.with_suffix(".html")
+        node("uncode/view.mjs", str(output), str(html))
+        self.assertIn("1件　回答待ち", html.read_text(encoding="utf-8"))
+        refused(ledger)  # An earlier page input is kept, not silently replaced.
+
+    def test_clock_behind_the_ledger_is_refused(self):
+        self.g.take("ag", self.offer("one"))
+        with self.assertRaisesRegex(ValueError, "later than the clock"):
+            self.snap(self.g, now=10)
+
+
+class Versions(Page):
+    """Only a development scope records the version a build produced."""
+    def setUp(self):
+        self.d = development.DevelopmentGUI()
+        self.addCleanup(self.d.doCleanups)
+        self.d.setUp()
+
+    def test_acceptance_follows_the_version_of_the_request(self):
+        d = self.d
+        run = d.start_build()
+        (d.repo.root / "area/owned").write_bytes(b"first")
+        base, first = d.repo.base, d.repo.commit()
+        d.head = first
+        d.live.update(returns={"judge.1": "実装差"}, build_output=dict(operation="A-build", head=first))
+        d.live["grants"]["judge"]["workers"] = ["claude"]
+        d.save()
+        d.finish_build(run)
+        d.round_step("test", "test.1")
+        d.round_step("observe", "observe.1", decision="pass")
+        rows, shown, _ = self.page(d.g)
+        self.assertEqual(rows["observe.1"]["revision"], dict(base=base, head=first, files=None))
+        self.assertEqual({k: r["accepted"] for k, r in rows.items()},
+                         {"A-build": "current", "test.1": None, "observe.1": "current"})
+        self.assertEqual({k: (r["verdict"], r["acceptance"] and r["acceptance"]["verdict"]) for k, r in rows.items()},
+                         {"A-build": (None, None), "test.1": (None, None), "observe.1": ("pass", "pass")})
+        self.assertIn("合格（現在の版）", shown["observe.1"])
+        self.assertNotIn("合格", shown["A-build"])  # Receipt of a build is not a verdict.
+
+        d.round_step("judge", "judge.1", decision="fail")
+        d.round_step("build", "build.2", previous="judge.1", content=b"partial", stop="rest")
+        d.live["grants"]["build"].update(operation="build.3", remaining="rest", previous="build.2")
+        d.save()
+        rows, shown, _ = self.page(d.g)  # A saved checkpoint is already another version.
+        self.assertEqual((rows["build.2"]["accepted"], rows["judge.1"]["accepted"]), ("none", "changed"))
+        d.round_step("build", "build.3", previous="build.2", content=b"second")
+        rows, shown, text = self.page(d.g)
+        self.assertEqual(rows["observe.1"]["revision"], dict(base=base, head=d.head, files=None))
+        self.assertEqual({k: rows[k]["accepted"] for k in ("observe.1", "judge.1", "A-build", "build.3")},
+                         {"observe.1": "changed", "judge.1": "changed", "A-build": "changed", "build.3": "current"})
+        self.assertIn("検収後に版が変更", shown["observe.1"])
+        self.assertNotIn("合格（現在の版）", text)
+        self.assertIn("検収後に版が変更 3件以上", text)
+
+    def test_unclear_line_of_versions_is_unknown(self):
+        work = lambda target, output: dict(purpose="work", target=target, output_head=output)
+        self.assertEqual(bridge._links([work("a", "c"), work("b", "c")]), {})
+        self.assertEqual(bridge._links([work("a", "a"), dict(purpose="review", target="a", output_head="b")]), {})
+        self.assertIsNone(bridge._version(bridge._links([work("a", "b"), work("b", "a")]), "a"))
+        review = dict(operation="r", phase="received", received=5, purpose="review", decision="pass",
+                      actor="x", target="b")
+        fork = bridge._links([work("a", "b"), work("a", "c")])
+        row = bridge._row(review, "p", "e", fork, True, 9)
+        self.assertIsNone(row["revision"])  # Two latest versions: neither is called current.
+        self.assertEqual((row["acceptance"]["base"], row["acceptance"]["head"]), ("a", "b"))
+
+
+if __name__ == "__main__":
+    unittest.main()

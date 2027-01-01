@@ -2,6 +2,7 @@
 import argparse
 from copy import deepcopy
 from datetime import datetime, timezone
+from decimal import Decimal
 import json
 from math import isfinite
 from pathlib import Path
@@ -79,11 +80,14 @@ def predict(terms, fixed_at, *, replay=False):
         slots[slots.index(available)] = (finish, *available[1:])
         pending += finish >= horizon
         candidates += finish < horizon and clearance is not None and clearance < horizon
-    values = {"review_pending": pending, "merged": candidates * (1 - rejection)}
-    tolerances = {k: number(terms["tolerance"][k]) for k in values}
+    values = {"review_pending": Decimal(pending), "merged": candidates * (1 - Decimal(str(rejection)))}
+    forecast = {}
+    for key, value in values.items():
+        tolerance = Decimal(str(number(terms["tolerance"][key])))
+        forecast[key] = dict(value=float(value), low=float(max(0, value - tolerance)),
+                             high=float(min(len(work), value + tolerance)))
     return dict(model=MODEL, kind="replay" if replay else "prospective", fixed_at=fixed_at,
-                terms=deepcopy(terms), forecast={k: dict(value=v, low=max(0, v - tolerances[k]),
-                                                        high=min(len(work), v + tolerances[k])) for k, v in values.items()})
+                terms=deepcopy(terms), forecast=forecast)
 
 
 def feedback(frozen, observed):
@@ -105,8 +109,8 @@ def feedback(frozen, observed):
     for metric, (target, step, check) in METRICS.items():
         expected = frozen["forecast"][metric]
         actual = observed["metrics"].get(metric)
-        if actual is not None and (type(actual) is not int or actual < 0):
-            raise ValueError("expected a nonnegative count or null")
+        if actual is not None and (type(actual) is not int or not 0 <= actual <= len(terms["work"])):
+            raise ValueError("expected a count within the cohort or null")
         delta = actual - expected["value"] if comparable and actual is not None else None
         status = "environment_difference" if differences and actual is not None else "missing"
         if delta is not None:
@@ -126,6 +130,14 @@ def feedback(frozen, observed):
             raise ValueError("expected a boolean side-effect observation or null")
         if actual is None:
             effects[key] = "missing"
+            if comparable:
+                followups.append(dict(step="observe", state="pending", target="F-034/AT-43", effect=key,
+                                      check="obtain the missing side-effect observation"))
+        elif not actual and expected.get(key, False):
+            effects[key] = "absent"
+            if comparable:
+                followups.append(dict(step="design", state="pending", target="F-034/AT-43", effect=key,
+                                      check="check why the predicted effect did not occur"))
         elif actual and not expected.get(key, False):
             effects[key] = "unexpected"
             followups.append(dict(step="spec", state="pending", target="F-034/AT-43", effect=key,

@@ -97,6 +97,58 @@ class ReviewForecast(unittest.TestCase):
                          {("review_wait", "ci"): 300, ("review", "ci"): 300,
                           ("review", "rework", "ci"): 60, ("review", "rework"): 120})
 
+    def test_decimal_boundaries_and_cohort_limit(self):
+        for count, rate, tolerance in [(3, 0.6, 0.2), (10, 0.9, 0)]:
+            sample = terms()
+            sample.update(review_seconds=1, rejection_rate=rate, work=sample["work"][:1] * count)
+            sample["tolerance"]["merged"] = tolerance
+            frozen = predict(sample, at(1))
+            self.assertEqual(feedback(frozen, observation(frozen))["metrics"]["merged"]["status"], "within")
+            with self.assertRaises(ValueError):
+                feedback(frozen, observation(frozen, metrics={"merged": count + 1}))
+
+    def test_missing_and_absent_effects(self):
+        frozen = predict(dict(terms(), effects={"extra": True, "delay": True}), at(1))
+        result = feedback(frozen, observation(frozen, effects={"extra": False}))
+        self.assertEqual(result["effects"], {"extra": "absent", "delay": "missing"})
+        self.assertEqual([(f["step"], f["effect"]) for f in result["followups"]],
+                         [("observe", "delay"), ("design", "extra")])
+
+    def test_phase_boundaries_and_scope(self):
+        frozen = predict(terms(), at(1))
+        for phases in ({"ci": [[at(9), at(8)]]}, {"ci": [[at(9), at(9)]]}, {"invalid": []},
+                       {"ci": [[at(8)[:-1], at(9)]]}):
+            with self.assertRaises(ValueError):
+                feedback(frozen, observation(frozen, phases=phases))
+        record = observation(frozen, phases={"ci": [[at(34), at(39)]]})
+        self.assertEqual(feedback(frozen, record)["phases"]["covered_seconds"], 60)
+        self.assertIsNone(feedback(frozen, dict(record, window=[at(4), at(35)]))["phases"])
+        for key in ("revision", "environment"):
+            result = feedback(frozen, dict(record, **{key: "other"}))
+            self.assertEqual(result["followups"][0]["step"], "observe")
+
+    def test_arrival_and_clearance_at_cutoff(self):
+        sample = terms()
+        sample["work"] = [dict(arrival=1200, authors=["a"], merge_ready=0),
+                          dict(arrival=0, authors=["a"], merge_ready=1800)]
+        forecast = predict(sample, at(1))["forecast"]
+        self.assertEqual(forecast["review_pending"]["value"], 1)
+        self.assertEqual(forecast["merged"]["value"], 0)
+
+    def test_first_reviews_in_replay_exclude_previously_reviewed_work(self):
+        for slots, waiting, candidates in [(1, 1, 4), (2, 0, 5)]:
+            sample = dict(terms(), window=["2027-01-01T09:49:00Z", "2027-01-01T11:59:00Z"],
+                          review_seconds=1440, rejection_rate=2/3, review_slots={"B": slots},
+                          tolerance=dict(review_pending=0, merged=0),
+                          work=[dict(arrival=t, authors=["A"], merge_ready=0)
+                                for t in (917, 1019, 1337, 1545, 5522)])
+            frozen = predict(sample, at(1), replay=True)
+            result = feedback(frozen, observation(frozen, metrics=dict(review_pending=0, merged=0)))
+            self.assertEqual(result["metrics"]["review_pending"]["error"], -waiting)
+            self.assertAlmostEqual(result["metrics"]["merged"]["error"], -candidates / 3)
+            self.assertEqual([f["target"] for f in result["followups"]],
+                             (["F-032/AT-41"] if waiting else []) + ["F-034/AT-43"])
+
     def test_cli_never_replaces_existing_forecast(self):
         with self.assertRaises(ValueError):
             predict(terms(), at(5))

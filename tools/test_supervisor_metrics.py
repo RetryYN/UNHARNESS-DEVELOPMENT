@@ -472,8 +472,11 @@ class Metrics(unittest.TestCase):
             # Another receipt still to come proves the waiting. After it, nothing does.
             self.assertEqual(metrics.opportunities([old], {"C": ["D", "B"]}, results | {"B": dict(received_ms=30)}), [
                 old | dict(end=30, blocked={"C": "dependency"}, unsure={}), old | dict(begin=30, unsure={"C": False})])
-            for known in ({"C": []}, {}):
-                self.assertEqual(metrics.opportunities([old], known, results), [old | dict(unsure={})])
+            self.assertEqual(metrics.opportunities([old], {"C": []}, results), [old | dict(unsure={})])
+            # Without declared prerequisites, an older record calls work busy before its booking as well.
+            self.assertEqual(metrics.opportunities([old], {}, results, True), [old | dict(unsure={})])
+            self.assertEqual(metrics.opportunities([old], {}, results),
+                             [old | dict(unsure={"C": False} if reason == "worker" else {})])
         # Nothing is known about A, so its worker may have been free for D, but C had to wait anyway.
         row = row | dict(running=[], blocked={"C": "worker", "D": "worker"})
         self.assertEqual(metrics.opportunities([row], {"A": ["D"], "C": ["B"]}, results), [
@@ -524,8 +527,10 @@ class Metrics(unittest.TestCase):
         self.assertEqual(metrics.measure(plan, records)["autonomous"], 3)
 
     def test_an_early_start_counts_only_in_the_millisecond_of_a_valid_receipt(self):
-        for at, damage, expected in ((62, {}, "started-before-prerequisite"), (61, {}, "autonomous"),
-                                     (62, dict(tree="9" * 40), "prerequisite-unknown")):
+        early, unknown = "started-before-prerequisite", "prerequisite-unknown"
+        for at, damage, expected, unmarked in (
+                (63, {}, early, early), (62, {}, early, unknown), (61, {}, "autonomous", "autonomous"),
+                (62, dict(tree="9" * 40), unknown, unknown)):
             plan, records = example()
             for item, needs in zip(plan["changes"], ([], [], ["A"])):
                 item["after"] = needs
@@ -533,7 +538,8 @@ class Metrics(unittest.TestCase):
             records["changes"]["A"]["events"][5]["expires"] = 99
             records["changes"]["C"]["started_early"] = True  # It starts at 62.
             with self.subTest(at=at, damage=damage):
-                self.assertEqual(metrics.measure(plan, records)["changes"]["C"]["state"], expected)
+                for marks, state in ((dict(receipts="judged"), expected), ({}, unmarked)):
+                    self.assertEqual(metrics.measure(plan, records | marks)["changes"]["C"]["state"], state)
 
     def test_the_recorder_can_name_idle_work_of_unknown_order(self):
         plan, records = example()

@@ -157,10 +157,10 @@ def count_receipts(plan, observations, results):
 
 
 def measure(plan, observations):
-    # Reuse the scorer's event selection, including attempt binding. Only
-    # numeric aggregates may leave the recorder.
-    timelines = {}
-    score = metrics.measure(plan, observations, timelines=timelines)
+    # Reuse the scorer's event selection, including attempt binding, and its
+    # corrected windows. Only numeric aggregates may leave the recorder.
+    timelines, windows = {}, []
+    score = metrics.measure(plan, observations, timelines=timelines, corrected=windows)
     results, runs = score["changes"], observations["changes"]
     delays = dict.fromkeys(results)
     accepted = count_receipts(plan, observations, results)
@@ -173,8 +173,7 @@ def measure(plan, observations):
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         usage = None  # Ambiguous charges do not invalidate observed waits.
     return dict(mode=score["mode"], accepted=accepted, usage=usage, waits=delays,
-                observed=opportunities(metrics.opportunities(
-                    observations["windows"], metrics.prerequisites(plan["changes"]), score["changes"]), score))
+                observed=opportunities(windows, score))
 
 
 def main():

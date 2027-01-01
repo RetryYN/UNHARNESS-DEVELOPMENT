@@ -77,6 +77,7 @@ def opportunities(windows, after, results, judged=False):
     opportunity nor proof that there was none. Unsure maps it to whether it was running.
     The recorder names idle work of this kind itself and says so with judged. An older record may
     explain the waiting of such work by a receipt that does not count, so those reasons prove nothing.
+    Neither does a busy worker there without declared prerequisites. The work may not have been ready.
     """
     rows = []
     for row in windows:
@@ -86,7 +87,8 @@ def opportunities(windows, after, results, judged=False):
         idle = names(row.get("unsure", []), results, "unsure")
         require(not set(idle) & (blocked.keys() | row["eligible"].keys()), "invalid unsure work")
         busy = [key for key, reason in blocked.items() if reason == "worker"]
-        doubtful = [] if judged else [key for key in blocked if received(results, after.get(key, []))[1]]
+        doubtful = [] if judged else [key for key, reason in blocked.items() if reason == "worker" and key not in after
+                                      or received(results, after.get(key, []))[1]]
         ready = {key: received(results, after.get(key, [])) for key in (*row["eligible"], *busy, *doubtful)}
         edges = sorted({row["begin"], row["end"],
                         *(at for at, _ in ready.values() if row["begin"] < at < row["end"])})
@@ -106,18 +108,20 @@ def opportunities(windows, after, results, judged=False):
     return rows
 
 
-def reconcile_order(results, after, early=()):
+def reconcile_order(results, after, early=None):
     """The plan fixes the order. Only a start after every receipt is a confirmed completion.
 
-    Early names changes that the recorder saw starting before a receipt within the same millisecond.
+    Early names the changes that started before a valid receipt, according to a recorder that judged
+    the receipts as the scorer does. Without it, nobody can order two events within one millisecond.
     """
     for key, needs in after.items():
         row = results[key]
         if row["state"] in ("autonomous", "assisted"):
             last, unknown = received(results, needs)
-            if row["started_ms"] < last or row["started_ms"] == last and key in early:
+            same = row["started_ms"] == last
+            if row["started_ms"] < last or same and key in (early or ()):
                 row["state"] = "started-before-prerequisite"
-            elif unknown:
+            elif unknown or same and early is None:
                 row["state"] = "prerequisite-unknown"
 
 
@@ -403,7 +407,8 @@ def reconcile_activity(results, completions, claims, windows):
             results[key]["state"] = "duplicate-result"
 
 
-def measure(plan, observations, *, timelines=None):
+def measure(plan, observations, *, timelines=None, corrected=None):
+    """Timelines and corrected receive the events and windows behind the score, for further reports."""
     begin, end = stamp(plan["fixed_ms"]), stamp(observations["through_ms"])
     changes = plan["changes"]
     require(begin < end and plan["mode"] in ("trial", "live") and text(plan["config"])
@@ -419,9 +424,13 @@ def measure(plan, observations, *, timelines=None):
     results, completions, claims = judge(plan, runs, end, timelines)
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
     reconcile_activity(results, completions, claims, observations["windows"])
-    rows = opportunities(observations["windows"], after, results, observations.get("receipts") == "judged")
+    judged = observations.get("receipts") == "judged"
+    rows = opportunities(observations["windows"], after, results, judged)
+    if corrected is not None:
+        corrected.extend(rows)
     windows = capacity(rows, begin, end)
-    reconcile_order(results, after, {key for key, run in runs.items() if isinstance(run, dict) and run.get("started_early") is True})
+    reconcile_order(results, after, {key for key, run in runs.items() if isinstance(run, dict)
+                                     and run.get("started_early") is True} if judged else None)
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]

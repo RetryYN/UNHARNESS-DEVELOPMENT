@@ -7,6 +7,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import supervisor_efficiency as efficiency
 import supervisor_metrics as metrics
@@ -496,6 +497,57 @@ class TrialRecord(unittest.TestCase):
         sources["changes"]["A"]["sources_complete"] = False  # The receipt is not confirmed, so neither is its time.
         sources["changes"]["B"]["runs"][0]["started"] = iso(24.0001)
         self.assertNotIn("started_early", record.build(plan, sources)["changes"]["B"])
+
+    def test_only_the_recorder_that_judged_the_receipts_can_order_one_millisecond(self):
+        """C starts at 24.0005. Every expectation comes from the source times, never from the flag."""
+        start, times = 24.0005, (23.5, 24.0001, 24.0005, 24.0009, 24.5, None)
+        cases = [(at, damage) for at in times for damage in ("", "held", "invalid") if at or damage != "invalid"]
+
+        def expected(needs, start, unit):
+            """Unit 1 compares milliseconds as an older record has to. Equal ones prove no order."""
+            receipts = [float("inf") if at is None else round(at * 10000) // unit for at, damage in needs if not damage]
+            start = round(start * 10000) // unit
+            if any(start < at for at in receipts):
+                return "started-before-prerequisite"
+            unknown = len(receipts) < len(needs) or unit > 1 and start in receipts
+            return "prerequisite-unknown" if unknown else "autonomous"
+
+        seen = set()
+        for after in ({"C": ["A", "B"]}, {"B": ["A"], "C": ["B"]}, {"C": ["B"]}):
+            for first in cases if "A" in str(after) else cases[:1]:
+                for second in cases:
+                    plan, sources = self.chained(after, A=(2, 8, first[0]), B=(4, 12, second[0]), C=(start, 32, 46))
+                    for key, (_, damage) in zip("AB", (first, second)):
+                        if damage == "held":
+                            sources["changes"][key]["sources_complete"] = False
+                        elif damage:
+                            sources["changes"][key]["receipt"]["head"] = "9" * 40
+                    observed, report = self.score(plan, sources)
+                    needs = [first, second] if "A" in str(after) else [second]
+                    with self.subTest(after=after, needs=needs):
+                        self.assertEqual(report["changes"]["C"]["state"], expected(needs, start, 1))
+                        del observed["receipts"]
+                        for flag in ({}, dict(started_early=True)):  # Older recorders differ in when they set it.
+                            observed["changes"]["C"].pop("started_early", None)
+                            observed["changes"]["C"].update(flag)
+                            state = metrics.measure(plan, observed)["changes"]["C"]["state"]
+                            self.assertEqual(state, expected(needs, start, 10))
+                            seen.add((bool(flag), state))
+        self.assertEqual(len(seen), 6)
+
+    def test_both_reports_use_the_same_corrected_windows(self):
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 10, 24), B=(26, 34, 48), C=(34.5, 42, 56))
+        sources["changes"]["A"]["sources_complete"] = False
+        for key in "BC":
+            sources["changes"][key]["booking"]["worker"] = sources["changes"][key]["runs"][0]["worker"] = "shared"
+        sources["busy"] = [dict(worker="shared", started=iso(3), completed=iso(5))]
+        observed = record.build(plan, sources)
+        for marks, waiting in ((observed, 2000), ({k: v for k, v in observed.items() if k != "receipts"}, 0)):
+            with patch.object(efficiency, "opportunities", wraps=efficiency.opportunities) as used:
+                efficiency.measure(plan, marks)
+            rows = used.call_args.args[0]
+            self.assertEqual(sum(row["end"] - row["begin"] for row in rows
+                                 if row["blocked"].get("B") == "worker" and "B" not in row["unsure"]), waiting)
 
     def test_a_duplicate_result_frees_no_dependent_work(self):
         plan, sources = self.chained({"B": ["A"]}, A=(2, 6, 24), B=(25, 30, 49), C=(65, 69, 90))

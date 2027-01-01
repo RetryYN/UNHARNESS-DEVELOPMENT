@@ -3,7 +3,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
+import json
 import os
+import subprocess
+import sys
 import sqlite3
 import unittest
 from unittest.mock import patch
@@ -108,6 +111,20 @@ class Copies(unittest.TestCase):
         self.assertNotEqual(copy.main([action, str(source), str(output)]), 0)
         self.assertFalse(output.exists())
         self.assertFalse(Path(str(output)+".watch").exists())
+
+    def test_cli_reports_hidden_and_unconfirmed_operations(self):
+        self.pair()
+        c = self.run_case
+        c.ctrl.set_history(c.t, readable=False)
+        cmd = [sys.executable, "-B", copy.__file__]
+        subprocess.run([*cmd, "backup", self.db, self.archive], check=True)
+        out = subprocess.check_output([*cmd, "restore", self.archive, self.new])
+        report = json.loads(out)
+        self.assertEqual(report["previously_hidden"], [[c.t.namespace, c.t.actor, c.t.operation]])
+        self.assertEqual(report["possibly_started_after_backup_reconcile"], report["previously_hidden"])
+        self.assertEqual(rt.Receiver(self.new, *c.ids).dispatch("op")["state"], "not_found")
+        self.assertNotEqual(subprocess.run([*cmd, "restore", self.archive, self.new],
+                                           capture_output=True).returncode, 0)
 
     def test_broken_pair_and_corrupt_archive(self):
         self.pair()

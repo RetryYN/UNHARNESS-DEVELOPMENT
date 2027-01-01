@@ -74,6 +74,7 @@ def backup(source, output):
             for name in names:
                 bundle.write(folder / name, name)
             bundle.comment = json.dumps([digest(folder / n) for n in names]).encode()
+        archive.chmod(0o600)
         os.link(archive, output)
 
 
@@ -90,6 +91,7 @@ def restore(source, output):
             require(names in (["ledger"], ["ledger", "ledger.watch"]))
             for name in names:
                 bundle.extract(name, folder)
+                (folder / name).chmod(0o600)
             require(bundle.comment == json.dumps([digest(folder / n) for n in names]).encode())
         main = folder / "ledger"
         with runtime.transaction(main) as db:
@@ -137,4 +139,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
-

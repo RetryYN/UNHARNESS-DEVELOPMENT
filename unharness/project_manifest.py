@@ -21,7 +21,9 @@ if os.name == "nt":
                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
     kernel.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
 
 
 def _open_windows(path, share, flags=0):
@@ -32,7 +34,7 @@ def _open_windows(path, share, flags=0):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
-    except OSError:
+    except BaseException:
         kernel.CloseHandle(handle)
         raise
     try:
@@ -49,13 +51,23 @@ def _open_windows(path, share, flags=0):
 
 
 def _open_windows_directory(directory):
-    path = os.path.abspath(directory)
+    path = os.fspath(directory)
     if "\0" in path:
         raise ValueError("unsupported input")  # ctypes would silently cut the path here.
-    if not path.startswith(("\\\\?\\", "\\\\.\\")):  # Lift the 260 character limit.
+    if path[:4].replace("/", "\\") == "\\\\?\\":
+        path = path.replace("/", "\\")  # Names one directory literally. Rewriting it could pick another one.
+    else:
+        path = os.path.abspath(path)
+        if path.startswith("\\\\.\\"):
+            raise ValueError("unsupported input")  # A device name, which Windows would rewrite again.
+        # Lift the 260 character limit.
         path = "\\\\?\\UNC" + path[1:] if path.startswith("\\\\") else "\\\\?\\" + path
     # FILE_SHARE_READ | FILE_SHARE_WRITE: others may use the directory, not rename or delete it.
-    return _open_windows(path, 3, 0x02000000)  # FILE_FLAG_BACKUP_SEMANTICS
+    fd, final = _open_windows(path, 3, 0x02000000)  # FILE_FLAG_BACKUP_SEMANTICS
+    if not stat.S_ISDIR(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("unsupported input")
+    return fd, final
 
 
 def _open_windows_input(final):

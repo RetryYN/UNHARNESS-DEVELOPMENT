@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readBoard, render } from "./view.mjs";
 
 const sample = () => JSON.parse(readFileSync(new URL("./sample.json", import.meta.url), "utf8"));
@@ -352,4 +356,21 @@ test("Malformed new items are rejected", () => {
       /session: expected project/);
     assert.throws(() => page({...sample(), sessions: [listed], ...viewer}), /session: expected project/);
   }
+});
+
+test("The command reads a snapshot with or without a leading byte order mark", t => {
+  const dir = mkdtempSync(join(tmpdir(), "uncode-view-"));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const text = readFileSync(new URL("./sample.json", import.meta.url), "utf8");
+  const run = (name, body) => {
+    const input = join(dir, name + ".json"), output = join(dir, name + ".html");
+    writeFileSync(input, body);
+    const done = spawnSync(process.execPath, [fileURLToPath(new URL("./view.mjs", import.meta.url)), input, output], {encoding: "utf8"});
+    return {status: done.status, html: () => readFileSync(output, "utf8")};
+  };
+  const plain = run("plain", text), marked = run("marked", "\uFEFF" + text);
+  assert.equal(plain.status, 0);
+  assert.equal(marked.status, 0);
+  assert.equal(marked.html(), plain.html());
+  assert.notEqual(run("twice", "\uFEFF\uFEFF" + text).status, 0);
 });

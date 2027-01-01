@@ -293,6 +293,13 @@ class Unreadable(Case):
                               children_terminated=True, edits_saved=True)
         good = json.loads(self.raw())
         self.assertIn(dict(operation="b", generation=1, phase="stopped", resume="handoff"), self.source.active())
+        # A successor carries the authors of the earlier part. That is no damage.
+        self.relay.offer(gui.task_for("next", target="part-b"), "claude", replace(
+            gui.BRIEF, request="ask-b", remaining="rest-b", previous="b"))
+        self.assertEqual(json.loads(self.raw("next"))["writers"], [["ag", "gemini"]])
+        self.assertEqual(self.host.holds(), [])
+        with closing(sqlite3.connect(self.relay.path)) as db, db:
+            db.execute("DELETE FROM gui_jobs WHERE operation='next'")
         for deadline in (dict(), dict(deadline="soon")):
             good["brief"].pop("deadline", None)
             good["brief"].update(deadline)

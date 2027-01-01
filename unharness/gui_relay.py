@@ -180,7 +180,8 @@ def _complete(job):
         return (all(map(ref, names)) and all(map(count, times))
                 and all(isinstance(job[k], str) for k in ("channel", "route", "booking", "purpose", "stage", "fixed"))
                 and job["phase"] in (*_UNSTARTED, *_RUNNING, "stopped", "received", "expired")
-                and isinstance(history, list) and all(map(_identity, job["writers"])))
+                and isinstance(history, list) and isinstance(job["writers"], list)
+                and all(map(_identity, map(tuple, job["writers"]))))
     except (ValueError, TypeError, KeyError, AttributeError):
         return False
 

@@ -100,6 +100,15 @@ _UNSTARTED = ("prepared", "offered", "acknowledged")
 _RUNNING = ("started", "submitted", "confirmed")
 
 
+def _expiry_verdict(data, job, verdict, clock):
+    # Git checks run before the transaction. The request can expire while waiting.
+    if data and verdict[0] == "usable":
+        live = data["live"][job["brief"]["request"]]
+        if clock() >= live["expires"]:
+            return "dead", "request expired"
+    return verdict
+
+
 def _open(job, now):
     return job["issued"] <= now < job["expires"]
 
@@ -433,11 +442,11 @@ class Supervisor:
 
     def holds(self):
         """Host diagnostics only. Leave unverified work out of mail without losing its reason."""
-        states = {}
+        data, states = None, {}
         if self._control:
             from development import INVALID, judge
             try:
-                states = judge(self)[1]
+                data, states = judge(self)
             except INVALID:
                 pass  # The other reasons do not need the control file.
         with transaction(self.path) as db:
@@ -447,7 +456,9 @@ class Supervisor:
                 job = _load(db, self.scope, op)
                 if job["phase"] in ("received", "expired") or job.get("successor") or _released(job):
                     continue
-                state, why = states.get(op, ("usable", "")) if job["phase"] in _RUNNING else ("usable", "")
+                state, why = "usable", ""
+                if op in states and job["phase"] in _RUNNING:
+                    state, why = _expiry_verdict(data, job, states[op], self.clock)
                 if not self.verify(job):
                     reason = "unverified"
                 elif state != "usable":
@@ -513,7 +524,7 @@ class Supervisor:
                 "unknown contributors")
         stop = dict(reason=reason, evidence=ref(evidence), checkpoint=ref(checkpoint),
                     remaining=ref(remaining), contributors=sorted({_identity(p) for p in contributors}))
-        edits, states = {}, {}
+        data, edits, states = None, {}, {}
         if self._control:
             from development import INVALID, current, judge, revision, stopped_commits
             edits = stopped_commits(self, operation, generation)
@@ -525,6 +536,7 @@ class Supervisor:
             job = _load(db, self.scope, operation, generation)
             open_run = job["purpose"] == "work" and job["phase"] == "started"
             state, why = states.get(operation, ("held", "changed assignment, retry"))
+            state, why = _expiry_verdict(data, job, (state, why), self.clock)
             if job.get("process_step") == "test" and state == "dead":
                 open_run = False  # A check is repeated as a whole.
             closed = self._control and not open_run and job["phase"] in _RUNNING

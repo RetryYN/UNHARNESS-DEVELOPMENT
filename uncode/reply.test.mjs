@@ -1248,6 +1248,26 @@ test("a failed save waits neither for another principal nor after a lost grant",
   }
 });
 
+test("a question reworded under one version is not the question that was answered", async () => {
+  for (const settled of [false,true]) {
+    const f = pages(), original = f.grant.text;
+    const answered = f.replies.open(target);
+    f.grant.text = "Another wording";
+    const reworded = f.replies.open(target);
+    f.grant.text = original;
+    if (!settled) f.store.claim = () => new Promise(() => {});
+    const sending = answered.submit("same");
+    if (settled) assert.equal(await sending,"accepted");
+    f.grant.text = "Another wording";
+    const late = new Promise(resolve => setTimeout(resolve,200,"still waiting"));
+    const [sent,checked] = [f.sent.length,f.checked.length];
+    for (const act of [() => reworded.submit("same"),() => reworded.check()])
+      assert.equal(await Promise.race([act(),late]),"denied");
+    assert.equal(f.replies.open(target,{includeAccepted:true}),null);
+    assert.deepEqual([f.sent.length,f.checked.length],[sent,checked]);
+  }
+});
+
 test("a lost grant neither reads the store nor waits for a save", async () => {
   const f = pages(), views = [0,1].map(() => f.replies.open(target));
   f.store.claim = () => new Promise(() => {});

@@ -484,6 +484,45 @@ class TrialRecord(unittest.TestCase):
                 row["blocked"].pop("B", None)
         self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {})
 
+    def test_order_within_one_millisecond_follows_the_source_records(self):
+        for start, state in ((24.0001, "started-before-prerequisite"), (24.0002, "autonomous"), (24.0003, "autonomous")):
+            plan, sources = self.chained({"B": ["A"]}, A=(2, 6, 24.0002), B=(start, 28, 49), C=(65, 69, 90))
+            observed, report = self.score(plan, sources)
+            with self.subTest(start=start):
+                self.assertEqual(report["changes"]["B"]["state"], state)
+                self.assertEqual(report["live_confirmed"], state == "autonomous")
+                self.assertEqual("started_early" in observed["changes"]["B"], state != "autonomous")
+
+        sources["changes"]["A"]["sources_complete"] = False  # The receipt is not confirmed, so neither is its time.
+        sources["changes"]["B"]["runs"][0]["started"] = iso(24.0001)
+        self.assertNotIn("started_early", record.build(plan, sources)["changes"]["B"])
+
+    def test_a_duplicate_result_frees_no_dependent_work(self):
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 6, 24), B=(25, 30, 49), C=(65, 69, 90))
+        _, before = self.score(plan, sources)
+        self.assertEqual((before["changes"]["B"]["state"], before["capacity"]["possible_ms"]), ("autonomous", 12000))
+        c = sources["changes"]["C"]
+        for row in (*c["checks"], *c["reviews"], *c["main_checks"], c["merge"], c["receipt"]):
+            row["tree"] = "a" * 40
+        observed, report = self.score(plan, sources)
+        self.assertEqual([report["changes"][key]["state"] for key in "ABC"],
+                         ["duplicate-result", "started-before-prerequisite", "duplicate-result"])
+        self.assertEqual(report["capacity"]["possible_ms"], 6000)
+        self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"], {"unknown": 4000})
+
+    def test_a_receipt_inside_an_interval_splits_its_serial_reason(self):
+        plan, sources = self.chained({"B": ["A"]}, A=(2, 12, 24), B=(9, 29, 45), C=(47, 50, 65))
+        observed = record.build(plan, sources)
+        at = lambda second: (BASE + second) * 1000
+        row = next(row for row in observed["windows"] if row["begin"] == at(12))
+        workers = observed["windows"][0]["eligible"]
+        observed["windows"] = [row for row in observed["windows"] if not at(12) <= row["begin"] < at(29)] + [
+            dict(begin=at(12), end=at(29), eligible={"B": "w", "C": workers["C"]}, running=["B"],
+                 serial_reason="handoff")]
+        observed["windows"].sort(key=lambda row: row["begin"])
+        self.assertEqual(metrics.measure(plan, observed)["capacity"]["parallel_ms"], 0)
+        self.assertEqual(efficiency.measure(plan, observed)["observed"]["serial_ms"]["handoff"], 5000)
+
     def shared_worker(self, needs=("A",)):
         """B fails at 4 and waits for its repair at 32. It shares its worker with C."""
         plan, sources = self.chained({"B": list(needs)}, A=(3, 20, 31), B=(2, 3, None), C=(20, 28, 42))
@@ -530,7 +569,7 @@ class TrialRecord(unittest.TestCase):
         self.assertGreaterEqual(report["undecided_ms"], 62000)
         sources["changes"]["A"]["receipt"] = None  # Perhaps received, perhaps not recorded.
         _, report = self.score(plan, sources)
-        self.assertEqual([report["changes"][key]["state"] for key in "ABC"], ["unobserved", "autonomous", "autonomous"])
+        self.assertEqual([report["changes"][key]["state"] for key in "ABC"], ["unobserved", "autonomous", "prerequisite-unknown"])
 
     def test_a_worker_on_other_work_is_not_free(self):
         def busy(*rows):

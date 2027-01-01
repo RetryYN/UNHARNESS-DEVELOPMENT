@@ -99,12 +99,19 @@ def opportunities(windows, after, results):
     return rows
 
 
-def reconcile_order(results, after):
-    """The plan fixes the order. Starting before a prerequisite is received is no confirmed completion."""
+def reconcile_order(results, after, early=()):
+    """The plan fixes the order. Only a start after every receipt is a confirmed completion.
+
+    Early names changes that the recorder saw starting too soon within one millisecond.
+    """
     for key, needs in after.items():
         row = results[key]
-        if row["state"] in ("autonomous", "assisted") and row["started_ms"] < received(results, needs)[0]:
-            row["state"] = "started-before-prerequisite"
+        if row["state"] in ("autonomous", "assisted"):
+            last, unknown = received(results, needs)
+            if row["started_ms"] < last or key in early:
+                row["state"] = "started-before-prerequisite"
+            elif unknown:
+                row["state"] = "prerequisite-unknown"
 
 
 def parallel_use(windows, results, capacity):
@@ -353,6 +360,8 @@ def reconcile_activity(results, completions, claims, windows):
     for keys in owners.values():
         if len(keys) > 1:
             for key in keys:
+                if results[key].get("received_ms") is not None:
+                    results[key]["received_ms"] = None  # Nor does it free any dependent work.
                 if results[key]["state"] in ("autonomous", "assisted"):
                     results[key]["state"] = "duplicate-result"
 
@@ -392,10 +401,10 @@ def measure(plan, observations, *, timelines=None):
             if runs[key].get("complete") is True:
                 results[key]["received_ms"] = None  # The complete record proves that no valid receipt exists.
     capacity(observations["windows"], begin, end)  # The record itself has to be valid.
+    reconcile_activity(results, completions, claims, observations["windows"])
     rows = opportunities(observations["windows"], after, results)
     windows = capacity(rows, begin, end)
-    reconcile_activity(results, completions, claims, observations["windows"])
-    reconcile_order(results, after)
+    reconcile_order(results, after, {key for key in runs if runs[key].get("started_early") is True})
     count = sum(r["state"] == "autonomous" for r in results.values())
     starts = [r.get("started_ms") for r in results.values()]
     consecutive = count == 3 and starts == sorted(starts) and not windows["unknown_ms"]

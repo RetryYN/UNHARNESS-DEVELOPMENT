@@ -530,6 +530,11 @@ def build(plan, sources):
                           mode=plan["mode"], complete=not c.reasons, reasons=sorted(c.reasons),
                           events=scored(c))
                 for key, c in changes.items()}
+    for key, needs in after.items():
+        # The scorer cannot order two events within one millisecond. A held receipt proves nothing.
+        ends = [changes[need].received for need in needs if not changes[need].reasons]
+        if changes[key].first is not None and any(at is not None and changes[key].first < at for at in ends):
+            observed[key]["started_early"] = True
     return dict(through_ms=end // 1000, changes=observed, windows=windows(changes, begin, end, after, busy))
 
 

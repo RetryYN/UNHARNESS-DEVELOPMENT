@@ -471,7 +471,7 @@ class Metrics(unittest.TestCase):
         self.assertEqual(metrics.prerequisites(plan["changes"]), {"A": ["B", "C"], "B": ["C"]})
 
     def test_a_complete_record_without_a_valid_receipt_was_never_received(self):
-        for complete, state in ((True, "started-before-prerequisite"), (False, "autonomous")):
+        for complete, state in ((True, "started-before-prerequisite"), (False, "prerequisite-unknown")):
             plan, records = example()
             for item, needs in zip(plan["changes"], ([], ["A"], ["A", "B"])):
                 item["after"] = needs

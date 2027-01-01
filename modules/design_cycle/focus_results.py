@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import re
+import tempfile
 
 from engine import require, text
 
@@ -26,8 +27,16 @@ def read_key(path):
 
 
 def write_key(path, key):
-    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as stream:
-        stream.write(key.hex())
+    """The name appears only with the whole key, so a failed attempt can be repeated. A link never replaces a file."""
+    handle, part = tempfile.mkstemp(prefix=".key-", dir=path.parent)  # Only its owner can read it.
+    try:
+        with open(handle, "w", encoding="ascii") as stream:
+            stream.write(key.hex())
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(part, path)
+    finally:
+        os.unlink(part)
 
 
 def seal(pack, test, key):
@@ -110,4 +119,4 @@ def settle(items, rows, target, packs, key):
             item["state"] = "difference"
         elif states - {"matched"} and item["state"] == "checked":
             item["state"] = "incomplete"
-    return {reason: len(contents) for reason, contents in ignored.items()}
+    return {reason: len(ignored[reason]) for reason in sorted(ignored)}  # Whatever order the rows came in.

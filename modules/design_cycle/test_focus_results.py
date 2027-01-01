@@ -2,6 +2,7 @@
 from copy import deepcopy
 from itertools import permutations
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -211,9 +212,38 @@ class FocusResults(unittest.TestCase):
             self.assertEqual(focus_results.read_key(path), KEY)
             self.assertRaises(OSError, focus_results.write_key, path, bytes(32))
             self.assertEqual(focus_results.read_key(path), KEY)
+            self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
             for bad in ("", "00", "{}", "g" * 64):
                 path.write_text(bad, encoding="utf-8")
                 self.assertRaisesRegex(ValueError, "results: ", focus_results.read_key, path)
+
+    def test_a_failed_attempt_to_write_the_key_can_be_repeated(self):
+        arguments = ["cycle.py", "--pack", "cms", "--assign", "--target", TARGET, "--key"]
+        for name in ("fsync", "link"):  # Both follow the writing. The name must not exist before the second one.
+            with self.subTest(name), TemporaryDirectory() as folder:
+                key = Path(folder) / "key"
+                def fail(*_):
+                    self.assertFalse(key.exists())
+                    raise OSError(28, "No space left on device")
+                def run():
+                    with mock.patch.object(sys, "argv", [*arguments, str(key)]), \
+                            mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()):
+                        try:
+                            return cycle.main(), out.getvalue()
+                        except SystemExit as exc:
+                            return exc.code, out.getvalue()
+                with mock.patch.object(focus_results.os, name, fail):
+                    self.assertEqual(run(), (2, ""))
+                self.assertEqual(list(Path(folder).iterdir()), [])
+                code, out = run()
+                self.assertEqual((code, len(json.loads(out))), (0, 5))
+                self.assertEqual((run(), list(Path(folder).iterdir())), ((0, out), [key]))
+
+    def test_the_order_of_the_rows_does_not_order_the_reasons(self):
+        rows = [self.row(target="b" * 40), self.row(definition="0" * 64), self.row(match=True, expect="以前の期待")]
+        for order in permutations(rows):
+            ignored = focus_results.settle(deepcopy(self.items), list(order), TARGET, self.packs, KEY)
+            self.assertEqual(list(ignored.items()), [("changed-expectation", 1), ("other-target", 1), ("other-test", 1)])
 
     def test_every_registered_definition_can_still_be_assigned(self):
         self.load()

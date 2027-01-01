@@ -153,7 +153,13 @@ class MandateDispatch(Case):
         with self.at(self.until):
             for step in steps:
                 if step[0] == "start":
-                    self.d.refused("expired", *step)
+                    before = self.d.snapshot_all()
+                    self.d.refused("mandate expired, withdrawn or changed", *step)
+                    after = self.d.snapshot_all()
+                    for record in (before, after):
+                        record.pop("raw_ledger")
+                        record["tables"].pop("gui_start_checks")
+                    self.assertEqual(before, after)
                     continue
                 with self.subTest("too late", step=step[0]):
                     self.unchanged("mandate expired, withdrawn or changed", *step)
@@ -268,6 +274,29 @@ class MandateDispatch(Case):
         with patch.object(wd.Dispatch, "_review", review):
             self.assertEqual(self.d.ok("reserve")["scheduled"], {})
         self.assertEqual(self.d.ok("status"), [])
+
+    def test_crossing_mandate_in_ready(self):
+        self.reserve()
+        self.sent("m-sent")
+        original = wd.Dispatch.ready
+        with self.at(self.until - 1) as clock:
+            def advance(*args):
+                clock.return_value = self.until
+                return original(*args)
+
+            with patch.object(wd.Dispatch, "ready", advance):
+                self.d.refused("mandate expired", *self.ack())
+            clock.return_value -= 1
+            self.d.refused("expired", *self.ack())
+
+    def test_restored_mandate_before_deadline(self):
+        self.reserve()
+        self.sent("m-sent")
+        self.d.write("host.json", dict(self.config, mandates={"m1": dict(self.rule, revoked=True)}))
+        self.unchanged("mandate expired", *self.ack())
+        self.d.write("host.json", self.config)
+        with self.at(self.until - 1):
+            self.assertTrue(self.d.ok(*self.ack())["start"])
 
     def test_a_changed_mandate_stops_the_start(self):
         self.reserve()

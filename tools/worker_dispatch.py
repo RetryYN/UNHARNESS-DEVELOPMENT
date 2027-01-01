@@ -646,13 +646,14 @@ class Dispatch:
         job = host.status(operation)
         _, body = self.reply(job, "start", path, sender, message)
         session = self.session(host, job["actor"])
-        dev.require(session.start_ready(operation, job["generation"], job["target"], job["brief"]["question"]),
-                    "expired or not ready")
-        self.ready(job)
-        for notice in session.listen():
-            if (notice["operation"], notice["kind"]) == (operation, "request"):
-                session.ack(notice["seq"])
-        out = session.start(operation, job["generation"], job["target"], job["brief"]["question"])
+        args = operation, job["generation"], job["target"], job["brief"]["question"]
+        with session.start_attempt(*args):
+            self.ready(job)
+            dev.require(session.start_ready(*args), "expired or not ready")
+            for notice in session.listen():
+                if (notice["operation"], notice["kind"]) == (operation, "request"):
+                    session.ack(notice["seq"])
+        out = session.start(*args)
         self.keep(job, "start", message, body)  # Only an accepted reply uses up its message ID.
         return dict(out, next="sending, for the start confirmation")
 

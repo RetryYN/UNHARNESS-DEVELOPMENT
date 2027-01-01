@@ -528,6 +528,26 @@ class Relay(unittest.TestCase):
         with transaction(self.path) as db:
             db.execute("UPDATE gui_jobs SET data='{' WHERE operation='one'")
 
+    def test_connection_expires_during_start_preparation(self):
+        self.offer()
+        ui = self.ui["ag"]
+        ui.ack(ui.listen()[0]["seq"])
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=600 WHERE actor='ag'")
+        original = ui.host._process
+
+        def advance(*args, **kwargs):
+            self.now = 600
+            return original(*args, **kwargs)
+
+        args = ("one", 1, "tree1", "q1")
+        self.now = 599
+        with patch.object(ui.host, "_process", advance), self.assertRaisesRegex(ValueError, "inactive connection"):
+            ui.start(*args)
+        self.now = 599
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            ui.start(*args)
+
     def test_connection_and_request_expire_together(self):
         with transaction(self.path) as db:
             db.execute("UPDATE gui_peers SET expires=600 WHERE actor='ag'")

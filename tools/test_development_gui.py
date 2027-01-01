@@ -1637,6 +1637,33 @@ class DevelopmentGUI(unittest.TestCase):
         outside.unlink()
         self.assertEqual(self.g.offer(self.task, brief=self.brief)["state"], "reserved")
 
+    def crossing_live(self, deadline):
+        self.live["expires"] = 500
+        self.brief = replace(self.brief, deadline=deadline)
+        self.save()
+        self.reserve()
+        self.worker.ack(self.worker.listen()[0]["seq"])
+        args = ("A-scope", 1, self.task.target, self.brief.question)
+        original = self.worker.host._process
+
+        def advance(*a, **kw):
+            self.g.now = 500
+            return original(*a, **kw)
+
+        self.g.now = 499
+        with patch.object(self.worker.host, "_process", advance), self.assertRaises(ValueError):
+            self.worker.start(*args)
+        self.assertEqual(self.g.now, 500)
+        self.g.now = 499
+        with self.assertRaises(ValueError):
+            gui.Session(self.g.reopen(), self.worker.peer).start(*args)
+
+    def test_crossing_live_only(self):
+        self.crossing_live(600)
+
+    def test_crossing_live_and_request(self):
+        self.crossing_live(500)
+
     def test_live_deadline_survives_reconnect_after_rollback(self):
         self.live["expires"] = 500
         self.save()

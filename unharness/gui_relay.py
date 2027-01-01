@@ -1,4 +1,5 @@
 """Trusted local supervisor for GUI work. A peer can read, acknowledge and submit only its own work."""
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 import json
@@ -1046,6 +1047,15 @@ class Session:
             db.execute("INSERT OR REPLACE INTO gui_start_checks VALUES (?,?,?)", (*key, at))
         return False
 
+    @contextmanager
+    def start_attempt(self, operation, generation, target, question):
+        """Record a refusal after preparation rolls back, preserving the original error."""
+        try:
+            yield
+        except ValueError:
+            self.start_ready(operation, generation, target, question)
+            raise
+
     def start_ready(self, operation, generation, target, question):
         """Check before worker readiness, acknowledgement or development projection."""
         with transaction(self.host.path) as db:
@@ -1060,7 +1070,10 @@ class Session:
 
     def start(self, operation, generation, target, question):
         """Exactly one caller gets a fresh start. On a lost response, reconcile the existing run."""
-        _expect(self.start_ready(operation, generation, target, question), "not ready")
+        with self.start_attempt(operation, generation, target, question):
+            return self._start(operation, generation, target, question)
+
+    def _start(self, operation, generation, target, question):
         process = self.host._process(operation, starting=True)
         with transaction(self.host.path) as db:
             job = self._get(db, operation, generation)

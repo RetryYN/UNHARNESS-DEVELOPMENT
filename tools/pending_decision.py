@@ -1,8 +1,11 @@
 """Keep what waits for a decision, and hand it back once when that is settled. Nothing is run, posted or approved."""
 import argparse
+from contextlib import closing
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
+import sqlite3
 
 from design_views import ROOT, read, require
 from instruction_watch import DECISION, INVALID, MODES, RESUME as LISTED, Watch, effects, followers, in_force, instant
@@ -351,6 +354,11 @@ class Pending:
         said = [row["at"] for row in self._refusals(one) if not row["misread"] and row["target"] in (None, one["hold"]["target"])]
         return bool(said) and not any(row["value"] == "yes" and row["at"] > max(said) for row in self._counted(one))
 
+    def _conflict(self, one, refused):
+        """While the permission is missing, a decider whose yes would not count is not asked."""
+        decider = one["hold"]["decider"]
+        return [("decider-conflict", decider)] if refused and decider and not self._entitled(one, decider) else []
+
     def _question(self, one, found):
         """The one that is open: about the permission that fell away last, or while it stands, what the record asks."""
         rows = list(self._questions(one).values())
@@ -593,8 +601,7 @@ class Pending:
                     if fact:
                         posts = self._unmatched(db, one, fact["read"])
                     waits = [*self._listed(db, hold, board, tasks, order), *([refused] if refused else []),
-                             *([("decider-conflict", hold["decider"])] if refused and hold["decider"]
-                               and not self._entitled(one, hold["decider"]) else []),
+                             *self._conflict(one, refused),
                              *waits, *(self._checks(hold, fact) if fact and step else []), *unread,
                              *(("post-unread", ref) for ref in posts)]
                     found = {reason for reason, _ in waits}
@@ -615,6 +622,35 @@ class Pending:
                 self.watch._log(db, "resumed", operation, data)
                 result["resumed"].append(dict(data, operation=operation))
         return result
+
+    def _standing(self, db):
+        """Each question that a person still has to answer, as far as the record tells, put to them or not.
+
+        `unclear` is why that cannot be told for an operation. Nothing else about it is given then.
+        The list and the present version of the target are not in the record. Only `resume` compares them."""
+        # A post that was compared or removed is no answer that is still to be recorded.
+        read = {row["ref"]: row["seen"] for row in db.execute("SELECT * FROM refs")
+                if row["current"] is None or row["handled"] == row["seen"]}
+        for operation, one in self._load(db).items():
+            hold = one["hold"]
+            if not hold or self._over(one):
+                continue
+            if one["unusable"]:
+                yield dict(operation=operation, unclear="record-unusable")
+                continue
+            if one["running"]:
+                continue
+            found = {reason for reason, _ in (*self._missing(db, one), *self._conflict(one, self._permission(db, one)))}
+            for rows in one["questions"].values():
+                for question in rows.values():
+                    question["asked"] = None  # Only in this copy. One that was put still waits for its answer.
+            if self._due(one, found) != "ask":
+                continue
+            if self._unmatched(db, one, read):
+                yield dict(operation=operation, unclear="post-unread")
+                continue
+            yield dict({k: hold[k] for k in ("operation", "target", "decider", "question", "grounds", "release")},
+                       number=self._question(one, found)["number"], unclear=None)
 
     def view(self, board):
         """The list from `Watch.view` with only the held work taken. What needs it waits by the usual rules.
@@ -638,6 +674,30 @@ class Pending:
                 task["state"] = "reserved"
         return dict(board=board, unrecorded=unrecorded, held={
             name: dict(operation=operation, followers=behind.get(name, [])) for name, operation in held.items()})
+
+
+def standing(path):
+    """The questions of a record that is only read, and when all of its Issues had been read. None if one never was.
+
+    Between them comes the latest time in the record. A clock behind it cannot tell how old the reading is."""
+    path = Path(path).resolve()
+    with path.open("rb") as stream:
+        wal = stream.read(20)[18:] == b"\2\2"
+    # Even a read-only connection leaves two new files beside a closed WAL record.
+    require(not wal or all(os.path.lexists(f"{path}-{name}") for name in ("wal", "shm")),
+            "closed WAL record is not supported")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3,
+                                 isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        kept = db.execute("SELECT * FROM settings").fetchone()
+        require(kept, "not a record of instructions")
+        watch = object.__new__(Watch)  # Opening it the usual way writes to the record.
+        watch.path, watch.authors = path, set(json.loads(kept["authors"]))
+        checked = dict(db.execute("SELECT url,checked FROM sources").fetchall())
+        read = [checked.get(url) for url in json.loads(kept["sources"])]
+        latest = db.execute("SELECT max(at) FROM (SELECT at FROM log UNION ALL SELECT checked FROM sources)").fetchone()[0]
+        return None if None in read or not read else min(read), latest, list(Pending(watch)._standing(db))
 
 
 def main():

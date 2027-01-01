@@ -1,7 +1,9 @@
 """Write the GUI work ledger as input for uncode/view.mjs. Host only: reads the ledger, never changes it.
 
     python -B unharness/uncode_snapshot.py LEDGER OUTPUT TENANT CONTRACT PROJECT... --environment NAME
+        [--pending PROJECT RECORD]... [--viewer NAME]
 
+RECORD is a record of tools/pending_decision.py. It is only read too, and names no project, so the caller does.
 Whatever the ledger does not establish is null. On any failure nothing is written and the exit code is not 0.
 """
 import argparse
@@ -10,6 +12,7 @@ from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -105,7 +108,47 @@ def _check_files(path):
             "closed WAL ledger is not supported")
 
 
-def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=now_ms):
+def _plain(value):
+    """The page refuses text with space around it, which the record allows."""
+    return re.sub(r"^[\s\ufeff]+|[\s\ufeff]+$", "", value) or json.dumps(value)
+
+
+def _pending(pending, projects):
+    """What each record holds, by project. Read before the clock, so that nothing in it can be later."""
+    _expect(isinstance(pending, (list, tuple)) and all(isinstance(pair, (list, tuple)) and len(pair) == 2
+            and isinstance(pair[0], str) for pair in pending), "expected a project and its record for each")
+    if not pending:
+        return []
+    names, paths = zip(*((name, Path(path).resolve()) for name, path in pending))
+    # Without the names: a record of another project must leave no trace.
+    _expect(set(names) <= set(projects), "pending record for a project that was not requested")
+    _expect(len(set(names)) == len(names) == len(set(paths)), "expected one pending record for each project")
+    tools = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools not in sys.path:
+        sys.path.append(tools)
+    from pending_decision import person, RESUME, standing
+    return [(name, *standing(path), person, RESUME) for name, path in zip(names, paths)]
+
+
+def _asked(row, project, environment, viewer, observed, person, resume):
+    """A held operation has its own row. Nothing recorded ties it to an operation of the ledger."""
+    known, operation = row["unclear"] is None, row["operation"]
+    who = known and (viewer if viewer and person(viewer) == person(row["decider"]) else row["decider"])
+    return dict(
+        # No operation of the ledger has a space or a quote, so the two never share a session.
+        project=project, environment=environment, session=f"{project} pending {json.dumps(operation)}", run=None,
+        title=_plain(operation), worker=None, model=None, state="waiting_reply" if known else None, verdict=None,
+        # The record itself says what was asked. It depends on no worker's connection.
+        connection="connected", observed_at=observed,
+        question=dict(open=True, id=_plain(f"{operation} {row['number']}"), text=_plain(row["question"]),
+                      version=_plain(" ".join(f"{k}={v}" for k, v in row["target"].items()))) if known else None,
+        stop=dict(reason=_plain(row["grounds"]), resume=_plain(row["release"])) if known else
+        dict(reason=row["unclear"], resume=resume[row["unclear"]]),
+        revision=None, usage=None, origin=None, reply_to=who or None,
+        next=dict(assigned=True, name=who) if known else None, acceptance=None)
+
+
+def snapshot(path, tenant, contract, projects, environment, *, pending=(), viewer=None, stale=900, clock=now_ms):
     """Only the named projects of one contract are queried, so nothing else can reach the output or an error."""
     path = Path(path).resolve()
     _expect(isinstance(projects, (list, tuple)) and projects and len(set(projects)) == len(projects),
@@ -113,6 +156,9 @@ def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=
     _expect(isinstance(environment, str) and environment and environment == environment.strip(),
             "expected an environment name")
     _check_files(path)
+    _expect(viewer is None or isinstance(viewer, str) and viewer and viewer == viewer.strip()
+            and viewer.isprintable(), "expected a viewer name")
+    held = _pending(pending, projects)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3, isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")  # Every project comes from the same state of the ledger.
@@ -122,8 +168,13 @@ def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=
         now = clock()  # That read holds off writers, so no later record can appear below.
         sessions = [row for project in projects for row in
                     _read(db, _encode([ref(v) for v in (tenant, contract, project)]), project, environment, now)]
+    for project, checked, latest, rows, *rules in held:
+        if latest is not None:
+            _iso(latest, now)
+        observed = None if checked is None else _iso(checked, now)
+        sessions += [_asked(row, project, environment, viewer, observed, *rules) for row in rows]
     return dict(contract=contract, scope=dict(contract=contract, projects=list(projects)), now=_iso(now, now),
-                stale_after_seconds=stale, viewer=None, sessions=sessions)
+                stale_after_seconds=stale, viewer=viewer, sessions=sessions)
 
 
 def main(argv=None):
@@ -134,9 +185,13 @@ def main(argv=None):
     parser.add_argument("contract")
     parser.add_argument("projects", nargs="+", metavar="project")
     parser.add_argument("--environment", required=True, help="name of this ledger's environment on the page")
+    parser.add_argument("--pending", nargs=2, action="append", default=[], metavar=("PROJECT", "RECORD"),
+                        help="record of questions to a person, and the requested project it belongs to")
+    parser.add_argument("--viewer", help="who looks at the page, by the name that the record gives a decider")
     args = parser.parse_args(argv)
     try:
-        data = json.dumps(snapshot(args.ledger, args.tenant, args.contract, args.projects, args.environment))
+        data = json.dumps(snapshot(args.ledger, args.tenant, args.contract, args.projects, args.environment,
+                                   pending=args.pending, viewer=args.viewer))
         stream = args.output.open("x", encoding="utf-8")
         try:
             with stream:
@@ -144,7 +199,8 @@ def main(argv=None):
         except BaseException:
             args.output.unlink()  # Created just above. A cut file must not pass for a list.
             raise
-    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+    except (sqlite3.Error, OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, ImportError,
+            RecursionError) as error:
         # Never repeat a stored value. Only messages raised here or by the relay are fixed text.
         print("snapshot not written:", error if type(error) is ValueError else type(error).__name__, file=sys.stderr)
         return 1

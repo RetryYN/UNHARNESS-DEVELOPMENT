@@ -102,13 +102,15 @@ try {
         await b.frame.evaluate(()=>update());
         assert.equal(await b.result.innerText(),"確認中");
         assert.ok(await b.input.isDisabled() && await b.send.isDisabled());
+        assert.equal(await b.input.inputValue(),"送らない下書き");
       }
       await page.evaluate(()=>window.release());
       await a.frame.getByText(/受理は未確認/).waitFor();
     }
     await b.frame.evaluate(()=>update());
     assert.ok(await b.input.isDisabled(),"peer still editable after dispatch");
-    assert.equal(await b.input.inputValue(),"");
+    // An unconfirmed send keeps the peer's text. A confirmed one removes it.
+    assert.equal(await b.input.inputValue(),lost ? "送らない下書き" : "");
     if (lost) {
       assert.match(await b.result.innerText(),/未確認/);
       assert.equal(await b.send.innerText(),"受理を照会");

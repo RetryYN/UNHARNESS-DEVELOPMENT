@@ -600,11 +600,22 @@ def materialize_permits(host, mandates, *, permits=None):
                 # Re-read the authoritative collection after taking the write lock.
                 # A selected mandate is valid only if that same object is still present.
                 selected_mandates = {m.id: m for m in mandated_ops.values()}
-                rechecked = _valid_mandates(mandates, host.clock())
+                def selected_entries():
+                    return [m for m in mandates if isinstance(m, Mandate)
+                            and isinstance(m.id, str) and m.id in selected_mandates]
+
+                candidates = selected_entries()
+                rechecked = _valid_mandates(candidates, host.clock())
+                # A callback may block while another mandate is removed or replaced.
+                # Check identity and uniqueness again without repeating callbacks.
+                current = selected_entries()
+                counts = Counter(m.id for m in current)
+                unchanged = {m.id for m in current if selected_mandates[m.id] is m}
                 checked_at = host.clock()
                 valid_ids = {
                     m.id for m in rechecked
-                    if selected_mandates.get(m.id) is m
+                    if selected_mandates[m.id] is m
+                    and m.id in unchanged and counts[m.id] == 1
                     and m.expires > checked_at
                     and now <= checked_at
                 }

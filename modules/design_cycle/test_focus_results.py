@@ -2,7 +2,6 @@
 from copy import deepcopy
 from itertools import permutations
 import hashlib
-import io
 import json
 from pathlib import Path
 import subprocess
@@ -24,6 +23,12 @@ KEY = bytes(range(32))
 def command(*args):
     return subprocess.run([sys.executable, "-B", "-X", "utf8", str(HERE / "cycle.py"), *map(str, args)],
                           capture_output=True, text=True, encoding="utf-8")
+
+
+def key_file(folder):
+    path = Path(folder) / "key"
+    path.write_text(KEY.hex(), encoding="ascii")
+    return path
 
 
 class FocusResults(unittest.TestCase):
@@ -118,7 +123,9 @@ class FocusResults(unittest.TestCase):
                     self.row(observed=""), self.row(observed=" \n"), self.row(observed=1),
                     self.row(match=True, expect=None), self.row(match=True, expect=""), self.row(expect="x"), self.row(state="running", observed="x") | dict(observed="x"),
                     self.row(state="running", match=True), good | dict(extra="x"),
-                    {k: v for k, v in good.items() if k != "run"}, [], None):
+                    {k: v for k, v in good.items() if k != "run"}, [], None,
+                    *(good | dict(target="old", match=json.loads(n)) for n in ("NaN", "Infinity", "1e999")),
+                    good | dict(definition="0" * 64, observed=[float("nan")])):
             with self.subTest(bad), self.assertRaisesRegex(ValueError, "results: "):
                 self.settle(bad)
         for rows, target in (({}, TARGET), ([], None), ([], "")):
@@ -204,40 +211,16 @@ class FocusResults(unittest.TestCase):
                         self.assertNotEqual(hashlib.sha256(raw.encode()).hexdigest(), given)
             self.assertNotEqual(focus_results.seal(pack(guess), test, bytes(32)), given)
 
-    def test_a_key_file_is_never_replaced_or_guessed(self):
+    def test_a_damaged_key_file_is_refused(self):
         with TemporaryDirectory() as tmp:
-            path = Path(tmp) / "key"
-            self.assertRaises(OSError, focus_results.read_key, path)
-            focus_results.write_key(path, KEY)
-            self.assertEqual(focus_results.read_key(path), KEY)
-            self.assertRaises(OSError, focus_results.write_key, path, bytes(32))
-            self.assertEqual(focus_results.read_key(path), KEY)
-            self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
-            for bad in ("", "00", "{}", "g" * 64):
+            self.assertRaises(OSError, focus_results.read_key, Path(tmp) / "missing")
+            path = key_file(tmp)
+            for ending in ("", "\n"):
+                path.write_text(KEY.hex() + ending, encoding="ascii")
+                self.assertEqual(focus_results.read_key(path), KEY)
+            for bad in ("", "00", "{}", "g" * 64, KEY.hex() * 2):
                 path.write_text(bad, encoding="utf-8")
                 self.assertRaisesRegex(ValueError, "results: ", focus_results.read_key, path)
-
-    def test_a_failed_attempt_to_write_the_key_can_be_repeated(self):
-        arguments = ["cycle.py", "--pack", "cms", "--assign", "--target", TARGET, "--key"]
-        for name in ("fsync", "link"):  # Both follow the writing. The name must not exist before the second one.
-            with self.subTest(name), TemporaryDirectory() as folder:
-                key = Path(folder) / "key"
-                def fail(*_):
-                    self.assertFalse(key.exists())
-                    raise OSError(28, "No space left on device")
-                def run():
-                    with mock.patch.object(sys, "argv", [*arguments, str(key)]), \
-                            mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()):
-                        try:
-                            return cycle.main(), out.getvalue()
-                        except SystemExit as exc:
-                            return exc.code, out.getvalue()
-                with mock.patch.object(focus_results.os, name, fail):
-                    self.assertEqual(run(), (2, ""))
-                self.assertEqual(list(Path(folder).iterdir()), [])
-                code, out = run()
-                self.assertEqual((code, len(json.loads(out))), (0, 5))
-                self.assertEqual((run(), list(Path(folder).iterdir())), ((0, out), [key]))
 
     def test_the_order_of_the_rows_does_not_order_the_reasons(self):
         rows = [self.row(target="b" * 40), self.row(definition="0" * 64), self.row(match=True, expect="以前の期待")]
@@ -361,10 +344,9 @@ class FocusResults(unittest.TestCase):
 
     def test_command_roundtrip(self):
         with TemporaryDirectory() as tmp:
-            path, view, new, key = (Path(tmp) / name for name in ("results.json", "view.html", "new.html", "key"))
-            bound = ["--input", TEMPLATE, "--target", TARGET, "--key", key]
+            path, view, new = (Path(tmp) / name for name in ("results.json", "view.html", "new.html"))
+            bound = ["--input", TEMPLATE, "--target", TARGET, "--key", key_file(tmp)]
             self.assertEqual(command(*bound, "--observations", path).returncode, 2)
-            self.assertFalse(key.exists())
             tasks = command(*bound, "--assign")
             self.assertEqual(tasks.returncode, 0, tasks.stderr)
             expect = {t["id"]: t["expect"] for t in self.item["focus"]}
@@ -403,7 +385,7 @@ class FocusResults(unittest.TestCase):
             pack["id"] = "planned"
             pack["plan"].update(profile="Light", add=[], reason="計画だけを確かめます。")
             planned.write_text(json.dumps(pack), encoding="utf-8")
-            args = ["--pack", "cms", "--input", broken, "--input", planned, "--target", TARGET, "--key", Path(tmp) / "key"]
+            args = ["--pack", "cms", "--input", broken, "--input", planned, "--target", TARGET, "--key", key_file(tmp)]
             done = command(*args, "--assign")
             self.assertEqual(done.returncode, 2)
             self.assertEqual([line.split("  ")[0] for line in done.stderr.splitlines()], [str(broken)])
@@ -522,7 +504,7 @@ console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
 class Command(unittest.TestCase):
     """The findings of the reviews, reproduced with the real command and a registered case."""
     def run_case(self, tmp, edit=lambda rows: rows):
-        bound = ["--pack", "cms", "--target", "current", "--key", Path(tmp) / "key"]
+        bound = ["--pack", "cms", "--target", "current", "--key", key_file(tmp)]
         tasks = json.loads(command(*bound, "--assign").stdout)
         expect = {t["id"]: t["expect"] for t in json.loads(command("--pack", "cms", "--json").stdout)["items"][0]["focus"]}
         rows = [dict(t, run="run-1", state="observed", observed="actual A", match=True, expect=expect[t["id"]])
@@ -557,22 +539,44 @@ class Command(unittest.TestCase):
             self.assertEqual([(row["step"], row["reason"]) for row in item["feedback"] if row["reason"].startswith("cms/")],
                              [("design", "cms/v2/focus-03 事例からの追加観点"), ("observe", "cms/v2/focus-03 mismatch")])
 
-    def test_a_refused_assignment_leaves_no_key(self):
+    def test_an_assignment_only_reads_the_key_of_the_caller(self):
         with TemporaryDirectory() as tmp:
-            key, broken = Path(tmp) / "key", Path(tmp) / "broken.json"
+            key, broken, missing = key_file(tmp), Path(tmp) / "broken.json", Path(tmp) / "missing"
             broken.write_text("{}", encoding="utf-8")
+            files = sorted(Path(tmp).iterdir())
             for target in ("", " ", "\u00a0", "a\nb", " a"):
                 done = command("--pack", "cms", "--assign", "--target", target, "--key", key)
-                self.assertEqual((done.returncode, done.stdout, key.exists()), (2, "", False), repr(target))
+                self.assertEqual((done.returncode, done.stdout), (2, ""), repr(target))
+            done = command("--pack", "cms", "--assign", "--target", "a b", "--key", missing)
+            self.assertEqual((done.returncode, done.stdout), (2, ""))
             done = command("--input", broken, "--assign", "--target", "a b", "--key", key)
-            self.assertEqual((done.returncode, done.stdout, key.exists()), (2, "[]\n", False))
+            self.assertEqual((done.returncode, done.stdout), (2, "[]\n"))
             first = command("--pack", "cms", "--risk", "release", "--assign", "--target", "a b", "--key", key)
-            made = key.read_bytes()
             again = command("--pack", "cms", "--assign", "--target", "a b", "--key", key)
-            self.assertEqual((first.returncode, again.returncode, key.read_bytes()), (0, 0, made))
+            self.assertEqual((first.returncode, again.returncode, first.stdout), (0, 0, again.stdout))
             self.assertEqual(len(json.loads(first.stdout)), 5)
-            other = command("--pack", "cms", "--assign", "--target", "a b", "--key", Path(tmp) / "other")
+            self.assertEqual((sorted(Path(tmp).iterdir()), key.read_text(encoding="ascii")), (files, KEY.hex()))
+            key.write_text("0" * 64, encoding="ascii")
+            other = command("--pack", "cms", "--assign", "--target", "a b", "--key", key)
             self.assertNotEqual(json.loads(other.stdout), json.loads(again.stdout))
+
+    def test_a_case_with_only_undecided_tests_reaches_the_requirement(self):
+        with TemporaryDirectory() as tmp:
+            pack = json.loads(TEMPLATE.read_text(encoding="utf-8"))
+            pack["plan"]["add"] = []
+            question, = pack["review"]["questions"][:1]
+            pack["review"]["questions"] = [question | {"expect": ""}]
+            source, rows = Path(tmp) / "case.json", Path(tmp) / "rows.json"
+            source.write_text(json.dumps(pack), encoding="utf-8")
+            rows.write_text("[]", encoding="utf-8")
+            bound = ["--input", source, "--target", "current", "--key", key_file(tmp)]
+            done = command(*bound, "--assign")
+            self.assertEqual((done.returncode, done.stdout), (0, "[]\n"), done.stderr)
+            done = command(*bound, "--observations", rows, "--json")
+            item, = json.loads(done.stdout)["items"]
+            self.assertEqual((done.returncode, item["state"]), (2, "incomplete"))
+            self.assertEqual({t["execution"] for t in item["focus"]}, {"undecided"})
+            self.assertIn("spec", [row["step"] for row in item["feedback"]])
 
 
 if __name__ == "__main__":

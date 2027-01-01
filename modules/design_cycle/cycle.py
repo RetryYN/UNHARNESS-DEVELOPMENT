@@ -3,7 +3,6 @@ import argparse
 from copy import deepcopy
 import json
 from pathlib import Path
-import secrets
 import sys
 
 import engine
@@ -329,7 +328,7 @@ def main():
     parser.add_argument("--probes", action="store_true", help="also run registered isolated integrations")
     # New names must not start like --input, --risk, --json, --html or --p*, whose abbreviations are in use.
     parser.add_argument("--target", help="version under test, for --assign or --observations")
-    parser.add_argument("--key", type=Path, help="secret kept from the observer. --assign creates a missing file")
+    parser.add_argument("--key", type=Path, help="file with a secret that the caller made and keeps from the observer")
     parser.add_argument("--assign", action="store_true", help="print the focused tests without their expectation")
     parser.add_argument("--observations", type=Path, help="JSON list of observations of the focused tests")
     parser.add_argument("--json", action="store_true", help="including all derived inputs, expectations and results")
@@ -346,12 +345,9 @@ def main():
     if focused:
         import focus_results
         try:
-            fresh = args.assign and not args.key.exists()
-            key = secrets.token_bytes(32) if fresh else focus_results.read_key(args.key)
+            key = focus_results.read_key(args.key)
             if args.assign:
                 tasks = focus_results.assignments(rows["items"], args.target, packs, key)
-                if fresh and tasks:  # Nothing but printing is left, so a refused input leaves no key behind.
-                    focus_results.write_key(args.key, key)
                 print(json.dumps(tasks, ensure_ascii=False))
                 report_errors(rows)
                 return 2 if rows["errors"] else 0

@@ -865,6 +865,85 @@ class WorkerDispatch(unittest.TestCase):
             with self.subTest(mode=mode):
                 run_race(mode)
 
+    def test_a_first_reserve_is_judged_on_one_state_of_the_ledger(self):
+        # Another first reserve commits before any chosen step of this one, or as soon as SQLite lets it.
+        other = deepcopy(self.config)
+        other["control"] = self.write("other.json", json.loads(self.control.read_bytes())).name
+        other["seats"]["dev"]["family"] = "gpt"
+        for seat in other["seats"].values():
+            seat["epoch"] = 9
+        host_b, ledger = self.write("host-b.json", other), self.dir / "ledger.sqlite"
+        finished = {}
+        for host in (self.host, host_b):
+            self.assertEqual(self.run_cli("reserve", host=host)[0], 0)
+            finished[host] = self.snapshot_all()["tables"]
+            ledger.unlink()
+        step, open_ledger = None, wd.Ledger
+
+        class Reads(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql.startswith("SELECT"):
+                    step()
+                return super().execute(sql, *args)
+
+            def close(self):
+                super().close()
+                step(closed=True)
+
+        def connect_ro(dispatch):
+            return sqlite3.connect(dispatch._ledger_path.as_uri() + "?mode=ro", uri=True, factory=Reads)
+
+        def opened(path):  # After the checks without a lock, before the transaction that registers.
+            step()
+            return open_ledger(path)
+
+        def race(first, second, moment):
+            """What refused second, and whether first committed during its setup."""
+            nonlocal step
+            ledger.unlink(missing_ok=True)
+            wd.Supervisor(open_ledger(ledger), *self.config["ids"], verify=None)  # Empty tables only.
+            steps, state = 0, "waiting"
+
+            def step(closed=False):
+                nonlocal steps, state
+                steps += not closed
+                if state != ("locked" if closed else "waiting") or steps < moment:
+                    return
+                db = sqlite3.connect(ledger, timeout=0, isolation_level=None)
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    for table, rows in finished[first].items():
+                        for row in rows if not table.startswith("sqlite_") else ():
+                            db.execute(f"INSERT INTO {table} VALUES({','.join('?' * len(row))})", row)
+                    db.execute("COMMIT")
+                    state = "done"
+                except sqlite3.OperationalError as exc:
+                    self.assertEqual((str(exc), closed), ("database is locked", False))
+                    state = "locked"  # second is reading, so first has to wait.
+                finally:
+                    db.close()
+
+            why = None
+            try:
+                wd.Dispatch(second).setup()
+            except wd.dev.INVALID as exc:
+                why = f"{type(exc).__name__}: {exc}"
+            self.assertNotEqual(state, "locked")
+            return why, state == "done"
+
+        with patch.object(wd.Dispatch, "_connect_ro", connect_ro), patch.object(wd, "Ledger", opened):
+            for first, second in ((self.host, host_b), (host_b, self.host), (self.host, self.host)):
+                moment, ran = 0, True
+                while ran:
+                    moment += 1
+                    with self.subTest(first=first.name, second=second.name, moment=moment):
+                        why, ran = race(first, second, moment)
+                        refused = ran and first != second
+                        self.assertEqual(why, "ValueError: changed control path" if refused else None)
+                        if ran:  # Nothing of second was written.
+                            self.assertEqual(self.snapshot_all()["tables"], finished[first])
+                self.assertGreater(moment, 2)  # At least one read and the opening were interrupted.
+
     def test_every_refusal_leaves_all_tables_and_control_unchanged(self):
         # (1) Before ledger.sqlite exists
         self.assertFalse((self.dir / "ledger.sqlite").exists())

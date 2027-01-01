@@ -474,7 +474,7 @@ class Snapshot(unittest.TestCase):
                                    "--out", str(long_out), "--manifest", str(long_man)],
                                   capture_output=True)
         self.assertNotEqual(long_res.returncode, 0)
-        self.assertFalse(long_man.exists())
+        self.assertNotIn(long_man.name, os.listdir(self.root))
         self.assertFalse(long_out.exists())
         # Manifest path inside repo must be refused.
         inside = subprocess.run([sys.executable, "-B", "-X", "utf8", script,

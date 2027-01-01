@@ -4,7 +4,7 @@ import {readFileSync} from "node:fs";
 import test from "node:test";
 import {createReplies} from "../../uncode/reply.mjs";
 import {followPanel} from "../../uncode/subscription.mjs";
-import {answer,demoPage,feed,host,origin,view} from "./fixture.mjs";
+import {answer,demoPage,feed,host,origin,stored,view} from "./fixture.mjs";
 
 const read = name => readFileSync(new URL("../../uncode/"+name,import.meta.url),"utf8");
 const demo = demoPage(read("demo.mjs"));
@@ -29,7 +29,7 @@ const target = {environmentId:"east",projectId:"demo",threadId:"first",runId:"on
 const openHost = search => run(host,{createReplies,location:{search}});
 
 test("only named pages and their imports are served",() => {
-  const pages = {host,view,follow:view,feed,demo};
+  const pages = {host,view,follow:view,feed,demo,stored};
   for (const [name,html] of Object.entries(pages)) {
     assert.equal(answer(`${origin}/${name}`,pages,read).body,html);
     const imports = [...html.matchAll(/(?:from |import\()"\.\/([^"]+)"/g)].map(m => m[1]);

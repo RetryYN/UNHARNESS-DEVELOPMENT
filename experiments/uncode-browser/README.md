@@ -9,6 +9,7 @@
 | [fixture.mjs](fixture.mjs) | 合成の画面と受理側。ブラウザに返す内容をここに限定する |
 | [trial.mjs](trial.mjs) | 1画面で、一覧と詳細の往復、焦点、切断、質問の変更、失効を確認する |
 | [shared.mjs](shared.mjs) | 2画面で同じ質問を開き、返信の受理、応答喪失、競合を確認する |
+| [reload.mjs](reload.mjs) | 実際の IndexedDB で、再読込み、2ページの同時送信、記録の削除、版の違いを確認する |
 | [fixture.test.mjs](fixture.test.mjs) | ブラウザなしで、上の画面のスクリプトと通信の範囲を確認する |
 
 ## オフラインで動く試験
@@ -26,18 +27,20 @@ Node.js 24 と試験用の Chromium を使います。環境変数 `BROWSER_PATH
 ~~~powershell
 $dev = Join-Path $env:TEMP ("uncode-trial-" + [guid]::NewGuid().ToString("N"))
 [void][IO.Directory]::CreateDirectory($dev)
-Copy-Item experiments/uncode-browser/fixture.mjs,experiments/uncode-browser/trial.mjs,experiments/uncode-browser/shared.mjs,experiments/uncode-browser/package.json $dev
+Copy-Item experiments/uncode-browser/fixture.mjs,experiments/uncode-browser/trial.mjs,experiments/uncode-browser/shared.mjs,experiments/uncode-browser/reload.mjs,experiments/uncode-browser/package.json $dev
 npm.cmd install --prefix $dev --ignore-scripts --no-audit --no-fund --cache "$dev/cache"
 if ($LASTEXITCODE) { throw '開発用依存の取得失敗' }
 node "$dev/trial.mjs"
 if ($LASTEXITCODE) { throw '1画面の試験失敗' }
 node "$dev/shared.mjs"
 if ($LASTEXITCODE) { throw '2画面の試験失敗' }
+node "$dev/reload.mjs"
+if ($LASTEXITCODE) { throw '保存先の試験失敗' }
 ~~~
 
 毎回空のプロファイルを使い、合成画面以外への HTTP 通信を遮断します。終了後は、今回作った一時フォルダだけを確認して削除します。
 
-`shared.mjs` は空きメモリ3 GiB以上で開始し、2 GiB未満になると試験ブラウザを閉じます。この中断は標準エラーに理由を表示します。機能の回帰とは区別してください。
+`shared.mjs` と `reload.mjs` は空きメモリ3 GiB以上で開始し、2 GiB未満になると試験ブラウザを閉じます。この中断は標準エラーに理由を表示します。機能の回帰とは区別してください。
 
 ## 確認する条件
 
@@ -63,11 +66,22 @@ if ($LASTEXITCODE) { throw '2画面の試験失敗' }
 
 axe-core の結果は出力するだけで、合否には使いません。指摘と手動確認の要否は人が見て判断します。
 
+### 保存先
+
+[返信の保存先](../../uncode/store.mjs)を、同じプロファイルの2ページで使います。受理側はページの外に置き、送出を数えます。
+
+- 応答喪失の後に再読込みすると照会だけができ、送出は1件のまま受理を確認できる。
+- 別のページの保存より前に開いたページは送信できず、照会に変わる。
+- 2ページから同時に送信する操作を50回繰り返し、毎回1件だけ送出する。
+- 指定した実行の記録だけを消せる。
+- 新しい版のデータベースがあると、どちらのページも送信しない。
+
 ## 限界
 
 - Windows の隔離した Chromium 141 で、合成データによる1画面と2画面の試験を実施しました。1画面の一覧・詳細では自動検査の違反は0件でした。色のコントラストは自動判定が完了せず、目視確認が残ります。実際のホストでの疎通は試験に含みません。
 - 「更新通知前の受理」の場面は、上の2画面の実施後に期待を変更しました。変更後の1画面と2画面の全場面は、Windows の Microsoft Edge 159（空のプロファイル）で合格しました。古い返信ハンドルを直接呼んだ場合の拒否は、ブラウザなしの [fixture.test.mjs](fixture.test.mjs) で確認します。
 - 応答喪失の2場面は、上の実施後に、受理を確認するまで他方の下書きが残る期待へ変更しました。変更後の1画面と2画面の全場面は、同じ Edge 159（空のプロファイル）で合格しました。
+- `reload.mjs` は空きメモリの不足により未実行です。実際の IndexedDB での動作は未確認で、代用品を使う[試験](../../uncode/store.test.mjs)だけを実施しました。
 - 2画面は同じページ内の合成ホストを共有します。別の端末やホスト間の同期は確認できません。
 - `Uncode.jsx` の React、実際の購読・認可・受理、読み上げは対象外です。
 - Windows で表示する CPU 時間とメモリは、終了直前に残るプロセスの参考値です。全体の最大使用量ではありません。

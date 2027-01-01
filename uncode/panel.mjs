@@ -105,6 +105,11 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     root.querySelector("#prompt").textContent = !next ? "" : next.state === "accepted" ? "受理済みの返信"
       : `質問（版 ${next.question.version}） ${next.question.text}`;
     editor.hidden = !detail || !next;
+    // A refusal of this view's own answer no longer applies once the question is settled.
+    if (next?.state === "accepted" && !changed) {
+      notice.hidden = true;
+      notice.textContent = "";
+    }
     showResult(next?.state ?? "ready");
   }
   if (editor) send.onclick = async () => {
@@ -175,6 +180,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
   };
   function revoke() {
     revoked = true;
+    unwatch?.();
     setReply(null);
     clearTimeout(timer);
     observed = undefined;
@@ -255,5 +261,8 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     if (focus) content.querySelector(detail ? focus : ".row")?.focus({preventScroll:true});
     dialog.scrollTop = scroll;
   }
+  // Another view can finish the same question while the shell stays unchanged.
+  // refresh() rechecks this view's own grant and does nothing without a live row.
+  const unwatch = replies?.watch(() => refresh(true));
   return {update, revoke};
 }

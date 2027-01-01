@@ -93,7 +93,7 @@ async def session(stack, root, source, policy):
     client = await stack.enter_async_context(ClientSession(*streams))
     await client.initialize()
     assert {t.name for t in (await client.list_tools()).tools} == {
-        "listen", "send", "view", "active", "ack", "start", "report", "receive"}
+        "listen", "send", "view", "active", "ack", "start", "report", "receive", "received"}
     return client
 
 

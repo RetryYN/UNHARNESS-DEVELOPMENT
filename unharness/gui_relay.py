@@ -1,4 +1,5 @@
 """Trusted local supervisor for GUI work. A peer can read, acknowledge and submit only its own work."""
+from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 import json
@@ -98,6 +99,7 @@ class _Unavailable(ValueError):
     """An individual old or unverified assignment, never a dead session or a decoder error."""
 
 
+_DAMAGED = ValueError, TypeError, KeyError, AttributeError, RecursionError  # Never a database error.
 _UNSTARTED = ("prepared", "offered", "acknowledged")
 _RUNNING = ("started", "submitted", "confirmed")
 
@@ -313,6 +315,60 @@ def _check_reviewer(db, host, job):
         authors = _recorded_authors(db, host.scope, job["brief"]["request"], job["target"])
         _expect(authors is not None, "unconfirmed-authors")
         _expect(all(a != job["actor"] and f != job["family"] for a, f in authors), "reviewer not independent")
+
+
+def _same_origin(job):
+    """The source alone opens a result to a peer, so compare it with the request fixed at assignment."""
+    source, _, task = json.loads(job["fixed"])
+    return (source, task["operation"], task["target"], task["purpose"]) == (
+        job["source"], job["operation"], job["target"], job["purpose"])
+
+
+def _designates(grant, ids, job):
+    """A grant names one exact result and a recipient who neither asked for it nor made it."""
+    return ((grant.scope, grant.request, grant.source, grant.operation, grant.generation,
+             grant.target, grant.run, grant.evidence) ==
+            (ids, job["brief"]["request"], job["source"], job["operation"], job["generation"],
+             job["target"], job["run"], job["submission"])
+            and grant.recipient.actor not in (job["source"], job["actor"]))
+
+
+def _text(raw):
+    """One undecodable value is damage in its own record, not an error of the whole read."""
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def _receipt(db, host, job):
+    """A recorded receipt, or None unless the assignment and the records saved with it agree."""
+    history = job.get("receipt_delegations")
+    receiver, receipt, at = job["source"], None, job["received"]
+    # Only `start` issues a run, and only a confirmed result can be received.
+    if not (count(at) and count(job["confirmed"]) and job["confirmed"] <= at <= host.clock()
+            and re.fullmatch("[0-9a-f]{32}", job["run"])):
+        return None
+    if history:
+        grant = ReceiptDelegation.from_record(history[-1]["grant"])
+        if not (_designates(grant, host.ids, job) and history[-1]["granted"] <= at < grant.expires):
+            return None
+        receiver = grant.recipient.actor
+        receipt = dict(actor=receiver, epoch=grant.recipient.epoch, approval=grant.approval)
+    decisions = ("pass", "fail") if job["purpose"] == "review" else ("done",)
+    if (job["phase"] != "received" or job.get("receipt") != receipt
+            or job["decision"] not in decisions or job["report"] != job["decision"]):
+        return None
+    key = host.scope, job["operation"], job["generation"]
+    saved = db.execute("""SELECT count(*), sum(sender=? AND recipient=? AND item=?) FROM gui_mail
+        WHERE scope=? AND operation=? AND generation=? AND kind='received'""",
+                       (ref(receiver), ref(job["actor"]), ref(job["submission"]), *key)).fetchone()
+    booked = db.execute("SELECT booking FROM gui_jobs WHERE scope=? AND operation=? AND generation=?",
+                        key).fetchone()
+    if saved[:] != (1, 1) or booked[0] != job["booking"]:
+        return None
+    return dict(target=job["target"], purpose=job["purpose"], decision=job["decision"], run=job["run"],
+                evidence=job["submission"], receiver=receiver, received=at)
 
 
 class Supervisor:
@@ -673,11 +729,7 @@ class Supervisor:
             return job["phase"]
 
     def _receipt_authority(self, db, job, grant):
-        _expect((grant.scope, grant.request, grant.source, grant.operation, grant.generation,
-                 grant.target, grant.run, grant.evidence) ==
-                (self.ids, job["brief"]["request"], job["source"], job["operation"], job["generation"],
-                 job["target"], job["run"], job["submission"])
-                and grant.recipient.actor not in (job["source"], job["actor"]), "unrelated receipt delegation")
+        _expect(_designates(grant, self.ids, job), "unrelated receipt delegation")
         ref(grant.authority)
         ref(grant.approval)
         try:
@@ -1073,6 +1125,70 @@ class Session:
                         result[-1]["resume"] = _resume(job, self.host.clock())
             return result
 
+    def _readable(self, db, operation, generation):
+        """Only what `view`, or `receive` called again, permits on this connection, and the grant it needs."""
+        try:
+            return self._get(db, operation, generation), None
+        except _Unavailable:
+            job, grant = self._recipient(db, operation, generation)
+            _expect(grant and self.host.verify(job) and job["phase"] == "received" and "decision" in job,
+                    "not assigned")
+            self._designated(db, job, grant)
+            return job, grant
+
+    def _copy_received(self, copy):
+        """Copy the rows that the checks read, so that no writer waits while they are decoded and checked."""
+        scope = self.host.scope
+        reads = dict(gui_peers=("* FROM gui_peers WHERE scope=? AND actor=?", (scope, self.peer.actor)),
+                     gui_mail=("* FROM gui_mail WHERE scope=? AND kind='received'", (scope,)),
+                     gui_jobs=("""scope,operation,max(generation) AS generation,booking,data FROM gui_jobs
+                         WHERE scope=? GROUP BY operation""", (scope,)))
+        saved = {}
+        with transaction(self.host.path) as db:
+            db.text_factory = _text
+            for table, (query, args) in reads.items():
+                rows = db.execute("SELECT " + query, args)
+                saved[table] = [column[0] for column in rows.description], rows.fetchall()
+        copy.row_factory = sqlite3.Row
+        for table, (columns, rows) in saved.items():
+            copy.execute(f"CREATE TABLE {table}({','.join(columns)})")
+            copy.executemany(f"INSERT INTO {table} VALUES({','.join('?' * len(columns))})", map(tuple, rows))
+        for table in ("gui_mail", "gui_jobs"):
+            copy.execute(f"CREATE INDEX {table}_key ON {table}(operation,generation)")
+        return saved["gui_jobs"][1], {(row["operation"], row["generation"]) for row in saved["gui_mail"][1]}
+
+    def received(self):
+        """Find received results again. Absence is no evidence: what this peer may not read is never hinted at."""
+        host, result = self.host, []
+        with closing(sqlite3.connect(":memory:")) as copy:
+            jobs, noted = self._copy_received(copy)
+            for _, op, gen, _, raw in jobs:
+                try:
+                    if json.loads(raw).get("phase") != "received" and (op, gen) not in noted:
+                        continue
+                    job, grant = self._readable(copy, op, gen)
+                    _expect(_same_origin(job), "unknown origin")
+                except _DAMAGED:
+                    continue
+                try:
+                    found = _receipt(copy, host, job)
+                except _DAMAGED:
+                    found = None
+                result.append((dict(found or {}, operation=op, generation=gen,
+                                    state="received" if found else "unknown"), grant, raw))
+        with transaction(host.path) as db:
+            at = host.clock()
+            # A lease that ended, even meanwhile, hid the rest. Refuse instead of returning a part.
+            _current(db, host.scope, self.peer, at)
+
+            def granted(entry, grant, raw):
+                """A delegation can expire or be revoked meanwhile. Nothing else changes a received result."""
+                return at < grant.expires and db.execute(
+                    "SELECT 1 FROM gui_jobs WHERE scope=? AND operation=? AND generation=? AND data=?",
+                    (host.scope, entry["operation"], entry["generation"], raw)).fetchone()
+
+            return [entry for entry, grant, raw in result if not grant or granted(entry, grant, raw)]
+
     def view(self, operation, generation):
         with transaction(self.host.path) as db:
             job = self._get(db, operation, generation)
@@ -1168,6 +1284,15 @@ class Session:
         _expect(last["granted"] <= at, "receipt delegation not yet active")
         return job, grant
 
+    def _designated(self, db, job, grant):
+        """Check the designation again after the host looked at the result. It can end meanwhile."""
+        at = self.host._receipt_authority(db, job, grant)
+        _expect(job["receipt_delegations"][-1]["granted"] <= at, "receipt delegation not yet active")
+        receipt = dict(actor=self.peer.actor, epoch=self.peer.epoch, approval=grant.approval)
+        if job["phase"] == "received":
+            _expect(job.get("receipt") == receipt, "unrelated receipt")
+        return at, receipt
+
     def receive(self, operation, generation, run, evidence):
         # Preparation may read Git. Keep it outside the write lock and recheck
         # the same designation under lock before consulting the live controls.
@@ -1185,11 +1310,7 @@ class Session:
                 _check_reviewer(db, self.host, job)
                 process(db, job)
             if grant:
-                at = self.host._receipt_authority(db, job, grant)
-                _expect(job["receipt_delegations"][-1]["granted"] <= at, "receipt delegation not yet active")
-                receipt = dict(actor=self.peer.actor, epoch=self.peer.epoch, approval=grant.approval)
-                if job["phase"] == "received":
-                    _expect(job.get("receipt") == receipt, "unrelated receipt")
+                at, receipt = self._designated(db, job, grant)
             if job["phase"] == "confirmed":
                 job.update(phase="received", received=at if grant else self.host.clock())
                 if grant:

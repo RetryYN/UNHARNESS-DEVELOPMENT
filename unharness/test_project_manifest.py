@@ -30,6 +30,9 @@ def set_reparse(path, tag, data):
     from ctypes import wintypes
     handle = wintypes.HANDLE(manifest.kernel.CreateFileW(str(path), 0x40000000, 7, None, 3, 0x02200000, None))
     control = ctypes.WinDLL("kernel32", use_last_error=True).DeviceIoControl
+    control.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.LPVOID,
+                        wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID)
+    control.restype = wintypes.BOOL
     data = struct.pack("<LHH", tag, len(data), 0) + data
     try:
         if not control(handle, 0x000900A4, data, len(data), None, 0, ctypes.byref(wintypes.DWORD()), None):
@@ -113,8 +116,8 @@ class WindowsReading(Case):
         link.mkdir()
         set_junction(link, self.project)
         self.assertEqual((link / "manifest.json").read_bytes(), DATA)
-        self.refused(link)
-        self.refused(str(link) + "\\")
+        for path in (link, str(link) + "\\", "\\\\?\\" + str(link), "\\\\?\\" + str(link) + "\\"):
+            self.refused(path)
         # As on POSIX, the host owns the parents and may reach the project through one.
         nested = self.project / "nested"
         nested.mkdir()
@@ -221,6 +224,34 @@ class WindowsReading(Case):
         # Python may opt in to long paths by itself, so look at the name that reached Windows.
         self.assertTrue(len(opened) == 4 and all(path.startswith("\\\\?\\") for path in opened), opened)
 
+    def test_literal_name_never_reaches_its_neighbour(self):
+        # Outside the literal form, Windows drops the dot or space at the end of a name.
+        literal = "\\\\?\\" + str(self.root) + "\\"
+        for name, near in (("project.", "project"), ("project ", "project"), ("parent.\\child", "parent\\child")):
+            with self.subTest(name=name):
+                os.makedirs(self.root / near, exist_ok=True)
+                (self.root / near / "manifest.json").write_bytes(DATA)
+                for path in (literal + name, (literal + name).replace("\\", "/")):
+                    self.refused(path)
+                os.makedirs(literal + name)
+                self.addCleanup(shutil.rmtree, literal + name.split("\\")[0])
+                Path(literal + name, "manifest.json").write_bytes(b"[]")
+                for path in (literal + name, (literal + name).replace("\\", "/"), Path(literal + name)):
+                    self.assertEqual(manifest.target(path), digest(b"[]"))
+                self.assertEqual(manifest.target(literal + near), digest(DATA))
+        for path in ("\\\\.\\" + str(self.project), "//./" + str(self.project), "NUL"):
+            with self.assertRaisesRegex(ValueError, "unsupported input"):
+                manifest.snapshot(path)
+
+    def test_failed_open_never_reaches_the_descriptor(self):
+        with patch.object(manifest.msvcrt, "open_osfhandle") as convert, self.assertRaises(FileNotFoundError):
+            manifest.snapshot(self.root / "missing")
+        convert.assert_not_called()
+
+    def test_a_file_is_not_opened_as_the_directory(self):
+        with self.assertRaisesRegex(ValueError, "unsupported input"):
+            manifest._open_windows_directory(self.input)
+
     def test_every_outcome_closes_its_handles(self):
         import ctypes
         from ctypes import wintypes
@@ -236,8 +267,9 @@ class WindowsReading(Case):
 
         def handles():
             count = wintypes.DWORD()
-            kernel = manifest.kernel
-            self.assertTrue(kernel.GetProcessHandleCount(wintypes.HANDLE(-1), ctypes.byref(count)))
+            counter = manifest.kernel.GetProcessHandleCount
+            counter.argtypes, counter.restype = (wintypes.HANDLE, wintypes.LPVOID), wintypes.BOOL
+            self.assertTrue(counter(wintypes.HANDLE(-1), ctypes.byref(count)))
             return count.value
 
         def grown(action):
@@ -253,6 +285,13 @@ class WindowsReading(Case):
                     self.assertLess(grown(lambda: manifest.target(directory)), 15)
         with patch.object(manifest.msvcrt, "open_osfhandle", side_effect=OSError):
             self.assertLess(grown(lambda: self.assertIsNone(manifest.target(self.project))), 15)
+
+        def interrupted():
+            with self.assertRaises(KeyboardInterrupt):
+                manifest.target(self.project)
+
+        with patch.object(manifest.msvcrt, "open_osfhandle", side_effect=KeyboardInterrupt):
+            self.assertLess(grown(interrupted), 15)
 
 
 @WINDOWS

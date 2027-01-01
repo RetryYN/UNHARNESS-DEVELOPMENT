@@ -2,7 +2,6 @@
 import asyncio
 from contextlib import closing
 from dataclasses import replace
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,19 +24,6 @@ ROOT = Path(__file__).resolve().parents[1]
 CATALOG = json.loads((ROOT / "docs/design/process.json").read_text(encoding="utf-8"))
 META = {mcp_stdio.VERSION: mcp_stdio.PROTOCOL, mcp_stdio.CAPABILITIES: {}}
 ELSEWHERE = {"state": "held", "reason": "repository"}
-
-
-def portable_target(directory):
-    # Windows has no O_DIRECTORY. Linux runs the original reader and child.
-    try:
-        return manifest.CHECK + ":" + hashlib.sha256((Path(directory) / "manifest.json").read_bytes()).hexdigest()
-    except OSError:
-        return None
-
-
-def portable_command(receiver, ticket):
-    return ("-c", "import json, sys\ntry: json.load(open(sys.argv[1]))\nexcept ValueError: sys.exit(10)",
-            str(receiver.directory / "manifest.json"))
 
 
 class MCPError(Exception):
@@ -95,11 +81,6 @@ class RepositoryCase(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        if not hasattr(os, "O_DIRECTORY"):
-            for patcher in (patch.object(manifest, "target", portable_target),
-                            patch.object(mcp_project.ProjectReceiver, "_command", portable_command)):
-                patcher.start()
-                self.addCleanup(patcher.stop)
         self.entries = []
         for project in ("alpha", "beta"):
             self.add(project)
@@ -196,6 +177,18 @@ class TwoRepositories(RepositoryCase):
         mcp_project.bind_repository(self.entries[0]["db"], *ids[:3], self.root / "alpha")
         right = mcp_project.ProjectReceiver(self.entries[0]["db"], *ids, directory=self.root / "alpha")
         self.assertEqual(right.dispatch("same-op")["state"], "finished")
+
+    def test_platform_without_pinned_reads_refuses_without_claiming(self):
+        limited = SimpleNamespace(**{k: v for k, v in vars(os).items() if k != "O_DIRECTORY"} | {"name": "other"})
+        wire = self.connect()
+        with patch.object(manifest, "os", limited):
+            self.assertEqual(manifest.check(self.root / "alpha", self.alpha.target), manifest.UNVERIFIED)
+            self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op"),
+                             {"state": "held", "reason": "target_changed", "repository": "alpha"})
+            row, = wire.call("operations", repository="alpha")["unprocessed"]
+            self.assertFalse(row["current"])
+        self.assertEqual(self.launches("alpha"), [])
+        self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op")["state"], "finished")
 
     def test_ambiguous_configuration_is_rejected(self):
         a, b = self.entries

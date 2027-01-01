@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { t3State } from "./board.mjs";
 import { readBoard, render } from "./view.mjs";
 
 const sample = () => JSON.parse(readFileSync(new URL("./sample.json", import.meta.url), "utf8"));
@@ -99,6 +100,11 @@ test("Work that expired before its start is neither done nor an unknown value", 
     assert.match(shown, /badge wait">期限切れ・未着手</);
     assert.doesNotMatch(shown, /未対応の値|badge \w+">(完了|停止済み|実行失敗)/);
   }
+  // It is ordered and counted like other work that needs no reply, and T3 has no such state.
+  const queued = change("run-101", {state: "queued"});
+  assert.deepEqual(runs(s), runs(queued));
+  assert.equal(summary(page(s)), summary(page(queued)));
+  assert.equal(t3State("expired"), null);
 });
 
 test("Question version is shown and a conflicting state is flagged", () => {

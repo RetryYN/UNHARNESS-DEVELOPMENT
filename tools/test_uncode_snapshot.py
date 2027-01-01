@@ -4,6 +4,7 @@ from dataclasses import replace
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -148,10 +149,12 @@ class Work(Page):
         row = self.page(self.g)[0]["one"]
         self.assertEqual((row["state"], row["next"], row["stop"]["reason"]), ("reconciling", None, "expired-unsettled"))
         self.g.host.expire("one", 1, unused_proof="unused")
-        rows, shown, _ = self.page(self.g)
+        rows, shown, text = self.page(self.g)
         self.assertEqual((rows["one"]["worker"], rows["one"]["next"]), (None, dict(assigned=False)))
-        self.assertIn('badge wait">期限切れ・未着手', shown["one"])
-        self.assertNotIn("未対応の値", shown["one"])
+        detail = text.split(f'id="run-{rows["one"]["key"]}"')[1].split("</article>")[0]
+        for part in (shown["one"], detail):
+            self.assertIn('badge wait">期限切れ・未着手<', part)
+            self.assertNotIn("未対応の値", part)
         self.assertIn("担当なし", shown["one"])
 
     def test_switch_shows_only_the_current_assignment(self):
@@ -700,7 +703,8 @@ class Questions(Page):
     def test_arguments_are_not_split_into_letters(self):
         self.hold()
         for pending in (["ab"], "ab", [(PROJECT,)],
-                        [(PROJECT, self.record, "x")], [(1, self.record)], {PROJECT: 1}, None):
+                        [(PROJECT, self.record, "x")], [(1, self.record)], {PROJECT: 1}, None,
+                        [(PROJECT, None)], [(PROJECT, 1)], {(PROJECT, self.record)}, iter([(PROJECT, self.record)])):
             with self.subTest(pending=pending), self.assertRaisesRegex(ValueError, "a project and its record"):
                 bridge.snapshot(self.g.path, *IDS, [PROJECT, "a"], "pc-1", pending=pending, clock=lambda: self.g.now)
         for viewer in (123, "", " x", "a\nb", ["Owner-1"]):
@@ -749,6 +753,10 @@ class Questions(Page):
         alias = self.record.parent / ".." / self.record.parent.name / self.record.name
         with self.assertRaisesRegex(ValueError, "one pending record"):
             self.snap(self.g, PROJECT, "app-2", pending=[(PROJECT, self.record), ("app-2", alias)])
+        link = self.record.with_name("link.db")
+        os.link(self.record, link)
+        with self.assertRaisesRegex(ValueError, "one pending record"):
+            self.snap(self.g, PROJECT, "app-2", pending=[(PROJECT, self.record), ("app-2", link)])
 
     def run_main(self, ledger, record, *more):
         output, error = self.g.path.with_name("out.json"), io.StringIO()
@@ -781,6 +789,13 @@ class Questions(Page):
                 code, error, output = self.run_main(self.g.path, broken)
                 self.assertEqual((code, sorted(p.name for p in broken.parent.iterdir())), (1, before))
                 self.assertIn("snapshot not written", error)
+                if name == "blank":
+                    with self.assertRaisesRegex(ValueError, "not a record of instructions"):
+                        standing(broken)
+        broken.write_bytes(self.record.read_bytes())
+        with closing(sqlite3.connect(broken)) as db, db:
+            db.execute("UPDATE settings SET sources='[]'")
+        self.assertIsNone(standing(broken)[0])  # Without an Issue nothing was ever read.
         for locked in (self.g.path, self.record):
             with self.subTest(locked=locked.name), closing(sqlite3.connect(locked, isolation_level=None)) as db:
                 db.execute("BEGIN EXCLUSIVE")

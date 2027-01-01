@@ -310,6 +310,7 @@ test("a damaged record blocks its question only", async t => {
     assert.equal(await stale.submit("answer"),"denied",String(damaged));
     const page = await f.page(), label = String(damaged);
     assert.equal(page.store.status(),"ready",label);
+    assert.equal(page.store.read(slot),typeof damaged === "string" ? damaged : "",label);
     assert.equal(page.open(),null,label);
     assert.equal(page.open({threadId:"other"}).state,"ready",label);
   }

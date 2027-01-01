@@ -1259,7 +1259,7 @@ test("a question reworded under one version is not the question that was answere
     const sending = answered.submit("same");
     if (settled) assert.equal(await sending,"accepted");
     f.grant.text = "Another wording";
-    const late = new Promise(resolve => setTimeout(resolve,200,"still waiting"));
+    const late = new Promise(resolve => setImmediate(resolve,"still waiting"));
     const [sent,checked] = [f.sent.length,f.checked.length];
     for (const act of [() => reworded.submit("same"),() => reworded.check()])
       assert.equal(await Promise.race([act(),late]),"denied");

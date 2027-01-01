@@ -1,6 +1,6 @@
 """Trusted local supervisor for GUI work. A peer can read, acknowledge and submit only its own work."""
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from contextlib import contextmanager
 from functools import partial
 import json
 import re

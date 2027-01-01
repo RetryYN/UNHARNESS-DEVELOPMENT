@@ -523,8 +523,8 @@ class Supervisor:
         if job["phase"] in _UNSTARTED and self.clock() >= job["expires"]:
             return "expired-unsettled"
         if job["phase"] in (*_UNSTARTED, "started") and not db.execute(
-                "SELECT 1 FROM gui_peers WHERE scope=? AND actor=? AND epoch=? AND expires>?",
-                (self.scope, job["actor"], job["epoch"], self.clock())).fetchone():
+                "SELECT 1 FROM gui_peers WHERE scope=? AND actor=? AND epoch=? AND route=? AND expires>?",
+                (self.scope, job["actor"], job["epoch"], job["route"], self.clock())).fetchone():
             return "disconnected"
         if job["phase"] == "confirmed" and (why := self._no_receiver(db, job, process)):
             return f"no-receiver: {why}"

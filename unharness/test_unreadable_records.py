@@ -389,6 +389,15 @@ class Unreadable(Case):
             with closing(sqlite3.connect(self.relay.path)) as db, db:
                 db.execute("UPDATE gui_jobs SET operation='b' WHERE booking=?", (good["booking"],))
 
+    def test_work_lost_to_a_damaged_connection_is_held(self):
+        started = self.offer("b")
+        self.relay.take("ag", started)
+        with closing(sqlite3.connect(self.relay.path)) as db, db:
+            db.execute("UPDATE gui_peers SET route=CAST(x'ff' AS TEXT) WHERE actor='ag'")
+        self.assertEqual(self.worker.active(), [])
+        self.assertEqual({row["operation"]: row["reason"] for row in self.host.holds()},
+                         dict.fromkeys("abc", "disconnected"))
+
     def dump_keys(self):
         """A display repairs nothing."""
         with closing(sqlite3.connect(self.relay.path)) as db:

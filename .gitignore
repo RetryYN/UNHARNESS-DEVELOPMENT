@@ -31,6 +31,7 @@ playwright-report/
 test-results/
 
 # Generated files
+/uncode.html
 __pycache__/
 *.py[cod]
 .pytest_cache/

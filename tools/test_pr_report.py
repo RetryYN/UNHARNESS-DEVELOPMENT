@@ -2039,24 +2039,35 @@ class ProductionReport(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "100 or more open pull requests"):
             reporter._list_open_pr_numbers(lambda _: rows_100)
 
-        # 5. main(): catches non-ValueError UNREADABLE (e.g., OSError) from generate() and writes error report.
-        with TemporaryDirectory() as ext:
-            ext_dir = Path(ext)
-            jdir = ext_dir / "journals"
-            jdir.mkdir()
-            out_file = ext_dir / "report.json"
-            out_file.write_text('{"ready": true}\n', encoding="utf-8")
-            err = StringIO()
-            with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
-                    patch.object(reporter, "generate", side_effect=OSError("network down")), \
-                    redirect_stderr(err):
-                rc = reporter.main()
-            self.assertEqual(rc, 1)
-            self.assertIn("hold: missing or unreadable evidence", err.getvalue())
-            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8")), {
-                "status": "error", "repository": REPO,
-                "reason": "missing or unreadable evidence", "pulls": [],
-            })
+        # 5. main(): catches every UNREADABLE exception type from generate() and writes error report.
+        unreadable_cases = (
+            (OSError("network down"), "missing or unreadable evidence"),
+            (KeyError("missing"), "missing or unreadable evidence"),
+            (IndexError("empty"), "missing or unreadable evidence"),
+            (TypeError("bad type"), "missing or unreadable evidence"),
+            (ValueError("bad value"), "bad value"),
+            (AttributeError("no attr"), "missing or unreadable evidence"),
+            (reporter.subprocess.SubprocessError("gh failed"), "missing or unreadable evidence"),
+        )
+        self.assertEqual({type(exc) for exc, _ in unreadable_cases}, set(reporter.UNREADABLE))
+        for exc, expected_reason in unreadable_cases:
+            with self.subTest(exc=type(exc).__name__), TemporaryDirectory() as ext:
+                ext_dir = Path(ext)
+                jdir = ext_dir / "journals"
+                jdir.mkdir()
+                out_file = ext_dir / "report.json"
+                out_file.write_text('{"ready": true}\n', encoding="utf-8")
+                err = StringIO()
+                with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                        patch.object(reporter, "generate", side_effect=exc), \
+                        redirect_stderr(err):
+                    rc = reporter.main()
+                self.assertEqual(rc, 1)
+                self.assertIn(f"hold: {expected_reason}", err.getvalue())
+                self.assertEqual(json.loads(out_file.read_text(encoding="utf-8")), {
+                    "status": "error", "repository": REPO,
+                    "reason": expected_reason, "pulls": [],
+                })
 
 
 if __name__ == "__main__":

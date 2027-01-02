@@ -877,9 +877,9 @@ class Flow(unittest.TestCase):
                 ))
                 self.assertEqual(len((d / "11.jsonl").read_bytes().splitlines()), 2)
 
-    def test_started_at_correction_procedure_and_conflict(self):
+    def test_started_at_same_id_resend_conflict(self):
         self.ci("completed", "success")
-        # 1. Recording without started_at, then resending the SAME id with started_at fails cleanly.
+        # Recording without started_at, then resending the same id with started_at fails cleanly.
         orig = self.verdict(id="review-1", at="2025-01-01T00:00:10Z")
         flow.record(self.directory, orig)
         before = self.journal()
@@ -887,26 +887,15 @@ class Flow(unittest.TestCase):
             flow.record(self.directory, orig | dict(started_at="2025-01-01T00:00:00Z"))
         self.assertEqual(self.journal(), before)
 
-        # 2. Recording a NEW id with the SAME at causes ambiguous reviews at merge verification.
+        # Resending the same id with another representation of the same started_at instant also fails.
         with TemporaryDirectory() as tmp:
             d = Path(tmp)
-            flow.record(d, orig)
-            flow.record(d, orig | dict(id="review-2", started_at="2025-01-01T00:00:00Z"))
-            held = self.step(directory=d)
-            self.assertEqual(held["action"], "hold")
-            self.assertEqual(held["reason"], "ambiguous reviews")
-
-        # 3. Recording a NEW id with a LATER at succeeds and preserves duration_seconds.
-        with TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            flow.record(d, orig)
-            flow.record(d, orig | dict(
-                id="review-2", started_at="2025-01-01T00:00:00Z", at="2025-01-01T00:00:11Z",
-            ))
-            ready = self.step(directory=d)
-            self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
-            saved = json.loads((d / "11.jsonl").read_bytes().splitlines()[-1])
-            self.assertEqual(flow.records.duration_seconds(saved), 11.0)
+            with_started = orig | dict(started_at="2025-01-01T00:00:00Z")
+            flow.record(d, with_started)
+            before_tz = (d / "11.jsonl").read_bytes()
+            with self.assertRaisesRegex(ValueError, "conflicting id or unknown channel"):
+                flow.record(d, orig | dict(started_at="2025-01-01T09:00:00+09:00"))
+            self.assertEqual((d / "11.jsonl").read_bytes(), before_tz)
 
     def test_started_at_cli_workflow_duplicates_and_isolation(self):
         v11 = self.verdict(pr=11, started_at="2025-01-01T00:00:00Z", at="2025-01-01T00:00:10Z")

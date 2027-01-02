@@ -721,11 +721,11 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
     `--out` path across concurrent `pr_report.py` processes is unsupported (an independent
     concurrent run completing can overwrite the marker or a newer report; use distinct `--out`
     paths or serialize runs). Unavoidable exceptions where a prior `--out` file can remain are
-    invalid arguments/directory, pre-start write failure (read-only, locked, permission denied,
-    or disk full preventing creation of the replacement temp file, which exits 1 without fetching),
-    and abnormal process termination during the initial marker write before `os.replace` completes
-    (which may also leave `.pr-report-*.tmp`); callers must only pass output from exit code 0 (or
-    use a fresh `--out` path). Per-PR failures hold only that PR. Phase 2 re-verifies every ready
+    invalid arguments/directory, any failure before the initial marker save completes (read-only,
+    locked, permission denied, or disk full during temp-file creation, `fsync`, or `os.replace`,
+    all exiting 1 with zero external fetches), and abnormal process termination before the initial
+    `os.replace` completes (which may also leave `.pr-report-*.tmp`); callers must only pass
+    output from exit code 0 (or use a fresh `--out` path). Per-PR failures hold only that PR. Phase 2 re-verifies every ready
     PR's GitHub reviews, Actions identities, and PR snapshot, re-reads `main` as the last external
     call, then re-runs `merge_evidence.verify_journal()` offline. Changes after a PR's final read,
     after `main_after`, or after final journal bytes read are outside this snapshot, and timestamps

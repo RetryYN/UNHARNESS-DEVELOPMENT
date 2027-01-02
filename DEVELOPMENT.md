@@ -71,25 +71,24 @@ CI が起動しない場合には、起動条件、権限、利用制限を個�
 ## 独立した開発環境を再現する
 
 1. 読み取り専用の入力と空の作業先を用意し、入力の版、由来、権利表記を記録します。対象に関係のない履歴や接続先を持ち込みません。
-2. 設定、CLI、生成物、配布先を[棚卸し](tools/inventory.py)と[接続先の検査](tools/destinations.py)で確認します。どちらも Git 管理領域（`.git`）やリンクを含む作業ツリーを直接渡すとエラーになるため、先に[展開処理](tools/snapshot.py)でまだ存在しない別の出力先 `<snap>` へ書き出し、`--root` で指定します。既存の空ディレクトリや過去の展開先を `--out` に指定すると上書き防止のため終了コード 1 で止まります。`--sha` には 40 桁のコミット SHA を渡します。収録している移行先・移行元の設定例と固定値は合成用です。
+2. 設定・CLI・生成物・配布先を[棚卸し](tools/inventory.py)と[接続先の検査](tools/destinations.py)で確認します。先に[展開処理](tools/snapshot.py)で未作成かつ入力ツリー外のパスへ展開します（既存の空ディレクトリや入力内はエラー）。例は合成用です。
 
-   Git Bash / Linux:
-
+   Git Bash / Linux（`python3` が無ければ `python`。[最初の実行](README.md#最初の実行)参照）:
    ```sh
-   python3 -B tools/snapshot.py --repo . --sha "$(git rev-parse HEAD)" --out <snap>
-   python3 -B tools/inventory.py --root <snap>
-   python3 -B tools/destinations.py --root <snap>
+   python3 -V >/dev/null 2>&1 && PY=python3 || PY=python
+   "$PY" -B tools/snapshot.py --repo . --sha "$(git rev-parse HEAD)" --out ../unharness-snapshot
+   "$PY" -B tools/inventory.py --root ../unharness-snapshot
+   "$PY" -B tools/destinations.py --root ../unharness-snapshot
    ```
 
-   Windows PowerShell 5.1（`--sha` の式は引用符で囲みません）:
-
+   PowerShell 5.1（`--sha` 引用符なし）:
    ```powershell
-   python -B tools/snapshot.py --repo . --sha (git rev-parse HEAD).Trim() --out <snap>
-   python -B tools/inventory.py --root <snap>
-   python -B tools/destinations.py --root <snap>
+   python -B tools/snapshot.py --repo . --sha (git rev-parse HEAD).Trim() --out ../unharness-snapshot
+   python -B tools/inventory.py --root ../unharness-snapshot
+   python -B tools/destinations.py --root ../unharness-snapshot
    ```
 
-   `inventory.py` の `review` と `destinations.py` の `blocked` は、正常に検査結果を出力した場合でも終了コード 1 を返します。エラー時に停止するシェルや `&&` で一括実行すると後続に進まないため、両コマンドは個別に実行して出力内容と終了コードをそれぞれ確認します。
+   両検査（`review`・`blocked`）は正常出力でも終了コード 1 を返すため、一括実行せず個別に確認します。
 3. [部品の比較](experiments/compatibility/)と[組み合わせ試験](experiments/pack/)で、初回導入、更新中断、復旧、別案件への影響を確かめます。
 4. 対象版と依存を固定して全回帰と独立受入を行い、複数リポジトリでの検査と MCP 単体の経路をそれぞれ確認します。
 5. 空の環境で、既存の作業先に接続せず開発を再開できるかを確かめます。復旧手順や未解決事項の移管を確認しても、元の環境の廃止や削除は別の判断です。

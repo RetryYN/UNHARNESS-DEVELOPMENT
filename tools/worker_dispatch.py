@@ -147,7 +147,7 @@ class Dispatch:
                     f"a permit cannot use the name of a mandate: {MANDATED}")
         for name, rule in mandates.items():
             ref(rule["question"])
-            valid = ds._mandate_active(replace(self.mandate(name), revoked=False), 0)
+            valid = ds._mandate_active(replace(self.mandate(name), revoked=False, is_revoked=None), 0)
             dev.require(type(rule["revoked"]) is bool and valid, f"invalid mandate {name}")
         self._build_permits(dict(raw_data, _jobs=[]))
 
@@ -225,10 +225,11 @@ class Dispatch:
         """Check the persisted dispatch configuration, not the cached startup copy."""
         try:
             current = dev.read(self.path)
+            same = json.dumps(current, sort_keys=True) == json.dumps(self.config, sort_keys=True)
         except Exception:
             return True
         mandates = current.get("mandates") if isinstance(current, dict) else None
-        return not isinstance(mandates, dict) or mandates.get(name) != original_rule
+        return not same or not isinstance(mandates, dict) or mandates.get(name) != original_rule
 
     def _permission(self, operation):
         """The only source of this operation's permission. A mandate and a permit never replace each other."""
@@ -323,16 +324,25 @@ class Dispatch:
         def check(db, job):
             dev.require(why is None, why)
             if job["phase"] in dev.ACTIVE and "started" in job:
-                # Git stays outside the transaction. A deadline can change while waiting.
+                dev.require(job.get("purpose") == "work", "only work purpose is supported")
+                # Git stays outside the transaction. Re-check persisted request state under the lock.
                 try:
+                    data = dev.current(host, db, project_done=False)
                     brief = job["brief"]
-                    live = dev.read(host.development_path())["live"][brief["request"]]
+                    key, step = brief["request"], job.get("process_step")
+                    live = data["live"][key]
                     expires = live["expires"]
-                    current = live["enabled"] is True and live["snapshot"]["run"] == brief["scope"]
+                    snap = live["snapshot"]
+                    current = live["enabled"] is True and snap["run"] == brief["scope"]
                 except dev.INVALID as exc:
                     raise ValueError("invalid live request") from exc
                 dev.require(current and type(expires) is int, "changed live request")
-                dev.require(host.clock() < expires, "request expired")
+                now = host.clock()
+                dev.require(now < expires, "request expired")
+                holds = snap.get("holds")
+                dev.require(not isinstance(holds, dict) or step not in holds, "request held")
+                state, reason = dev.verdict(data, job, now)
+                dev.require(state == "usable", reason)
 
         return check
 

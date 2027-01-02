@@ -462,7 +462,7 @@ def mandate_done_overlay(host, db, control, *, policy_path=None, catalog=None, d
     return dict(board, tasks=new_tasks) if changed else board
 
 
-def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=None):
+def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=None, project_done=True):
     """Project host-confirmed GUI receipts without letting workers advance their own steps."""
     path = host.development_path()
     require(control_path(path) == path, "changed control path")
@@ -581,7 +581,7 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=
                         "this start, restore it and return a later step")
         except INVALID as exc:
             live["invalid_reason"] = f'{job["operation"]}: {exc}'
-    if "gui_mandate_done" in existing:
+    if project_done and "gui_mandate_done" in existing:
         done_pairs = {(req, run) for req, run in db.execute(
             "SELECT request, run FROM gui_mandate_done WHERE scope=?", (host.scope,)
         )}

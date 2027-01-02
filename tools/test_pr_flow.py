@@ -3,6 +3,7 @@ from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -217,6 +218,98 @@ class Flow(unittest.TestCase):
         self.merge()
         held = self.step(moving(self.host.main_query, merge_commit_sha=TREE))
         self.assertEqual((held["action"], held["reason"]), ("hold", "PR changed during observation"))
+
+    def test_main_advancing_during_final_pr_or_journal_holds(self):
+        v = self.verdict()
+        flow.record(self.directory, v)
+        new_main = BASE[:-1] + "e"
+        main_url = f"repos/{REPO}/git/ref/heads/main"
+        pr_url = f"repos/{REPO}/pulls/11"
+
+        # (1) Happy path: 23 calls total, no external read after verify's final main read,
+        # and order is final PR read -> final main read -> local journal check.
+        urls, events = [], []
+        orig_vjm = flow.records.verify_journal_markdown
+
+        def track(url):
+            urls.append(url)
+            events.append(url)
+            return self.host.read(url)
+
+        def wrap_vjm(*args, **kwargs):
+            events.append("verify_journal_markdown")
+            return orig_vjm(*args, **kwargs)
+
+        with patch.object(flow.gate.records, "verify_journal_markdown", side_effect=wrap_vjm):
+            ready = self.step(track)
+        self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+        self.assertEqual(len(urls), 23)
+        self.assertEqual(urls[-2:], [pr_url, main_url])
+        self.assertEqual(events[-4:], [pr_url, main_url, "verify_journal_markdown", "verify_journal_markdown"])
+
+        # (2) Medium 1: main advancing during verify's final PR read holds.
+        with self.subTest(point="final_pr"), patch.dict(self.api):
+            runs_list_count = 0
+            armed = False
+            fired = False
+
+            def read(url):
+                nonlocal runs_list_count, armed, fired
+                if "actions/runs?event=pull_request" in url:
+                    runs_list_count += 1
+                    if runs_list_count == 4:
+                        armed = True
+                if armed and url.endswith("pulls/11"):
+                    self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
+                    armed = False
+                    fired = True
+                return self.host.read(url)
+
+            held = self.step(read)
+            self.assertTrue(fired)
+            self.assertEqual((held["action"], held["reason"]), ("hold", "main moved during verification"))
+
+        # (3) PR changing before verify starts is caught by verify's final PR read with no extra read.
+        new_merge = "f" * 40
+        with self.subTest(point="pr_changed_without_extra_read"), patch.dict(self.host.pr), patch.dict(self.api):
+            self.api[f"commits/{new_merge}"] = self.api[f"commits/{MERGE}"]
+            moved_calls = []
+            changed = False
+
+            def read_changed(url):
+                nonlocal changed
+                moved_calls.append(url)
+                if not changed and "actions/runs?event=pull_request" in url:
+                    changed = True
+                elif changed and len(moved_calls) == 11 and url.endswith("pulls/11"):
+                    self.host.pr["merge_commit_sha"] = new_merge
+                return self.host.read(url)
+
+            held = self.step(read_changed)
+            self.assertEqual((held["action"], held["reason"]), ("hold", "PR changed during observation"))
+            self.assertEqual(moved_calls[-2:], [pr_url, main_url])
+
+        # (4) Medium 2: review withdrawn during verify's final main read holds as independent_review.
+        saved = json.loads(self.journal().splitlines()[1])
+        with self.subTest(point="withdraw_on_final_main"), patch.dict(self.api):
+            main_reads = 0
+
+            def withdraw(url):
+                nonlocal main_reads
+                if url.endswith("git/ref/heads/main"):
+                    main_reads += 1
+                    if main_reads == 2:
+                        flow.records.append(
+                            self.directory, 11,
+                            saved | dict(id="wd-flow", result="withdrawn", withdraws="review-1",
+                                         at="2025-01-01T00:00:02Z"),
+                        )
+                return self.host.read(url)
+
+            held = self.step(withdraw)
+            self.assertEqual(main_reads, 2)
+            self.assertEqual((held["action"], held["reason"]),
+                             ("independent_review", "no current independent integration review"))
 
     def test_receipt_needs_the_passed_main_ci_and_the_confirmed_receiver(self):
         self.merge()
@@ -526,6 +619,55 @@ class Flow(unittest.TestCase):
         self.assertTrue(by_id["new-pass-d"]["verified"])
         ready = self.step()
         self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
+    def test_journal_changed_during_verify_holds(self):
+        for kind in ("record", "markdown"):
+            for point in ("after_evidence", "during_check_review"):
+                with self.subTest(kind=kind, point=point), TemporaryDirectory() as tmp:
+                    self.directory = Path(tmp)
+                    if kind == "markdown":
+                        md_name, md_sha = self._write_md(name="pass-r4.md")
+                        v = self.verdict(
+                            source=md_name, source_sha256=md_sha,
+                            component=f"{md_name}#Component", composition=f"{md_name}#Composition",
+                        )
+                    else:
+                        v = self.verdict()
+                    flow.record(self.directory, v)
+                    saved = json.loads(self.journal().splitlines()[1])
+                    withdrawal = saved | dict(
+                        id=f"wd-flow-{kind}-{point}", result="withdrawn", withdraws="review-1",
+                        at="2025-01-01T00:00:02Z",
+                    )
+
+                    def append_in_thread():
+                        t = threading.Thread(target=flow.records.append, args=(self.directory, 11, withdrawal))
+                        t.start()
+                        t.join()
+
+                    orig_ev = flow.gate.records.evidence
+                    orig_vjm = flow.gate.records.verify_journal_markdown
+                    vjm_calls = 0
+
+                    def wrap_ev(*args, **kwargs):
+                        data = orig_ev(*args, **kwargs)
+                        if point == "after_evidence":
+                            append_in_thread()
+                        return data
+
+                    def wrap_vjm(*args, **kwargs):
+                        nonlocal vjm_calls
+                        vjm_calls += 1
+                        if vjm_calls == 2 and point == "during_check_review":
+                            append_in_thread()
+                        return orig_vjm(*args, **kwargs)
+
+                    with patch.object(flow.gate.records, "evidence", side_effect=wrap_ev), \
+                            patch.object(flow.gate.records, "verify_journal_markdown", side_effect=wrap_vjm):
+                        held = self.step()
+                    self.assertEqual(vjm_calls, 2)
+                    self.assertEqual((held["action"], held["reason"]),
+                                     ("hold", "review journal changed during verification"))
 
 
 if __name__ == "__main__":

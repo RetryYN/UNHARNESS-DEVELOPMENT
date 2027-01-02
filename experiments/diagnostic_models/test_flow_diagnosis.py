@@ -7,6 +7,7 @@ import sys
 import unittest
 from pathlib import Path
 
+import flow_diagnosis
 from diagnosis import diagnose
 from flow_diagnosis import report
 
@@ -89,6 +90,87 @@ BASELINE_CHANGES = {
 CHANGE_FIELDS = ("link_mb_s", "receiver_mb_s", "sender_peak_mb", "receiver_peak_mb",
                  "sender_drop_mb", "receiver_drop_mb", "delivered_mb", "dropped_mb",
                  "pending_mb", "peak_mb", "max_delivered_wait_s")
+
+
+AT43_EFFECTS = ("sender_drop_mb", "receiver_drop_mb", "sender_peak_mb", "receiver_peak_mb",
+                "dropped_mb", "delivered_mb")
+HELD = dict.fromkeys(AT43_EFFECTS, "hold:missing")
+
+
+class At43Comparison(unittest.TestCase):
+    def setUp(self):
+        # Rerun under the current conditions. Nothing is converted from a stored legacy result.
+        self.plans = report()["changes"]["both"]
+
+    def record(self, plan, **observed):
+        values = self.plans[plan]
+        return {"acceptance": "AT-43",
+                "conditions": {"demand_mb_per_second": [2, 2, 2, 2, 0, 0], "buffer_mb_per_queue": 2,
+                               "link_mb_s": values["link_mb_s"], "receiver_mb_s": values["receiver_mb_s"]},
+                "observed": {**{k: values[k] for k in AT43_EFFECTS}, **observed}}
+
+    def compare(self, before, after):
+        return flow_diagnosis.compare_at43(before, after)
+
+    def expect(self, *states):
+        return dict(zip(AT43_EFFECTS, states))
+
+    def test_rerun_under_current_conditions_is_compared(self):
+        same, up, down = "unchanged", "improved", "worsened"
+        for plan, expected in {"none": (same,) * 6, "rollback": (same,) * 6,
+                               "link": (up, down, up, down, same, same),
+                               "receiver": (same,) * 6,
+                               "both": (up, same, up, same, up, up)}.items():
+            with self.subTest(plan=plan):
+                self.assertEqual(self.compare(self.record("none"), self.record(plan)), self.expect(*expected))
+        # Provenance may stay on a record that was rerun.
+        rerun = {**self.record("both"), "derived_from": "F-017/AT-22"}
+        self.assertEqual(self.compare(self.record("none"), rerun)["dropped_mb"], "improved")
+
+    def test_missing_section_is_held_on_either_side_and_zero_is_not_missing(self):
+        complete = self.compare(self.record("none"), self.record("link"))
+        for field in AT43_EFFECTS:
+            lost = {field: None}
+            for sides in ((lost, {}), ({}, lost), (lost, lost)):
+                with self.subTest(field=field, sides=sides):
+                    result = self.compare(self.record("none", **sides[0]), self.record("link", **sides[1]))
+                    self.assertEqual(result, {**complete, field: "hold:missing"})
+        absent = self.record("link")
+        del absent["observed"]["receiver_drop_mb"]
+        self.assertEqual(self.compare(self.record("none"), absent)["receiver_drop_mb"], "hold:missing")
+        zero = self.compare(self.record("none", sender_drop_mb=0), self.record("link", sender_drop_mb=0))
+        self.assertEqual(zero["sender_drop_mb"], "unchanged")
+
+    def test_unexecuted_record_is_held(self):
+        good = self.record("none"), self.record("both")
+        for empty in (None, {}, {**good[1], "observed": None}, {**good[1], "observed": {}}):
+            for pair in ((good[0], empty), (empty, good[1]), (empty, empty)):
+                with self.subTest(pair=pair):
+                    self.assertEqual(self.compare(*pair), HELD)
+
+    def test_legacy_result_is_held_even_after_its_id_is_converted(self):
+        before, after = self.record("none"), self.record("both")
+        for label in ("AT-22", "F-017", "AT-41", None):
+            for pair in (({**before, "acceptance": label}, after), (before, {**after, "acceptance": label})):
+                with self.subTest(label=label, pair=pair):
+                    self.assertEqual(self.compare(*pair), HELD)
+        legacy = [{"acceptance": "AT-22", "observed": r["observed"]} for r in (before, after)]
+        self.assertEqual(self.compare(*legacy), HELD)
+        self.assertEqual(self.compare(*({**r, "acceptance": "AT-43"} for r in legacy)), HELD)
+
+    def test_missing_or_different_conditions_are_held(self):
+        before, after = self.record("none"), self.record("both")
+        changes = {"demand_mb_per_second": [2, 2, 2, 0, 0, 0], "buffer_mb_per_queue": 3,
+                   "link_mb_s": 3, "receiver_mb_s": 3}
+        for key, other in changes.items():
+            for value in (None, other):
+                for side in (0, 1):
+                    pair = [before, after]
+                    pair[side] = {**pair[side], "conditions": {**pair[side]["conditions"], key: value}}
+                    with self.subTest(key=key, value=value, side=side):
+                        self.assertEqual(self.compare(*pair), HELD)
+        # AT-43 starts from 1 MB/s on both sections.
+        self.assertEqual(self.compare(self.record("link"), after), HELD)
 
 
 class FlowDiagnosis(unittest.TestCase):

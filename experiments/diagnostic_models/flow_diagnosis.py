@@ -16,6 +16,9 @@ from modules.design_cycle.flow import simulate
 RATES = {"healthy": (2, 2), "link": (1, 2), "receiver": (2, 1), "both": (1, 1)}
 DEMAND = [2, 2, 2, 2, 0, 0]
 BUFFER_MB = 2
+# AT-43 compares these effects. +1 means more is better, -1 means less is better.
+AT43_EFFECTS = {"sender_drop_mb": -1, "receiver_drop_mb": -1, "sender_peak_mb": -1,
+                "receiver_peak_mb": -1, "dropped_mb": -1, "delivered_mb": 1}
 COLUMNS = ["total", "delivered", "dropped", "pending"]
 
 
@@ -48,6 +51,35 @@ def _compare(link, receiver):
     model["links"][0]["capacity"], model["service"] = link, receiver
     plans["rollback"] = _trial(model)[0]
     return plans, series
+
+
+def compare_at43(before, after):
+    """Compare each AT-43 effect. This is never an acceptance verdict.
+
+    A record holds its acceptance ID, conditions and observed values. Without the
+    current ID, the AT-43 conditions or a measured value, the effect is on hold.
+    """
+    def observed(record, rates):
+        record = record or {}
+        given = record.get("conditions") or {}
+        current = (record.get("acceptance") == "AT-43"
+                   and given.get("demand_mb_per_second") == DEMAND
+                   and given.get("buffer_mb_per_queue") == BUFFER_MB
+                   and (given.get("link_mb_s"), given.get("receiver_mb_s")) in rates)
+        return record.get("observed") or {} if current else {}
+
+    old = observed(before, [(1, 1)])
+    new = observed(after, RATES.values())
+    effects = {}
+    for key, better in AT43_EFFECTS.items():
+        a, b = old.get(key), new.get(key)
+        if a is None or b is None:
+            effects[key] = "hold:missing"
+        elif a == b:
+            effects[key] = "unchanged"
+        else:
+            effects[key] = "improved" if (b - a) * better > 0 else "worsened"
+    return effects
 
 
 def report():

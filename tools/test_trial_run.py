@@ -63,7 +63,7 @@ import trial_run as t
 class Tree(t.WindowsTree if t.WINDOWS else t.LinuxTree):
     stopping = False
     def start(self, cmd, *gate, **options):
-        self.full = '"quota"' in cmd[-1]
+        self.full, self.args = '"quota"' in cmd[-1], cmd
         before(self)
         super().start(cmd, *gate, **options)
         after(self)
@@ -101,7 +101,8 @@ class ScriptedTree:
         return False
 
 
-class TrialRunTest(unittest.TestCase):
+class Trial(unittest.TestCase):
+    """What the tests of both files use."""
     def setUp(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
@@ -178,6 +179,8 @@ t.time = SimpleNamespace(sleep=time.sleep, time=time.time, monotonic=lambda: clo
         self.addCleanup(thread.join)
         return thread, rows
 
+
+class TrialRunTest(Trial):
     # One job ends alone.
 
     def test_only_the_late_job_ends_and_its_slot_is_used_again(self):
@@ -243,16 +246,16 @@ t.time = SimpleNamespace(sleep=time.sleep, time=time.time, monotonic=lambda: clo
         self.assertEqual((found["state"], (self.at / "up").exists()), ("not_started", False))
 
     def test_what_cannot_be_stopped_stays_unsettled_and_the_others_go_on(self):
-        for fault in ("return None, True", "raise OSError", "raise MemoryError"):
-            with self.subTest(fault), self.faulty(f"""
+        faults = ("return None, True", "raise OSError", "raise MemoryError")
+        with self.faulty(f"""
 t.STOP = 0.3
+def before(tree): tree.fault = [fault for fault in {faults!r} if fault in tree.args[-1]]
 def change(tree, found):
-    if tree.stopping and tree.full:
-        {fault}
+    if tree.stopping and tree.fault: exec("def fail(): " + tree.fault[0], globals()); return fail()
     return found"""):
-                found = self.runs.run([self.job(fault, ["sleep", 60], ["say", "quota"], limit=1.5),
-                                       self.job(fault + "b", ["say", "answer"])], slots=1)
-                self.assertEqual([row["state"] for row in found.values()], ["unsettled", "answered"])
+            found = self.runs.run([*(self.job(fault, ["sleep", 60], ["say", fault], limit=1.5) for fault in faults),
+                                   *(self.job(fault + "b", ["say", "answer"]) for fault in faults)], slots=3)
+        self.assertEqual([row["state"] for row in found.values()], ["unsettled"] * 3 + ["answered"] * 3)
         self.runs.close()
         self.assertEqual(len(trial_run.unsettled(self.folder)), 3)
 
@@ -273,54 +276,57 @@ def change(tree, found):
 
     # Nothing that takes long for one job changes another one.
 
-    def delayed(self, slow):
-        """Beside the slow job: one that reaches its limit, one that ends, and one that waits for a slot."""
-        late, good, next = (f"{slow['id']}, {name}" for name in ("late", "good", "next"))
-        beat = self.path(late)
-        found = self.runs.run([self.job(late, ["child", beat], ["sleep", 60], limit=2.5, family="y"),
-                               self.job(good, ["sleep", 0.2], ["say", "answer"], limit=3, family="y"), slow,
-                               self.job(next, ["say", "answer"], limit=3, family="y")], 3)
-        self.assertEqual([found[id]["state"] for id in (late, good, next)], ["timeout", "answered", "answered"])
-        self.assertLess(found[late]["ended"] - found[late]["began"], 3)
-        self.assertLess(found[good]["ended"] - found[good]["began"], 2)
+    def delayed(self, *slow):
+        """Beside the slow jobs: one that reaches its limit, one that ends, and one that waits for a slot."""
+        beat = self.path("late")
+        found = self.runs.run([self.job("late", ["child", beat], ["sleep", 60], limit=2.5, family="y"),
+                               self.job("good", ["sleep", 0.2], ["say", "answer"], limit=3, family="y"), *slow,
+                               self.job("next", ["say", "answer"], limit=3, family="y")], 2 + len(slow))
+        self.assertEqual([found[id]["state"] for id in ("late", "good", "next")], ["timeout", "answered", "answered"])
+        self.assertLess(found["late"]["ended"] - found["late"]["began"], 3)
+        self.assertLess(found["good"]["ended"] - found["good"]["began"], 2)
         # When its last process wrote for the last time, on the clock of the limit.
         end = os.stat(beat).st_mtime - time.time() + time.monotonic()
-        self.assertLess(end - found[late]["ended"], 1)
+        self.assertLess(end - found["late"]["ended"], 1)
         self.assertFalse(self.beats(beat))
-        return found[slow["id"]]
+        return [found[job["id"]]["state"] for job in slow]
 
     def test_slow_files_and_starts_change_no_other_job(self):
-        start, put, received, threads = subprocess.Popen, trial_run.put, trial_run.received, set()
-        def slow(name, step, place):
-            if trial_run.name("job", name) in str(place):
-                threads.add(threading.get_ident())  # The same thread starts its host.
-                if name == step:
-                    time.sleep(4)
-        def slow_start(*values, **options):
-            if name == "start" and threading.get_ident() in threads:
+        """Each of three jobs is slow at another step."""
+        start, put, received, steps, seen = subprocess.Popen, trial_run.put, trial_run.received, threading.local(), []
+        def slow(step, folder):
+            if folder == trial_run.name("job", step):
+                seen.append(step)
                 time.sleep(4)
+        def slow_put(path, data):
+            steps.folder = Path(path).parent.name  # The same thread starts its host.
+            slow("request", steps.folder)
+            return put(path, data)
+        def slow_start(*values, **options):
+            slow("start", getattr(steps, "folder", None))
             return start(*values, **options)
-        for name in ("request", "start", "result"):
-            with self.subTest(name), mock.patch.multiple(
-                    trial_run, put=lambda path, data: (slow(name, "request", path), put(path, data))[1],
-                    received=lambda place, **row: (slow(name, "result", place), received(place, **row))[1]), \
-                    mock.patch.object(subprocess, "Popen", slow_start):
-                self.assertEqual(self.delayed(self.job(name, ["say", "answer"]))["state"], "answered")
+        def slow_received(place, **row):
+            slow("result", os.path.basename(place))
+            return received(place, **row)
+        with mock.patch.multiple(trial_run, put=slow_put, received=slow_received), \
+                mock.patch.object(subprocess, "Popen", slow_start):
+            states = self.delayed(*(self.job(step, ["say", "answer"]) for step in ("request", "start", "result")))
+        self.assertEqual((states, sorted(seen)), (["answered"] * 3, ["request", "result", "start"]))
 
     def test_slow_judging_changes_no_other_job(self):
         """A long output and many rules, without any fault."""
         self.reopen(RULES | {"slow": [("quota", "out", f"no {i}", None) for i in range(300)]})
         slow = dict(id="slow", family="slow", limit=30, cmd=[sys.executable, "-c", "print('x' * 2**25)"])
-        self.assertEqual(self.delayed(slow)["state"], "unknown")
+        self.assertEqual(self.delayed(slow), ["unknown"])
 
     def test_slow_stop_changes_no_other_job(self):
         with self.faulty("""
 def change(tree, found):
     if tree.stopping and tree.full:
-        time.sleep(4)
+        tree.full = time.sleep(4)  # Once.
     return found"""):
-            slow = self.delayed(self.job("slow", ["say", "quota"], ["sleep", 60], limit=2))
-        self.assertEqual(slow["state"], "quota")
+            states = self.delayed(self.job("slow", ["say", "quota"], ["sleep", 60], limit=2))
+        self.assertEqual(states, ["quota"])
 
     def test_host_that_hangs_is_stopped_in_time_whatever_the_others_do(self):
         """Its CLI runs and it looks at nothing. Meanwhile, taking the result of another job takes long."""
@@ -375,260 +381,6 @@ t.os.replace = damage"""):
                 self.assertEqual((found["state"], found["evidence"]), ("unsettled", None))
                 self.assertEqual(self.reopen().launch(**job)["state"], "unsettled")
         self.assertEqual(self.runs.launch(**self.job("next", ["say", "answer"]))["state"], "answered")
-
-    # A used-up quota and other ends.
-
-    def test_quota_holds_only_new_starts_of_its_family(self):
-        found = self.runs.run([
-            self.job("running", ["child", self.path("running")], ["wait", self.path("other")], ["say", "answer"]),
-            self.job("full", ["wait", self.path("running")], ["say", "quota"], ["exit", 1]),
-            self.job("same"),
-            self.job("other", ["child", self.path("other")], ["say", "answer"], family="y"),
-        ], slots=2)
-        self.assertEqual({id: row["state"] for id, row in found.items()},
-                         dict(running="answered", full="quota", same="held", other="answered"))
-        self.assertEqual(self.runs.launch(**self.job("later", ["say", "answer"], family="y"))["state"], "answered")
-        self.assertEqual(self.reopen().launch(**self.job("same"))["state"], "held")  # Also after a restart.
-
-    def test_quota_seen_at_the_limit_is_not_a_timeout(self):
-        with self.limit_when("said"):
-            found = self.runs.launch(**self.job("a", ["say", "quota"], ["touch", self.path("said")], ["sleep", 60],
-                                                limit=LIMIT))
-        self.assertEqual((found["state"], found["code"]), ("quota", None))
-
-    def test_timeout_does_not_hold_its_family(self):
-        self.assertEqual(self.runs.launch(**self.job("a", ["sleep", 60], limit=2))["state"], "timeout")
-        self.assertEqual(self.runs.launch(**self.job("b", ["say", "answer"]))["state"], "answered")
-
-    def test_nothing_of_a_family_starts_between_the_end_of_a_cli_and_its_judgement(self):
-        """"full" has ended, and its child still has its moment. The start of "same" is caught there, at each step."""
-        for step in ("request", "host", "cli", "gate"):
-            with self.subTest(step):
-                self.caught_start(step)
-
-    def caught_start(self, step):
-        x, y = f"{step} x", f"{step} y"  # Families.
-        self.reopen({family: RULES["x"] for family in (x, y)})
-        child, up, go, here = (self.path(f"{step} {name}") for name in ("child", "up", "go", "here"))
-        caught = self.faulty(f"""
-def wait():
-    open({here!r}, "w").close()
-    while not os.path.exists({child!r}): time.sleep(.01)
-    time.sleep(.6)
-start = Tree.start
-def caught(tree, cmd, *gate, **options):
-    if {up!r} == cmd[-1]:
-        if {step!r} == "cli": wait()
-        if {step!r} == "gate": gate = [lambda pid, passed=gate[0]: (wait(), passed(pid))[1]]
-    start(tree, cmd, *gate, **options)
-Tree.start = caught""")
-        put, start, same = trial_run.put, subprocess.Popen, set()
-        def catch(now):
-            if step == now and threading.get_ident() in same:
-                Path(here).touch()
-                self.wait_for(Path(child).exists)
-                time.sleep(0.6)
-        def caught_put(*values):
-            (same.add if values[1]["id"] == step + " same" else same.discard)(threading.get_ident())
-            catch("request")
-            return put(*values)
-        def caught_host(*values, **options):
-            catch("host")
-            return start(*values, **options)
-        with caught, mock.patch.object(trial_run, "put", caught_put), mock.patch.object(subprocess, "Popen", caught_host):
-            runs, rows = self.in_background(**self.job(step + " runs", ["wait", go], ["say", "answer"], family=x))
-            full, ends = self.in_background(**self.job(
-                step + " full", ["touch", up + "0"], ["wait", here], ["child", child], ["say", "quota"], family=x))
-            self.wait_for(Path(up + "0").exists)
-            held, found = self.in_background(id=step + " same", family=x, limit=60, cmd=[
-                sys.executable, "-c", "import sys; open(sys.argv[1], 'w')", up])
-            self.wait_for(Path(child).exists)
-            other = self.runs.launch(**self.job(step + " other", ["say", "answer"], family=y))
-            held.join()
-            full.join()
-            Path(go).touch()
-            runs.join()
-        self.assertEqual((ends[0]["state"], found[0]["state"], found[0]["error"]), ("quota", "held", "quota"))
-        self.assertFalse(os.path.exists(up))
-        self.assertEqual((rows[0]["state"], other["state"]), ("answered", "answered"))
-
-    def test_slow_end_does_not_delay_the_end_of_another_cli_of_its_family(self):
-        with self.faulty("""
-def change(tree, found):
-    if tree.stopping and tree.full: time.sleep(4)
-    return found"""):
-            late, rows = self.in_background(**self.job("late", ["child", self.path("late")], ["sleep", 60], limit=4))
-            good, more = self.in_background(**self.job("good", ["wait", self.path("go")], ["say", "answer"]))
-            self.wait_for((self.at / "late").exists)
-            full, ends = self.in_background(**self.job(
-                "full", ["touch", self.path("go")], ["say", "quota"], ["sleep", 60], limit=2))
-            late.join()
-            good.join()
-            self.assertEqual((rows[0]["state"], more[0]["state"], ends), ("timeout", "answered", []))
-            self.assertLess(rows[0]["ended"] - rows[0]["began"], 4.5)
-            full.join()
-            self.assertEqual(ends[0]["state"], "quota")
-
-    def test_host_that_dies_before_its_judgement_does_not_hold_its_family(self):
-        """Nobody knows what its CLI has said. A used-up quota shows itself again with the next one."""
-        with self.faulty("t.judge = lambda *values: os._exit(1)"):
-            self.assertEqual(self.runs.launch(**self.job("a", ["say", "quota"]))["state"], "unsettled")
-        self.assertEqual(self.runs.launch(**self.job("b", ["say", "answer"]))["state"], "answered")
-
-    def test_unconfirmed_output_is_no_evidence_of_a_used_up_quota(self):
-        with self.faulty("t.STOP = 0.3\nchange = lambda tree, found: (0, True) if tree.stopping else found"):
-            found = self.runs.launch(**self.job("a", ["child", self.path("a")], ["say", "quota"]))
-        self.assertEqual((found["state"], found["evidence"]), ("unsettled", None))
-        for id in "bc":
-            self.assertEqual(self.runs.launch(**self.job(id, ["say", "answer"]))["state"], "answered")
-            self.reopen()
-
-    def test_unclear_ends_are_unknown(self):
-        self.reopen(dict(x=[("answer", "out", '"answer"', {0})]))
-        for id, steps in dict(failed=[["exit", 1]], silent=[], contrary=[["say", "answer"], ["exit", 1]]).items():
-            self.assertEqual(self.runs.launch(**self.job(id, *steps))["state"], "unknown")
-        found = self.runs.launch(id="none", family="x", cmd=[self.at / "absent"], limit=5)
-        self.assertEqual((found["state"], found["error"]), ("not_started", "FileNotFoundError"))
-
-    # The record.
-
-    def test_folder_shows_what_was_open_when_the_recorder_died(self):
-        jobs = [self.job("done", ["say", "answer"]), self.job("open", ["child", self.path("open")], ["sleep", 60]),
-                self.job("new", ["say", "answer"])]
-        recorder = self.recorder("", *jobs)
-        self.wait_for((self.at / "open").exists)
-        recorder.kill()
-        recorder.wait()
-        time.sleep(1)  # Its processes end without it.
-        self.assertFalse(self.beats("open"))
-        listed = subprocess.run([sys.executable, "-B", trial_run.__file__, self.folder], capture_output=True, check=True)
-        self.assertEqual(json.loads(listed.stdout), ["open"])
-        size = (self.at / "open").stat().st_size
-        found = self.reopen().run(jobs, slots=3)
-        self.assertEqual([found[id]["state"] for id in ("done", "open", "new")], ["answered", "unsettled", "answered"])
-        self.assertEqual((self.at / "open").stat().st_size, size)
-        self.assertEqual(trial_run.unsettled(self.folder), ["open"])
-
-    def test_cli_does_not_start_after_the_recorder_died(self):
-        """The host has read its whole order, and has not started the CLI."""
-        job = self.job("a", ["touch", self.path("up")], ["sleep", 60])
-        with self.faulty(f"""
-def before(tree):
-    open({self.path("read")!r}, "w").close()
-    while not os.path.exists({self.path("go")!r}): time.sleep(.01)
-after = lambda tree: time.sleep(1)"""):  # A CLI that starts has the time to show it.
-            recorder = self.recorder("", job)
-        self.wait_for((self.at / "read").exists)
-        recorder.kill()
-        recorder.wait()
-        (self.at / "go").touch()
-        time.sleep(2)
-        self.assertFalse((self.at / "up").exists())
-        self.assertIn(self.reopen().launch(**job)["state"], ("not_started", "unsettled"))
-        self.assertFalse((self.at / "up").exists())
-
-    def test_result_that_was_written_is_received_after_the_recorder_died(self):
-        job = self.job("a", ["child", self.path("a")], ["say", "answer"])
-        recorder = self.recorder(f"""
-def received(place, **row):
-    open({self.path("ready")!r}, "w").close()
-    time.sleep(60)
-trial_run.received = received""", job)
-        self.wait_for((self.at / "ready").exists)
-        recorder.kill()
-        recorder.wait()
-        size = (self.at / "a").stat().st_size
-        found = self.reopen().launch(**job)
-        self.assertEqual((found["state"], found["evidence"], found["code"]), ("answered", "answer", 0))
-        self.assertEqual((trial_run.unsettled(self.folder), (self.at / "a").stat().st_size), ([], size))
-
-    def test_damaged_request_is_never_started_again(self):
-        place = self.folder / trial_run.name("job", "a")
-        job = self.job("a", ["touch", self.path("up")], ["say", "answer"])
-        for text in (b"", b"{", b"[]", b'{"data": {"id": "b"}, "sha256": ""}'):
-            with self.subTest(text):
-                place.mkdir(exist_ok=True)
-                (place / "request.json").write_bytes(text)
-                self.assertEqual(self.reopen().launch(**job)["state"], "unsettled")
-                self.assertEqual(trial_run.unsettled(self.folder), [place.name])
-        self.assertFalse((self.at / "up").exists())
-        (place / "request.json").rename(place / "request.json.tmp")  # It was never complete, so nothing was started.
-        self.assertEqual(self.reopen().launch(**job)["state"], "answered")
-
-    def test_result_of_another_job_is_not_received(self):
-        row = self.runs.launch(**self.job("a", ["say", "answer"]))
-        place = self.folder / trial_run.name("job", "b")
-        shutil.copytree(self.folder / row["folder"], place)
-        self.assertEqual(self.runs.launch(**self.job("b", ["say", "answer"]))["state"], "unsettled")
-
-    def test_known_id_is_not_started_again_whatever_the_folder_says_now(self):
-        job = self.job("a", ["child", self.path("a")], ["say", "answer"])
-        first = self.runs.launch(**job)
-        self.assertEqual(self.reopen().launch(**job), first)
-        size = (self.at / "a").stat().st_size
-        shutil.rmtree(self.folder / first["folder"])
-        self.assertEqual(self.runs.launch(**job), first)
-        self.assertEqual((self.at / "a").stat().st_size, size)
-
-    def test_folder_belongs_to_one_recorder(self):
-        with self.assertRaises(OSError):
-            trial_run.Runs(self.folder, RULES)
-        self.assertEqual(self.runs.launch(**self.job("a", ["say", "answer"]))["state"], "answered")
-        other = self.recorder("", self.job("b", ["sleep", 60]))
-        self.wait_for(lambda: trial_run.unsettled(self.folder))
-        with self.assertRaises(OSError):
-            self.reopen()
-        other.kill()
-        other.wait()
-        self.wait_for(lambda: not self.fails(self.reopen))
-
-    def fails(self, step):
-        try:
-            step()
-        except OSError:
-            return True
-
-    def test_different_ids_never_share_a_folder(self):
-        ids = ["a", "A", "a ", "a.", "..", "a/b", "a\\b", "CON", "\u00e9", "e\u0301", "x" * 5000, "x" * 5001]
-        found = self.runs.run([self.job(id, ["say", "answer"]) for id in ids], 4)
-        self.assertEqual({(id, row["id"], row["state"]) for id, row in found.items()}, {(id, id, "answered") for id in ids})
-        self.assertEqual(len({row["folder"].lower() for row in found.values()}), len(ids))
-
-    def test_folder_tells_which_processes_belong_to_a_job(self):
-        started, start = [], subprocess.Popen
-        def note(*values, **options):
-            started.append(start(*values, **options))
-            return started[-1]
-        before = time.time()
-        with mock.patch.object(subprocess, "Popen", note):
-            row = self.runs.launch(id="a", family="x", limit=60, cmd=[sys.executable, "-c", "import os; print(os.getpid())"])
-        found = trial_run.get(self.output(row, "processes.json"))
-        self.assertEqual((found["host"], found["cli"]), (started[0].pid, int(self.output(row).read_text())))
-        self.assertTrue(before <= found["host_began"] <= found["cli_began"] <= time.time())
-
-    def test_same_id_while_it_runs_gets_the_only_result(self):
-        first, rows = self.in_background(**self.job("a", ["child", self.path("a")], ["wait", self.path("go")], ["say", "answer"]))
-        self.wait_for((self.at / "a").exists)
-        second, more = self.in_background(**self.job("a", ["say", "answer"]))
-        second.join(0.5)
-        self.assertEqual((more, rows), ([], []))
-        (self.at / "go").touch()
-        first.join()
-        second.join()
-        self.assertEqual((rows[0]["state"], more), ("answered", rows))
-        self.assertEqual(len(list(self.folder.glob("job-*"))), 1)
-
-    def test_close_ends_what_runs(self):
-        thread, rows = self.in_background(**self.job("a", ["child", self.path("a")], ["sleep", 60]))
-        self.wait_for((self.at / "a").exists)
-        began = time.monotonic()
-        self.runs.close()
-        self.assertLess(time.monotonic() - began, trial_run.STOP)
-        self.assertFalse(self.beats("a"))
-        thread.join()
-        self.assertEqual((rows[0]["state"], trial_run.unsettled(self.folder)), ("unsettled", ["a"]))
-        with self.assertRaises(RuntimeError):
-            self.runs.launch(**self.job("b"))
 
     # What is given.
 

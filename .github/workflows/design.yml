@@ -8,9 +8,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [quiet, loaded]
+        mode: [cause, quiet, loaded]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: python3 -B probe.py ${{ matrix.mode }} 3 2>/dev/null
+      - if: matrix.mode == 'cause'
+        run: python3 -B cause.py 2>/dev/null
+      - if: matrix.mode != 'cause'
+        run: |
+          python3 -B probe.py ${{ matrix.mode }} 4 test_trial_run 2>/dev/null &
+          python3 -B probe.py ${{ matrix.mode }} 4 test_trial_run_folder 2>/dev/null &
+          wait

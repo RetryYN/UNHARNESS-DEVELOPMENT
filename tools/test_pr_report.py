@@ -1,0 +1,937 @@
+"""Tests for production workflow verification and issue_intake --report generation (tools/pr_report.py)."""
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+from io import StringIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import current_state
+import issue_intake as intake
+import merge_evidence as gate
+import pr_report as reporter
+import review_records as records
+
+REPO = "example/project"
+BASE = "a" * 40
+HEAD = "b" * 40
+TREE = "c" * 40
+MERGE = "d" * 40
+OTHER_HEAD = "e" * 40
+OTHER_BASE = "f" * 40
+GH_TREE = "1" * 40
+WF_TREE = "2" * 40
+NOW = datetime(2027, 1, 2, 9, 0, 0, tzinfo=timezone.utc)
+NOW_MS = int(NOW.timestamp() * 1000)
+PR_UPDATED = "2027-01-02T08:55:00Z"
+
+
+def design_log(head=HEAD, base=BASE, *, tools_ran=352, u_tests=33, u_pass=33, u_fail=0, u_skip=0,
+               checkout=True, complete_all=True, fail_step=None, extra_group=None, dup_group=None):
+    lines = [
+        f"2027-01-02T08:56:00.000Z ##[group]Run {reporter.CHECKOUT_GROUP}",
+    ]
+    if checkout:
+        lines.append(f"2027-01-02T08:56:01.000Z HEAD is now at 1234567 Merge {head} into {base}")
+    lines.extend([
+        f"2027-01-02T08:56:02.000Z ##[group]Run {reporter.DESIGN_LOG_GROUPS['check_public']}",
+        "2027-01-02T08:56:03.000Z Step failed." if fail_step == "check_public"
+        else ("2027-01-02T08:56:03.000Z Step completed." if complete_all else "2027-01-02T08:56:03.000Z ..."),
+        f"2027-01-02T08:56:04.000Z ##[group]Run {reporter.DESIGN_LOG_GROUPS['docs']}",
+        "2027-01-02T08:56:05.000Z Step failed." if fail_step == "docs" else "2027-01-02T08:56:05.000Z Step completed.",
+        f"2027-01-02T08:56:06.000Z ##[group]Run {reporter.DESIGN_LOG_GROUPS['tools']}",
+        f"2027-01-02T08:57:00.000Z Ran {tools_ran} tests in 12.345s",
+        "2027-01-02T08:57:00.001Z ℹ tests 0",  # Negative-control noise inside test_pr_regression.py must be ignored.
+        "2027-01-02T08:57:01.000Z Step failed." if fail_step == "tools" else "2027-01-02T08:57:01.000Z Step completed.",
+        f"2027-01-02T08:57:02.000Z ##[group]Run {reporter.DESIGN_LOG_GROUPS['unharness']}",
+        f"2027-01-02T08:57:03.000Z \x1b[34mℹ tests {u_tests}\x1b[39m",
+        f"2027-01-02T08:57:03.001Z ℹ pass {u_pass}",
+        f"2027-01-02T08:57:03.002Z ℹ fail {u_fail}",
+        f"2027-01-02T08:57:03.003Z ℹ skipped {u_skip}",
+        "2027-01-02T08:57:04.000Z Step failed." if fail_step == "unharness" else "2027-01-02T08:57:04.000Z Step completed.",
+    ])
+    if dup_group:
+        lines.append(f"2027-01-02T08:57:05.000Z ##[group]Run {reporter.DESIGN_LOG_GROUPS[dup_group]}")
+    if extra_group:
+        lines.append(extra_group)
+    return "\n".join(lines) + "\n"
+
+
+def regression_log(head=HEAD, base=BASE, *, py_ran=17, n_tests=833, n_pass=833, n_fail=0, n_skip=0,
+                   checkout=True, completed=True, failed=False, extra_node_tests=False):
+    lines = [
+        f"2027-01-02T08:56:00.000Z ##[group]Run {reporter.CHECKOUT_GROUP}",
+    ]
+    if checkout:
+        lines.append(f"2027-01-02T08:56:01.000Z HEAD is now at 1234567 Merge {head} into {base}")
+    lines.extend([
+        f"2027-01-02T08:56:02.000Z ##[group]Run {reporter.REGRESSION_LOG_GROUP}",
+        f"2027-01-02T08:57:00.000Z Ran {py_ran} tests in 25.000s",
+        f"2027-01-02T08:57:01.000Z ℹ tests {n_tests}",
+        f"2027-01-02T08:57:01.001Z ℹ pass {n_pass}",
+        f"2027-01-02T08:57:01.002Z ℹ fail {n_fail}",
+        f"2027-01-02T08:57:01.003Z ℹ skipped {n_skip}",
+    ])
+    if extra_node_tests:
+        lines.append("2027-01-02T08:57:01.004Z ℹ tests 5")
+    if failed:
+        lines.append("2027-01-02T08:57:02.000Z Step failed. Run the command shown above locally for details.")
+    elif completed:
+        lines.append("2027-01-02T08:57:02.000Z Step completed.")
+    return "\n".join(lines) + "\n"
+
+
+class SyntheticGitHub:
+    def __init__(self, *, number=1, base=BASE, head=HEAD, tree=TREE, merge=MERGE, draft=False,
+                 base_ref="main", mergeable=True, behind_by=0):
+        self.number = number
+        self.base = base
+        self.head = head
+        self.tree = tree
+        self.merge = merge
+        self.pr = {
+            "number": number, "state": "open", "draft": draft, "merged": False, "mergeable": mergeable,
+            "merge_commit_sha": merge,
+            "base": {"ref": base_ref, "sha": base, "repo": {"full_name": REPO}},
+            "head": {"ref": "feat/x", "sha": head},
+            "updated_at": PR_UPDATED,
+        }
+        self.runs = []
+        self.checks = []
+        self.api = {
+            "git/ref/heads/main": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": base}},
+            "pulls?state=open&sort=created&direction=asc&per_page=100": [{"number": number}],
+            f"pulls/{number}": self.pr,
+            f"commits/{merge}": {"parents": [{"sha": base}, {"sha": head}], "commit": {"tree": {"sha": tree}}},
+            f"compare/{base}...{head}": {"behind_by": behind_by},
+            f"git/trees/{base}": {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": GH_TREE}]},
+            f"git/trees/{head}": {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": GH_TREE}]},
+            f"git/trees/{tree}": {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": GH_TREE}]},
+            f"git/trees/{GH_TREE}": {"truncated": False, "tree": [
+                {"path": "ci.py", "type": "blob", "mode": "100644", "sha": reporter.PINNED_FILES[".github/ci.py"]},
+                {"path": "workflows", "type": "tree", "mode": "040000", "sha": WF_TREE},
+            ]},
+            f"git/trees/{WF_TREE}": {"truncated": False, "tree": [
+                {"path": "design.yml", "type": "blob", "mode": "100644", "sha": reporter.PINNED_FILES[".github/workflows/design.yml"]},
+                {"path": "pr-regression.yml", "type": "blob", "mode": "100644", "sha": reporter.PINNED_FILES[".github/workflows/pr-regression.yml"]},
+            ]},
+            f"commits/{head}/check-runs?filter=latest&per_page=100": {"total_count": 2, "check_runs": self.checks},
+            f"actions/runs?event=pull_request&head_sha={head}&per_page=100": {"total_count": 2, "workflow_runs": self.runs},
+        }
+        self.logs = {
+            f"repos/{REPO}/actions/jobs/1/logs": design_log(head, base),
+            f"repos/{REPO}/actions/jobs/2/logs": regression_log(head, base),
+        }
+        for i, (name, path) in enumerate(reporter.REQUIRED_WORKFLOWS.items(), 1):
+            run = {
+                "id": i, "path": path, "event": "pull_request", "repository": {"full_name": REPO},
+                "head_sha": head, "run_attempt": 1, "check_suite_id": i,
+                "status": "completed", "conclusion": "success", "pull_requests": [self.pr],
+            }
+            self.runs.append(run)
+            self.api[f"actions/runs/{i}"] = run
+            self.checks.append({
+                "id": i, "name": name, "app": {"id": gate.ACTIONS_APP}, "head_sha": head,
+                "check_suite": {"id": i}, "status": "completed", "conclusion": "success",
+                "details_url": f"https://github.com/{REPO}/actions/runs/{i}/job/{i}",
+            })
+            self.api[f"actions/runs/{i}/attempts/1/jobs?per_page=100"] = {
+                "total_count": 1,
+                "jobs": [{
+                    "id": i, "name": name, "run_id": i, "run_attempt": 1, "head_sha": head,
+                    "status": "completed", "conclusion": "success",
+                    "labels": [reporter.REQUIRED_RUNNERS[name]],
+                    "steps": [{"name": s, "status": "completed", "conclusion": "success"}
+                              for s in reporter.REQUIRED_STEPS[name]],
+                }],
+            }
+        self.graphql_resp = {"data": {"repository": {
+            f"p{number}": {
+                "reviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            },
+        }}}
+
+    def read_json(self, path, hook=None):
+        rel = path.removeprefix(f"repos/{REPO}/")
+        if hook:
+            hook(rel)
+        value = self.api[rel]
+        if isinstance(value, Exception):
+            raise value
+        return deepcopy(value)
+
+    def read_text(self, path, hook=None):
+        if hook:
+            hook(path)
+        value = self.logs[path]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def graphql(self, query, variables):
+        if isinstance(self.graphql_resp, Exception):
+            raise self.graphql_resp
+        return deepcopy(self.graphql_resp)
+
+
+def write_valid_review(directory, pr=1, base=BASE, head=HEAD, tree=TREE, *,
+                       family="Claude", writers=("Codex",), mission="red-team",
+                       expires="2100-01-01T00:00:00Z", result="pass", md_hash=True):
+    md_name = f"pr{pr}-r1.md"
+    md_text = (
+        f"# PR #{pr} {result.upper()}\n\n"
+        f"- 基準: {base}\n"
+        f"- 対象: {head}\n"
+        f"- 予定ツリー: {tree}\n"
+        f"- 査読系列: {family}\n"
+        f"- 判定: {result.upper()}\n\n"
+        "## 単体\n確認済み。\n\n## 結合\n確認済み。\n"
+    )
+    md_path = Path(directory) / md_name
+    md_bytes = md_text.encode("utf-8")
+    md_path.write_bytes(md_bytes)
+    sha = hashlib.sha256(md_bytes).hexdigest()
+    records.append(directory, pr, {
+        "pr": pr, "id": f"w-{pr}", "kind": "writers", "head": head,
+        "families": list(writers), "complete": True, "verified": True,
+        "at": "2027-01-02T08:50:00Z", "source": "writers",
+    })
+    row = {
+        "repository": REPO, "pr": pr, "id": f"r-{pr}", "kind": "external",
+        "source": md_name, "at": "2027-01-02T08:58:00Z", "verified": True,
+        "independent": True, "mission": mission, "result": result, "revoked": False,
+        "family": family, "base": base, "head": head, "tree": tree,
+        "component": f"{md_name}#単体", "composition": f"{md_name}#結合",
+        "expires": expires,
+    }
+    if md_hash:
+        row["source_sha256"] = sha
+    records.append(directory, pr, row)
+    return md_path
+
+
+class ProductionReport(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+
+    def run_pipeline(self, fx, *, numbers=None, json_hook=None, text_hook=None, prior=None, now_ms=NOW_MS):
+        report = reporter.generate(
+            REPO, self.dir, numbers=numbers,
+            read_json=lambda p: fx.read_json(p, json_hook),
+            read_text=lambda p: fx.read_text(p, text_hook),
+            graphql=fx.graphql, clock=lambda: NOW,
+        )
+        snap = {
+            "repo": REPO, "base": fx.base,
+            "pulls": [{"number": p["pr"], "head": p["head"], "draft": bool(p["draft"]),
+                       "branch": "feat/x", "target": "main", "owner": REPO, "updated": PR_UPDATED}
+                      for p in report["pulls"]],
+        }
+        policy = {"repo": REPO, "rules": [{"number": p["pr"], "head": p["head"], "kind": "candidate"}
+                                          for p in report["pulls"]]}
+        ordered = intake.order(snap, policy, report, contains=lambda a, b: False)
+        timed = intake.timing(REPO, ordered, report, prior or {}, now_ms)
+        page = current_state.render({"status": "ok", "integration": ordered, "timing": timed})
+        return report, ordered, timed, page
+
+    def test_pinned_production_workflows_match_repository(self):
+        for rel, expected in reporter.PINNED_FILES.items():
+            raw = (reporter.ROOT / rel).read_bytes()
+            self.assertNotIn(b"\r\n", raw, rel)
+            blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+            self.assertEqual(blob, expected, rel)
+        design = (reporter.ROOT / ".github/workflows/design.yml").read_text(encoding="utf-8")
+        reg = (reporter.ROOT / ".github/workflows/pr-regression.yml").read_text(encoding="utf-8")
+        for name, step_names in reporter.REQUIRED_STEPS.items():
+            text = design if name == "design" else reg
+            self.assertIn(reporter.REQUIRED_RUNNERS[name], text)
+            for s in step_names:
+                self.assertIn(s, text)
+        self.assertIn(reporter.CHECKOUT_GROUP, design)
+        self.assertIn(reporter.CHECKOUT_GROUP, reg)
+        for cmd in reporter.DESIGN_LOG_GROUPS.values():
+            self.assertIn(cmd, design)
+        for line in reporter.REGRESSION_LOG_GROUP.splitlines():
+            self.assertIn(line, reg)
+
+    def test_end_to_end_real_workflow_fills_ready_since_ms(self):
+        fx = SyntheticGitHub()
+        write_valid_review(self.dir)
+        report, ordered, timed, page = self.run_pipeline(fx)
+        self.assertEqual(report["workflow_drift"], [])
+        row = ordered["pulls"][0]
+        self.assertTrue(row["ready"], row["next"])
+        self.assertEqual(row["ready_since_ms"], NOW_MS)
+        self.assertEqual(timed["current"]["1"]["at"], NOW_MS)
+        self.assertIn("個別候補（合流可、", page)
+        self.assertIn("passed 2", page)
+        self.assertNotIn("ワークフロー定義が照合済みの版と不一致", page)
+
+    def test_workflow_drift_fails_closed_and_warns_without_hiding_siblings(self):
+        # Base drift holds everything and warns clearly.
+        for path in reporter.PINNED_FILES:
+            with self.subTest(base_path=path):
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir)
+                if path.endswith("ci.py"):
+                    fx.api[f"git/trees/{GH_TREE}"]["tree"][0]["sha"] = "9" * 40
+                elif path.endswith("design.yml"):
+                    fx.api[f"git/trees/{WF_TREE}"]["tree"][0]["sha"] = "9" * 40
+                else:
+                    fx.api[f"git/trees/{WF_TREE}"]["tree"][1]["sha"] = "9" * 40
+                report, ordered, _, page = self.run_pipeline(fx)
+                self.assertEqual(sorted({d["path"] for d in report["workflow_drift"]}), [path])
+                self.assertEqual([d["scope"] for d in report["workflow_drift"]], ["base", "head", "merge"])
+                self.assertNotIn("checks", [w.get("kind") for w in report["pulls"][0]["next"]])
+                self.assertFalse(ordered["pulls"][0]["ready"])
+                self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
+                self.assertIn("ワークフロー定義が照合済みの版と不一致", page)
+                self.assertIn(path, page)
+                self.assertNotIn("個別候補（合流可、", page)
+
+        # Missing/symlink/truncated tree fails closed and is never cached as valid.
+        for label, mutate in (
+            ("missing_github", lambda fx: fx.api[f"git/trees/{BASE}"].__setitem__("tree", [])),
+            ("symlink_blob", lambda fx: fx.api[f"git/trees/{WF_TREE}"]["tree"][0].__setitem__("mode", "120000")),
+            ("truncated", lambda fx: fx.api[f"git/trees/{WF_TREE}"].__setitem__("truncated", True)),
+            ("tree_error", lambda fx: fx.api.__setitem__(f"git/trees/{WF_TREE}", OSError("boom"))),
+        ):
+            with self.subTest(label=label):
+                fx = SyntheticGitHub()
+                mutate(fx)
+                issues = reporter.inspect_workflows(lambda p: fx.read_json(p), BASE, {}, scope="base")
+                self.assertTrue(issues)
+
+        # Head drift on PR #2 keeps PR #1 ready.
+        fx = SyntheticGitHub()
+        write_valid_review(self.dir, pr=1)
+        head2, tree2, merge2 = "7" * 40, "8" * 40, "6" * 40
+        bad_gh, bad_wf = "5" * 40, "4" * 40
+        pr2 = {
+            "number": 2, "state": "open", "draft": False, "merged": False, "mergeable": True,
+            "merge_commit_sha": merge2,
+            "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
+            "head": {"ref": "feat/y", "sha": head2}, "updated_at": PR_UPDATED,
+        }
+        fx.api["pulls?state=open&sort=created&direction=asc&per_page=100"].append({"number": 2})
+        fx.api["pulls/2"] = pr2
+        fx.api[f"commits/{merge2}"] = {"parents": [{"sha": BASE}, {"sha": head2}], "commit": {"tree": {"sha": tree2}}}
+        fx.api[f"compare/{BASE}...{head2}"] = {"behind_by": 0}
+        fx.api[f"git/trees/{head2}"] = {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": bad_gh}]}
+        fx.api[f"git/trees/{tree2}"] = {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": bad_gh}]}
+        fx.api[f"git/trees/{bad_gh}"] = {"truncated": False, "tree": [
+            {"path": "ci.py", "type": "blob", "mode": "100644", "sha": reporter.PINNED_FILES[".github/ci.py"]},
+            {"path": "workflows", "type": "tree", "mode": "040000", "sha": bad_wf},
+        ]}
+        fx.api[f"git/trees/{bad_wf}"] = {"truncated": False, "tree": [
+            {"path": "design.yml", "type": "blob", "mode": "100644", "sha": "9" * 40},
+            {"path": "pr-regression.yml", "type": "blob", "mode": "100644", "sha": reporter.PINNED_FILES[".github/workflows/pr-regression.yml"]},
+        ]}
+        fx.api[f"commits/{head2}/check-runs?filter=latest&per_page=100"] = {"total_count": 0, "check_runs": []}
+        fx.api[f"actions/runs?event=pull_request&head_sha={head2}&per_page=100"] = {"total_count": 0, "workflow_runs": []}
+        fx.graphql_resp["data"]["repository"]["p2"] = {
+            "reviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        }
+        write_valid_review(self.dir, pr=2, head=head2, tree=tree2)
+        report, ordered, _, page = self.run_pipeline(fx)
+        self.assertTrue(ordered["pulls"][0]["ready"])
+        self.assertEqual(ordered["pulls"][0]["ready_since_ms"], NOW_MS)
+        self.assertFalse(ordered["pulls"][1]["ready"])
+        self.assertEqual(ordered["pulls"][1]["ready_since_ms"], "不明")
+        self.assertIn("#2 .github/workflows/design.yml", page)
+
+        # Merge tree drift fails closed even if base and head match pinned blobs.
+        fx = SyntheticGitHub()
+        write_valid_review(self.dir)
+        bad_merge_gh = "3" * 40
+        fx.api[f"git/trees/{TREE}"] = {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": bad_merge_gh}]}
+        fx.api[f"git/trees/{bad_merge_gh}"] = {"truncated": False, "tree": [
+            {"path": "ci.py", "type": "blob", "mode": "100644", "sha": "0" * 40},
+            {"path": "workflows", "type": "tree", "mode": "040000", "sha": WF_TREE},
+        ]}
+        report, ordered, _, _ = self.run_pipeline(fx)
+        self.assertEqual([(d["scope"], d["path"]) for d in report["workflow_drift"]], [("merge", ".github/ci.py")])
+        self.assertFalse(ordered["pulls"][0]["ready"])
+
+    def test_skipped_and_malformed_checks_never_pass(self):
+        cases = (
+            ("run_skipped", lambda fx: fx.runs[0].__setitem__("conclusion", "skipped")),
+            ("run_pending", lambda fx: fx.runs[0].__setitem__("status", "in_progress")),
+            ("run_missing_regression", lambda fx: (fx.runs.pop(1), fx.api[f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100"].__setitem__("total_count", 1))),
+            ("dup_run", lambda fx: (fx.runs.append(deepcopy(fx.runs[0]) | {"id": 99}), fx.api[f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100"].__setitem__("total_count", 3))),
+            ("job_skipped", lambda fx: fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0].__setitem__("conclusion", "skipped")),
+            ("extra_job", lambda fx: (fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"].append({"id": 99, "name": "extra", "run_id": 1, "run_attempt": 1, "head_sha": HEAD, "status": "completed", "conclusion": "failure"}), fx.api["actions/runs/1/attempts/1/jobs?per_page=100"].__setitem__("total_count", 2))),
+            ("step_skipped", lambda fx: fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"][1].__setitem__("conclusion", "skipped")),
+            ("step_missing", lambda fx: fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"].pop(2)),
+            ("step_dup", lambda fx: fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"].append(deepcopy(fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0]["steps"][0]))),
+            ("wrong_runner", lambda fx: fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0].__setitem__("labels", ["ubuntu-22.04"])),
+            ("log_design_skip", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(u_skip=1))),
+            ("log_design_fail", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(u_fail=1))),
+            ("log_design_zero", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(tools_ran=0))),
+            ("log_design_uncompleted", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(complete_all=False))),
+            ("log_design_step_failed", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(fail_step="docs"))),
+            ("log_design_dup_group", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(dup_group="docs"))),
+            ("log_reg_skip", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/2/logs", regression_log(n_skip=1))),
+            ("log_reg_fail", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/2/logs", regression_log(n_fail=1))),
+            ("log_reg_mismatch", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/2/logs", regression_log(n_pass=832))),
+            ("log_reg_unbalanced", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/2/logs", regression_log(extra_node_tests=True))),
+            ("log_reg_failed", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/2/logs", regression_log(failed=True))),
+            ("log_reg_uncompleted", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/2/logs", regression_log(completed=False))),
+            ("log_reg_zero_py", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/2/logs", regression_log(py_ran=0))),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label):
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir)
+                mutate(fx)
+                _, ordered, _, _ = self.run_pipeline(fx)
+                self.assertFalse(ordered["pulls"][0]["ready"])
+                self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
+
+    def test_wrong_head_base_attempt_and_binding_never_pass(self):
+        cases = (
+            ("run_wrong_head", lambda fx: fx.runs[0].__setitem__("head_sha", OTHER_HEAD)),
+            ("check_wrong_head", lambda fx: fx.checks[0].__setitem__("head_sha", OTHER_HEAD)),
+            ("check_wrong_app", lambda fx: fx.checks[0].__setitem__("app", {"id": 99})),
+            ("check_wrong_url", lambda fx: fx.checks[0].__setitem__("details_url", "https://example.org/x")),
+            ("check_wrong_suite", lambda fx: fx.checks[0].__setitem__("check_suite", {"id": 99})),
+            ("job_wrong_head", lambda fx: fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0].__setitem__("head_sha", OTHER_HEAD)),
+            ("job_wrong_attempt", lambda fx: fx.api["actions/runs/1/attempts/1/jobs?per_page=100"]["jobs"][0].__setitem__("run_attempt", 2)),
+            ("log_wrong_head", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(head=OTHER_HEAD))),
+            ("log_wrong_base", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(base=OTHER_BASE))),
+            ("log_no_checkout", lambda fx: fx.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", design_log(checkout=False))),
+            ("pr_behind", lambda fx: fx.api[f"compare/{BASE}...{HEAD}"].__setitem__("behind_by", 1)),
+            ("pr_stale_base", lambda fx: fx.pr["base"].__setitem__("sha", OTHER_BASE)),
+            ("pr_non_main", lambda fx: fx.pr["base"].__setitem__("ref", "dev")),
+            ("merge_wrong_parent", lambda fx: fx.api[f"commits/{MERGE}"].__setitem__("parents", [{"sha": OTHER_BASE}, {"sha": HEAD}])),
+            ("mergeable_false", lambda fx: fx.pr.__setitem__("mergeable", False)),
+            ("pr_merged_true", lambda fx: fx.pr.__setitem__("merged", True)),
+            ("draft", lambda fx: fx.pr.__setitem__("draft", True)),
+        )
+        for label, mutate in cases:
+            with self.subTest(case=label):
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir)
+                mutate(fx)
+                _, ordered, _, _ = self.run_pipeline(fx)
+                self.assertFalse(ordered["pulls"][0]["ready"])
+                self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
+
+    def test_review_and_github_review_failures(self):
+        # Missing journal.
+        fx = SyntheticGitHub()
+        _, ordered, _, _ = self.run_pipeline(fx)
+        self.assertFalse(ordered["pulls"][0]["ready"])
+
+        # Non-red-team, expired, writer self-review.
+        for label, kwargs in (
+            ("non_red_team", dict(mission="ordinary")),
+            ("expired", dict(expires="2020-01-01T00:00:00Z")),
+            ("self_review", dict(family="Codex", writers=("Codex",))),
+        ):
+            with self.subTest(case=label), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir, **kwargs)
+                _, ordered, _, _ = self.run_pipeline(fx)
+                self.assertFalse(ordered["pulls"][0]["ready"])
+
+        # Legacy unhashed markdown row already in the journal fails closed.
+        with TemporaryDirectory() as tmp:
+            self.dir = Path(tmp)
+            fx = SyntheticGitHub()
+            write_valid_review(self.dir)
+            jpath = self.dir / "1.jsonl"
+            lines = [json.loads(line) for line in jpath.read_bytes().splitlines()]
+            for row in lines:
+                row.pop("source_sha256", None)
+            jpath.write_bytes(b"".join(records.encode(row) for row in lines))
+            report, ordered, _, _ = self.run_pipeline(fx)
+            self.assertFalse(ordered["pulls"][0]["ready"])
+            self.assertIn("unreadable_record", [w.get("kind") for w in report["pulls"][0]["next"]])
+            self.assertNotIn("作成側", str(ordered["pulls"][0]["next"]))
+
+        # Tampered markdown yields unreadable_record (not writer rejection).
+        with TemporaryDirectory() as tmp:
+            self.dir = Path(tmp)
+            fx = SyntheticGitHub()
+            md = write_valid_review(self.dir)
+            md.write_bytes(md.read_bytes() + b"\ntampered\n")
+            report, ordered, _, _ = self.run_pipeline(fx)
+            self.assertFalse(ordered["pulls"][0]["ready"])
+            self.assertIn("unreadable_record", [w.get("kind") for w in report["pulls"][0]["next"]])
+            self.assertNotIn("作成側", str(ordered["pulls"][0]["next"]))
+
+        # Broken journal line yields unreadable_record even when tree is present.
+        with TemporaryDirectory() as tmp:
+            self.dir = Path(tmp)
+            fx = SyntheticGitHub()
+            (self.dir / "1.jsonl").write_bytes(b"{broken\n")
+            report, ordered, _, _ = self.run_pipeline(fx)
+            self.assertFalse(ordered["pulls"][0]["ready"])
+            self.assertIn("unreadable_record", [w.get("kind") for w in report["pulls"][0]["next"]])
+            self.assertNotIn("作成側", str(ordered["pulls"][0]["next"]))
+
+        # GitHub reviews: CHANGES_REQUESTED, open_threads, unavailable/hasNextPage.
+        for label, node_override, expect_kind in (
+            ("changes_requested", {"reviews": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                {"state": "CHANGES_REQUESTED", "submittedAt": "2027-01-02T08:50:00Z", "author": {"login": "rev"}, "commit": {"oid": HEAD}},
+            ]}, "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}, "reject"),
+            ("open_thread", {"reviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                             "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": [{"isResolved": False}]}}, "reject"),
+            ("has_next_page", {"reviews": {"pageInfo": {"hasNextPage": True}, "nodes": []},
+                               "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []}}, "github_reviews"),
+        ):
+            with self.subTest(case=label), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir)
+                fx.graphql_resp["data"]["repository"]["p1"] = node_override
+                report, ordered, _, _ = self.run_pipeline(fx)
+                self.assertFalse(ordered["pulls"][0]["ready"])
+                self.assertIn(expect_kind, [w.get("kind") for w in report["pulls"][0]["next"]])
+                if expect_kind == "github_reviews":
+                    self.assertNotIn("作成側", str(ordered["pulls"][0]["next"]))
+
+        # Closed CHANGES_REQUESTED by same author with later APPROVED on HEAD passes.
+        with TemporaryDirectory() as tmp:
+            self.dir = Path(tmp)
+            fx = SyntheticGitHub()
+            write_valid_review(self.dir)
+            fx.graphql_resp["data"]["repository"]["p1"] = {
+                "reviews": {"pageInfo": {"hasNextPage": False}, "nodes": [
+                    {"state": "CHANGES_REQUESTED", "submittedAt": "2027-01-02T08:50:00Z", "author": {"login": "rev"}, "commit": {"oid": HEAD}},
+                    {"state": "APPROVED", "submittedAt": "2027-01-02T08:59:00Z", "author": {"login": "rev"}, "commit": {"oid": HEAD}},
+                ]},
+                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            }
+            _, ordered, _, _ = self.run_pipeline(fx)
+            self.assertTrue(ordered["pulls"][0]["ready"])
+
+    def test_fault_and_toctou_injection(self):
+        # 1. main moves during report -> raises.
+        fx = SyntheticGitHub()
+        write_valid_review(self.dir)
+        seen_main = [0]
+
+        def move_main(rel):
+            if rel == "git/ref/heads/main":
+                seen_main[0] += 1
+                if seen_main[0] == 2:
+                    fx.api["git/ref/heads/main"]["object"]["sha"] = OTHER_BASE
+
+        with self.assertRaisesRegex(ValueError, "main moved during report"):
+            self.run_pipeline(fx, json_hook=move_main)
+
+        # 2. PR moves during report -> held, tree cleared.
+        fx = SyntheticGitHub()
+        write_valid_review(self.dir)
+        seen_pr = [0]
+
+        def move_pr(rel):
+            if rel == "pulls/1":
+                seen_pr[0] += 1
+                if seen_pr[0] == 2:
+                    fx.pr["head"]["sha"] = OTHER_HEAD
+
+        report, ordered, _, _ = self.run_pipeline(fx, json_hook=move_pr)
+        self.assertFalse(ordered["pulls"][0]["ready"])
+        self.assertIsNone(report["pulls"][0]["tree"])
+
+        # 3. Actions run changes during check -> unavailable.
+        fx = SyntheticGitHub()
+        write_valid_review(self.dir)
+        seen_runs = [0]
+
+        def move_run(rel):
+            if rel == f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100":
+                seen_runs[0] += 1
+                if seen_runs[0] == 2:
+                    fx.runs[0]["run_attempt"] = 2
+
+        _, ordered, _, _ = self.run_pipeline(fx, json_hook=move_run)
+        self.assertFalse(ordered["pulls"][0]["ready"])
+
+        # 4. Journal modified during verification -> unreadable_record.
+        fx = SyntheticGitHub()
+        write_valid_review(self.dir)
+        journal_path = self.dir / "1.jsonl"
+        orig_check = gate.check_review
+
+        def mutate_journal(*args, **kwargs):
+            orig_check(*args, **kwargs)
+            journal_path.write_bytes(journal_path.read_bytes() + b"\n")
+
+        with patch.object(gate, "check_review", mutate_journal):
+            report, ordered, _, _ = self.run_pipeline(fx)
+        self.assertFalse(ordered["pulls"][0]["ready"])
+        self.assertIn("unreadable_record", [w.get("kind") for w in report["pulls"][0]["next"]])
+
+        # 5. External errors fail closed without crashing.
+        for label, setup in (
+            ("log_error", lambda f: f.logs.__setitem__(f"repos/{REPO}/actions/jobs/1/logs", OSError("timeout"))),
+            ("runs_error", lambda f: f.api.__setitem__(f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100", OSError("503"))),
+            ("graphql_error", lambda f: setattr(f, "graphql_resp", OSError("net"))),
+        ):
+            with self.subTest(case=label):
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir)
+                setup(fx)
+                _, ordered, _, _ = self.run_pipeline(fx)
+                self.assertFalse(ordered["pulls"][0]["ready"])
+
+    def test_cli_warns_on_drift_and_refuses_checkout_journal(self):
+        # Journal inside checkout refused.
+        inside = reporter.ROOT / "tools"
+        err = StringIO()
+        with patch("sys.argv", ["pr_report.py", REPO, str(inside)]), redirect_stderr(err):
+            code = reporter.main()
+        self.assertEqual(code, 1)
+        self.assertIn("separate review directory", err.getvalue())
+
+        # Valid --out with drift emits warning on stderr.
+        fx = SyntheticGitHub()
+        fx.api[f"git/trees/{WF_TREE}"]["tree"][0]["sha"] = "9" * 40
+        out_path = self.dir / "report.json"
+        err = StringIO()
+        with patch("sys.argv", ["pr_report.py", REPO, str(self.dir), "--pr", "1", "--out", str(out_path)]), \
+                patch.object(reporter, "generate", return_value=reporter.generate(
+                    REPO, self.dir, numbers=[1], read_json=fx.read_json,
+                    read_text=fx.read_text, graphql=fx.graphql, clock=lambda: NOW,
+                )), redirect_stderr(err):
+            code = reporter.main()
+        self.assertEqual(code, 0)
+        self.assertIn("warning: workflow drift detected (.github/workflows/design.yml)", err.getvalue())
+        loaded = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(loaded["workflow_drift"][0]["path"], ".github/workflows/design.yml")
+
+    def _add_pr2(self, fx, *, head2="4" * 40, tree2="5" * 40, merge2="6" * 40, review=True):
+        pr2 = {
+            "number": 2, "state": "open", "draft": False, "merged": False, "mergeable": True,
+            "merge_commit_sha": merge2,
+            "base": {"ref": "main", "sha": BASE, "repo": {"full_name": REPO}},
+            "head": {"ref": "feat/y", "sha": head2},
+            "updated_at": PR_UPDATED,
+        }
+        fx.api["pulls?state=open&sort=created&direction=asc&per_page=100"].append({"number": 2})
+        fx.api["pulls/2"] = pr2
+        fx.api[f"commits/{merge2}"] = {"parents": [{"sha": BASE}, {"sha": head2}], "commit": {"tree": {"sha": tree2}}}
+        fx.api[f"compare/{BASE}...{head2}"] = {"behind_by": 0}
+        fx.api[f"git/trees/{head2}"] = {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": GH_TREE}]}
+        fx.api[f"git/trees/{tree2}"] = {"truncated": False, "tree": [{"path": ".github", "type": "tree", "mode": "040000", "sha": GH_TREE}]}
+        runs2, checks2 = [], []
+        for idx, (name, path) in enumerate(reporter.REQUIRED_WORKFLOWS.items(), 3):
+            run = {
+                "id": idx, "path": path, "event": "pull_request", "repository": {"full_name": REPO},
+                "head_sha": head2, "run_attempt": 1, "check_suite_id": idx,
+                "status": "completed", "conclusion": "success", "pull_requests": [pr2],
+            }
+            runs2.append(run)
+            fx.api[f"actions/runs/{idx}"] = run
+            checks2.append({
+                "id": idx, "name": name, "app": {"id": gate.ACTIONS_APP}, "head_sha": head2,
+                "check_suite": {"id": idx}, "status": "completed", "conclusion": "success",
+                "details_url": f"https://github.com/{REPO}/actions/runs/{idx}/job/{idx}",
+            })
+            fx.api[f"actions/runs/{idx}/attempts/1/jobs?per_page=100"] = {
+                "total_count": 1,
+                "jobs": [{
+                    "id": idx, "name": name, "run_id": idx, "run_attempt": 1, "head_sha": head2,
+                    "status": "completed", "conclusion": "success",
+                    "labels": [reporter.REQUIRED_RUNNERS[name]],
+                    "steps": [{"name": s, "status": "completed", "conclusion": "success"}
+                              for s in reporter.REQUIRED_STEPS[name]],
+                }],
+            }
+        fx.api[f"actions/runs?event=pull_request&head_sha={head2}&per_page=100"] = {"total_count": 2, "workflow_runs": runs2}
+        fx.api[f"commits/{head2}/check-runs?filter=latest&per_page=100"] = {"total_count": 2, "check_runs": checks2}
+        fx.logs[f"repos/{REPO}/actions/jobs/3/logs"] = design_log(head2, BASE)
+        fx.logs[f"repos/{REPO}/actions/jobs/4/logs"] = regression_log(head2, BASE)
+        fx.graphql_resp["data"]["repository"]["p2"] = {
+            "reviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        }
+        if review:
+            write_valid_review(self.dir, pr=2, base=BASE, head=head2, tree=tree2)
+        return head2, tree2
+
+    def test_input_table_null_empty_wrong_type_and_wrong_kind(self):
+        # evaluate_ci fails closed on null, empty, wrong types, and non-dict rows.
+        for bad in (None, "", [], {}, 123, True, "bad",
+                    {"total_count": 1, "workflow_runs": ["bad"]},
+                    {"total_count": 1, "workflow_runs": [None]}):
+            with self.subTest(ci_runs=bad):
+                def get_bad(path, payload=bad):
+                    if "actions/runs?" in path:
+                        return payload
+                    return {"total_count": 0, "check_runs": []}
+                rows = reporter.evaluate_ci(get_bad, lambda _: "", REPO, 1, BASE, HEAD, [])
+                self.assertEqual([r["ci"]["state"] for r in rows], ["unavailable", "unavailable"])
+
+        # evaluate_review fails closed on null, empty, wrong types, and wrong journal record kinds.
+        for bad_gh in (None, "", [], {}, 123, True, "bad",
+                       {"open_threads": 0, "reviews": ["bad"]},
+                       {"open_threads": True, "reviews": []}):
+            with self.subTest(gh_reviews=bad_gh):
+                review, nxt = reporter.evaluate_review(self.dir, REPO, 1, BASE, HEAD, TREE, bad_gh, NOW)
+                self.assertNotEqual(review["state"], "pass")
+                self.assertIn("github_reviews", [w["kind"] for w in nxt])
+
+        # Journal containing only writers (no verdict) stays missing / not pass.
+        records.append(self.dir, 1, {
+            "pr": 1, "id": "w-only", "kind": "writers", "head": HEAD,
+            "families": ["Codex"], "complete": True, "verified": True,
+            "at": "2027-01-02T08:50:00Z", "source": "writers",
+        })
+        valid_gh = {"open_threads": 0, "reviews": []}
+        review, nxt = reporter.evaluate_review(self.dir, REPO, 1, BASE, HEAD, TREE, valid_gh, NOW)
+        self.assertEqual(review["state"], "missing")
+        self.assertIn("review", [w["kind"] for w in nxt])
+
+        # Journal containing a wrong record kind (check) where a verdict is expected fails closed.
+        with TemporaryDirectory() as tmp2:
+            d2 = Path(tmp2)
+            records.append(d2, 1, {
+                "pr": 1, "id": "w-1", "kind": "writers", "head": HEAD,
+                "families": ["Codex"], "complete": True, "verified": True,
+                "at": "2027-01-02T08:50:00Z", "source": "writers",
+            })
+            (d2 / "1.jsonl").write_text(
+                (d2 / "1.jsonl").read_text(encoding="utf-8")
+                + json.dumps({"pr": 1, "id": "c-1", "kind": "check", "head": HEAD, "result": "pass"}) + "\n",
+                encoding="utf-8",
+            )
+            review, _ = reporter.evaluate_review(d2, REPO, 1, BASE, HEAD, TREE, valid_gh, NOW)
+            self.assertNotEqual(review["state"], "pass")
+
+        # Unverified resolved record must NOT clear a verified rejection (both tree=None and tree!=None).
+        with TemporaryDirectory() as tmp3:
+            d3 = Path(tmp3)
+            write_valid_review(d3, pr=1, result="reject")
+            res_md = d3 / "pr1-res.md"
+            res_bytes = (
+                "# PR #1 RESOLVED\n\n"
+                f"- 基準: {BASE}\n"
+                f"- 対象: {HEAD}\n"
+                f"- 予定ツリー: {TREE}\n"
+                "- 査読系列: Claude\n"
+                "- 判定: RESOLVED\n\n"
+                "## 単体\n確認済み。\n\n## 結合\n確認済み。\n"
+            ).encode("utf-8")
+            res_md.write_bytes(res_bytes)
+            records.append(d3, 1, {
+                "repository": REPO, "pr": 1, "id": "res-1", "kind": "external",
+                "source": "pr1-res.md", "source_sha256": hashlib.sha256(res_bytes).hexdigest(),
+                "at": "2027-01-02T08:59:00Z", "verified": False, "independent": False,
+                "mission": "red-team", "result": "resolved", "resolves": ["r-1"],
+                "revoked": False, "family": "Claude", "base": BASE, "head": HEAD, "tree": TREE,
+                "component": "pr1-res.md#単体", "composition": "pr1-res.md#結合",
+                "expires": "2100-01-01T00:00:00Z",
+            })
+            for t_val in (None, TREE):
+                with self.subTest(unverified_resolved_tree=t_val):
+                    rev, nxt = reporter.evaluate_review(d3, REPO, 1, BASE, HEAD, t_val, valid_gh, NOW)
+                    self.assertEqual(rev["state"], "rejected")
+                    self.assertTrue(rev["unresolved"])
+                    self.assertIn("reject", [w["kind"] for w in nxt])
+
+        # generate fails closed on wrong repo types / empty / bad PR numbers.
+        for bad_repo in (None, "", [], {}, 123, True, "bad"):
+            with self.subTest(bad_repo=bad_repo), self.assertRaises(ValueError):
+                reporter.generate(bad_repo, self.dir, numbers=[1])
+        for bad_nums in ([0], [-1], [True], ["1"], [1, 1]):
+            with self.subTest(bad_nums=bad_nums), self.assertRaises(ValueError):
+                reporter.generate(REPO, self.dir, numbers=bad_nums)
+
+    def test_paired_faults_isolate_pr2_and_preserve_pr1(self):
+        head2 = "4" * 40
+        bad_tree = "8" * 40
+        for label in ("api_failure", "head_drift", "journal_toctou"):
+            with self.subTest(fault=label), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir, pr=1)
+                self._add_pr2(fx, head2=head2)
+                orig_check = gate.check_review
+                if label == "api_failure":
+                    fx.api["pulls/2"] = OSError("boom")
+                elif label == "head_drift":
+                    fx.api[f"git/trees/{head2}"]["tree"][0]["sha"] = bad_tree
+                    fx.api[f"git/trees/{bad_tree}"] = {"truncated": False, "tree": [
+                        {"path": "ci.py", "type": "blob", "mode": "100644", "sha": "9" * 40},
+                        {"path": "workflows", "type": "tree", "mode": "040000", "sha": WF_TREE},
+                    ]}
+                else:
+                    journal2 = self.dir / "2.jsonl"
+
+                    def mutate_pr2(data, repo, number, *args, **kwargs):
+                        orig_check(data, repo, number, *args, **kwargs)
+                        if number == 2:
+                            journal2.write_bytes(journal2.read_bytes() + b"\n")
+
+                    with patch.object(gate, "check_review", mutate_pr2):
+                        report, ordered, timed, page = self.run_pipeline(fx)
+                    by_pr = {r["pr"]: r for r in report["pulls"]}
+                    ord_pr = {r["number"]: r for r in ordered["pulls"]}
+                    self.assertTrue(ord_pr[1]["ready"], by_pr[1]["next"])
+                    self.assertEqual(ord_pr[1]["ready_since_ms"], NOW_MS)
+                    self.assertFalse(ord_pr[2]["ready"])
+                    self.assertIn("unreadable_record", [w["kind"] for w in by_pr[2]["next"]])
+                    self.assertIn("うち合流可 1件", page)
+                    continue
+
+                report, ordered, timed, page = self.run_pipeline(fx)
+                by_pr = {r["pr"]: r for r in report["pulls"]}
+                ord_pr = {r["number"]: r for r in ordered["pulls"]}
+                self.assertTrue(ord_pr[1]["ready"], by_pr[1]["next"])
+                self.assertEqual(ord_pr[1]["ready_since_ms"], NOW_MS)
+                self.assertFalse(ord_pr[2]["ready"])
+                self.assertEqual(ord_pr[2]["ready_since_ms"], "不明")
+                self.assertIn("うち合流可 1件", page)
+                if label == "head_drift":
+                    self.assertIn("警告: ワークフロー定義が照合済みの版と不一致（#2 .github/ci.py）", page)
+
+    def test_documented_cli_procedure_second_pr_and_resume_after_stop(self):
+        with TemporaryDirectory() as ext:
+            ext_dir = Path(ext)
+            state_db = ext_dir / "intake.sqlite3"
+            policy_path = ext_dir / "policy.json"
+            report_path = ext_dir / "report.json"
+            intake_path = ext_dir / "intake.json"
+            out_buf = StringIO()
+            t1, t2, t3 = NOW_MS, NOW_MS + 60_000, NOW_MS + 120_000
+            head2 = "4" * 40
+            bad_tree = "8" * 40
+            now_dt = [datetime.fromtimestamp(t1 / 1000, tz=timezone.utc)]
+            now_ns = [t1 * 1_000_000]
+
+            class FakeDT(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now_dt[0].astimezone(tz) if tz else now_dt[0]
+
+            def make_snapshot(nums, heads):
+                return {
+                    "repo": REPO, "base": BASE, "last": max(nums), "gaps": [], "invalid_issues": [],
+                    "missing_pulls": [],
+                    "issues": {str(n): {"state": "open", "updated": PR_UPDATED, "digest": f"{n:064x}",
+                                        "url": f"https://github.com/{REPO}/issues/{n}"} for n in nums},
+                    "pulls": [{"number": n, "head": h, "draft": False, "branch": f"feat/{n}",
+                               "target": "main", "owner": REPO, "updated": PR_UPDATED} for n, h in zip(nums, heads)],
+                }
+
+            class Buf(StringIO):
+                def reconfigure(self, **_kwargs):
+                    pass
+
+            def run_cli(fn, argv):
+                buf = Buf()
+                err = Buf()
+                code = 0
+                with patch("sys.argv", argv), redirect_stdout(buf), redirect_stderr(err):
+                    try:
+                        ret = fn()
+                        if isinstance(ret, int):
+                            code = ret
+                    except SystemExit as exc:
+                        code = exc.code if isinstance(exc.code, int) else 1
+                return code, buf.getvalue(), err.getvalue()
+
+            fx = SyntheticGitHub()
+            write_valid_review(self.dir, pr=1)
+            policy_path.write_text(json.dumps({
+                "repo": REPO,
+                "rules": [{"number": 1, "head": HEAD, "kind": "candidate"}],
+            }), encoding="utf-8")
+
+            orig_generate = reporter.generate
+            orig_order = intake.order
+
+            def wrapped_generate(repo, directory, *, numbers=None):
+                return orig_generate(
+                    repo, directory, numbers=numbers,
+                    read_json=fx.read_json, read_text=fx.read_text,
+                    graphql=fx.graphql, clock=lambda: now_dt[0],
+                )
+
+            with patch.object(reporter, "generate", wrapped_generate), \
+                    patch.object(intake, "order", lambda s, p, r: orig_order(s, p, r, contains=lambda a, b: False)), \
+                    patch.object(intake, "collect", lambda *a, **k: make_snapshot([1], [HEAD])), \
+                    patch.object(intake.time, "time_ns", lambda: now_ns[0]):
+                # 1. First PR via documented CLI -> --state -> --accept.
+                rc, _, err = run_cli(reporter.main, ["pr_report.py", REPO, str(self.dir), "--out", str(report_path)])
+                self.assertEqual((rc, err), (0, ""))
+                rc, out, _ = run_cli(intake.main, ["issue_intake.py", str(policy_path), "--state", str(state_db), "--report", str(report_path)])
+                self.assertEqual(rc, 0)
+                first = json.loads(out)
+                self.assertEqual(first["integration"]["pulls"][0]["ready_since_ms"], t1)
+                rc, _, _ = run_cli(intake.main, ["issue_intake.py", str(policy_path), "--state", str(state_db), "--accept", first["receipt"]])
+                self.assertEqual(rc, 0)
+
+                # 2. Add 2nd PR with head drift + simulate stopped scan (no --accept): PR #1 keeps t1.
+                self._add_pr2(fx, head2=head2)
+                fx.api[f"git/trees/{head2}"]["tree"][0]["sha"] = bad_tree
+                fx.api[f"git/trees/{bad_tree}"] = {"truncated": False, "tree": [
+                    {"path": "ci.py", "type": "blob", "mode": "100644", "sha": "9" * 40},
+                    {"path": "workflows", "type": "tree", "mode": "040000", "sha": WF_TREE},
+                ]}
+                policy_path.write_text(json.dumps({
+                    "repo": REPO,
+                    "rules": [{"number": 1, "head": HEAD, "kind": "candidate"},
+                              {"number": 2, "head": head2, "kind": "candidate"}],
+                }), encoding="utf-8")
+                now_dt[0] = datetime.fromtimestamp(t2 / 1000, tz=timezone.utc)
+                now_ns[0] = t2 * 1_000_000
+                with patch.object(intake, "collect", lambda *a, **k: make_snapshot([1, 2], [HEAD, head2])):
+                    rc, _, err = run_cli(reporter.main, ["pr_report.py", REPO, str(self.dir), "--out", str(report_path)])
+                    self.assertEqual(rc, 0)
+                    self.assertIn("warning: workflow drift detected (.github/ci.py)", err)
+                    rc, out, _ = run_cli(intake.main, ["issue_intake.py", str(policy_path), "--state", str(state_db), "--report", str(report_path)])
+                    self.assertEqual(rc, 0)
+                    stopped = json.loads(out)
+                    by_pr = {r["number"]: r for r in stopped["integration"]["pulls"]}
+                    self.assertEqual(by_pr[1]["ready_since_ms"], t1)
+                    self.assertEqual(by_pr[2]["ready_since_ms"], "不明")
+                    # Concurrent Position.offer collision: second writer fails, first offer preserved.
+                    pos = intake.Position(state_db, REPO)
+                    seen_before = pos.unused()
+                    with self.assertRaisesRegex(ValueError, "another output was saved during the scan"):
+                        pos.offer(first["receipt"], dict(stopped["checkpoint"], extra="race"), stopped["timing"], False, "stale-seen")
+                    self.assertEqual(pos.unused(), seen_before)
+
+                # 3. Restore PR #2 drift, resume scan without having accepted stopped, then --accept.
+                fx.api[f"git/trees/{head2}"]["tree"][0]["sha"] = GH_TREE
+                now_dt[0] = datetime.fromtimestamp(t3 / 1000, tz=timezone.utc)
+                now_ns[0] = t3 * 1_000_000
+                with patch.object(intake, "collect", lambda *a, **k: make_snapshot([1, 2], [HEAD, head2])):
+                    # Concurrent stale-offer attempt is refused, then re-scan succeeds cleanly.
+                    rc, _, err = run_cli(reporter.main, ["pr_report.py", REPO, str(self.dir), "--out", str(report_path)])
+                    self.assertEqual((rc, err), (0, ""))
+                    rc, out, _ = run_cli(intake.main, ["issue_intake.py", str(policy_path), "--state", str(state_db), "--report", str(report_path)])
+                    self.assertEqual(rc, 0)
+                    resumed = json.loads(out)
+                    by_pr = {r["number"]: r for r in resumed["integration"]["pulls"]}
+                    self.assertEqual(by_pr[1]["ready_since_ms"], t1)
+                    self.assertEqual(by_pr[2]["ready_since_ms"], t3)
+                    self.assertTrue(resumed["detected"])
+                    rc, _, _ = run_cli(intake.main, ["issue_intake.py", str(policy_path), "--state", str(state_db), "--accept", resumed["receipt"]])
+                    self.assertEqual(rc, 0)
+
+                # 4. current_state.main renders both PRs as 合流可.
+                intake_path.write_text(out, encoding="utf-8")
+                rc, rendered, err = run_cli(current_state.main, ["current_state.py", str(intake_path)])
+                self.assertEqual((rc, err), (0, ""))
+                self.assertIn("Open PR 2件、うち合流可 2件", rendered)
+                self.assertNotIn("警告: ワークフロー定義が照合済みの版と不一致", rendered)
+
+
+if __name__ == "__main__":
+    unittest.main()

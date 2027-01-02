@@ -88,23 +88,25 @@ permits[operation] = replace(
 
 ## 複数の CLI を並べて動かす
 
-[`tools/trial_run.py`](../../tools/trial_run.py) は、試行の記録プログラムから読み込んで使う部品です。CLI ごとに子孫プロセスをまとめて管理し、期限に達した作業だけを止めて、空いた枠に次の作業を入れます。呼出し例は[試験](../../tools/test_trial_run.py)にあります。
+[`tools/trial_run.py`](../../tools/trial_run.py) は、試行の記録プログラムから読み込んで使う部品です。Linux と64ビット版の Windows 用 Python に対応します。CLI ごとに子孫プロセスをまとめて管理し、期限に達した作業だけを止めて、空いた枠に次の作業を入れます。呼出し例は[試験](../../tools/test_trial_run.py)にあります。
 
 | 記録の状態 | 意味 |
 | --- | --- |
 | `answered` | 期限内の終了を確かめ、応答も確認した。`left` が1以上なら、残った子プロセスを止めた |
 | `timeout` | 期限内の終了を確かめられず、残存0件を確認して閉じた。監視の遅れも含む。応答済みなら `evidence` が `answer` になり、出力も残る |
-| `quota` | 利用枠の到達を確認した。以後、同じ記録では同じ系列の新規着手だけを止め、実行中の作業と他の系列は続ける |
-| `unknown` | 期限内に終了したが、応答も利用枠の到達も確認できない |
+| `quota` | 利用枠の到達を確認した。以後、同じ記録では同じ系列の新規着手だけを止め、実行中の作業と他の系列は続ける。枠の回復を確かめたら、開き直すときに `release` で系列を指定する。解除の時刻は記録に残る |
+| `unknown` | 応答も利用枠の到達も確認できない。監視に一度でも失敗した作業も含み、`error` に理由を残す |
 | `not_started` | CLI を起動できなかった |
 | `unsettled`、空欄 | 残存0件か、結果の記録を確認できない。空欄は実行中か、記録プログラムの異常終了 |
 
 着手しなかった作業は `held` として返し、理由を `error` に入れます。記録には残しません。
 
 - 応答と利用枠の到達は、系列ごとの条件（種類、出力の別、目印の文字列、終了コード）で判定し、先に合った条件を採ります。終了コードの `None` は「問わない」です。残存0件を確かめた後の出力だけを照合します。`unsettled` の出力は根拠にしません。応答の本文にも現れ得る文字列は目印にしないでください。
-- CLI の終了か期限を見つけてから結果を記録するまで、同じ系列の新しい作業は待ちます。見つける前に予約の途中だった作業も待ちます。監視の間隔は約0.05秒で、実際の終了から見つけるまでの着手は防げません。
-- 記録は `create` で1回だけ作ります。`Runs` は既存の記録だけを開き、破損、切り詰め、行の欠落、構造の違いを見つけたら何も始めません。`family` などの値だけが変わる破損と、起動前に古い正常な写しへ置き換えられた場合は検出できません。1つの記録は、同時に1つの `Runs` だけで使います。
-- 起動前に作業 ID を記録します。記録済みの ID は状態にかかわらず再び起動しません。`python3 -B tools/trial_run.py RECORD.sqlite` は未確定の ID を表示します。
+- 1本のスレッドが、全作業の観測、終わった作業の記録、次の着手をこの順で約0.02秒ごとに行います。CLI の終了か期限を見つけてから結果を記録するまで、同じ系列の新しい作業は始めません。`launch` と `run` は複数のスレッドから呼べます。
+- 記録は `create` で1回だけ作ります。`Runs` は既存の記録だけを開き、破損、切り詰め、行の欠落、構造の違いがあれば開きません。開いている間は記録を専有し、2つ目の `Runs` や他の読取りは拒否されます。使い終わったら `close` してください。
+- 起動前に作業 ID を記録します。開いたときに記録済みの ID と、その後に起動した ID は、記録ファイルが途中で変わっても再び起動しません。`family` などの値だけが変わる破損と、開く前に古い正常な写しへ置き換えられた場合は検出できません。
+- `python3 -B tools/trial_run.py RECORD.sqlite` は未確定の ID を表示します。記録プログラムが終わった後に使います。
+- `began` と `ended` は、起動を始めた時刻と、終了か期限を見つけた時刻です（`time.monotonic()` の秒）。`memory` は、作業の全プロセスが確保したメモリの合計の最大値です（バイト。中継用の Python も含む）。Linux では空欄です。
 - `left` は CLI の終了から最長2秒待った後か、期限に残っていた子孫の数です。Windows ではコンソールの補助プロセスも含みます。
 - サービスや別の常駐プロセスに起動を依頼した処理は子孫に含まれず、停止と残存確認の対象外です。
 
@@ -112,6 +114,7 @@ permits[operation] = replace(
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import sys
 import tempfile
@@ -121,14 +124,13 @@ arm = Path(tempfile.mkdtemp())  # 腕ごとに新しいフォルダ
 create(arm / "runs.sqlite")  # 1回だけ。再開時は呼ばない
 say = lambda text: [sys.executable, "-c", f"print({text!r})"]  # CLI の代わり
 rules = dict.fromkeys(("claude", "codex"), [("quota", "out", "LIMIT", None), ("answer", "out", "DONE", {0})])
-runs = Runs(arm / "runs.sqlite", arm, rules)
 accepted = {("answered", "answer")}  # 期限に達した応答も渡すなら ("timeout", "answer") を加え、条件の終了コードに None を含める
 def item(task):
     made = runs.launch(id=f"{task}/author/0", family="claude", cmd=say("DONE"), limit=1200)
     if (made["state"], made["evidence"]) not in accepted:
         return made  # held と unsettled も含む。この作業だけを終える
     return runs.launch(id=f"{task}/review/0", family="codex", cmd=say("DONE"), limit=900)
-with ThreadPoolExecutor(3) as lanes:
+with closing(Runs(arm / "runs.sqlite", arm, rules)) as runs, ThreadPoolExecutor(3) as lanes:
     found = list(lanes.map(item, ["a", "b", "c"]))
 ```
 

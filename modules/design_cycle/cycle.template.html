@@ -317,6 +317,8 @@ function nextView(parent,pack){
     add(f,'h3','戻り先　'+step(row.step),'warn')
     add(f,'p',row.reason)
     add(f,'div',row.action)
+    if(row.hold_reasons?.length)add(f,'p','保留理由　'+row.hold_reasons.join('、'),'warn')
+    if(row.conflicts&&Object.keys(row.conflicts).length)add(f,'p','矛盾した値　'+JSON.stringify(row.conflicts))
   }
   add(box,'h3',(data.ignored?'重点試験　':'未実施の重点試験　')+pack.focus.length+'件','space')
   const execution={pending:'未実施',undecided:'期待未定',running:'実行中',observed:'結果受領・未判定',matched:'一致',mismatch:'不一致',held:'保留'}

@@ -1,5 +1,6 @@
 """The proposals always come from the real cycle and its real plan, never from a handwritten list."""
 from copy import deepcopy
+import io
 from itertools import permutations
 import hashlib
 import json
@@ -394,7 +395,7 @@ class FocusResults(unittest.TestCase):
             done = command(*bound, "--observations", path)
             self.assertEqual(done.returncode, 1)
             self.assertIn("使わなかった結果 other-target 1件", done.stdout)
-            for args in ([*bound, "--assign", "--observations", path], [*bound, "--assign", "--json"],
+            for args in ([*bound, "--assign", "--json"],
                          [*bound, "--assign", "--html", new], bound, bound[:4], bound[:2] + bound[4:],
                          [*bound[:4], "--assign"], [*bound[:2], *bound[4:], "--observations", path]):
                 done = command(*args)
@@ -484,6 +485,20 @@ console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
             question["expect"] = "" if state == "undecided" else "決めた期待"
             shown = page({"items": [self.settle(*rows)], "errors": {}, "ignored": {}})[-1]
             self.assertEqual(shown[:3], [question["id"] + "\u3000" + words[state], "導出時の分類", "未解決"])
+        # Held feedback in HTML also renders hold_reasons and conflicts via textContent.
+        fact_script = script.replace(
+            "all(box).filter(n=>n.tag==='details').map(text)",
+            "all(box).filter(n=>n.className==='fact').map(text)",
+        )
+        held_item = self.settle(self.row(0, observed="<b>A</b>"), self.row(0, observed="B"))
+        html = (HERE / "cycle.template.html").read_text(encoding="utf-8").replace(
+            "/*CYCLE_DATA*/", json.dumps({"items": [held_item], "errors": {}, "ignored": {}})
+        )
+        done = subprocess.run(["node", "-e", fact_script], input=html, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        held_fact = next(f for f in json.loads(done.stdout) if any("held" in line for line in f))
+        self.assertTrue(any("保留理由" in line and "conflicting-observations" in line for line in held_fact))
+        self.assertTrue(any("矛盾した値" in line and "<b>A</b>" in line and "B" in line for line in held_fact))
 
     def test_without_the_options_the_output_stays_as_it_was(self):
         """Rebuild each report from the steps that existed before this feature, then compare all of it."""
@@ -504,7 +519,7 @@ console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
                         probe={"status": "unverified", "limits": "隔離試験は未実施です。", "observed": {}})
             for t in item["focus"]:
                 self.assertEqual(list(t), ["id", "tag", "status", "action", "expect", "observe", "back", "execution"])
-                self.assertEqual(t["execution"], "pending")
+                self.assertEqual(t["execution"], "pending" if t["expect"] else "undecided")
                 if t["back"] != "observe":
                     reason = "事例からの追加観点" if t["expect"] else "期待未決"
                     item["feedback"].append(dict(step=t["back"], reason=t["id"] + " " + reason, action=t["action"]))
@@ -525,6 +540,84 @@ console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
         self.assertEqual((done.returncode, done.stderr, len(done.stdout.splitlines())), (0, "", 7))
         self.assertEqual(done.stdout.splitlines()[-1],
                          "この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
+
+    def test_proposal_only_distinguishes_undecided_from_pending(self):
+        self.assertTrue(any(t["execution"] == "undecided" and not t["expect"] for t in self.item["focus"]))
+        self.assertTrue(any(t["execution"] == "pending" and t["expect"] for t in self.item["focus"]))
+        self.assertTrue(all(t["execution"] == ("pending" if t["expect"] else "undecided")
+                            for t in self.item["focus"]))
+
+    def test_held_feedback_carries_sorted_reasons_conflicts_and_expect(self):
+        cases = [
+            ("runs", [self.row(state="running", run="run-2"), self.row(state="running", run="run-1")],
+             ["conflicting-runs"], {"runs": ["run-1", "run-2"]}),
+            ("observations", [self.row(observed="B"), self.row(observed="A")],
+             ["conflicting-observations"], {"observed": ["A", "B"]}),
+            ("verdicts", [self.row(match=True), self.row(match=False)],
+             ["conflicting-verdicts"], {"verdicts": [False, True]}),
+            ("return-to", [self.row(match=False, return_to="implementation"),
+                           self.row(match=False, return_to="design")],
+             ["conflicting-return-to"], {"return_to": ["design", "implementation"]}),
+            ("combined", [self.row(run="run-2", observed="B", match=False, return_to="observe"),
+                          self.row(run="run-1", observed="A", match=True),
+                          self.row(run="run-2", observed="B", match=False, return_to="design")],
+             ["conflicting-observations", "conflicting-return-to", "conflicting-runs", "conflicting-verdicts"],
+             {"runs": ["run-1", "run-2"], "observed": ["A", "B"], "verdicts": [False, True],
+              "return_to": ["design", "observe"]}),
+        ]
+        expected_expect = self.item["focus"][0]["expect"]
+        for name, rows, expected_reasons, expected_conflicts in cases:
+            with self.subTest(name):
+                for order in (rows, rows[::-1]):
+                    item = self.settle(*order)
+                    self.assertEqual((item["focus"][0]["execution"], item["state"]), ("held", "incomplete"))
+                    entry, = [r for r in item["feedback"] if r["reason"] == self.tasks[0]["id"] + " held"]
+                    self.assertEqual(entry["step"], "observe")
+                    self.assertEqual(entry["hold_reasons"], expected_reasons)
+                    self.assertEqual(entry["conflicts"], expected_conflicts)
+                    self.assertEqual(entry["expect"], expected_expect)
+        # summary() prints hold_reasons and conflicts on the held feedback line.
+        item = self.settle(self.row(match=False, return_to="design"),
+                           self.row(match=False, return_to="implementation"))
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            cycle.summary({"items": [item], "errors": {}, "ignored": {}})
+        held_line = next(line for line in buf.getvalue().splitlines() if self.tasks[0]["id"] + " held" in line)
+        self.assertIn("conflicting-return-to", held_line)
+        self.assertIn('"return_to": ["design", "implementation"]', held_line)
+
+    def test_assignments_with_rows_reissues_only_pending_without_leaking_answers(self):
+        # Cover running, observed, matched, mismatch, held, changed-expectation, other-target, other-test.
+        self.assertGreaterEqual(len(self.tasks), 4)
+        rows = [
+            self.row(0, state="running"),
+            self.row(1, state="observed"),
+            self.row(2, match=True),
+            self.row(3, match=False, return_to="design"),
+        ]
+        remaining = focus_results.assignments(self.items, TARGET, self.packs, KEY, rows=rows)
+        self.assertEqual(remaining, [])
+        # Keep index 3 pending; index 0 running, index 1 held, index 2 changed-expectation (still observed).
+        rows_partial = [
+            self.row(0, state="running"),
+            self.row(1, match=False, return_to="design"),
+            self.row(1, match=False, return_to="implementation"),
+            self.row(2, match=True, expect="以前の期待"),
+            self.row(3, match=True, target="b" * 40),  # other-target: ignored -> index 3 remains pending
+            dict(target=TARGET, definition="0" * 64),  # other-test: ignored
+        ]
+        remaining = focus_results.assignments(self.items, TARGET, self.packs, KEY, rows=rows_partial)
+        self.assertEqual([t["id"] for t in remaining], [self.tasks[3]["id"]])
+        self.assertEqual(remaining[0].keys(), {"id", "target", "definition", "tag", "action", "observe"})
+        for forbidden in ("expect", "return_to", "back", "observed", "match"):
+            self.assertNotIn(forbidden, remaining[0])
+        # Malformed row is refused with row number.
+        with self.assertRaisesRegex(ValueError, "results: malformed row 2$"):
+            focus_results.assignments(self.items, TARGET, self.packs, KEY,
+                                      rows=[self.row(0, state="running"), self.row(1, run="")])
+        for bad_rows in (None, {}, 123, "x"):
+            with self.subTest(bad_rows=bad_rows), self.assertRaisesRegex(ValueError, "results: expected rows"):
+                focus_results.assignments(self.items, TARGET, self.packs, KEY, rows=bad_rows)
 
 
 class Command(unittest.TestCase):
@@ -619,6 +712,360 @@ class Command(unittest.TestCase):
             self.assertEqual((done.returncode, item["state"]), (2, "incomplete"))
             self.assertEqual({t["execution"] for t in item["focus"]}, {"undecided"})
             self.assertIn("spec", [row["step"] for row in item["feedback"]])
+
+    def test_lifecycle_restart_reissue_conflict_and_version_change(self):
+        with TemporaryDirectory() as tmp:
+            key = key_file(tmp)
+            obs = Path(tmp) / "observations.json"
+            view = Path(tmp) / "report.html"
+            # 1. Proposal-only distinguishes undecided from pending (--json and --html).
+            proposal = command("--input", TEMPLATE, "--json", "--html", view)
+            self.assertEqual(proposal.returncode, 0, proposal.stderr)
+            proposed_item, = json.loads(proposal.stdout)["items"]
+            self.assertTrue(all(t["execution"] == ("pending" if t["expect"] else "undecided")
+                                for t in proposed_item["focus"]))
+            self.assertIn('"execution": "undecided"', view.read_text(encoding="utf-8"))
+            expect = {t["id"]: t["expect"] for t in proposed_item["focus"] if t["expect"]}
+
+            # 2. Initial --assign issues all decided tasks without leaking answers.
+            v1 = ["--input", TEMPLATE, "--target", "v1-commit", "--key", key]
+            first_assign = command(*v1, "--assign")
+            self.assertEqual((first_assign.returncode, first_assign.stderr), (0, ""))
+            tasks = json.loads(first_assign.stdout)
+            self.assertEqual([t["id"] for t in tasks], list(expect))
+            for task in tasks:
+                self.assertEqual(task.keys(), {"id", "target", "definition", "tag", "action", "observe"})
+                self.assertNotIn(expect[task["id"]], json.dumps(task, ensure_ascii=False))
+
+            # 3. Restart during running: --assign --observations does not reissue running tasks.
+            running0 = dict(tasks[0], run="r1", state="running", observed=None, match=None, expect=None)
+            obs.write_text(json.dumps([running0]), encoding="utf-8")
+            reissued = command(*v1, "--assign", "--observations", obs)
+            self.assertEqual((reissued.returncode, reissued.stderr), (0, ""))
+            self.assertEqual([t["id"] for t in json.loads(reissued.stdout)], [t["id"] for t in tasks[1:]])
+
+            # 4. Resent matched row counts once and stays excluded from reissue.
+            matched0 = dict(tasks[0], run="r1", state="observed", observed="ok", match=True, expect=expect[tasks[0]["id"]])
+            obs.write_text(json.dumps([running0, matched0, matched0]), encoding="utf-8")
+            reissued = command(*v1, "--assign", "--observations", obs)
+            self.assertEqual((reissued.returncode, reissued.stderr), (0, ""))
+            self.assertEqual([t["id"] for t in json.loads(reissued.stdout)], [t["id"] for t in tasks[1:]])
+
+            # 5. Partial failure (malformed row) refuses both --assign --observations and --observations.
+            obs.write_text(json.dumps([matched0, dict(tasks[1], run="", state="running", observed=None, match=None, expect=None)]),
+                           encoding="utf-8")
+            for extra in (["--assign", "--observations", obs], ["--observations", obs, "--json"]):
+                failed = command(*v1, *extra)
+                self.assertEqual((failed.returncode, failed.stdout), (2, ""))
+                self.assertIn("results: malformed row 2", failed.stderr)
+
+            # 6. Conflicting return_to becomes held with hold_reasons & conflicts and is not reissued.
+            mm1_a = dict(tasks[1], run="r2", state="observed", observed="ng", match=False,
+                         expect=expect[tasks[1]["id"]], return_to="design")
+            mm1_b = mm1_a | {"return_to": "implementation"}
+            obs.write_text(json.dumps([matched0, mm1_a, mm1_b]), encoding="utf-8")
+            held_report = command(*v1, "--observations", obs, "--json")
+            self.assertEqual((held_report.returncode, held_report.stderr), (2, ""))
+            held_item, = json.loads(held_report.stdout)["items"]
+            held_entry, = [f for f in held_item["feedback"] if f["reason"] == tasks[1]["id"] + " held"]
+            self.assertEqual(held_entry["hold_reasons"], ["conflicting-return-to"])
+            self.assertEqual(held_entry["conflicts"], {"return_to": ["design", "implementation"]})
+            self.assertEqual(held_entry["expect"], expect[tasks[1]["id"]])
+            reissued = command(*v1, "--assign", "--observations", obs)
+            self.assertEqual((reissued.returncode, reissued.stderr), (0, ""))
+            self.assertEqual([t["id"] for t in json.loads(reissued.stdout)], [t["id"] for t in tasks[2:]])
+
+            # 7. Target version change: old rows are other-target, all tasks are issued for v2.
+            v2 = ["--input", TEMPLATE, "--target", "v2-commit", "--key", key]
+            v2_assign = command(*v2, "--assign", "--observations", obs)
+            self.assertEqual((v2_assign.returncode, v2_assign.stderr), (0, ""))
+            v2_tasks = json.loads(v2_assign.stdout)
+            self.assertEqual([t["id"] for t in v2_tasks], list(expect))
+            v2_settle = command(*v2, "--observations", obs, "--json")
+            self.assertEqual((v2_settle.returncode, v2_settle.stderr), (2, ""))
+            v2_report = json.loads(v2_settle.stdout)
+            self.assertEqual(v2_report["ignored"], {"other-target": 3})
+            self.assertEqual({t["execution"] for t in v2_report["items"][0]["focus"]}, {"pending", "undecided"})
+
+            # 8. All decided matched -> empty reissue []; pending never counts as pass.
+            cms_v1 = ["--pack", "cms", "--target", "v1-commit", "--key", key]
+            cms_tasks = json.loads(command(*cms_v1, "--assign").stdout)
+            cms_expect = {t["id"]: t["expect"] for t in json.loads(command("--pack", "cms", "--json").stdout)["items"][0]["focus"]}
+            cms_rows = [dict(t, run="r", state="observed", observed="ok", match=True, expect=cms_expect[t["id"]])
+                        for t in cms_tasks]
+            obs.write_text(json.dumps(cms_rows[:-1]), encoding="utf-8")
+            partial = command(*cms_v1, "--observations", obs, "--json")
+            self.assertEqual((partial.returncode, json.loads(partial.stdout)["items"][0]["state"]), (2, "incomplete"))
+            obs.write_text(json.dumps(cms_rows), encoding="utf-8")
+            complete = command(*cms_v1, "--observations", obs, "--json")
+            self.assertEqual((complete.returncode, json.loads(complete.stdout)["items"][0]["state"]), (0, "checked"))
+            empty_reissue = command(*cms_v1, "--assign", "--observations", obs)
+            self.assertEqual((empty_reissue.returncode, empty_reissue.stderr, json.loads(empty_reissue.stdout)),
+                             (0, "", []))
+
+    def test_observation_file_matrix_across_output_modes(self):
+        """Cover all 8 observation file contents x 6 output mode combinations."""
+        with TemporaryDirectory() as tmp:
+            bound = ["--input", TEMPLATE, "--target", TARGET, "--key", key_file(tmp)]
+            expected_tasks = json.loads(command(*bound, "--assign").stdout)
+            contents = {
+                "null": "null",
+                "empty": "",
+                "object": "{}",
+                "number": "123",
+                "string": '"x"',
+                "empty_array": "[]",
+                "broken_json": "{",
+                "missing": None,
+            }
+            for idx, (label, body) in enumerate(contents.items()):
+                obs = Path(tmp) / f"obs_{idx}_{label}.json"
+                if body is not None:
+                    obs.write_text(body, encoding="utf-8")
+                modes = [
+                    ("assign_obs", ["--assign", "--observations", obs]),
+                    ("obs_only", ["--observations", obs]),
+                    ("obs_json", ["--observations", obs, "--json"]),
+                    ("obs_html", ["--observations", obs, "--html", Path(tmp) / f"out_{idx}.html"]),
+                    ("assign_obs_json", ["--assign", "--observations", obs, "--json"]),
+                    ("assign_obs_html", ["--assign", "--observations", obs, "--html", Path(tmp) / f"bad_{idx}.html"]),
+                ]
+                for mode_name, extra in modes:
+                    with self.subTest(content=label, mode=mode_name):
+                        res = command(*bound, *extra)
+                        html_path = extra[-1] if isinstance(extra[-1], Path) and extra[-1].suffix == ".html" else None
+                        if mode_name in ("assign_obs_json", "assign_obs_html"):
+                            self.assertEqual((res.returncode, res.stdout), (2, ""))
+                            self.assertNotEqual(res.stderr, "")
+                            if html_path:
+                                self.assertFalse(html_path.exists())
+                        elif label == "empty_array":
+                            self.assertEqual(res.stderr, "")
+                            if mode_name == "assign_obs":
+                                self.assertEqual(res.returncode, 0)
+                                self.assertEqual(json.loads(res.stdout), expected_tasks)
+                            else:
+                                self.assertEqual(res.returncode, 2)
+                                self.assertNotEqual(res.stdout, "")
+                                if html_path:
+                                    self.assertTrue(html_path.exists())
+                        else:
+                            self.assertEqual((res.returncode, res.stdout), (2, ""))
+                            self.assertNotEqual(res.stderr, "")
+                            if label in ("null", "object", "number", "string"):
+                                self.assertIn("results: expected rows", res.stderr)
+                            if html_path:
+                                self.assertFalse(html_path.exists())
+
+    def test_pre_launch_running_record_prevents_double_launch_contrast(self):
+        """Contrast following the pre-launch running-record procedure vs stopping before recording."""
+        with TemporaryDirectory() as tmp:
+            bound = ["--input", TEMPLATE, "--target", TARGET, "--key", key_file(tmp)]
+            first = command(*bound, "--assign")
+            self.assertEqual((first.returncode, first.stderr), (0, ""))
+            tasks = json.loads(first.stdout)
+            self.assertGreaterEqual(len(tasks), 2)
+
+            # Without recording running before launch (stopped with empty observations []):
+            # the same tasks are reissued.
+            obs_unrecorded = Path(tmp) / "unrecorded.json"
+            obs_unrecorded.write_text("[]", encoding="utf-8")
+            without_record = command(*bound, "--assign", "--observations", obs_unrecorded)
+            self.assertEqual((without_record.returncode, without_record.stderr), (0, ""))
+            self.assertEqual(json.loads(without_record.stdout), tasks)
+
+            # With recording running atomically before launching the observer:
+            # the started task is excluded from reissue on restart.
+            obs_recorded = Path(tmp) / "recorded.json"
+            obs_tmp = Path(tmp) / "recorded.json.tmp"
+            running_row = dict(tasks[0], run="run-1", state="running", observed=None, match=None, expect=None)
+            obs_tmp.write_text(json.dumps([running_row], ensure_ascii=False), encoding="utf-8")
+            os.replace(obs_tmp, obs_recorded)
+            with_record = command(*bound, "--assign", "--observations", obs_recorded)
+            self.assertEqual((with_record.returncode, with_record.stderr), (0, ""))
+            reissued = json.loads(with_record.stdout)
+            self.assertEqual([t["id"] for t in reissued], [t["id"] for t in tasks[1:]])
+            self.assertNotIn(tasks[0]["id"], [t["id"] for t in reissued])
+
+    def test_assign_ascii_stdout_uses_ensure_ascii(self):
+        with TemporaryDirectory() as tmp:
+            bound = ["--input", str(TEMPLATE), "--target", TARGET, "--key", str(key_file(tmp))]
+            utf8_res = command(*bound, "--assign")
+            self.assertEqual((utf8_res.returncode, utf8_res.stderr), (0, ""))
+            env = dict(os.environ, PYTHONIOENCODING="ascii")
+            ascii_cmd = [sys.executable, "-B", str(HERE / "cycle.py"), *bound, "--assign"]
+            ascii_res = subprocess.run(ascii_cmd, capture_output=True, env=env)
+            self.assertEqual((ascii_res.returncode, ascii_res.stderr), (0, b""))
+            self.assertEqual(json.loads(ascii_res.stdout.decode("ascii")), json.loads(utf8_res.stdout))
+            obs = Path(tmp) / "obs.json"
+            obs.write_text("[]", encoding="utf-8")
+            ascii_obs = subprocess.run([*ascii_cmd, "--observations", str(obs)], capture_output=True, env=env)
+            self.assertEqual((ascii_obs.returncode, ascii_obs.stderr), (0, b""))
+            self.assertEqual(json.loads(ascii_obs.stdout.decode("ascii")), json.loads(utf8_res.stdout))
+
+    def test_multi_ticket_append_procedure_survives_restart_at_every_stage(self):
+        """Extract and run all CYCLE.md commands across stop/restart and arrival-order combinations."""
+        doc = (HERE / "CYCLE.md").read_text(encoding="utf-8")
+        py_snippets = []
+        assign_lines = []
+        for line in doc.splitlines():
+            if line.startswith('python3 -B -c "') and '" "$WORK"' in line:
+                py_snippets.append(line.split('python3 -B -c "', 1)[1].rsplit('" "$WORK"', 1)[0])
+            elif line.startswith("python3 -B modules/design_cycle/cycle.py") and "--assign" in line:
+                assign_lines.append(line)
+        self.assertEqual(len(py_snippets), 3, "Expected init, running-append, and observed-append commands in CYCLE.md")
+        self.assertEqual(len(assign_lines), 1, "Expected unified --assign --observations command in CYCLE.md")
+        init_code, running_code, observed_code = py_snippets
+        assign_line = assign_lines[0]
+        self.assertIn('--observations "$WORK/observations.json"', assign_line)
+        self.assertIn('> "$WORK/tasks.json"', assign_line)
+        assign_tokens = assign_line.split(">", 1)[0].strip().split()[3:]
+
+        def run_py(code, *args):
+            return subprocess.run([sys.executable, "-B", "-c", code, *args], capture_output=True, text=True)
+
+        def run_assign(work):
+            expanded = [
+                tok.strip('"').replace("$WORK", str(work))
+                for tok in assign_tokens
+            ]
+            res = subprocess.run([sys.executable, "-B", str(HERE / "cycle.py"), *expanded],
+                                 cwd=HERE.parents[1], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual((res.returncode, res.stderr), (0, ""))
+            (work / "tasks.json").write_text(res.stdout, encoding="utf-8")
+            return json.loads(res.stdout)
+
+        # (A)-(B) Stop mid-init and before os.replace; resuming from Step 0/1 never overwrites key or loses tasks.
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            self.assertEqual(run_py(init_code, str(work)).returncode, 0)
+            key_before = (work / "focus.key").read_text(encoding="ascii")
+            (work / "observations.json").unlink()  # Simulated stop mid-Step 0.
+            self.assertEqual(run_py(init_code, str(work)).returncode, 0)
+            self.assertEqual((work / "focus.key").read_text(encoding="ascii"), key_before)
+            self.assertEqual(json.loads((work / "observations.json").read_text(encoding="utf-8")), [])
+
+            # Stop after Step 1 / before Step 2 os.replace: re-running Step 1 reissues all 4 tasks.
+            tasks_first = run_assign(work)
+            self.assertEqual(len(tasks_first), 4)
+            tasks_retry = run_assign(work)
+            self.assertEqual(tasks_retry, tasks_first)
+            all_ids = [t["id"] for t in tasks_first]
+
+            # (C) Medium 1 exact scenario: start ticket 0 (run-1), stop & run Step 1 (overwrites tasks.json to [1,2,3]),
+            # then late observation for run-1 arrives -> must attach to ticket 0, leaving ticket 1 pending!
+            self.assertEqual(run_py(running_code, str(work), "run-1").returncode, 0)
+            after_start_0 = run_assign(work)
+            self.assertEqual([t["id"] for t in after_start_0], all_ids[1:])
+            self.assertEqual(run_py(observed_code, str(work), "run-1", "obs-0-after-reissue").returncode, 0)
+            after_obs_0 = run_assign(work)
+            self.assertEqual([t["id"] for t in after_obs_0], all_ids[1:])
+
+            # Verify ticket 0 has obs-0-after-reissue and ticket 1 is still pending (never falsely observed).
+            mid_report = json.loads(command("--input", TEMPLATE, "--target", "v1", "--key", work / "focus.key",
+                                            "--observations", work / "observations.json", "--json").stdout)
+            mid_by_id = {f["id"]: f for f in mid_report["items"][0]["focus"]}
+            mid_rows = json.loads((work / "observations.json").read_text(encoding="utf-8"))
+            mid_obs_by_id = {r["id"]: r["observed"] for r in mid_rows if r["state"] == "observed"}
+            self.assertEqual((mid_by_id[all_ids[0]]["execution"], mid_obs_by_id.get(all_ids[0])),
+                             ("observed", "obs-0-after-reissue"))
+            self.assertEqual((mid_by_id[all_ids[1]]["execution"], all_ids[1] in mid_obs_by_id), ("pending", False))
+
+            # (D) Out-of-order completion: start ticket 1 (run-2), reissue, start ticket 2 (run-3),
+            # finish ticket 2 BEFORE ticket 1, then late arrival of ticket 1, then ticket 3.
+            self.assertEqual(run_py(running_code, str(work), "run-2").returncode, 0)
+            self.assertEqual([t["id"] for t in run_assign(work)], all_ids[2:])
+            self.assertEqual(run_py(running_code, str(work), "run-3").returncode, 0)
+            self.assertEqual([t["id"] for t in run_assign(work)], all_ids[3:])
+            self.assertEqual(run_py(observed_code, str(work), "run-3", "obs-2-early").returncode, 0)
+            self.assertEqual(run_py(observed_code, str(work), "run-2", "obs-1-late").returncode, 0)
+            self.assertEqual([t["id"] for t in run_assign(work)], all_ids[3:])
+            self.assertEqual(run_py(running_code, str(work), "run-4").returncode, 0)
+            self.assertEqual(run_assign(work), [])
+            self.assertEqual(run_py(observed_code, str(work), "run-4", "obs-3-final").returncode, 0)
+            self.assertEqual(run_assign(work), [])
+
+            # (E) Duplicate delivery of the exact same result counts once and keeps ignored empty.
+            self.assertEqual(run_py(observed_code, str(work), "run-1", "obs-0-after-reissue").returncode, 0)
+            # (G) Duplicate run on Step 2 is refused without modifying observations.json.
+            before_dup = (work / "observations.json").read_bytes()
+            self.assertNotEqual(run_py(running_code, str(work), "run-1").returncode, 0)
+            self.assertEqual((work / "observations.json").read_bytes(), before_dup)
+
+            final = command("--input", TEMPLATE, "--target", "v1", "--key", work / "focus.key",
+                            "--observations", work / "observations.json", "--json")
+            self.assertEqual((final.returncode, final.stderr), (2, ""))
+            report = json.loads(final.stdout)
+            self.assertEqual(report["ignored"], {})
+            by_id = {f["id"]: f for f in report["items"][0]["focus"]}
+            expected_obs = {
+                all_ids[0]: "obs-0-after-reissue",
+                all_ids[1]: "obs-1-late",
+                all_ids[2]: "obs-2-early",
+                all_ids[3]: "obs-3-final",
+            }
+            final_rows = json.loads((work / "observations.json").read_text(encoding="utf-8"))
+            obs_sets = {}
+            for r in final_rows:
+                if r["state"] == "observed":
+                    obs_sets.setdefault(r["id"], set()).add(r["observed"])
+            for tid, text in expected_obs.items():
+                self.assertEqual((by_id[tid]["execution"], obs_sets.get(tid)), ("observed", {text}))
+
+            # (F) Another run reporting for an already-started ticket becomes held (conflicting-runs) and is not reissued.
+            rows = json.loads((work / "observations.json").read_text(encoding="utf-8"))
+            rows.append(dict(tasks_first[0], run="run-other", state="observed", observed="other-result",
+                             match=None, expect=None))
+            (work / "observations.json").write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+            held_res = command("--input", TEMPLATE, "--target", "v1", "--key", work / "focus.key",
+                               "--observations", work / "observations.json", "--json")
+            self.assertEqual((held_res.returncode, held_res.stderr), (2, ""))
+            held_item = json.loads(held_res.stdout)["items"][0]
+            held_focus = {f["id"]: f["execution"] for f in held_item["focus"]}
+            self.assertEqual(held_focus[all_ids[0]], "held")
+            self.assertEqual(run_assign(work), [])
+
+    def test_held_summary_with_non_cp932_chars_succeeds_across_encodings(self):
+        """Summary output for held conflicts keeps readable CP932 Japanese, backslashreplaces unencodable chars, and exits 2."""
+        samples = [
+            ("accent", "見た caf\u00e9", "\\xe9"),
+            ("check", "見た ok \u2713", "\\u2713"),
+            ("emdash", "見た a \u2014 b", "\\u2014"),
+            ("emoji", "見た rocket \U0001f680", "\\U0001f680"),
+            ("all", "見た caf\u00e9 \u2713 \u2014 \U0001f680", "\\u2713"),
+        ]
+        with TemporaryDirectory() as tmp:
+            bound = ["--input", str(TEMPLATE), "--target", TARGET, "--key", str(key_file(tmp))]
+            tasks = json.loads(command(*bound, "--assign").stdout)
+            obs = Path(tmp) / "held_non_cp932.json"
+            for label, text, escaped in samples:
+                row_a = dict(tasks[0], run="r-enc", state="observed", observed="見た", match=None, expect=None)
+                row_b = dict(tasks[0], run="r-enc", state="observed", observed=text, match=None, expect=None)
+                obs.write_text(json.dumps([row_a, row_b], ensure_ascii=False), encoding="utf-8")
+                for enc in ("cp932", "ascii", "utf-8"):
+                    with self.subTest(sample=label, encoding=enc):
+                        env = dict(os.environ, PYTHONIOENCODING=enc)
+                        res = subprocess.run(
+                            [sys.executable, "-B", str(HERE / "cycle.py"), *bound, "--observations", str(obs)],
+                            capture_output=True, env=env,
+                        )
+                        self.assertEqual((res.returncode, res.stderr), (2, b""))
+                        out = res.stdout.decode(enc)
+                        self.assertIn("conflicting-observations", out)
+                        self.assertIn("held", out)
+                        if enc == "utf-8":
+                            self.assertIn(text, out)
+                            self.assertIn("重点試験", out)
+                            self.assertIn("製品の受入と配備は未実施です。", out)
+                        elif enc == "cp932":
+                            self.assertIn("見た", out)
+                            self.assertNotIn("\\u898b", out)
+                            self.assertIn(escaped, out)
+                            self.assertIn("重点試験", out)
+                            self.assertIn("製品の受入と配備は未実施です。", out)
+                        else:
+                            self.assertIn(escaped, out)
+                            self.assertGreaterEqual(len(out.splitlines()), 4)
 
 
 if __name__ == "__main__":

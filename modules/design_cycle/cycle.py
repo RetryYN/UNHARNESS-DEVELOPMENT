@@ -135,7 +135,7 @@ def focus_tests(result, cfg):
         back = "spec" if not expect else "design" if status == "uncovered" else "observe"
         focus.append(dict(id=f"{result['id']}/v{result['revision']}/focus-{len(focus)+1:02d}",
                           tag=tag, status=status, action=action, expect=expect, observe=observe,
-                          back=back, execution="pending"))
+                          back=back, execution="pending" if expect else "undecided"))
     lookup = result["incident"]
     if lookup:
         rows = lookup["forward"] + lookup["reverse"]
@@ -291,32 +291,44 @@ def report_errors(rows):
         print(key + "  " + err, file=sys.stderr)
 
 
+def _emit(line):
+    enc = getattr(sys.stdout, "encoding", None)
+    if enc and enc.lower().replace("-", "") != "utf8":
+        line = line.encode(enc, errors="backslashreplace").decode(enc)
+    print(line)
+
+
 def summary(rows):
     for item in rows["items"]:
         tests, look = item["derived"], item["incident"]
-        print(f"{item['title']} v{item['revision']}  {item['state']}  " +
+        _emit(f"{item['title']} v{item['revision']}  {item['state']}  " +
               (" → ".join(item["executed"]) or "計画のみ"))
         if look:
-            print(f"  照会 {len(look['forward'])}観点、逆照会で未検証 {len(look['reverse'])}観点")
+            _emit(f"  照会 {len(look['forward'])}観点、逆照会で未検証 {len(look['reverse'])}観点")
             for lead in look.get("precedents", []):
-                print(f"  企業事例（未確認） {lead['id']}  {'・'.join(lead['cases'])}  {lead['boundary']}")
+                _emit(f"  企業事例（未確認） {lead['id']}  {'・'.join(lead['cases'])}  {lead['boundary']}")
         if tests:
-            print(f"  モデル一致 {tests['passed']}/{tests['total']}　欠陥検出 {tests['red']['witness']}　"
+            _emit(f"  モデル一致 {tests['passed']}/{tests['total']}　欠陥検出 {tests['red']['witness']}　"
                   f"代表例で検出 {tests['red']['examplesDetected']}　重点試験案 {len(item['focus'])}件")
         for row in item["feedback"]:
-            print("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"])
+            detail = ""
+            if row.get("hold_reasons"):
+                detail += "　理由: " + ", ".join(row["hold_reasons"])
+            if row.get("conflicts"):
+                detail += "　矛盾: " + json.dumps(row["conflicts"], ensure_ascii=False, sort_keys=True)
+            _emit("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"] + detail)
         done = [t["execution"] for t in item["focus"]]
         if "ignored" in rows and done:
-            print("  重点試験 " + "　".join(f"{k} {done.count(k)}件" for k in sorted(set(done))))
+            _emit("  重点試験 " + "　".join(f"{k} {done.count(k)}件" for k in sorted(set(done))))
         if item["requestedProbe"]:
-            print("  隔離照合 " + item["probe"]["status"])
+            _emit("  隔離照合 " + item["probe"]["status"])
     report_errors(rows)
     if "ignored" in rows:
         for reason, count in sorted(rows["ignored"].items()):
-            print(f"使わなかった結果 {reason} {count}件")
-        print("この判定は選択したモデルと、渡された重点試験の結果の範囲です。製品の受入と配備は未実施です。")
+            _emit(f"使わなかった結果 {reason} {count}件")
+        _emit("この判定は選択したモデルと、渡された重点試験の結果の範囲です。製品の受入と配備は未実施です。")
     else:
-        print("この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
+        _emit("この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
 
 
 def main():
@@ -334,8 +346,8 @@ def main():
     parser.add_argument("--json", action="store_true", help="including all derived inputs, expectations and results")
     parser.add_argument("--html", type=Path, help="create an offline report at a new path")
     args = parser.parse_args()
-    if args.assign and (args.observations or args.json or args.html):
-        parser.error("--assign prints only assignments. Run --observations, --json or --html separately")
+    if args.assign and (args.json or args.html):
+        parser.error("--assign prints only assignments. Run --json or --html separately")
     focused = bool(args.assign or args.observations)
     if any((value is not None) != focused for value in (args.target, args.key)):
         parser.error("--assign and --observations need --target and --key, which have no other use")
@@ -347,8 +359,13 @@ def main():
         try:
             key = focus_results.read_key(args.key)
             if args.assign:
-                tasks = focus_results.assignments(rows["items"], args.target, packs, key)
-                print(json.dumps(tasks, ensure_ascii=False))
+                if args.observations is not None:
+                    tasks = focus_results.assignments(rows["items"], args.target, packs, key,
+                                                      rows=read(args.observations))
+                else:
+                    tasks = focus_results.assignments(rows["items"], args.target, packs, key)
+                ensure_ascii = getattr(sys.stdout, "encoding", None) not in (None, "utf-8", "utf8")
+                print(json.dumps(tasks, ensure_ascii=ensure_ascii, allow_nan=False))
                 report_errors(rows)
                 return 2 if rows["errors"] else 0
             rows["ignored"] = focus_results.settle(rows["items"], read(args.observations), args.target, packs, key)

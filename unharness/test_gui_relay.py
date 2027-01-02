@@ -746,6 +746,30 @@ class Relay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not ready"):
             worker.start("one", 1, "tree1", "q1")
 
+    def test_peer_expiry_is_not_a_transfer(self):
+        self.offer()
+        worker = self.ui["ag"]
+        seq = worker.listen()[0]["seq"]
+        worker.ack(seq)
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=200")
+        self.assertGreater(self.host.status("one")["expires"], 201)
+        for at in (199, 200, 201):
+            self.now = at
+            for retry in (lambda: self.source.send("one", 1), lambda: worker.ack(seq)):
+                if at < 200:
+                    retry()
+                else:
+                    with self.assertRaisesRegex(ValueError, "inactive connection"):
+                        retry()
+        self.now = 150
+        worker = Session(self.reopen(), worker.peer)
+        first = worker.start("one", 1, "tree1", "q1")
+        self.assertTrue(first["start"])
+        again = worker.start("one", 1, "tree1", "q1")
+        self.assertFalse(again["start"])
+        self.assertEqual(first["run"], again["run"])
+
     def test_retry_expiry_send_offered(self):
         self.check_retry_expiry(True, False)
 

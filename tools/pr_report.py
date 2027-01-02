@@ -104,20 +104,6 @@ def _parse_iso(value):
     return dt.astimezone(timezone.utc) if dt.tzinfo else None
 
 
-def _main_head(get):
-    ref = get("git/ref/heads/main")
-    require(isinstance(ref, dict), "cannot read main head")
-    if "ref" in ref:
-        require(ref["ref"] == "refs/heads/main", "cannot read main head")
-    obj = ref.get("object")
-    require(isinstance(obj, dict), "cannot read main head")
-    if "type" in obj:
-        require(obj["type"] == "commit", "cannot read main head")
-    sha = obj.get("sha")
-    require(isinstance(sha, str) and bool(SHA40_RE.fullmatch(sha)), "cannot read main head")
-    return sha
-
-
 def _drift_item(scope, path, expected, actual, reason, pr=None):
     item = dict(scope=scope, path=path, expected=expected, actual=actual, reason=reason)
     if pr is not None:
@@ -141,6 +127,19 @@ def _unique_entry(entries, name):
     return matches[0], None
 
 
+def _check_blob(entries, name, path):
+    expected = PINNED_FILES[path]
+    entry, err = _unique_entry(entries, name)
+    if err:
+        return (path, expected, None, err)
+    if (entry.get("type") != "blob" or entry.get("mode") not in ("100644", "100755")
+            or not isinstance(entry.get("sha"), str) or not SHA40_RE.fullmatch(entry["sha"])):
+        return (path, expected, entry.get("sha"), "not a regular blob")
+    if entry["sha"] != expected:
+        return (path, expected, entry["sha"], "blob mismatch")
+    return None
+
+
 def _check_github_tree(get, github_sha):
     """Return (drift_tuples, read_error_tuples) for pinned files inside a .github tree."""
     drift, errors = [], []
@@ -149,46 +148,28 @@ def _check_github_tree(get, github_sha):
     except UNREADABLE:
         return [], [(p, exp, None, "cannot read .github tree") for p, exp in PINNED_FILES.items()]
 
-    ci_entry, err = _unique_entry(gh_entries, "ci.py")
-    expected_ci = PINNED_FILES[".github/ci.py"]
-    if err:
-        drift.append((".github/ci.py", expected_ci, None, err))
-    elif (ci_entry.get("type") != "blob" or ci_entry.get("mode") not in ("100644", "100755")
-          or not isinstance(ci_entry.get("sha"), str) or not SHA40_RE.fullmatch(ci_entry["sha"])):
-        drift.append((".github/ci.py", expected_ci, ci_entry.get("sha"), "not a regular blob"))
-    elif ci_entry["sha"] != expected_ci:
-        drift.append((".github/ci.py", expected_ci, ci_entry["sha"], "blob mismatch"))
+    if issue := _check_blob(gh_entries, "ci.py", ".github/ci.py"):
+        drift.append(issue)
 
     wf_entry, err = _unique_entry(gh_entries, "workflows")
     wf_paths = (".github/workflows/design.yml", ".github/workflows/pr-regression.yml")
     if err:
-        for p in wf_paths:
-            drift.append((p, PINNED_FILES[p], None, f"workflows dir {err}"))
+        drift.extend((p, PINNED_FILES[p], None, f"workflows dir {err}") for p in wf_paths)
         return drift, errors
     if (wf_entry.get("type") != "tree" or wf_entry.get("mode") != "040000"
             or not isinstance(wf_entry.get("sha"), str) or not SHA40_RE.fullmatch(wf_entry["sha"])):
-        for p in wf_paths:
-            drift.append((p, PINNED_FILES[p], wf_entry.get("sha"), "workflows dir is not a tree"))
+        drift.extend((p, PINNED_FILES[p], wf_entry.get("sha"), "workflows dir is not a tree") for p in wf_paths)
         return drift, errors
 
     try:
         wf_entries = _tree_entries(get, wf_entry["sha"])
     except UNREADABLE:
-        for p in wf_paths:
-            errors.append((p, PINNED_FILES[p], None, "cannot read workflows tree"))
+        errors.extend((p, PINNED_FILES[p], None, "cannot read workflows tree") for p in wf_paths)
         return drift, errors
 
     for p in wf_paths:
-        name = p.rsplit("/", 1)[1]
-        expected = PINNED_FILES[p]
-        entry, err = _unique_entry(wf_entries, name)
-        if err:
-            drift.append((p, expected, None, err))
-        elif (entry.get("type") != "blob" or entry.get("mode") not in ("100644", "100755")
-              or not isinstance(entry.get("sha"), str) or not SHA40_RE.fullmatch(entry["sha"])):
-            drift.append((p, expected, entry.get("sha"), "not a regular blob"))
-        elif entry["sha"] != expected:
-            drift.append((p, expected, entry["sha"], "blob mismatch"))
+        if issue := _check_blob(wf_entries, p.rsplit("/", 1)[1], p):
+            drift.append(issue)
     return drift, errors
 
 
@@ -374,61 +355,22 @@ def _map_conclusion(conclusion):
     return "unavailable"
 
 
-def _checked_runs_list(response):
-    require(isinstance(response, dict), "incomplete Actions list")
-    items = response.get("workflow_runs")
-    total = response.get("total_count")
-    require(isinstance(items, list) and type(total) is int and len(items) == total, "incomplete Actions list")
-    ids = [item.get("id") if isinstance(item, dict) else None for item in items]
-    require(all(map(_positive, ids)) and len(ids) == len(set(ids)), "invalid Actions IDs")
-    return items
-
-
-def _run_identity(run, path, repo, number, base, head):
-    require(
-        isinstance(run, dict)
-        and run.get("event") == "pull_request"
-        and isinstance(run.get("repository"), dict)
-        and run["repository"].get("full_name") == repo
-        and run.get("path") == path
-        and run.get("head_sha") == head
-        and _positive(run.get("id"))
-        and _positive(run.get("run_attempt"))
-        and _positive(run.get("check_suite_id")),
-        "wrong workflow or revision",
-    )
-    prs = [p for p in run.get("pull_requests", ())
-           if isinstance(p, dict) and _positive(p.get("number")) and p["number"] == number]
-    require(len(prs) == 1, "wrong PR binding")
-    pr = prs[0]
-    require(
-        isinstance(pr.get("base"), dict) and pr["base"].get("sha") == base
-        and isinstance(pr.get("head"), dict) and pr["head"].get("sha") == head,
-        "wrong PR revision",
-    )
-    return run["id"], run["run_attempt"], run["check_suite_id"], run.get("status"), run.get("conclusion")
-
-
-def _runs_fingerprint(runs_response, repo, number, base, head):
-    runs = _checked_runs_list(runs_response)
-    fp = {}
-    for name, path in REQUIRED_WORKFLOWS.items():
-        matched = [r for r in runs if r.get("path") == path]
-        require(len(matched) == 1, "missing or duplicate workflow run")
-        fp[name] = _run_identity(matched[0], path, repo, number, base, head)
-    return fp
+def _workflow_check_rows(pr_drift, pr_read_errors):
+    if pr_drift:
+        paths = "、".join(sorted({item["path"] for item in pr_drift}))
+        return [_check_entry(n, "unavailable", f"ワークフロー定義が照合済みの版と不一致: {paths}")
+                for n in REQUIRED_WORKFLOWS]
+    if pr_read_errors:
+        paths = "、".join(sorted({item["path"] for item in pr_read_errors}))
+        return [_check_entry(n, "unavailable", f"ワークフロー定義のツリーを取得できない: {paths}")
+                for n in REQUIRED_WORKFLOWS]
+    return None
 
 
 def evaluate_ci(get, get_text, repo, number, base, head, workflow_issues, tree_errors=()):
     """Verify production Actions via merge_evidence.observe_actions plus runner, steps, and job logs."""
-    if workflow_issues:
-        paths = "、".join(sorted({item["path"] for item in workflow_issues}))
-        why = f"ワークフロー定義が照合済みの版と不一致: {paths}"
-        return [_check_entry(name, "unavailable", why) for name in REQUIRED_WORKFLOWS], {}
-    if tree_errors:
-        paths = "、".join(sorted({item["path"] for item in tree_errors}))
-        why = f"ワークフロー定義のツリーを取得できない: {paths}"
-        return [_check_entry(name, "unavailable", why) for name in REQUIRED_WORKFLOWS], {}
+    if blocked := _workflow_check_rows(workflow_issues, tree_errors):
+        return blocked, {}
 
     runs_path = f"actions/runs?event=pull_request&head_sha={head}&per_page=100"
     captured = {}
@@ -440,11 +382,11 @@ def evaluate_ci(get, get_text, repo, number, base, head, workflow_issues, tree_e
 
     try:
         obs = gate.observe_actions(rec_get, number, base, head, repo)
-        fp = _runs_fingerprint(captured[runs_path], repo, number, base, head)
+        fp = gate.workflow_runs(captured.__getitem__, number, base, head, repo)
     except UNREADABLE:
         try:
-            runs = _checked_runs_list(captured.get(runs_path))
-            present = {r.get("path") for r in runs}
+            runs = gate.actions_rows(captured.__getitem__, runs_path, "workflow_runs")
+            present = {r.get("path") for r in runs if isinstance(r, dict)}
             return [
                 _check_entry(name, "no_record", f"{name} の実行記録がない")
                 if path not in present
@@ -626,11 +568,7 @@ def evaluate_review(directory, repo, number, base, head, tree, gh_reviews, now):
                 gate.check_review(data, repo, number, now, directory=directory, current=(base, head, tree))
                 state = "pass"
                 for r in data["verdicts"]:
-                    if (r.get("verified") is True and r.get("result") == "pass"
-                            and r.get("mission") == "red-team" and r.get("revoked") is False
-                            and all(_text(r.get(k)) for k in ("component", "composition", "expires"))
-                            and r["component"].strip() != r["composition"].strip()
-                            and (exp := _parse_iso(r["expires"])) is not None and exp > now):
+                    if gate.is_valid_approval(r, now):
                         review_records.append({"state": "valid", "head": r.get("head"), "result": "pass",
                                                "family": r.get("family")})
             if not journal.is_file() or journal.read_bytes() != journal_before:
@@ -673,8 +611,10 @@ def evaluate_review(directory, repo, number, base, head, tree, gh_reviews, now):
     elif state != "pass":
         add_next("独立査読者", "現行版を独立に判定", "対象SHA付きの合格と未解決0件", "review")
 
-    if (gh_missing or gh_has_objection or unreadable_count) and state == "pass":
+    if (gh_has_objection or unreadable_count) and state == "pass":
         state = "rejected"
+    elif gh_missing and state == "pass":
+        state = "unavailable"
     if state == "pass" and (not writers_complete or unresolved or not review_records):
         state = "missing"
 
@@ -747,9 +687,6 @@ def _flip_not_ready(row, *, who, action, resume, kind, clear_tree=False, ci_reas
             "records": [{"state": "unreadable"}],
             "unresolved": [{"severity": "High", "text": action}],
         }
-    elif review_state == "rejected_github":
-        row["review"]["state"] = "rejected"
-        row["review"]["unresolved"].append({"severity": "High", "text": action})
     row["next"].append({"who": who, "do": action, "resume": resume, "kind": kind})
 
 
@@ -757,9 +694,13 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
              graphql=github_graphql, clock=None):
     """Build a verified, read-only report JSON matching issue_intake.py --report.
 
-    Phase 2 re-verifies every ready PR's GitHub reviews, Actions run identities, and PR snapshot,
-    then re-reads `main` as the last external call, then re-verifies each ready PR's local journal
-    bytes and verdict purely offline before stamping `taken_at`.
+    Common reads (`main` head twice, open PR list, and `main` workflow tree) abort the whole
+    report so callers retain the previous output instead of resetting `ready_since_ms`; per-PR
+    failures hold only that PR. Phase 2 re-verifies every ready PR's GitHub reviews, Actions
+    identities, and PR snapshot, re-reads `main` as the last external call, then re-runs
+    `merge_evidence.verify_journal()` offline. Changes after a PR's final read, after
+    `main_after`, or after final journal bytes read are outside this snapshot, and timestamps
+    already stored in `timing.history` are not retroactively rewritten.
     """
     require(isinstance(repo, str) and bool(REPO_RE.fullmatch(repo)), "invalid repository")
     journal_dir = Path(directory)
@@ -773,9 +714,12 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
     def get(path):
         return read_json(f"repos/{repo}/{path}")
 
-    base = _main_head(get)
+    base = gate.main_head(get)
     tree_cache = {}
     base_drift, base_read_errors = inspect_workflows(get, base, tree_cache, scope="base")
+    if base_read_errors:
+        paths = "、".join(sorted({item["path"] for item in base_read_errors}))
+        raise ValueError(f"cannot read main workflow tree: {paths}")
     all_drift = list(base_drift)
 
     if numbers is None:
@@ -870,18 +814,9 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
 
             if base_ref == "main" and pr_base == base:
                 checks, ci_fp = evaluate_ci(get, read_text, repo, number, base, head, pr_drift, pr_read_errors)
-            elif pr_drift:
-                paths = "、".join(sorted({item["path"] for item in pr_drift}))
-                checks = [_check_entry(n, "unavailable", f"ワークフロー定義が照合済みの版と不一致: {paths}")
-                          for n in REQUIRED_WORKFLOWS]
-                ci_fp = {}
-            elif pr_read_errors:
-                paths = "、".join(sorted({item["path"] for item in pr_read_errors}))
-                checks = [_check_entry(n, "unavailable", f"ワークフロー定義のツリーを取得できない: {paths}")
-                          for n in REQUIRED_WORKFLOWS]
-                ci_fp = {}
             else:
-                checks = [_check_entry(n, "stale", "PR 基準が最新の main と不一致") for n in REQUIRED_WORKFLOWS]
+                checks = (_workflow_check_rows(pr_drift, pr_read_errors)
+                          or [_check_entry(n, "stale", "PR 基準が最新の main と不一致") for n in REQUIRED_WORKFLOWS])
                 ci_fp = {}
 
             gh_reviews = fetch_pr_github_reviews(repo, number, graphql=graphql)
@@ -937,13 +872,29 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
         try:
             fresh_gh = fetch_pr_github_reviews(repo, number, graphql=graphql)
             if fresh_gh != gh_reviews:
-                _flip_not_ready(
-                    row_obj, who="進行役", action="照会中に GitHub のレビューが変化したため再照合",
-                    resume="安定した GitHub レビュー応答", kind="github_reviews", review_state="rejected_github",
-                )
+                fresh_findings, fresh_missing, fresh_has_objection = _gh_review_findings(fresh_gh, head)
+                row_obj["ready"] = False
+                if fresh_has_objection:
+                    row_obj["review"]["state"] = "rejected"
+                    row_obj["review"]["unresolved"].extend(fresh_findings)
+                    row_obj["next"].append({
+                        "who": "作成側", "do": f"未解決の指摘 {len(fresh_findings)}件を修正または反証",
+                        "resume": "指摘した側が現行版を再判定", "kind": "reject",
+                    })
+                elif fresh_missing:
+                    row_obj["review"]["state"] = "unavailable"
+                    row_obj["review"]["unresolved"].append({"severity": "High", "text": GITHUB_REVIEWS_UNAVAILABLE})
+                    row_obj["next"].append({
+                        "who": "進行役", "do": "GitHubのレビューを再取得",
+                        "resume": "取得できたGitHubのレビュー一覧と未解決会話数", "kind": "github_reviews",
+                    })
+                else:
+                    row_obj["next"].append({
+                        "who": "進行役", "do": "照会中に GitHub のレビューが変化したため再照合",
+                        "resume": "安定した GitHub レビュー応答", "kind": "github_reviews",
+                    })
                 continue
-            runs_after = get(f"actions/runs?event=pull_request&head_sha={head}&per_page=100")
-            if _runs_fingerprint(runs_after, repo, number, base, head) != ci_fp:
+            if gate.workflow_runs(get, number, base, head, repo) != ci_fp:
                 _flip_not_ready(
                     row_obj, who="進行役", action="照会中に Actions 実行が変化したため再照合",
                     resume="安定した Actions 実行", kind="checks", ci_reason="照会中に Actions 実行が変化した",
@@ -966,22 +917,19 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
             )
 
     # Last external call.
-    main_after = _main_head(get)
+    main_after = gate.main_head(get)
     require(main_after == base, "main moved during report")
 
     # Pure local journal barrier: no external calls run after main_after.
     for number, (row_obj, seen, journal_before) in still_ready.items():
         head = seen[7]
         tree = row_obj["tree"]
-        journal = journal_dir / f"{number}.jsonl"
         try:
-            require(journal_before is not None and journal.is_file() and journal.read_bytes() == journal_before,
-                    "review journal changed during verification")
-            now = now_fn().astimezone(timezone.utc)
-            data = records.evidence(journal_dir, number, base, head, tree, as_of=now)
-            gate.check_review(data, repo, number, now, directory=journal_dir, current=(base, head, tree))
-            require(journal.is_file() and journal.read_bytes() == journal_before,
-                    "review journal changed during verification")
+            require(journal_before is not None, "review journal changed during verification")
+            gate.verify_journal(
+                journal_dir, repo, number, base, head, tree,
+                now_fn().astimezone(timezone.utc), expected_bytes=journal_before,
+            )
         except UNREADABLE:
             _flip_not_ready(
                 row_obj, who="進行役", action="台帳が照会中に変化したため再照合",
@@ -999,19 +947,33 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
     }
 
 
+def _paths_overlap(a, b):
+    if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+        return True
+    for left, right in ((a, b), (b, a)):
+        for cand in (left, *left.parents):
+            try:
+                if os.path.samefile(cand, right):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def _write_atomic(out_real, payload):
+    data = payload.encode("utf-8")
     tmp_path = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline="\n", dir=out_real.parent,
+            mode="wb", dir=out_real.parent,
             prefix=".pr-report-", suffix=".tmp", delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            handle.write(payload)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, out_real)
-    except OSError:
+    except (OSError, UnicodeError):
         if tmp_path is not None:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -1029,13 +991,12 @@ def main():
     args = parser.parse_args()
     try:
         dir_real = args.directory.resolve()
-        require(not dir_real.is_relative_to(ROOT), "use a separate review directory")
+        require(not _paths_overlap(dir_real, ROOT), "use a separate review directory")
         require(dir_real.is_dir(), "review directory does not exist or is not a directory")
         out_real = None
         if args.out is not None:
             out_real = args.out.resolve()
-            require(out_real != dir_real and not out_real.is_relative_to(dir_real)
-                    and not dir_real.is_relative_to(out_real),
+            require(not _paths_overlap(out_real, dir_real),
                     "output path must be outside the review directory")
             require(out_real.parent.is_dir() and not out_real.is_dir(), "cannot write report")
         report = generate(args.repository, dir_real, numbers=args.pr)
@@ -1046,15 +1007,19 @@ def main():
         paths = "、".join(sorted({item["path"] for item in report["workflow_drift"]}))
         print(f"warning: workflow drift detected ({paths})", file=sys.stderr)
     payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-    if out_real is not None:
-        try:
+    try:
+        if out_real is not None:
             _write_atomic(out_real, payload)
-        except OSError as exc:
-            print(f"hold: cannot write report ({type(exc).__name__})", file=sys.stderr)
-            return 1
-    else:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stdout.write(payload)
+        else:
+            data = payload.encode("utf-8")
+            if hasattr(sys.stdout, "buffer"):
+                sys.stdout.buffer.write(data)
+                sys.stdout.buffer.flush()
+            else:
+                sys.stdout.write(payload)
+    except (OSError, UnicodeError) as exc:
+        print(f"hold: cannot write report ({type(exc).__name__})", file=sys.stderr)
+        return 1
     return 0
 
 

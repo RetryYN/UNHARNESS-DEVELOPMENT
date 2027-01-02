@@ -34,56 +34,89 @@ ABNORMAL = ("failure", "cancelled", "timed_out", "action_required", "startup_fai
             "stale", "skipped", "neutral")
 
 
+def _positive(value):
+    return type(value) is int and value > 0
+
+
+def actions_rows(get, url, field):
+    response = get(url)
+    require(isinstance(response, dict), "incomplete Actions list")
+    items = response[field]
+    require(isinstance(items, list) and type(response["total_count"]) is int
+            and len(items) == response["total_count"], "incomplete Actions list")
+    ids = [item["id"] for item in items]
+    require(all(map(_positive, ids)) and len(ids) == len(set(ids)), "invalid Actions IDs")
+    return items
+
+
+def _run_identity(run, path, number, base, head, repository):
+    require(run["event"] == "pull_request" and run["repository"]["full_name"] == repository
+            and run["path"] == path and run["head_sha"] == head and _positive(run["id"])
+            and _positive(run["run_attempt"]) and _positive(run["check_suite_id"]),
+            "wrong workflow or revision")
+    pr, = [p for p in run["pull_requests"] if _positive(p["number"]) and p["number"] == number]
+    require(pr["base"]["sha"] == base and pr["head"]["sha"] == head, "wrong PR revision")
+    return run["id"], run["run_attempt"], run["check_suite_id"], run["status"], run["conclusion"]
+
+
+def workflow_runs(get, number, base, head, repository):
+    runs = actions_rows(get, f"actions/runs?event=pull_request&head_sha={head}&per_page=100", "workflow_runs")
+    result = {}
+    for name, path in WORKFLOWS.items():
+        run, = [r for r in runs if r["path"] == path]
+        result[name] = _run_identity(run, path, number, base, head, repository)
+    return result
+
+
+def is_valid_approval(row, now):
+    return (row.get("verified") is True and row.get("result") == "pass"
+            and row.get("mission") == "red-team" and row.get("revoked") is False
+            and all(isinstance(row.get(k), str) and row[k].strip()
+                    for k in ("component", "composition", "expires"))
+            and row["component"].strip() != row["composition"].strip()
+            and datetime.fromisoformat(row["expires"]) > now)
+
+
+def main_head(get):
+    try:
+        ref = get("git/ref/heads/main")
+        require(isinstance(ref, dict), "cannot read main head")
+        if "ref" in ref:
+            require(ref["ref"] == "refs/heads/main", "cannot read main head")
+        obj = ref.get("object")
+        require(isinstance(obj, dict), "cannot read main head")
+        if "type" in obj:
+            require(obj["type"] == "commit", "cannot read main head")
+        sha = obj.get("sha")
+        require(isinstance(sha, str) and bool(re.fullmatch(r"[0-9a-f]{40}", sha)),
+                "cannot read main head")
+    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        raise ValueError("cannot read main head") from None
+    return sha
+
+
 def observe_actions(get, number, base, head, repository=None):
     """A check can outlive its attempt. Bind even green checks to the current PR run."""
-    def positive(value):
-        return type(value) is int and value > 0
-
-    def rows(url, field):
-        response = get(url)
-        items = response[field]
-        require(isinstance(items, list) and type(response["total_count"]) is int
-                and len(items) == response["total_count"], "incomplete Actions list")
-        ids = [item["id"] for item in items]
-        require(all(map(positive, ids)) and len(ids) == len(set(ids)), "invalid Actions IDs")
-        return items
-
-    def identity(run, path):
-        require(run["event"] == "pull_request" and run["repository"]["full_name"] == repository
-                and run["path"] == path and run["head_sha"] == head and positive(run["id"])
-                and positive(run["run_attempt"]) and positive(run["check_suite_id"]),
-                "wrong workflow or revision")
-        pr, = [p for p in run["pull_requests"] if positive(p["number"]) and p["number"] == number]
-        require(pr["base"]["sha"] == base and pr["head"]["sha"] == head, "wrong PR revision")
-        return run["id"], run["run_attempt"], run["check_suite_id"], run["status"], run["conclusion"]
-
-    def attempts():
-        runs = rows(f"actions/runs?event=pull_request&head_sha={head}&per_page=100", "workflow_runs")
-        result = {}
-        for name, path in WORKFLOWS.items():
-            run, = [r for r in runs if r["path"] == path]
-            result[name] = identity(run, path)
-        return result
-
     if repository is None:
         repository = get(f"pulls/{number}")["base"]["repo"]["full_name"]
-    before = attempts()
-    checks = rows(f"commits/{head}/check-runs?filter=latest&per_page=100", "check_runs")
+    before = workflow_runs(get, number, base, head, repository)
+    checks = actions_rows(get, f"commits/{head}/check-runs?filter=latest&per_page=100", "check_runs")
     jobs = {}
     seen_jobs = set()
     for name, path in WORKFLOWS.items():
         run, attempt, suite, status, conclusion = before[name]
-        require(identity(get(f"actions/runs/{run}"), path) == before[name], "workflow changed")
+        require(_run_identity(get(f"actions/runs/{run}"), path, number, base, head, repository) == before[name],
+                "workflow changed")
         candidates = [c for c in checks if c["name"] == name and c["app"]["id"] == ACTIONS_APP]
         if candidates:
             check, = candidates
-            require(positive(check["app"]["id"]) and check["head_sha"] == head
-                    and positive(check["check_suite"]["id"]) and check["check_suite"]["id"] == suite
+            require(_positive(check["app"]["id"]) and check["head_sha"] == head
+                    and _positive(check["check_suite"]["id"]) and check["check_suite"]["id"] == suite
                     and check["details_url"] == f"https://github.com/{repository}/actions/runs/{run}/job/{check['id']}",
                     "unbound check")
 
         def issued(n):
-            return rows(f"actions/runs/{run}/attempts/{n}/jobs?per_page=100", "jobs")
+            return actions_rows(get, f"actions/runs/{run}/attempts/{n}/jobs?per_page=100", "jobs")
 
         current = issued(attempt)
         if current or candidates:
@@ -95,8 +128,8 @@ def observe_actions(get, number, base, head, repository=None):
                 n -= 1
                 history = issued(n)
             job, = [j for j in history if j["name"] == name]
-            require(positive(job["run_id"]) and job["run_id"] == run and job["head_sha"] == head
-                    and positive(job["run_attempt"]) and job["run_attempt"] == n
+            require(_positive(job["run_id"]) and job["run_id"] == run and job["head_sha"] == head
+                    and _positive(job["run_attempt"]) and job["run_attempt"] == n
                     and all(job[k] == check[k] for k in ("id", "status", "conclusion")), "wrong attempt")
             job_ids = {j["id"] for j in history}
             require(seen_jobs.isdisjoint(job_ids), "duplicate workflow job ID")
@@ -114,7 +147,7 @@ def observe_actions(get, number, base, head, repository=None):
         outcome = check["conclusion"] if completed and check["conclusion"] == conclusion else None
         jobs[name] = dict(id=check["id"], outcome=outcome,
                           conclusions=(check["conclusion"], conclusion) if completed else None)
-    require(before == attempts(), "PR CI changed during observation")
+    require(before == workflow_runs(get, number, base, head, repository), "PR CI changed during observation")
     return jobs
 
 
@@ -159,11 +192,7 @@ def check_review(evidence, repo, number, now, directory=None, current=None):
             resolved.update(row["resolves"])
         if row["result"] == "pass":
             approved.append(row)
-            if (row.get("mission") == "red-team" and row.get("revoked") is False
-                    and all(isinstance(row.get(k), str) and row[k].strip()
-                            for k in ("component", "composition", "expires"))
-                    and row["component"].strip() != row["composition"].strip()
-                    and datetime.fromisoformat(row["expires"]) > now):
+            if is_valid_approval(row, now):
                 valid.append(row)
     require(len({row["family"] for row in approved}) == len(approved), "ambiguous reviews")
     # A newer valid re-review settles only the same family's older objections.
@@ -178,6 +207,21 @@ def check_review(evidence, repo, number, now, directory=None, current=None):
             for f in row.get("findings", [])), "unresolved finding")
     # Integration requires both individual and combined observations, not an ordinary approval.
     require(valid, "no current independent integration review")
+
+
+def verify_journal(directory, repo, number, base, head, tree, now=None, *, expected_bytes=None):
+    journal = Path(directory) / f"{number}.jsonl"
+    require(journal.is_file(), "no review journal")
+    journal_before = journal.read_bytes()
+    if expected_bytes is not None:
+        require(journal_before == expected_bytes, "review journal changed during verification")
+    records.verify_journal_markdown(directory, number, current=(base, head, tree))
+    data = records.evidence(directory, number, base, head, tree,
+                            as_of=now if now is not None else datetime.now(timezone.utc))
+    check_review(data, repo, number, now if now is not None else datetime.now(timezone.utc),
+                 directory=directory, current=(base, head, tree))
+    require(journal.is_file() and journal.read_bytes() == journal_before,
+            "review journal changed during verification")
 
 
 def verify(repo, number, directory, read=github):
@@ -203,25 +247,8 @@ def verify(repo, number, directory, read=github):
                 and pr["base"]["ref"] == "main" and pr["mergeable"] is True, "PR is not ready")
         return records.version(pr["base"]["sha"], pr["head"]["sha"], pr["merge_commit_sha"])
 
-    def main_head():
-        try:
-            ref = get("git/ref/heads/main")
-            require(isinstance(ref, dict), "cannot read main head")
-            if "ref" in ref:
-                require(ref["ref"] == "refs/heads/main", "cannot read main head")
-            obj = ref.get("object")
-            require(isinstance(obj, dict), "cannot read main head")
-            if "type" in obj:
-                require(obj["type"] == "commit", "cannot read main head")
-            sha = obj.get("sha")
-            require(isinstance(sha, str) and bool(re.fullmatch(r"[0-9a-f]{40}", sha)),
-                    "cannot read main head")
-        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
-            raise ValueError("cannot read main head") from None
-        return sha
-
     base, head, merge = target()
-    main_before = main_head()
+    main_before = main_head(get)
     require(main_before == base, "main differs from PR base; update the PR")
     merged = get(f"commits/{merge}")
     require([p["sha"] for p in merged["parents"]] == [base, head], "merge parents changed")
@@ -230,15 +257,9 @@ def verify(repo, number, directory, read=github):
     require(get(f"compare/{base}...{head}")["behind_by"] == 0, "branch behind main")
     jobs = check_actions(get, number, base, head, repo)
     require(target() == (base, head, merge), "PR moved during verification")
-    main_after = main_head()
+    main_after = main_head(get)
     require(main_after == main_before, "main moved during verification")
-    journal = directory / f"{number}.jsonl"
-    require(journal.is_file(), "no review journal")
-    journal_before = journal.read_bytes()
-    records.verify_journal_markdown(directory, number, current=(base, head, tree))
-    data = records.evidence(directory, number, base, head, tree, as_of=datetime.now(timezone.utc))
-    check_review(data, repo, number, datetime.now(timezone.utc), directory=directory, current=(base, head, tree))
-    require(journal.is_file() and journal.read_bytes() == journal_before, "review journal changed during verification")
+    verify_journal(directory, repo, number, base, head, tree)
     return dict(repository=repo, pr=number, base=base, head=head, tree=tree, jobs=jobs)
 
 

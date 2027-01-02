@@ -1801,6 +1801,20 @@ class Integration(unittest.TestCase):
                 self.assertNotIn("作成側", str(row["next"]))
                 self.assertNotIn("未解決の指摘", str(row["next"]))
 
+        # (a2) Passing external record + unavailable GitHub reviews (untyped): only moderator re-fetch wait.
+        for state in ("unavailable", "rejected"):
+            with self.subTest(case=f"valid_pass_untyped_{state}"):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state=state, records=[dict(state="valid", result="pass", head=HEAD)],
+                                writers_complete=True, unresolved=[gh_missing]),
+                    next=[],
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["next"], [dict(who="進行役", resume="GitHubのレビューを再取得")])
+
         # (d) Real finding + unavailable GitHub reviews -> both writer wait and GitHub re-fetch wait remain.
         self.setUp()
         self.record.update(

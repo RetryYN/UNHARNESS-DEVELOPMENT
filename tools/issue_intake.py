@@ -508,7 +508,7 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
         if has_rejection:
             if "reject" not in next_kinds:
                 wait("作成側", "差戻し・未解決の指摘を解消し現行版で再査読に合格")
-        elif "review" not in next_kinds:
+        elif not (only_non_finding and independent and review.get("writers_complete") is True) and "review" not in next_kinds:
             wait("独立査読者", "現行版の独立査読を完了")
         if unread and "unreadable_record" not in next_kinds:
             wait("進行役", "読めない判定の記録を発行元で確認")

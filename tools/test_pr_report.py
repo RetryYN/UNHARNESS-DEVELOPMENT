@@ -1333,6 +1333,292 @@ class ProductionReport(unittest.TestCase):
             self.assertFalse(ordered["pulls"][0]["ready"])
             self.assertIsNone(report["pulls"][0]["tree"])
 
+    def test_n3_base_workflow_tree_read_error_aborts_report(self):
+        orig_generate = reporter.generate
+        cases = (
+            ("base_root_error", lambda fx: fx.api.__setitem__(f"git/trees/{BASE}", OSError("net"))),
+            ("github_tree_error", lambda fx: fx.api.__setitem__(f"git/trees/{GH_TREE}", OSError("net"))),
+            ("workflows_tree_error", lambda fx: fx.api.__setitem__(f"git/trees/{WF_TREE}", OSError("net"))),
+            ("workflows_truncated", lambda fx: fx.api[f"git/trees/{WF_TREE}"].__setitem__("truncated", True)),
+        )
+        for label, mutate in cases:
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                ext = Path(tmp)
+                jdir = ext / "journals"
+                jdir.mkdir()
+                write_valid_review(jdir, pr=1)
+                out_file = ext / "prev.json"
+                out_file.write_text('{"keep": "ready_since_ms"}\n', encoding="utf-8")
+                fx = SyntheticGitHub()
+                mutate(fx)
+                def run_gen(repo, d, *, numbers=None, _fx=fx):
+                    return orig_generate(
+                        repo, d, numbers=numbers, read_json=_fx.read_json, read_text=_fx.read_text,
+                        graphql=lambda q, v: _fx.graphql(q, v), clock=lambda: NOW,
+                    )
+                with self.assertRaisesRegex(ValueError, "cannot read main workflow tree"):
+                    run_gen(REPO, jdir)
+                err = StringIO()
+                with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                        patch.object(reporter, "generate", side_effect=run_gen), \
+                        redirect_stderr(err):
+                    rc = reporter.main()
+                self.assertEqual(rc, 1)
+                self.assertIn("cannot read main workflow tree", err.getvalue())
+                self.assertEqual(out_file.read_text(encoding="utf-8"), '{"keep": "ready_since_ms"}\n')
+
+        # Contrast: confirmed base blob drift still returns exit 0 with workflow_drift warning.
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            jdir = ext / "journals"
+            jdir.mkdir()
+            write_valid_review(jdir, pr=1)
+            out_file = ext / "drift.json"
+            fx = SyntheticGitHub()
+            fx.api[f"git/trees/{WF_TREE}"]["tree"][0]["sha"] = "9" * 40
+            err = StringIO()
+            with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                    patch.object(reporter, "generate", return_value=orig_generate(
+                        REPO, jdir, read_json=fx.read_json, read_text=fx.read_text,
+                        graphql=lambda q, v: fx.graphql(q, v), clock=lambda: NOW,
+                    )), redirect_stderr(err):
+                rc = reporter.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("workflow drift detected", err.getvalue())
+            self.assertTrue(json.loads(out_file.read_text(encoding="utf-8"))["workflow_drift"])
+
+    def test_n2_review_fetch_failure_and_commented_not_rejected(self):
+        def order_and_render(report):
+            snap = {
+                "repo": REPO, "base": BASE, "issues": {},
+                "pulls": [{"number": 1, "head": HEAD, "branch": "feat/x", "owner": REPO,
+                           "target": "main", "draft": False, "updated": PR_UPDATED}],
+            }
+            policy = {"repo": REPO, "rules": [{"number": 1, "head": HEAD, "kind": "candidate"}]}
+            ordered = intake.order(snap, policy, report, contains=lambda a, b: False)
+            page = current_state.render({"status": "ok", "integration": ordered, "timing": {"report_ms": 1000}})
+            return ordered, page
+
+        # Phase 2 transient failure and hasNextPage=True -> unavailable, no writer rejection, no redundant reviewer wait.
+        for label, second_resp in (
+            ("phase2_error", OSError("timeout")),
+            ("phase2_has_next_page", {"data": {"repository": {"pullRequest": {
+                "reviews": {"pageInfo": {"hasNextPage": True}, "nodes": []},
+                "reviewThreads": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+            }}}}),
+        ):
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir, pr=1)
+                calls = [0]
+
+                def gql(q, v, resp=second_resp):
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        if isinstance(resp, Exception):
+                            raise resp
+                        return resp
+                    return fx.graphql(q, v)
+
+                report = reporter.generate(
+                    REPO, self.dir, numbers=[1], read_json=fx.read_json, read_text=fx.read_text,
+                    graphql=gql, clock=lambda: NOW,
+                )
+                self.assertEqual(calls[0], 2)
+                pr_row = report["pulls"][0]
+                self.assertFalse(pr_row["ready"])
+                self.assertEqual(pr_row["review"]["state"], "unavailable")
+                self.assertEqual([w["kind"] for w in pr_row["next"]], ["github_reviews"])
+                ordered, page = order_and_render(report)
+                row = ordered["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual([w["who"] for w in row["next"]], ["進行役"])
+                self.assertNotIn("作成側", str(row["next"]))
+                self.assertNotIn("独立査読者", str(row["next"]))
+                self.assertNotIn("差戻し", page)
+                self.assertIn("不明", page)
+
+        # Phase 2 benign COMMENTED review added -> held for re-check, review stays pass, no writer rejection.
+        with TemporaryDirectory() as tmp:
+            self.dir = Path(tmp)
+            fx = SyntheticGitHub()
+            write_valid_review(self.dir, pr=1)
+            calls = [0]
+
+            def gql_commented(q, v):
+                calls[0] += 1
+                res = fx.graphql(q, v)
+                if calls[0] == 2:
+                    res["data"]["repository"]["pullRequest"]["reviews"]["nodes"].append({
+                        "state": "COMMENTED", "submittedAt": "2027-01-02T09:00:00Z",
+                        "author": {"login": "observer"}, "commit": {"oid": HEAD},
+                    })
+                return res
+
+            report = reporter.generate(
+                REPO, self.dir, numbers=[1], read_json=fx.read_json, read_text=fx.read_text,
+                graphql=gql_commented, clock=lambda: NOW,
+            )
+            pr_row = report["pulls"][0]
+            self.assertFalse(pr_row["ready"])
+            self.assertEqual(pr_row["review"]["state"], "pass")
+            self.assertEqual(pr_row["review"]["unresolved"], [])
+            self.assertEqual([w["who"] for w in pr_row["next"]], ["進行役"])
+            self.assertEqual([w["kind"] for w in pr_row["next"]], ["github_reviews"])
+            _, page = order_and_render(report)
+            self.assertNotIn("差戻し", page)
+            self.assertNotIn("作成側", page)
+
+        # Phase 2 real CHANGES_REQUESTED or open thread -> rejected with writer wait.
+        for label, mutate in (
+            ("changes_requested", lambda r: r["reviews"]["nodes"].append({
+                "state": "CHANGES_REQUESTED", "submittedAt": "2027-01-02T09:00:00Z",
+                "author": {"login": "rev"}, "commit": {"oid": HEAD},
+            })),
+            ("open_thread", lambda r: r["reviewThreads"]["nodes"].append({"isResolved": False})),
+        ):
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                fx = SyntheticGitHub()
+                write_valid_review(self.dir, pr=1)
+                calls = [0]
+
+                def gql_obj(q, v, fn=mutate):
+                    calls[0] += 1
+                    res = fx.graphql(q, v)
+                    if calls[0] == 2:
+                        fn(res["data"]["repository"]["pullRequest"])
+                    return res
+
+                report = reporter.generate(
+                    REPO, self.dir, numbers=[1], read_json=fx.read_json, read_text=fx.read_text,
+                    graphql=gql_obj, clock=lambda: NOW,
+                )
+                pr_row = report["pulls"][0]
+                self.assertFalse(pr_row["ready"])
+                self.assertEqual(pr_row["review"]["state"], "rejected")
+                self.assertEqual([w["kind"] for w in pr_row["next"]], ["reject"])
+                _, page = order_and_render(report)
+                self.assertIn("差戻し", page)
+                self.assertIn("作成側", page)
+
+        # Phase 1 review fetch failure on valid passing journal -> unavailable, only moderator re-fetch.
+        with TemporaryDirectory() as tmp:
+            self.dir = Path(tmp)
+            fx = SyntheticGitHub()
+            write_valid_review(self.dir, pr=1)
+
+            def gql_fail(q, v):
+                raise OSError("down")
+
+            report = reporter.generate(
+                REPO, self.dir, numbers=[1], read_json=fx.read_json, read_text=fx.read_text,
+                graphql=gql_fail, clock=lambda: NOW,
+            )
+            pr_row = report["pulls"][0]
+            self.assertFalse(pr_row["ready"])
+            self.assertEqual(pr_row["review"]["state"], "unavailable")
+            self.assertEqual([w["kind"] for w in pr_row["next"]], ["github_reviews"])
+            ordered, page = order_and_render(report)
+            self.assertEqual([w["who"] for w in ordered["pulls"][0]["next"]], ["進行役"])
+            self.assertNotIn("差戻し", page)
+
+    def test_n4_windows_aliases_and_n5_surrogate_write(self):
+        import os
+
+        # Cross-platform samefile mock proves _paths_overlap checks OS file identity beyond string prefix.
+        a = Path("/alias-a/report.json")
+        b = Path("/real-b")
+        with patch.object(reporter.os.path, "samefile",
+                          side_effect=lambda x, y: Path(x) == Path("/alias-a") and Path(y) == Path("/real-b")):
+            self.assertTrue(reporter._paths_overlap(a, b))
+        with patch.object(reporter.os.path, "samefile", return_value=False):
+            self.assertFalse(reporter._paths_overlap(a, b))
+
+        if os.name == "nt":
+            with TemporaryDirectory() as ext:
+                jdir = Path(ext) / "journals"
+                jdir.mkdir()
+                jfile = jdir / "1.jsonl"
+                jfile.write_text("KEEP\n", encoding="utf-8")
+                j_str = str(jdir.resolve())
+                drive, rest = j_str[0], j_str[2:]
+                root_str = str(reporter.ROOT.resolve())
+                aliases = (
+                    ("ext_existing", rf"\\?\{j_str}\1.jsonl"),
+                    ("ext_new", rf"\\?\{j_str}\new.json"),
+                    ("unc_existing", rf"\\localhost\{drive}${rest}\1.jsonl"),
+                    ("unc_new", rf"\\localhost\{drive}${rest}\new.json"),
+                    ("ext_unc_existing", rf"\\?\UNC\localhost\{drive}${rest}\1.jsonl"),
+                )
+                for label, bad_out in aliases:
+                    with self.subTest(alias=label):
+                        err = StringIO()
+                        with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", bad_out]), \
+                                patch.object(reporter, "generate", side_effect=AssertionError("must not run")), \
+                                redirect_stderr(err):
+                            rc = reporter.main()
+                        self.assertEqual(rc, 1)
+                        self.assertIn("output path must be outside the review directory", err.getvalue())
+                self.assertEqual(jfile.read_text(encoding="utf-8"), "KEEP\n")
+
+                err = StringIO()
+                with patch("sys.argv", ["pr_report.py", REPO, rf"\\?\{root_str}\tools"]), \
+                        patch.object(reporter, "generate", side_effect=AssertionError("must not run")), \
+                        redirect_stderr(err):
+                    rc = reporter.main()
+                self.assertEqual(rc, 1)
+                self.assertIn("use a separate review directory", err.getvalue())
+
+        # N5: lone surrogate fails cleanly with UnicodeEncodeError, no temp file left, previous report intact.
+        with TemporaryDirectory() as ext:
+            ext_dir = Path(ext)
+            jdir = ext_dir / "journals"
+            jdir.mkdir()
+            out_file = ext_dir / "report.json"
+            out_file.write_text('{"keep": true}\n', encoding="utf-8")
+            bad_report = {
+                "taken_at": "2027-01-02T09:00:00+00:00", "repository": REPO, "base": BASE,
+                "pinned_workflows": {}, "workflow_drift": [],
+                "pulls": [{"pr": 1, "ref": "bad-\ud800"}],
+            }
+            err = StringIO()
+            with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                    patch.object(reporter, "generate", return_value=bad_report), \
+                    redirect_stderr(err):
+                rc = reporter.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("hold: cannot write report (UnicodeEncodeError)", err.getvalue())
+            self.assertEqual(out_file.read_text(encoding="utf-8"), '{"keep": true}\n')
+            self.assertEqual(list(ext_dir.glob(".pr-report-*.tmp")), [])
+
+            out_buf = StringIO()
+            err = StringIO()
+            with patch("sys.argv", ["pr_report.py", REPO, str(jdir)]), \
+                    patch.object(reporter, "generate", return_value=bad_report), \
+                    patch("sys.stdout", out_buf), redirect_stderr(err):
+                rc = reporter.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("hold: cannot write report (UnicodeEncodeError)", err.getvalue())
+            self.assertEqual(out_buf.getvalue(), "")
+
+    def test_old_head_writers_declaration_reports_writers_unknown(self):
+        old_head = "0" * 40
+        writers = {
+            "at": "2027-01-02T08:00:00Z", "complete": True, "families": ["Antigravity"],
+            "head": old_head, "id": f"writers-{old_head}", "kind": "writers", "pr": 1,
+            "source": "writers/old", "verified": True,
+        }
+        (self.dir / "1.jsonl").write_bytes(records.encode(writers))
+        review, nxt, _ = reporter.evaluate_review(
+            self.dir, REPO, 1, BASE, HEAD, TREE,
+            {"reviews": [], "open_threads": 0}, NOW,
+        )
+        self.assertEqual(review["state"], "writers_unknown")
+        self.assertFalse(review["writers_complete"])
+        self.assertIn("関与した系列を確定", str(nxt))
+
 
 if __name__ == "__main__":
     unittest.main()

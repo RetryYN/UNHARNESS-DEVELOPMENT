@@ -310,7 +310,7 @@ function testView(pack){
 }
 function nextView(parent,pack){
   const box=section(parent,'feedback','重点試験と差し戻し')
-  const step=id=>pack.plan.steps[id]?.name??id
+  const step=id=>pack.plan.steps[id]?.name??({implementation:"実装",unknown:"不明"}[id]??id)
   add(box,'p',data.ignored?'残る差し戻しと、渡された結果を反映した重点試験です。':'以下は次に確かめる内容です。未解決の問いと、すでに反映した変更を分けて記録します。')
   for(const row of pack.feedback){
     const f=add(box,'div',null,'fact')

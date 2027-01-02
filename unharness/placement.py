@@ -182,9 +182,11 @@ def place(ledger, task, candidates, now, *, reserve=False, pin=None, required_by
     None retains the original path where the host itself constructed every Need.
     Replays return receipts only. A reservation conveys no right to execute.
     Optional review_plan excludes assignments that would leave no eligible reviewer.
+    Pass a zero-argument callable for now to sample the clock after acquiring the write lock.
     """
     with transaction(ledger.path) as db:
-        return place_in(db, task, candidates, now, reserve=reserve, pin=pin,
+        at = now() if callable(now) else now
+        return place_in(db, task, candidates, at, reserve=reserve, pin=pin,
                         required_by_route=required_by_route, review_plan=review_plan)
 
 

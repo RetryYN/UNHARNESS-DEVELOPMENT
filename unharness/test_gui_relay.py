@@ -1,5 +1,7 @@
 """Isolated GUI sessions. Synthetic model receipts, real SQLite and contested delivery."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import sqlite3
 from dataclasses import replace
 from itertools import permutations
 from pathlib import Path
@@ -159,6 +161,180 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.offer(task_for("two"), "claude", replace(BRIEF, remaining="other"))["state"],
                          "reserved")
         self.complete("claude", task_for("two"), "done")
+
+    def booking_rows(self):
+        with transaction(self.path) as db:
+            return tuple(db.execute("SELECT count(*) FROM " + table).fetchone()[0]
+                         for table in ("gui_jobs", "gui_mail", "portions"))
+
+    def wait_for_gui_lock(self, action, change):
+        # The writer still owns the lock when SQLite starts the competing BEGIN.
+        entered = Event()
+        connect = sqlite3.connect
+
+        def traced(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(lambda sql: entered.set() if sql == "BEGIN IMMEDIATE" else None)
+            return db
+
+        with ThreadPoolExecutor(1) as pool, closing(connect(self.path)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            with patch("runtime.sqlite3.connect", traced):
+                result = pool.submit(action)
+                self.assertTrue(entered.wait(5))
+                self.assertFalse(result.done())
+                change(writer)
+                writer.commit()
+                return result.result(timeout=5)
+
+    def test_gui_lock_withdrawal(self):
+        def revoke(db):
+            db.execute("DELETE FROM gui_peers WHERE actor='codex'")
+
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.wait_for_gui_lock(self.offer, revoke)
+        self.assertEqual(self.booking_rows(), (0, 0, 0))
+
+    def test_gui_lock_deadline(self):
+        with self.assertRaisesRegex(ValueError, "expired request"):
+            self.wait_for_gui_lock(self.offer, lambda db: setattr(self, "now", BRIEF.deadline))
+        self.assertEqual(self.booking_rows(), (0, 0, 0))
+
+    def test_gui_lock_start_rechecks_authority_and_deadline(self):
+        self.offer()
+        worker = self.ui["ag"]
+        worker.ack(worker.listen()[0]["seq"])
+
+        def start():
+            return worker.start("one", 1, "tree1", "q1")
+
+        with self.assertRaisesRegex(ValueError, "changed evidence or authority"):
+            self.wait_for_gui_lock(start, lambda db: setattr(self, "current", False))
+        self.current = True
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            self.wait_for_gui_lock(start, lambda db: setattr(self, "now", BRIEF.deadline))
+        self.assertEqual(self.host.status("one")["phase"], "acknowledged")
+        self.assertNotIn("run", self.host.status("one"))
+        with transaction(self.path) as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT actual,settled FROM portions")],
+                             [(None, None)])
+
+    def test_gui_lock_second_clock(self):
+        self.offer(defer=True)
+        worker = self.ui["ag"]
+        for attempt in (self.source, worker):
+            if attempt is worker:
+                self.source.send("one", 1)
+                seq = worker.listen()[0]["seq"]
+            ticks = iter((11, BRIEF.deadline))
+            with patch.object(attempt.host, "clock", lambda: next(ticks, 11)):
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    if attempt is worker:
+                        worker.ack(seq)
+                    else:
+                        self.source.send("one", 1)
+            with transaction(self.path) as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT observed FROM gui_start_checks")],
+                                 [BRIEF.deadline])
+                db.execute("DELETE FROM gui_start_checks")
+
+    def gui_busy(self, action, *, commit):
+        # A reader permits BEGIN IMMEDIATE but prevents COMMIT in rollback mode.
+        connect = sqlite3.connect
+        statements = []
+
+        def immediate(*args, **kwargs):
+            kwargs["timeout"] = 0
+            db = connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with closing(connect(self.path)) as holder:
+            holder.execute("BEGIN" if commit else "BEGIN IMMEDIATE")
+            holder.execute("SELECT count(*) FROM gui_jobs").fetchone()
+            with patch("runtime.sqlite3.connect", immediate), self.assertRaises(sqlite3.OperationalError) as err:
+                action()
+            self.assertEqual(err.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+        self.assertEqual(statements.count("BEGIN IMMEDIATE"), 1)
+        self.assertEqual(statements.count("COMMIT"), int(commit))
+
+    def test_gui_lock_before_booking_and_commit(self):
+        import gui_relay
+        for commit in (False, True):
+            with self.subTest(commit=commit), patch.object(gui_relay, "place_in", wraps=gui_relay.place_in) as place:
+                self.gui_busy(self.offer, commit=commit)
+                self.assertEqual(place.call_count, int(commit))
+                self.assertEqual(self.booking_rows(), (0, 0, 0))
+        self.offer()
+        self.offer()
+        self.assertEqual(self.booking_rows(), (1, 1, 1))
+        self.assertNotIn("run", self.host.status("one"))
+
+    def test_gui_lock_switch_and_expiry_rollback(self):
+        import gui_relay
+        self.offer()
+        before = self.host.status("one")
+        switch = Transfer(1, "limit", "no-start", "next-part", ("checkpoint",))
+        for action in (lambda: self.offer(actor="claude", switch=switch),
+                       lambda: self.host.expire("one", 1, unused_proof="unused")):
+            for commit in (False, True):
+                with patch.object(gui_relay, "settle_in", wraps=gui_relay.settle_in) as settle:
+                    self.gui_busy(action, commit=commit)
+                    self.assertEqual(settle.call_count, int(commit))
+                self.assertEqual(self.booking_rows(), (1, 1, 1))
+                self.assertEqual(self.host.status("one")["booking"], before["booking"])
+                self.assertEqual(self.host.status("one")["phase"], "offered")
+                with transaction(self.path) as db:
+                    self.assertIsNone(db.execute("SELECT settled FROM portions").fetchone()[0])
+            self.now = BRIEF.deadline
+        for _ in range(2):
+            self.assertEqual(self.host.expire("one", 1, unused_proof="unused"), "expired")
+        with transaction(self.path) as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT actual,settled FROM portions")],
+                             [(0, BRIEF.deadline)])
+
+    def test_gui_lock_stop_rollback(self):
+        import gui_relay
+        receipt = self.partial()
+
+        def stop():
+            return self.host.record_stop("one", 1, **receipt)
+
+        for commit in (False, True):
+            with patch.object(gui_relay, "settle_in", wraps=gui_relay.settle_in) as settle:
+                self.gui_busy(stop, commit=commit)
+                self.assertEqual(settle.call_count, int(commit))
+            self.assertEqual(self.host.status("one")["phase"], "started")
+            with transaction(self.path) as db:
+                self.assertIsNone(db.execute("SELECT settled FROM portions").fetchone()[0])
+        for _ in range(2):
+            self.assertEqual(stop(), "stopped")
+        with transaction(self.path) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT actual FROM portions")], [1])
+
+    def test_gui_lock_confirmation_rollback(self):
+        import gui_relay
+        self.offer()
+        run = self.take("ag", self.job)
+        self.ui["ag"].report("one", 1, run, "done", "proof")
+
+        def confirm():
+            return self.host.confirm("one", 1, target=self.job.target, run=run, evidence="proof",
+                                     actuals={replace(WEEK, source="ag"): 2}, decision="done",
+                                     observed=("ag", "gemini"))
+
+        for commit in (False, True):
+            with patch.object(gui_relay, "settle_in", wraps=gui_relay.settle_in) as settle:
+                self.gui_busy(confirm, commit=commit)
+                self.assertEqual(settle.call_count, int(commit))
+            self.assertEqual(self.host.status("one")["phase"], "submitted")
+            with transaction(self.path) as db:
+                self.assertIsNone(db.execute("SELECT settled FROM portions").fetchone()[0])
+        for _ in range(2):
+            self.assertEqual(confirm(), "confirmed")
+        with transaction(self.path) as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT actual FROM portions")], [2])
+            self.assertEqual(db.execute("SELECT count(*) FROM gui_mail WHERE kind='decision'").fetchone()[0], 1)
 
     def test_block_handoff_refresh_same_tick_and_old_reply(self):
         self.offer()

@@ -983,11 +983,15 @@ class RuntimeLocks(unittest.TestCase):
         open_ = self.open
         reader = open_(case.path, isolation_level=None)
         self.addCleanup(reader.close)
+        counts = {"begins": 0, "updates": 0}
 
         class HoldOnCommit(sqlite3.Connection):
             def execute(self, sql, *params):
                 result = super().execute(sql, *params)
+                if sql == "BEGIN IMMEDIATE":
+                    counts["begins"] += 1
                 if sql.startswith("UPDATE launches SET state='unused'"):
+                    counts["updates"] += 1
                     reader.execute("BEGIN")
                     reader.execute("SELECT * FROM launches").fetchall()
                 return result
@@ -995,12 +999,17 @@ class RuntimeLocks(unittest.TestCase):
         def connect(path, **kwargs):
             return open_(path, **{**kwargs, "timeout": 0.025, "factory": HoldOnCommit})
 
-        with (patch.object(rt.sqlite3, "connect", connect),
-              patch.object(rt.subprocess, "Popen") as spawn):
-            self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            with patch.object(rt.sqlite3, "connect", connect):
+                self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
             reader.rollback()
+            self.assertEqual(counts, {"begins": 1, "updates": 1})
             self.assertEqual(case.rec._deferred, {})
             self.assertEqual(case.launches(), [("op", "claimed", None)])
+            with rt.transaction(case.path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM pending_starts").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT pool FROM launches").fetchone()[0], case.t.pool)
+                self.assertEqual(db.execute("SELECT enabled FROM live").fetchone()[0], 1)
             self.assertEqual(case.rec.dispatch("op")["state"], "claimed")
             spawn.assert_not_called()
 
@@ -1021,11 +1030,15 @@ class RuntimeLocks(unittest.TestCase):
         open_ = self.open
         reader = open_(case.path, isolation_level=None)
         self.addCleanup(reader.close)
+        counts = {"begins": 0, "updates": 0}
 
         class HoldOnCommit(sqlite3.Connection):
             def execute(self, sql, *params):
                 result = super().execute(sql, *params)
+                if sql == "BEGIN IMMEDIATE":
+                    counts["begins"] += 1
                 if sql.startswith("UPDATE launches SET state=?,finished=?,code=?"):
+                    counts["updates"] += 1
                     reader.execute("BEGIN")
                     reader.execute("SELECT * FROM launches").fetchall()
                 return result
@@ -1033,10 +1046,11 @@ class RuntimeLocks(unittest.TestCase):
         def connect(path, **kwargs):
             return open_(path, **{**kwargs, "timeout": 0.025, "factory": HoldOnCommit})
 
-        with (patch.object(rt.sqlite3, "connect", connect),
-              patch.object(rt.subprocess, "Popen") as spawn):
-            self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            with patch.object(rt.sqlite3, "connect", connect):
+                self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
             reader.rollback()
+            self.assertEqual(counts, {"begins": 1, "updates": 1})
             self.assertEqual(case.rec._deferred, {})
             self.assertEqual(case.launches(), [("op", "running", None)])
             self.assertEqual(case.rec.dispatch("op")["state"], "running")
@@ -1076,3 +1090,5 @@ class RuntimeLocks(unittest.TestCase):
         watch.permit(case.t)
         with rt.transaction(case.path) as db:
             self.assertEqual(db.execute("SELECT phase FROM watch_record").fetchone()[0], "permitted")
+        with self.assertRaises(ValueError):
+            watch.permit(case.t)

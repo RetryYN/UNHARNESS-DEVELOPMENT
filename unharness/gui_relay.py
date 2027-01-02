@@ -921,17 +921,27 @@ class Session:
         with transaction(self.host.path) as db:
             job = self._get(db, operation, generation)
             _expect(job["source"] == self.peer.actor, "wrong sender")
-            if job["phase"] == "prepared":
-                _check_reviewer(db, self.host, job)
-                process(db, job)
-                now = self.host.clock()
-                _expect(_open(job, now), "expired")
+            if job["phase"] != "prepared":
+                return job["phase"]
+            _check_reviewer(db, self.host, job)
+            process(db, job)
+            now = self.host.clock()
+            if _open(job, now):
                 _current(db, self.host.scope, Peer(job["actor"], job["epoch"]), now)
                 post(db, self.host.scope, operation, generation, self.peer.actor, job["actor"],
                      "request", job["brief"]["reference"])
                 job.update(phase="offered", sent=now)
                 _save(db, self.host.scope, job)
-            return job["phase"]
+                return job["phase"]
+            if now >= job["expires"]:
+                self._remember_boundary(db, job, now)
+        raise ValueError("expired")
+
+    def _remember_boundary(self, db, job, at):
+        # Commit the observation before raising, even if a later retry sees an earlier clock.
+        db.execute("""INSERT INTO gui_start_checks VALUES (?,?,?)
+            ON CONFLICT(scope,booking) DO UPDATE SET observed=max(observed,excluded.observed)""",
+                   (self.host.scope, job["booking"], at))
 
     def _notice(self, db, message):
         """Apply the same checks to a wake-up signal and an in-session poll."""
@@ -1016,14 +1026,21 @@ class Session:
             _current(db, scope, self.peer, at)
             if row["kind"] in ("handoff", "renewal-required"):
                 _expect(row["kind"] == _resume(job, at), "superseded notice")
-            if row["kind"] == "request" and row["acknowledged"] is None:
-                _expect(job["phase"] == "offered" and _open(job, at), "expired request")
-                _check_reviewer(db, self.host, job)
-            acknowledge(db, scope, self.peer.actor, seq, at)
-            if row["kind"] == "request" and job["phase"] == "offered":
-                job.update(phase="acknowledged", acknowledged=at)
-                _save(db, scope, job)
-            return job["phase"]
+            pending = row["kind"] == "request" and row["acknowledged"] is None
+            if pending:
+                _expect(job["phase"] == "offered", "expired request")
+            if pending and not _open(job, at):
+                if at >= job["expires"]:
+                    self._remember_boundary(db, job, at)
+            else:
+                if pending:
+                    _check_reviewer(db, self.host, job)
+                acknowledge(db, scope, self.peer.actor, seq, at)
+                if row["kind"] == "request" and job["phase"] == "offered":
+                    job.update(phase="acknowledged", acknowledged=at)
+                    _save(db, scope, job)
+                return job["phase"]
+        raise ValueError("expired request")
 
     def _start_ready(self, db, job, at):
         """Remember a reached boundary even when an earlier dispatch check would refuse."""
@@ -1043,8 +1060,7 @@ class Session:
                 _open(job, instant) and (rooms := _windows(db, job["booking"], instant))
                 and not any(r["blocked"] for r in rooms) for instant in dict.fromkeys((at, latest))):
             return True
-        if not prior or at > prior[0]:
-            db.execute("INSERT OR REPLACE INTO gui_start_checks VALUES (?,?,?)", (*key, at))
+        self._remember_boundary(db, job, at)
         return False
 
     @contextmanager

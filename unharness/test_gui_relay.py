@@ -473,6 +473,46 @@ class Relay(unittest.TestCase):
             reopened.start(*args)
         return reopened, args
 
+    def check_request_refusal(self, stage):
+        self.offer(defer=True)
+        ui = self.ui["ag"]
+        args = ("one", 1, "tree1", "q1")
+        if stage != "send":
+            self.source.send("one", 1)
+            seq = ui.listen()[0]["seq"]
+            if stage == "start":
+                ui.ack(seq)
+        self.now = 600
+        with self.assertRaises(ValueError):
+            if stage == "send":
+                self.source.send("one", 1)
+            elif stage == "ack":
+                ui.ack(seq)
+            else:
+                ui.start(*args)
+        self.now = 599
+        host = self.reopen()
+        worker = Session(host, ui.peer)
+        if stage == "send":
+            Session(host, self.source.peer).send("one", 1)
+            seq = worker.listen()[0]["seq"]
+        if stage != "start":
+            worker.ack(seq)
+        with self.assertRaises(ValueError):
+            worker.start(*args)
+        other = task_for("two", target="tree2")
+        self.offer(other, "claude")
+        self.take("claude", other)
+
+    def test_request_refusal_send(self):
+        self.check_request_refusal("send")
+
+    def test_request_refusal_ack(self):
+        self.check_request_refusal("ack")
+
+    def test_request_refusal_start(self):
+        self.check_request_refusal("start")
+
     def test_start_after_request_clock_rollback(self):
         self.check_start_boundary(600)
         other = task_for("two", target="tree2")

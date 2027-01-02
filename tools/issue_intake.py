@@ -509,8 +509,9 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
         if has_rejection:
             if "reject" not in next_kinds:
                 wait("作成側", "差戻し・未解決の指摘を解消し現行版で再査読に合格")
-        elif not (only_non_finding and independent and review.get("writers_complete") is True
-                  and decision in ("unavailable", "rejected", UNKNOWN)) and "review" not in next_kinds:
+        elif (not is_error_report or decision == "withdrawn") and not (
+                only_non_finding and independent and review.get("writers_complete") is True
+                and decision in ("unavailable", "rejected", UNKNOWN)) and "review" not in next_kinds:
             wait("独立査読者", "現行版の独立査読を完了")
         if unread and "unreadable_record" not in next_kinds:
             wait("進行役", "読めない判定の記録を発行元で確認")
@@ -541,7 +542,8 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
     if pr_drift and "workflow_drift" not in next_kinds:
         paths = "、".join(sorted({d["path"] for d in pr_drift}))
         wait("進行役", f"ワークフロー定義が照合済みの版と不一致（{paths}）。内容を確認し照合版を更新")
-    if (not current or not SHA.fullmatch(record.get("tree") or "")
+    if not is_error_report and (
+            not current or not SHA.fullmatch(record.get("tree") or "")
             or not checks or partial_checks or any(item.get("state") != "passed" or item["ci"]["state"] not in
                 ("passed", "not_in_workflow", "not_triggered", "wrong_environment") for item in checks)):
         if partial_checks or not ("checks" in next_kinds or ("workflow_drift" in next_kinds and bool(pr_drift))):

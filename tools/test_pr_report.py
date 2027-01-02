@@ -1403,17 +1403,19 @@ class ProductionReport(unittest.TestCase):
                 self.assertEqual(ordered["timing_status"], "未確認")
                 self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
 
-        # L5: open PR list failure gives a specific reason and writes explicit error report.
+        # L5 / r3 L2: open PR list failure preserves specific reasons and writes explicit error report.
         with TemporaryDirectory() as tmp:
             ext = Path(tmp)
             jdir = ext / "journals"
             jdir.mkdir()
             out_file = ext / "list-err.json"
-            for label, bad_val in (
-                ("os_error", OSError("down")),
-                ("non_list", {"bad": 1}),
-                ("too_many", [{"number": i} for i in range(1, 101)]),
-                ("duplicate", [{"number": 1}, {"number": 1}]),
+            for label, bad_val, want_reason in (
+                ("os_error", OSError("down"), "cannot list open pull requests"),
+                ("non_list", {"bad": 1}, "cannot list open pull requests"),
+                ("too_many", [{"number": i} for i in range(1, 101)], "100 or more open pull requests; paginate explicitly"),
+                ("bad_row_zero", [{"number": 0}], "invalid pull request row"),
+                ("bad_row_type", ["bad"], "invalid pull request row"),
+                ("duplicate", [{"number": 1}, {"number": 1}], "duplicate pull request number"),
             ):
                 with self.subTest(list_err=label):
                     fx = SyntheticGitHub()
@@ -1426,8 +1428,10 @@ class ProductionReport(unittest.TestCase):
                             )), redirect_stderr(err):
                         rc = reporter.main()
                     self.assertEqual(rc, 1)
-                    self.assertIn("cannot list open pull requests", err.getvalue())
-                    self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["status"], "error")
+                    self.assertIn(want_reason, err.getvalue())
+                    err_json = json.loads(out_file.read_text(encoding="utf-8"))
+                    self.assertEqual(err_json["status"], "error")
+                    self.assertEqual(err_json["reason"], want_reason)
 
         # Contrast: confirmed base blob drift still returns exit 0 with workflow_drift warning.
         with TemporaryDirectory() as tmp:
@@ -1724,7 +1728,8 @@ class ProductionReport(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("use a separate review directory", err.getvalue())
 
-        # N5: lone surrogate fails cleanly with UnicodeEncodeError, no temp file left, previous report intact.
+        # N5 / r3 M1: lone surrogate fails cleanly with UnicodeEncodeError, no temp file left,
+        # and the pre-collection error marker remains instead of the stale report.
         with TemporaryDirectory() as ext:
             ext_dir = Path(ext)
             jdir = ext_dir / "journals"
@@ -1743,7 +1748,10 @@ class ProductionReport(unittest.TestCase):
                 rc = reporter.main()
             self.assertEqual(rc, 1)
             self.assertIn("hold: cannot write report (UnicodeEncodeError)", err.getvalue())
-            self.assertEqual(out_file.read_text(encoding="utf-8"), '{"keep": true}\n')
+            self.assertEqual(json.loads(out_file.read_text(encoding="utf-8")), {
+                "status": "error", "repository": REPO,
+                "reason": "report collection interrupted", "pulls": [],
+            })
             self.assertEqual(list(ext_dir.glob(".pr-report-*.tmp")), [])
 
             out_buf = StringIO()
@@ -1755,6 +1763,208 @@ class ProductionReport(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("hold: cannot write report (UnicodeEncodeError)", err.getvalue())
             self.assertEqual(out_buf.getvalue(), "")
+
+    def test_r3_m1_precollection_marker_l2_l3_l4(self):
+        orig_generate = reporter.generate
+        orig_write = reporter._write_atomic
+        snap = {
+            "repo": REPO, "base": BASE, "issues": {},
+            "pulls": [{"number": 1, "head": HEAD, "branch": "feat/x", "owner": REPO,
+                       "target": "main", "draft": False, "updated": PR_UPDATED}],
+        }
+        policy = {"repo": REPO, "rules": [{"number": 1, "head": HEAD, "kind": "candidate"}]}
+
+        def make_ready(jdir):
+            write_valid_review(jdir, pr=1)
+            fx_ok = SyntheticGitHub()
+            return orig_generate(
+                REPO, jdir, read_json=fx_ok.read_json, read_text=fx_ok.read_text,
+                graphql=lambda q, v: fx_ok.graphql(q, v), clock=lambda: NOW,
+            )
+
+        def add_reject(jdir):
+            with (jdir / "1.jsonl").open("ab") as fh:
+                fh.write(records.encode({
+                    "pr": 1, "id": "rej-r3", "base": BASE, "head": HEAD, "tree": TREE,
+                    "family": "Codex", "independent": True, "kind": "external",
+                    "at": "2027-01-02T09:10:00Z", "source": "rej/r3",
+                    "verified": True, "result": "reject", "repository": REPO,
+                }))
+
+        # L3: invalid CLI arguments leave existing --out untouched and do not create absent --out.
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            jdir = ext / "journals"
+            jdir.mkdir()
+            ok_report = make_ready(jdir)
+            out_existing = ext / "existing.json"
+            raw_ok = json.dumps(ok_report, ensure_ascii=False, indent=2) + "\n"
+            out_existing.write_text(raw_ok, encoding="utf-8")
+            out_absent = ext / "absent.json"
+            for label, argv_tail in (
+                ("pr_zero", [REPO, str(jdir), "--pr", "0"]),
+                ("pr_neg", [REPO, str(jdir), "--pr", "-1"]),
+                ("pr_dup", [REPO, str(jdir), "--pr", "1", "--pr", "1"]),
+                ("bad_repo", ["bad repo", str(jdir)]),
+                ("missing_dir", [REPO, str(ext / "missing")]),
+            ):
+                for out_path in (out_existing, out_absent):
+                    with self.subTest(l3=label, exists=(out_path == out_existing)):
+                        err = StringIO()
+                        with patch("sys.argv", ["pr_report.py", *argv_tail, "--out", str(out_path)]), \
+                                patch.object(reporter, "generate", side_effect=AssertionError("must not call generate")), \
+                                patch.object(reporter, "_write_atomic", side_effect=AssertionError("must not write")), \
+                                redirect_stderr(err):
+                            rc = reporter.main()
+                        self.assertEqual(rc, 1)
+                        self.assertIn("hold:", err.getvalue())
+            self.assertEqual(out_existing.read_text(encoding="utf-8"), raw_ok)
+            self.assertFalse(out_absent.exists())
+
+        # M1 pre-start unwritable: exits 1 before generate() and does not leak path.
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            jdir = ext / "journals"
+            jdir.mkdir()
+            ok_report = make_ready(jdir)
+            out_file = ext / "r.json"
+            raw_ok = json.dumps(ok_report, ensure_ascii=False, indent=2) + "\n"
+            out_file.write_text(raw_ok, encoding="utf-8")
+            err = StringIO()
+            with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                    patch.object(reporter, "_write_atomic", side_effect=PermissionError(str(out_file))), \
+                    patch.object(reporter, "generate", side_effect=AssertionError("must not call generate")), \
+                    redirect_stderr(err):
+                rc = reporter.main()
+            self.assertEqual(rc, 1)
+            self.assertIn("hold: cannot write report (PermissionError)", err.getvalue())
+            self.assertNotIn(str(out_file), err.getvalue())
+            self.assertEqual(out_file.read_text(encoding="utf-8"), raw_ok)
+
+        # M1 mid-fetch crash: pre-collection error marker replaces old ready report.
+        for exc_cls in (RuntimeError, KeyboardInterrupt):
+            with self.subTest(mid_fetch=exc_cls.__name__), TemporaryDirectory() as tmp:
+                ext = Path(tmp)
+                jdir = ext / "journals"
+                jdir.mkdir()
+                ok_report = make_ready(jdir)
+                out_file = ext / "r.json"
+                out_file.write_text(json.dumps(ok_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                add_reject(jdir)
+                with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                        patch.object(reporter, "generate", side_effect=exc_cls("killed")), \
+                        self.assertRaises(exc_cls):
+                    reporter.main()
+                marker = json.loads(out_file.read_text(encoding="utf-8"))
+                self.assertEqual(marker, {
+                    "status": "error", "repository": REPO,
+                    "reason": "report collection interrupted", "pulls": [],
+                })
+                ordered = intake.order(snap, policy, marker, contains=lambda a, b: False)
+                self.assertFalse(ordered["pulls"][0]["ready"])
+                self.assertEqual(intake.timing(REPO, ordered, marker, {}, NOW_MS + 1800_000), {})
+                self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
+
+        # M1 common-read failure + post-fetch write failure (r2 L4 write-error catch).
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            jdir = ext / "journals"
+            jdir.mkdir()
+            ok_report = make_ready(jdir)
+            out_file = ext / "r.json"
+            out_file.write_text(json.dumps(ok_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            add_reject(jdir)
+            calls = [0]
+
+            def fail_second_write(path, payload):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise PermissionError(str(path))
+                return orig_write(path, payload)
+
+            err = StringIO()
+            with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                    patch.object(reporter, "_write_atomic", side_effect=fail_second_write), \
+                    patch.object(reporter, "generate", side_effect=ValueError("cannot read main workflow tree: .github/ci.py")), \
+                    redirect_stderr(err):
+                rc = reporter.main()
+            self.assertEqual(rc, 1)
+            self.assertEqual(calls[0], 2)
+            self.assertIn("hold: cannot read main workflow tree: .github/ci.py", err.getvalue())
+            self.assertIn("hold: cannot write report (PermissionError)", err.getvalue())
+            self.assertNotIn(str(out_file), err.getvalue())
+            marker = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(marker["status"], "error")
+            self.assertEqual(marker["reason"], "report collection interrupted")
+            ordered = intake.order(snap, policy, marker, contains=lambda a, b: False)
+            self.assertFalse(ordered["pulls"][0]["ready"])
+            self.assertEqual(intake.timing(REPO, ordered, marker, {}, NOW_MS + 1800_000), {})
+            self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
+
+        # M1 final write failure (disk full / OSError) leaves pre-collection error marker, zero .tmp.
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            jdir = ext / "journals"
+            jdir.mkdir()
+            ok_report = make_ready(jdir)
+            out_file = ext / "r.json"
+            out_file.write_text(json.dumps(ok_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            calls = [0]
+
+            def fail_final_write(path, payload):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError("disk full")
+                return orig_write(path, payload)
+
+            err = StringIO()
+            with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                    patch.object(reporter, "_write_atomic", side_effect=fail_final_write), \
+                    patch.object(reporter, "generate", return_value=ok_report), \
+                    redirect_stderr(err):
+                rc = reporter.main()
+            self.assertEqual(rc, 1)
+            self.assertEqual(calls[0], 2)
+            self.assertIn("hold: cannot write report (OSError)", err.getvalue())
+            self.assertEqual(list(ext.glob(".pr-report-*.tmp")), [])
+            marker = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(marker["status"], "error")
+            ordered = intake.order(snap, policy, marker, contains=lambda a, b: False)
+            self.assertFalse(ordered["pulls"][0]["ready"])
+            self.assertEqual(intake.timing(REPO, ordered, marker, {}, NOW_MS + 1800_000), {})
+
+        # M1 + L1 integration: detailed error reason preserved and intake/current_state emit moderator wait only.
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            jdir = ext / "journals"
+            jdir.mkdir()
+            write_valid_review(jdir, pr=1)
+            out_file = ext / "err.json"
+            fx_fail = SyntheticGitHub()
+            fx_fail.api[f"git/trees/{BASE}"] = OSError("net")
+            err = StringIO()
+            with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                    patch.object(reporter, "generate", side_effect=lambda r, d, numbers=None: orig_generate(
+                        r, d, numbers=numbers, read_json=fx_fail.read_json, read_text=fx_fail.read_text,
+                        graphql=lambda q, v: fx_fail.graphql(q, v), clock=lambda: NOW,
+                    )), redirect_stderr(err):
+                rc = reporter.main()
+            self.assertEqual(rc, 1)
+            err_report = json.loads(out_file.read_text(encoding="utf-8"))
+            want_reason = "cannot read main workflow tree: .github/ci.py、.github/workflows/design.yml、.github/workflows/pr-regression.yml"
+            self.assertEqual(err_report["reason"], want_reason)
+            ordered = intake.order(snap, policy, err_report, contains=lambda a, b: False)
+            row = ordered["pulls"][0]
+            self.assertFalse(row["ready"])
+            self.assertEqual(row["review"], "未確認")
+            self.assertEqual(row["ci"], "未確認")
+            self.assertEqual(row["next"], [
+                {"who": "進行役", "resume": f"共通の照合報告を再取得（{want_reason}）"},
+            ])
+            page = current_state.render({"status": "ok", "integration": ordered, "timing": {"report_ms": NOW_MS}})
+            self.assertIn(f"共通の照合報告を再取得（{want_reason}）", page)
+            self.assertNotIn("独立査読者", page)
+            self.assertNotIn("検査担当", page)
 
     def test_old_head_writers_declaration_reports_writers_unknown(self):
         old_head = "0" * 40

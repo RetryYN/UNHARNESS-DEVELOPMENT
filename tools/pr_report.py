@@ -629,16 +629,16 @@ def evaluate_review(directory, repo, number, base, head, tree, gh_reviews, now):
 def _list_open_pr_numbers(get):
     try:
         raw = get("pulls?state=open&sort=created&direction=asc&per_page=100")
-        require(isinstance(raw, list), "cannot list open pull requests")
-        require(len(raw) < 100, "100 or more open pull requests; paginate explicitly")
-        numbers = []
-        for row in raw:
-            require(isinstance(row, dict) and _positive(row.get("number")), "invalid pull request row")
-            numbers.append(row["number"])
-        require(len(numbers) == len(set(numbers)), "duplicate pull request number")
-        return sorted(numbers)
     except UNREADABLE:
         raise ValueError("cannot list open pull requests") from None
+    require(isinstance(raw, list), "cannot list open pull requests")
+    require(len(raw) < 100, "100 or more open pull requests; paginate explicitly")
+    numbers = []
+    for row in raw:
+        require(isinstance(row, dict) and _positive(row.get("number")), "invalid pull request row")
+        numbers.append(row["number"])
+    require(len(numbers) == len(set(numbers)), "duplicate pull request number")
+    return sorted(numbers)
 
 
 def _pr_snapshot(pr):
@@ -693,26 +693,39 @@ def _flip_not_ready(row, *, who, action, resume, kind, clear_tree=False, ci_reas
     row["next"].append({"who": who, "do": action, "resume": resume, "kind": kind})
 
 
-def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=github_text,
-             graphql=github_graphql, clock=None):
-    """Build a verified, read-only report JSON matching issue_intake.py --report.
-
-    Common reads (`main` head twice, open PR list, and `main` workflow tree) abort the whole
-    report (exit 1; `main()` overwrites `--out` with an explicit `{"status": "error", ...}`
-    report so callers never reuse a stale `ready` report to stamp a new `ready_since_ms`),
-    while per-PR failures hold only that PR. Phase 2 re-verifies every ready PR's GitHub reviews,
-    Actions identities, and PR snapshot, re-reads `main` as the last external call, then re-runs
-    `merge_evidence.verify_journal()` offline. Changes after a PR's final read, after
-    `main_after`, or after final journal bytes read are outside this snapshot, and timestamps
-    already stored in `timing.history` are not retroactively rewritten.
-    """
+def _validate_inputs(repo, directory, numbers=None):
     require(isinstance(repo, str) and bool(REPO_RE.fullmatch(repo)), "invalid repository")
     journal_dir = Path(directory)
     require(journal_dir.is_dir(), "review directory does not exist or is not a directory")
+    targets = None
     if numbers is not None:
         numbers = list(numbers)
         targets = sorted({n for n in numbers})
         require(all(map(_positive, targets)) and len(targets) == len(numbers), "invalid PR numbers")
+    return journal_dir, targets
+
+
+def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=github_text,
+             graphql=github_graphql, clock=None):
+    """Build a verified, read-only report JSON matching issue_intake.py --report.
+
+    `main()` validates repository, journal directory, PR numbers, and `--out` before writing
+    anything or starting external reads, so invalid arguments leave any existing `--out` intact.
+    When `--out` is given and writable, `main()` atomically writes an explicit
+    `{"status": "error", "reason": "report collection interrupted", "pulls": []}` marker before
+    calling `generate()`. Once collection starts, common-read failure (`main` head twice, open
+    PR list, or `main` workflow tree), mid-run kill, error-report rewrite failure, or final write
+    failure leaves `{"status": "error", ...}` on `--out` instead of a stale `ready` report. If
+    `--out` cannot be written before collection starts (read-only, locked, permission denied, or
+    already full), `main()` exits 1 without fetching or modifying the file; callers must only
+    pass output from exit code 0 (or use a fresh `--out` path). Per-PR failures hold only that
+    PR. Phase 2 re-verifies every ready PR's GitHub reviews, Actions identities, and PR snapshot,
+    re-reads `main` as the last external call, then re-runs `merge_evidence.verify_journal()`
+    offline. Changes after a PR's final read, after `main_after`, or after final journal bytes
+    read are outside this snapshot, and timestamps already stored in `timing.history` are not
+    retroactively rewritten.
+    """
+    journal_dir, targets = _validate_inputs(repo, directory, numbers=numbers)
     now_fn = clock or (lambda: datetime.now(timezone.utc))
 
     def get(path):
@@ -995,7 +1008,7 @@ def main():
     try:
         dir_real = args.directory.resolve()
         require(not _path_within(dir_real, ROOT), "use a separate review directory")
-        require(dir_real.is_dir(), "review directory does not exist or is not a directory")
+        _validate_inputs(args.repository, dir_real, numbers=args.pr)
         out_real = None
         if args.out is not None:
             out_real = args.out.resolve()
@@ -1006,18 +1019,27 @@ def main():
     except UNREADABLE as exc:
         print("hold:", str(exc) if type(exc) is ValueError else "missing or unreadable evidence", file=sys.stderr)
         return 1
+
+    def _error_payload(reason):
+        return json.dumps(
+            {"status": "error", "repository": args.repository, "reason": reason, "pulls": []},
+            ensure_ascii=False, indent=2,
+        ) + "\n"
+
+    if out_real is not None:
+        try:
+            _write_atomic(out_real, _error_payload("report collection interrupted"))
+        except (OSError, UnicodeError) as write_exc:
+            print(f"hold: cannot write report ({type(write_exc).__name__})", file=sys.stderr)
+            return 1
     try:
         report = generate(args.repository, dir_real, numbers=args.pr)
     except UNREADABLE as exc:
         msg = str(exc) if type(exc) is ValueError else "missing or unreadable evidence"
         print("hold:", msg, file=sys.stderr)
         if out_real is not None:
-            err_payload = json.dumps(
-                {"status": "error", "repository": args.repository, "reason": msg, "pulls": []},
-                ensure_ascii=False, indent=2,
-            ) + "\n"
             try:
-                _write_atomic(out_real, err_payload)
+                _write_atomic(out_real, _error_payload(msg))
             except (OSError, UnicodeError) as write_exc:
                 print(f"hold: cannot write report ({type(write_exc).__name__})", file=sys.stderr)
         return 1

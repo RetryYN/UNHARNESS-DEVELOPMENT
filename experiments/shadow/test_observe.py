@@ -59,6 +59,40 @@ class Observation(unittest.TestCase):
             self.assertIsNone(x["actual_speed_gain"])
         self.assertEqual(self.start, original)
 
+    def test_gate_after_previous_merge_and_wait_limits(self):
+        parents = s.read("parents.json")
+        episode = self.start["episode"]
+        for begin, end, gain in (("04:02:00", "04:05:00", 180), ("01:26:00", "04:10:00", 600),
+                                 ("01:25:59", "04:05:00", None), ("04:00:00", "04:10:01", None),
+                                 ("04:05:00", "04:05:00", None), ("04:05:01", "04:05:00", None)):
+            with self.subTest(begin=begin, end=end):
+                episode.update(waited_from="2030-01-01T" + begin + "Z", waited_until="2030-01-01T" + end + "Z")
+                if gain is None:
+                    with self.assertRaises(ValueError):
+                        s.wait_sensitivity(self.start, parents)
+                else:
+                    result = s.wait_sensitivity(self.start, parents)
+                    self.assertEqual(result["overlap_adjusted_s"], gain)
+                    self.assertEqual(s.sec(result["shifted_merge"]), s.sec(parents[-1]["merged"]) - gain)
+
+    def test_parent_identity_and_equivalent_times(self):
+        parents = s.read("parents.json")
+        expected = s.wait_sensitivity(self.start, parents)
+        for bad in (True, False, 0, -1):
+            changed = deepcopy(parents)
+            changed[0]["n"] = bad
+            with self.assertRaisesRegex(ValueError, "invalid or duplicate parent"):
+                s.wait_sensitivity(self.start, changed)
+        for field in ("previous", "n"):
+            trial = deepcopy(self.start)
+            trial["episode"][field] = float(trial["episode"][field])
+            with self.assertRaises(ValueError):
+                s.wait_sensitivity(trial, parents)
+        for row in parents[-2:]:
+            row["created"] = row["created"].replace("Z", "+00:00")
+            row["merged"] = row["merged"].replace("T04:", "T13:").replace("Z", "+09:00")
+        self.assertEqual(s.wait_sensitivity(self.start, parents), expected)
+
     def test_reject_other_gate_records(self):
         parents = s.read("parents.json")
         for bad in (None, "", [], True, 0, {"acceptance": "AT-43"}):

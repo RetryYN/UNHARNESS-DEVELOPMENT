@@ -271,7 +271,16 @@ class DevelopmentGUI(unittest.TestCase):
             self.g.offer(task, "ag", other)
         with closing(sqlite3.connect(self.g.path)) as db, db:
             self.assertIsNone(db.execute("SELECT 1 FROM gui_jobs WHERE operation='B-scope'").fetchone())
-            db.execute("UPDATE gui_jobs SET data=? WHERE operation='A-scope'", (raw,))
+            damaged = json.loads(raw)
+            damaged["brief"]["scope"] = []
+            db.execute("UPDATE gui_jobs SET data=? WHERE operation='A-scope'", (json.dumps(damaged),))
+        with self.assertRaises(ValueError):
+            self.g.offer(task, "ag", other)
+        held = {r["operation"]: r["reason"] for r in self.g.host.holds()}
+        self.assertIn("unreadable", held["A-scope"])
+        state, reason = dev.verdict(dev.snapshot(self.g.host), damaged, self.g.now)
+        self.assertEqual(state, "held")
+        self.assertIn("invalid brief.scope", reason)
         self.assertEqual(self.g.offer(task, "claude", other)["actor"], "claude")
 
     def test_another_offer_cannot_rebook_the_same_worker(self):

@@ -295,7 +295,7 @@ class Dispatch:
             same = False
         if not same:
             return (("mandate expired, withdrawn or changed" if mandated else "permit withdrawn or changed")
-                    + ": restore it, or stop the work with the supervisor")
+                    + ": verify the permit with the supervisor")
         # A result handed in on time may still be confirmed after an interruption. A mandate has just been checked.
         if limit == "handed in":
             return None
@@ -372,7 +372,7 @@ class Dispatch:
         why = self._precheck(db, job)
         if why:
             return why
-        if preview and job["phase"] in ("offered", "acknowledged"):
+        if job["phase"] == "acknowledged" or (preview and job["phase"] == "offered"):
             try:
                 latest = _load(db, self._scope, job["operation"], job["generation"])
             except ValueError:
@@ -385,11 +385,14 @@ class Dispatch:
             check(db, deepcopy(job))
         except ValueError as exc:
             reason = str(exc).removeprefix("reconcile development assignment: ")
+            reason = reason.removeprefix("changed development assignment: ")
             # A request-local hold from verdict() can wrap the same ledger fault.
             reason = reason.removeprefix("restore the request: ")
             if reason.startswith("assignment ") and " generation " in reason:
                 return f"held: ask the supervisor to reconcile the named assignment ({reason})"
-            return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
+            if reason in {"request disabled", "request expired", "request removed", "superseded by a newer order"}:
+                return f"request changed or stopped: restore it, or stop the work with the supervisor ({reason})"
+            return f"held: ask the supervisor to verify whether the request changed or stopped ({exc})"
         return None
 
     def ready(self, job):

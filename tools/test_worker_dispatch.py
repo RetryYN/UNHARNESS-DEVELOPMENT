@@ -996,6 +996,44 @@ class WorkerDispatch(unittest.TestCase):
                 self.assertEqual(rows[1]["operation"], OP)
                 self.assertIn("cannot verify", rows[1]["next"])
 
+    def test_status_damage_after_observation_and_concurrent_ack(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        observe = dispatch.observe
+
+        def damage(job, **kw):
+            check = observe(job, **kw)
+            with dispatch._tx() as (db, host, _):
+                other = dict(job, operation="other", phase="bogus")
+                db.execute("INSERT INTO gui_jobs VALUES (?, 'other', 1, 'other-booking', ?)",
+                           (host.scope, json.dumps(other)))
+            return check
+
+        with patch.object(dispatch, "observe", damage):
+            why = dispatch.status()[0]["next"]
+            self.assertIn("other generation 1", why)
+            self.assertNotIn("stop the work", why)
+        with dispatch._tx() as (db, _, _):
+            db.execute("DELETE FROM gui_jobs WHERE operation='other'")
+        session = dispatch.session(self.supervisor(), "dev")
+        session.ack(session.listen()[0]["seq"])
+        job = dispatch.job(OP)
+        self.assertEqual(job["phase"], "acknowledged")
+        self.ok(*self.reply("start", self.ack(), "m-start"))
+        with self.assertRaisesRegex(ValueError, "already started"):
+            dispatch.ready(job)
+
+    def test_stop_guidance_needs_a_known_reason(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        job = dispatch.job(OP)
+        with dispatch._tx() as (db, _, _):
+            for reason in ("request disabled", "request expired", "unknown fault", "invalid live request"):
+                def fail(db, job):
+                    raise ValueError(reason)
+                why = dispatch.blocked(db, job, fail)
+                self.assertEqual("stop the work" in why, reason in ("request disabled", "request expired"))
+
     def test_status_names_broken_peer_during_work_and_submission(self):
         self.send()
         run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]

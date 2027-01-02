@@ -159,7 +159,7 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   else if (age > staleAfter) notes.push("観測が古く、現在の状態は未確認です。実行の停止を示すものではありません");
   const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
   const ended = ENDED.includes(r.state) && !unverified;
-  if (r.connection === "disconnected" && !(ended && extra.length)) notes.push("切断中です。実行の停止を示すものではありません");
+  if (r.connection === "disconnected" && !(ended && extra.some(k => k !== "comparison"))) notes.push("切断中です。実行の停止を示すものではありません");
   if (r.state === "waiting_reply" && r.question?.open !== true)
     notes.push(r.question === null ? "回答待ちですが、質問を取得できていません" : "回答待ちなのに質問がありません。照合が必要です");
   if (r.question?.open && r.state !== "waiting_reply") notes.push("質問が残っていますが、状態は回答待ちではありません");

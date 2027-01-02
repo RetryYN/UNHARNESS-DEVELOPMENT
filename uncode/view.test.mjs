@@ -24,6 +24,26 @@ test("GUI receipt and MCP check stay separate", () => {
   assert.throws(() => page(s));
 });
 
+test("comparison alone never changes a neighbouring disconnection warning", () => {
+  const keys = ["reply_to", "acceptance", "next"];
+  let cases = 0;
+  for (const state of ["running", "completed"]) for (const connection of ["connected", "disconnected"])
+    for (let mask = 0; mask < 8; mask++) for (const compare of [false, true]) {
+      const s = sample();
+      delete s.viewer;
+      for (const r of s.sessions) for (const key of keys) delete r[key];
+      const [a, b] = s.sessions;
+      Object.assign(a, {state, connection});
+      keys.forEach((key, i) => { if (mask & (1 << i)) b[key] = null; });
+      if (compare) b.comparison = {gui:"received", mcp:"pass", same_revision:null};
+      const notes = readBoard(s).rows.find(r => r.session === a.session).notes;
+      const expected = connection === "disconnected" && (state === "running" || mask === 0);
+      assert.equal(notes.some(n => n.includes("切断")), expected, JSON.stringify({state, connection, mask, compare}));
+      cases++;
+    }
+  assert.equal(cases, 64);
+});
+
 test("comparison information does not promote a healthy session", () => {
   const s = sample();
   const row = readBoard(s).rows.find(r => !r.notes.length && !r.question?.open);

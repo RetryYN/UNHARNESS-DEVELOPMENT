@@ -5,8 +5,10 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
+from threading import local
 
 from design_views import ROOT, read, require
 from next_work import prerequisites, select, validate
@@ -285,6 +287,7 @@ class Watch:
         require(mode in MODES, "expected trial or live")
         self.path, self.sources, self.clock = path, list(sources), clock
         self.authors, self.since = {a.casefold() for a in authors}, since
+        self._auth_ctx = local()
         with transaction(path) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 mode TEXT, sources TEXT, authors TEXT)""")
@@ -308,6 +311,7 @@ class Watch:
                 updated INTEGER, seen INTEGER, handled INTEGER)""")
             db.execute("""CREATE TABLE IF NOT EXISTS log(seq INTEGER PRIMARY KEY, at INTEGER, kind TEXT,
                 ref TEXT, data TEXT)""")
+            db.execute("CREATE INDEX IF NOT EXISTS log_kind_ref ON log(kind, ref)")
 
     def begin(self):
         """Take a number before reading the work list and the running work. Input read earlier cannot be told apart."""
@@ -326,7 +330,7 @@ class Watch:
         return begun < db.execute("SELECT loaded FROM turns").fetchone()[0]
 
     def _log(self, db, kind, ref, data=None):
-        last = db.execute("SELECT max(at) FROM log").fetchone()[0] or 0
+        last = db.execute("SELECT max(at) FROM log WHERE kind!='authorized'").fetchone()[0] or 0
         return db.execute("INSERT INTO log(at,kind,ref,data) VALUES(?,?,?,?)",
                           (max(last, self.clock()), kind, ref, json.dumps(data, ensure_ascii=False))).lastrowid
 
@@ -398,6 +402,11 @@ class Watch:
                 left = sorted((task, key or "priority") for task, key in named(change or {}) - named(new))
                 require(not left, f"{'、'.join(f'{task} ({key})' for task, key in left)}: state it again")
             kind = "dismissed" if "dismiss" in new else "received"
+            require(item["author"].casefold() in self.authors, "author not allowed")
+            auth_data = dict(author=item["author"], version=item["version"], observation=seen, allowed=True)
+            old_auth = db.execute("SELECT data FROM log WHERE kind='authorized' AND ref=?", (ref,)).fetchall()
+            if not any(json.loads(r["data"]) == auth_data for r in old_auth):
+                self._log(db, "authorized", ref, auth_data)
             db.execute("UPDATE refs SET handled=? WHERE ref=?", (seen, ref))
             self._log(db, kind, ref,
                       dict(new, version=item["version"], observation=seen, issued=item["issued"]))
@@ -538,6 +547,33 @@ class Watch:
                      for r in found["ready"] if r["id"] not in placed})
         return held
 
+    def _authorize(self, item, allowed):
+        """Record one authority check per observation, version, author and verdict."""
+        obs = item["observation"]
+        if obs <= 0:
+            return
+        ref, author, version, ok = item["reference"], item["author"], item["version"], bool(allowed)
+        data = dict(author=author, version=version, observation=obs, allowed=ok)
+        key = (ref, author, version, obs, ok)
+        batch = getattr(self._auth_ctx, "batch", None)
+        if batch is not None:
+            db, refs_state, auth_seen, floor_at = batch
+            if refs_state.get(ref) != (version, obs) or key in auth_seen:
+                return
+            db.execute("INSERT INTO log(at,kind,ref,data) VALUES(?,?,?,?)",
+                       (max(floor_at, self.clock()), "authorized", ref, json.dumps(data, ensure_ascii=False)))
+            auth_seen.add(key)
+            return
+        with transaction(self.path) as db:
+            row = db.execute("SELECT current,seen FROM refs WHERE ref=?", (ref,)).fetchone()
+            if not row or row["current"] != version or row["seen"] != obs:
+                return
+            old = db.execute("SELECT data FROM log WHERE kind='authorized' AND ref=? ORDER BY seq DESC",
+                             (ref,)).fetchall()
+            if any(json.loads(r["data"]) == data for r in old):
+                return
+            self._log(db, "authorized", ref, data)
+
     def patrol(self, fetch, confirm, board, free=None, *, begun, trigger="patrol", running=(), again=()):
         """Read every source, hand unhandled entries to the host, then select.
 
@@ -554,13 +590,80 @@ class Watch:
             except INVALID as exc:
                 result["unavailable"][url] = f"{type(exc).__name__}: {exc}"
                 continue
-            with transaction(self.path) as db:
-                handled = dict(db.execute("SELECT ref,handled FROM refs WHERE url=?", (url,)).fetchall())
-            for ref, item in sorted(items.items(), key=lambda x: (x[1]["issued"], x[0])):
+            ordered = sorted(items.items(), key=lambda x: (x[1]["issued"], x[0]))
+            auth_failed = {}
+            try:
+                with transaction(self.path) as db:
+                    rows = db.execute("SELECT ref,current,seen,handled FROM refs WHERE url=?", (url,)).fetchall()
+                    handled = {r["ref"]: r["handled"] for r in rows}
+                    refs_state = {r["ref"]: (r["current"], r["seen"]) for r in rows}
+                    auth_seen = {
+                        (r["ref"], d["author"], d["version"], d["observation"], d["allowed"])
+                        for r in db.execute(
+                            "SELECT l.ref, l.data FROM log l JOIN refs r ON r.ref=l.ref"
+                            " WHERE l.kind='authorized' AND r.url=?",
+                            (url,),
+                        )
+                        for d in (json.loads(r["data"]),)
+                    }
+                    floor_at = db.execute("SELECT max(at) FROM log WHERE kind!='authorized'").fetchone()[0] or 0
+                    self._auth_ctx.batch = (db, refs_state, auth_seen, floor_at)
+                    try:
+                        for ref, item in ordered:
+                            repeat = handled[ref] == item["observation"]
+                            if repeat and ref not in again:
+                                continue
+                            allowed = item["author"].casefold() in self.authors
+                            key = (ref, item["author"], item["version"], item["observation"], bool(allowed))
+                            had = key in auth_seen
+                            db.execute("SAVEPOINT auth_step")
+                            try:
+                                self._authorize(item, allowed)
+                            except (*INVALID, sqlite3.Error) as exc:
+                                try:
+                                    db.execute("ROLLBACK TO auth_step")
+                                    db.execute("RELEASE auth_step")
+                                except sqlite3.Error:
+                                    pass
+                                if not had:
+                                    auth_seen.discard(key)
+                                auth_failed[ref] = (item, allowed, repeat, f"{type(exc).__name__}: {exc}")
+                            else:
+                                db.execute("RELEASE auth_step")
+                    finally:
+                        self._auth_ctx.batch = None
+            except sqlite3.Error as exc:
+                try:
+                    with transaction(self.path) as db:
+                        handled = dict(db.execute("SELECT ref,handled FROM refs WHERE url=?", (url,)).fetchall())
+                except sqlite3.Error as read_exc:
+                    result["unavailable"][url] = f"{type(read_exc).__name__}: {read_exc}"
+                    continue
+                auth_failed = {}
+                for ref, item in ordered:
+                    repeat = handled[ref] == item["observation"]
+                    if repeat and ref not in again:
+                        continue
+                    allowed = item["author"].casefold() in self.authors
+                    try:
+                        self._authorize(item, allowed)
+                    except (*INVALID, sqlite3.Error) as item_exc:
+                        auth_failed[ref] = (item, allowed, repeat, f"{type(item_exc).__name__}: {item_exc}")
+            for ref, item in ordered:
                 repeat = handled[ref] == item["observation"]
                 if repeat and ref not in again:
                     continue
-                if item["author"].casefold() not in self.authors:
+                if ref in auth_failed:
+                    failed_item, allowed, was_repeat, reason = auth_failed[ref]
+                    if not allowed:
+                        if was_repeat:
+                            asked.add(ref)
+                        result["unavailable"][ref] = reason
+                    else:
+                        refused[ref] = dict(author=failed_item["author"], issued=failed_item["issued"], reason=reason)
+                    continue
+                allowed = item["author"].casefold() in self.authors
+                if not allowed:
                     asked.update([ref] if repeat else [])
                     continue
                 try:
@@ -622,7 +725,8 @@ class Watch:
             elif row["kind"] == "started":
                 # A start belongs to the one receipt in force when it was made, not when it was copied.
                 starts.append((row["data"]["task"], row["data"]["started"], row["ref"]))
-        work = {row["seq"]: {task: dict(assigned=None, started=None, started_display=UNKNOWN, receipt_to_start_ms=None)
+        work = {row["seq"]: {task: dict(assigned=None, started=None, started_display=UNKNOWN, receipt_to_start_ms=None,
+                                        starts=[])
                              for task, _ in sorted(named(row["data"]), key=str)}
                 for row in rows if row["kind"] == "received"}
         at_receipt = {row["seq"]: row["at"] for row in rows if row["kind"] == "received"}
@@ -634,9 +738,11 @@ class Watch:
             if seq in (None, UNKNOWN):
                 unlinked.append(dict(operation=operation, task=task, started=at,
                                      instruction=NO_INSTRUCTION if seq is None else UNKNOWN))
-            elif work[seq][task]["started"] is None:
-                work[seq][task].update(started=at, started_display=str(at),
-                                       receipt_to_start_ms=at - at_receipt[seq])
+            else:
+                entry = work[seq][task]
+                entry["starts"].append(dict(operation=operation, started=at, receipt_to_start_ms=at - at_receipt[seq]))
+                if entry["started"] is None:
+                    entry.update(started=at, started_display=str(at), receipt_to_start_ms=at - at_receipt[seq])
         switched = {}
         for row in rows:
             if row["kind"] != "planned":
@@ -660,18 +766,27 @@ class Watch:
                 seqs = receipts[row["ref"]]
                 first = max((q for q in seqs if q < row["seq"]), default=seqs[0])
                 steps[first] = steps.get(first, 0) + 1
+        authorizations = [dict(reference=r["ref"], author=r["data"]["author"], version=r["data"]["version"],
+                               observation=r["data"]["observation"], allowed=r["data"]["allowed"], checked=r["at"])
+                          for r in rows if r["kind"] == "authorized"]
         result = []
         for row in rows:
             if row["kind"] != "received":
                 continue
             data = row["data"]
-            noticed = [r["at"] for r in rows if r["kind"] == "noticed" and r["ref"] == row["ref"]
-                       and r["seq"] <= data["observation"]][-1]
+            noticed_row = [r for r in rows if r["kind"] == "noticed" and r["ref"] == row["ref"]
+                           and r["seq"] <= data["observation"]][-1]
+            auth_rows = [r for r in rows if r["kind"] == "authorized" and r["ref"] == row["ref"]
+                         and r["seq"] <= row["seq"] and r["data"]["observation"] == data["observation"]
+                         and r["data"]["version"] == data["version"] and r["data"]["allowed"] is True]
+            auth = auth_rows[-1] if auth_rows else None
             result.append(dict(reference=row["ref"], version=data["version"], scope=data["scope"],
-                               issued=data["issued"], noticed=noticed, received=row["at"],
+                               author=auth["data"]["author"] if auth else noticed_row["data"]["author"],
+                               issued=data["issued"], noticed=noticed_row["at"],
+                               authorized=auth["at"] if auth else None, received=row["at"],
                                switched=switched.get(row["seq"]), issue_to_receipt_ms=row["at"] - data["issued"],
                                tasks=work[row["seq"]], interventions=steps.get(row["seq"], 0)))
-        return dict(mode=mode, checked=checked, instructions=result, unlinked=unlinked)
+        return dict(mode=mode, checked=checked, instructions=result, authorizations=authorizations, unlinked=unlinked)
 
 
 def main():

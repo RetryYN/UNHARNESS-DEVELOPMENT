@@ -1933,6 +1933,78 @@ class Integration(unittest.TestCase):
         table_line = next(line for line in page4.splitlines() if line.startswith("| #1 |"))
         self.assertEqual(len(table_line.split(" | ")), 5)
 
+    def test_workflow_drift_propagation_and_malformed_handling(self):
+        # 1. Base drift forces ready=False even when report claims ready=True.
+        self.setUp()
+        self.report["workflow_drift"] = [dict(scope="base", path=".github/workflows/design.yml", reason="blob mismatch")]
+        ordered = self.result()
+        self.assertIn("workflow_drift", ordered)
+        self.assertFalse(ordered["pulls"][0]["ready"])
+        self.assertIn("ワークフロー定義が照合済みの版と不一致", str(ordered["pulls"][0]["next"]))
+
+        # 2. Head drift for PR #2 leaves PR #1 ready and suppresses generic check wait when typed.
+        self.setUp()
+        head2 = "d" * 40
+        self.snapshot["pulls"].append(dict(self.snapshot["pulls"][0], number=2, head=head2))
+        self.policy["rules"].append(dict(number=2, head=head2, kind="candidate"))
+        drift_wait = dict(who="進行役", do="ワークフロー定義が照合済みの版と不一致", resume="照合版を更新", kind="workflow_drift")
+        self.report["pulls"].append(dict(
+            self.record, pr=2, head=head2, ready=False,
+            review=dict(state="pass", writers_complete=True, unresolved=[],
+                        records=[dict(state="valid", head=head2, result="pass")]),
+            checks=[dict(name="design", state="missing", ci=dict(state="unavailable")),
+                    dict(name="regression", state="missing", ci=dict(state="unavailable"))],
+            required_checks=["design", "regression"],
+            next=[drift_wait],
+        ))
+        self.report["workflow_drift"] = [dict(scope="head", pr=2, path=".github/ci.py", reason="blob mismatch")]
+        ordered = self.result()
+        self.assertTrue(ordered["pulls"][0]["ready"])
+        self.assertFalse(ordered["pulls"][1]["ready"])
+        self.assertEqual(ordered["pulls"][1]["next"], [drift_wait])
+
+        # 3. Malformed workflow_drift (null, empty str, wrong types, bad items) fails closed across all PRs.
+        for bad in (None, "", 123, True, "oops", ["bad"], [dict(scope="base")],
+                    [dict(path=None, reason="x")],
+                    [dict(scope="head", pr=True, path="a", reason="b")],
+                    [dict(scope="head", path=".github/ci.py", reason="x")]):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.report["workflow_drift"] = bad
+                ordered = self.result()
+                self.assertFalse(ordered["pulls"][0]["ready"])
+                self.assertEqual(ordered["workflow_drift"][0]["path"], ".github/workflows")
+
+        # 3b. Wrong-kind payload (e.g. issue_intake checkpoint JSON) passed as --report fails closed.
+        self.setUp()
+        self.report = dict(status="ok", detected=[], watch_args=[], integration=dict(pulls=[]))
+        ordered = self.result()
+        self.assertFalse(ordered["pulls"][0]["ready"])
+        self.assertEqual(ordered["pulls"][0]["checked"], False)
+
+        # 4. Empty workflow_drift is omitted from order() output for backward compatibility.
+        self.setUp()
+        self.report["workflow_drift"] = []
+        self.assertNotIn("workflow_drift", self.result())
+
+        # 5. Stale report (report.base != snapshot.base) ignores report workflow_drift (L8).
+        self.setUp()
+        self.report["base"] = "f" * 40
+        self.report["workflow_drift"] = [dict(scope="base", path=".github/workflows/design.yml", reason="blob mismatch")]
+        self.assertNotIn("workflow_drift", self.result())
+
+        # 6. kind="workflow_drift" without matching pr_drift does NOT suppress generic check wait (L8).
+        self.setUp()
+        drift_only_note = dict(who="進行役", do="ワークフロー定義が照合済みの版と不一致", resume="照合版を更新", kind="workflow_drift")
+        self.record.update(
+            ready=False,
+            checks=[dict(name="design", state="failed", ci=dict(state="failed"))],
+            required_checks=["design"],
+            next=[drift_only_note],
+        )
+        row = self.result()["pulls"][0]
+        self.assertIn(dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"), row["next"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -118,6 +118,33 @@ class Render(unittest.TestCase):
             with self.subTest(broken=broken), self.assertRaises(ValueError):
                 place(body, broken)
 
+    def test_workflow_drift_warns_and_blocks_ready_display(self):
+        base_drift = [dict(scope="base", path=".github/workflows/design.yml", reason="blob mismatch")]
+        text = render(intake(workflow_drift=base_drift))
+        self.assertIn("- 警告: ワークフロー定義が照合済みの版と不一致（.github/workflows/design.yml）", text)
+        self.assertIn("うち合流可 0件", text)
+        self.assertNotIn("（合流可、", text)
+
+        pr_drift = [dict(scope="head", pr=7, path=".github/ci.py", reason="blob mismatch")]
+        text = render(intake(workflow_drift=pr_drift))
+        self.assertIn("- 警告: ワークフロー定義が照合済みの版と不一致（#7 .github/ci.py）", text)
+        self.assertIn("うち合流可 1件", text)
+
+        for absent in (None, []):
+            with self.subTest(absent=absent):
+                text = render(intake(workflow_drift=absent))
+                self.assertNotIn("ワークフロー定義が照合済みの版と不一致", text)
+                self.assertIn("うち合流可 1件", text)
+
+        for malformed_val in ("bad", "", 123, True, ["bad"], [dict(scope="head", pr=None, path="")],
+                              [dict(scope="base", path=None)],
+                              [dict(scope="unknown", pr=7, path=".github/ci.py")]):
+            with self.subTest(malformed=malformed_val):
+                malformed = render(intake(workflow_drift=malformed_val))
+                self.assertIn("- 警告: ワークフロー定義が照合済みの版と不一致（", malformed)
+                self.assertIn("うち合流可 0件", malformed)
+                self.assertNotIn("（合流可、", malformed)
+
     def test_records_of_another_shape_are_unknown(self):
         for broken in (dict(timing="未確認"), dict(integration="未確認")):
             with self.subTest(broken):

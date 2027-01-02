@@ -318,10 +318,22 @@ def order(snapshot, policy, report, contains=ancestor):
                   and rule.get("head") == pulls[n].get("head") and "into" not in rule}
     possible = {n for n, rule in rules.items() if n in pulls and rule.get("kind") == "source"}
 
+    workflow_drift = []
+    if report.get("base") == base and "workflow_drift" in report:
+        raw_drift = report["workflow_drift"]
+        if isinstance(raw_drift, list) and all(
+                isinstance(item, dict) and label(item.get("path")) and label(item.get("reason"))
+                and item.get("scope", "base") in ("base", "head", "merge")
+                and (item.get("scope", "base") == "base" or (type(item.get("pr")) is int and item["pr"] > 0))
+                for item in raw_drift):
+            workflow_drift = list(raw_drift)
+        else:
+            workflow_drift = [dict(scope="base", path=".github/workflows", reason="ワークフロー照合の記録の形を確認")]
+
     def inspect(n, sources, unconfirmed=()):
         try:
             return describe(n, pulls[n], pulls, rules.get(n, {}), checked, active, base, repo, policy,
-                            report, contains, candidates, sources, unconfirmed)
+                            report, contains, candidates, sources, unconfirmed, workflow_drift)
         except INVALID as exc:
             reason = str(exc) if isinstance(exc, ValueError) and "SHA" in str(exc) else "このPRの入力と照合記録を確認"
             return held_row(n, reason)
@@ -333,14 +345,18 @@ def order(snapshot, policy, report, contains=ancestor):
             sources.setdefault(row["into"], {})[n] = row
     unconfirmed = pulls.keys() - candidates - {n for n, row in examined.items() if row["kind"] == "source"}
     rows = [examined[n] if n in examined else inspect(n, sources.get(n, {}), unconfirmed) for n in sorted(pulls)]
-    return dict(base=base, invalid_rows=errors, missing_pulls=snapshot.get("missing_pulls", []),
-                counts=dict(Counter(row["kind"] for row in rows)), ready=sum(row["ready"] for row in rows),
-                missing=sorted(pulls.keys() - active), extra=sorted(active - pulls.keys()),
-                outdated=[row["number"] for row in rows if row["number"] in active and not row["checked"]],
-                pulls=rows)
+    out = dict(base=base, invalid_rows=errors, missing_pulls=snapshot.get("missing_pulls", []),
+               counts=dict(Counter(row["kind"] for row in rows)), ready=sum(row["ready"] for row in rows),
+               missing=sorted(pulls.keys() - active), extra=sorted(active - pulls.keys()),
+               outdated=[row["number"] for row in rows if row["number"] in active and not row["checked"]],
+               pulls=rows)
+    if workflow_drift:
+        out["workflow_drift"] = workflow_drift
+    return out
 
 
-def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, contains, candidates, sources, unconfirmed):
+def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, contains, candidates, sources, unconfirmed,
+             workflow_drift=()):
     head = pr["head"]
     require(SHA.fullmatch(head) and type(pr["draft"]) is bool and not pr.get("mismatch")
             and all(label(pr[k]) and not re.search(r"[\s?*:~^]", pr[k]) for k in ("branch", "target"))
@@ -519,10 +535,14 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
         or (current and record.get("checks_complete") is False)
         or (current and bool(record.get("missing_checks")))
     )
+    pr_drift = [d for d in workflow_drift if d.get("scope", "base") == "base" or d.get("pr") == n]
+    if pr_drift and "workflow_drift" not in next_kinds:
+        paths = "、".join(sorted({d["path"] for d in pr_drift}))
+        wait("進行役", f"ワークフロー定義が照合済みの版と不一致（{paths}）。内容を確認し照合版を更新")
     if (not current or not SHA.fullmatch(record.get("tree") or "")
             or not checks or partial_checks or any(item.get("state") != "passed" or item["ci"]["state"] not in
                 ("passed", "not_in_workflow", "not_triggered", "wrong_environment") for item in checks)):
-        if partial_checks or "checks" not in next_kinds:
+        if partial_checks or not ("checks" in next_kinds or ("workflow_drift" in next_kinds and bool(pr_drift))):
             wait("検査担当", "現行の基準・対象・予定ツリーで独立検査の判定を確認")
     if bad_required_checks:
         wait("進行役", "検査の記録の形を確認")

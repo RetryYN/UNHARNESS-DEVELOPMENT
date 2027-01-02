@@ -15,6 +15,16 @@ import runtime
 ELSEWHERE = {"state": "held", "reason": "repository"}
 
 
+def _valid_run(value):
+    if type(value) is not str or not value.strip() or value != value.strip():
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value
+
+
 def report(ticket, receipt, quantity):
     """Describe the originally recorded input, never the current contents of the project."""
     code = receipt["code"]
@@ -24,7 +34,7 @@ def report(ticket, receipt, quantity):
     unknown = ["project_schema", "project_behavior"]
     if verdict == "unverified":
         unknown.append(manifest.CHECK)
-    return dict(receipt, run=ticket.run, target=ticket.target, verdict=verdict,
+    return dict(receipt, run=_valid_run(ticket.run), target=ticket.target, verdict=verdict,
                 evidence={"check": manifest.CHECK, "exit_code": code},
                 unverified=unknown, usage={"unit": ticket.unit, "quantity": quantity})
 
@@ -90,7 +100,7 @@ class ProjectReceiver(runtime.Receiver):
         if not receipt:
             return None
         if receipt["state"] in ("claimed", "running"):
-            return dict(receipt, run=t.run)
+            return dict(receipt, run=_valid_run(t.run))
         if receipt["state"] == "unused":
             released = db.execute("""SELECT 1 FROM launches WHERE ns=? AND actor=? AND op=?
                                      AND pool IS NULL AND reservation=? AND started IS NULL
@@ -145,15 +155,15 @@ class ProjectReceiver(runtime.Receiver):
                             continue  # As hidden as in status, even when its registration is damaged.
                         raw = json.loads(row["ticket"])
                         target = raw["target"]
-                        run = raw.get("run") if type(raw.get("run")) is str and raw.get("run") else None
+                        if receipt is None:
+                            group = "unprocessed"
+                            receipt = {"state": "unprocessed", "run": _valid_run(raw.get("run"))}
+                        else:
+                            group = "confirmed" if receipt.get("verdict") in ("pass", "fail") else "unresolved"
                     except (TypeError, ValueError, KeyError, RecursionError):
                         # One damaged registration must not hide the others.
-                        receipt, target, run = {"state": "reconcile"}, None, None
-                    if receipt is None:
-                        group, receipt = "unprocessed", {"state": "unprocessed"}
-                    else:
-                        group = "confirmed" if receipt.get("verdict") in ("pass", "fail") else "unresolved"
-                    groups[group].append(dict(receipt, operation=row["op"], run=run, target=target,
+                        group, receipt, target = "unresolved", {"state": "reconcile"}, None
+                    groups[group].append(dict(receipt, operation=row["op"], target=target,
                                               current=target is not None and target == current))
         except (sqlite3.Error, OSError):
             return {"state": "reconcile"}

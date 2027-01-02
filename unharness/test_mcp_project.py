@@ -1252,39 +1252,61 @@ class SingleRepoLifecycle(RepositoryCase):
         ctrl.limit(self.alpha, 10)
         wire = self.connect()
 
-        # [Host] 0. Baseline pinned; 1. Reserve slot in allowance/placement.
+        # [Host] 0. Baseline pinned; 1. Configure allowance ledger.
         base_target = manifest.target(alpha_dir)
+        self.assertIsNotNone(base_target)
         ledger = allowance.Ledger(db_path)
         week = replace(WEEK, tenant="client", contract="harness")
         ledger.configure(week, allowance.Policy(cap=10))
-        task = replace(TASK, tenant="client", contract="harness", project="alpha",
-                       target=base_target, operation="op-v1")
-        placed = placement.place(ledger, task, [option(week, task=task)], lambda: 10, reserve=True)
-        self.assertEqual(placed["state"], "reserved")
+        self.assertEqual((ledger.balance(week, 9).local_left, ledger.balance(week, 9).available), (10, 10))
 
         # Skipped-step check: dispatching an unregistered operation returns not_found without leaking run.
         skipped = wire.call("dispatch", repository="alpha", operation="never-registered")
         self.assertEqual(skipped, {"state": "not_found", "repository": "alpha"})
         self.assertNotIn("run", skipped)
 
-        # [Host] 2. Edit manifest to v1 (invalid JSON) and register op-v1 under run "run-change-1".
+        # [Host] 2. Edit manifest to v1 (invalid JSON), reserve slot for v1_target, and register op-v1 under "run-change-1".
         self.write("alpha", b'{"version": "v1", "broken":')
         v1_target = manifest.target(alpha_dir)
+        self.assertNotEqual(v1_target, base_target)
+        task_v1 = replace(TASK, tenant="client", contract="harness", project="alpha",
+                          target=v1_target, operation="op-v1")
+        placed_v1 = placement.place(ledger, task_v1, [option(week, task=task_v1)], lambda: 10, reserve=True)
+        self.assertEqual(placed_v1["state"], "reserved")
+        bal_v1_pre = ledger.balance(week, 10)
+        self.assertEqual((bal_v1_pre.local_left, bal_v1_pre.available, bal_v1_pre.unreflected), (7, 7, 3))
         t_v1 = self.issue("alpha", "op-v1", run="run-change-1", publish=True)
         ctrl.limit(t_v1, 10)
 
-        # [MCP] 3. Check v1 -> finished/fail with run="run-change-1".
+        # [MCP] 3. Check v1 -> finished/fail with run="run-change-1" and target matching reservation.
         chk_v1 = wire.call("dispatch", repository="alpha", operation="op-v1")
         self.assertEqual((chk_v1["state"], chk_v1["verdict"], chk_v1["run"], chk_v1["target"]),
                          ("finished", "fail", "run-change-1", v1_target))
+        self.assertEqual(task_v1.target, chk_v1["target"])
         # Skipping fix and replaying op-v1 returns the cached fail without relaunching.
         with patch.object(rt.subprocess, "Popen") as spawn:
             self.assertEqual(wire.call("dispatch", repository="alpha", operation="op-v1"), chk_v1)
             spawn.assert_not_called()
+        # [Host] Settle v1 reservation and verify return value, remaining cap, and settled portion row.
+        self.assertEqual(ledger.settle(task_v1.key(), {week: 1}, 11), None)
+        bal_v1_post = ledger.balance(week, 11)
+        self.assertEqual((bal_v1_post.local_left, bal_v1_post.available, bal_v1_post.unreflected), (9, 9, 1))
+        with closing(sqlite3.connect(db_path)) as db:
+            self.assertEqual(
+                db.execute("SELECT estimate, actual, settled FROM portions WHERE op=?", (task_v1.key(),)).fetchone(),
+                (3, 1, 11),
+            )
 
-        # [Host] 4-5. After rejection, fix manifest to v2 and register op-v2 under the SAME run "run-change-1".
+        # [Host] 4-5. After rejection, fix manifest to v2, reserve slot for v2_target, and register op-v2 under the SAME run.
         self.write("alpha", b'{"version": "v2", "ok": true}')
         v2_target = manifest.target(alpha_dir)
+        self.assertNotEqual(v2_target, v1_target)
+        task_v2 = replace(TASK, tenant="client", contract="harness", project="alpha",
+                          target=v2_target, operation="op-v2")
+        placed_v2 = placement.place(ledger, task_v2, [option(week, task=task_v2)], lambda: 12, reserve=True)
+        self.assertEqual(placed_v2["state"], "reserved")
+        bal_v2_pre = ledger.balance(week, 12)
+        self.assertEqual((bal_v2_pre.local_left, bal_v2_pre.available, bal_v2_pre.unreflected), (6, 6, 4))
         t_v2 = self.issue("alpha", "op-v2", run="run-change-1", publish=False)
         ctrl.limit(t_v2, 10)
 
@@ -1292,6 +1314,7 @@ class SingleRepoLifecycle(RepositoryCase):
         chk_v2 = wire.call("dispatch", repository="alpha", operation="op-v2")
         self.assertEqual((chk_v2["state"], chk_v2["verdict"], chk_v2["run"], chk_v2["target"]),
                          ("finished", "pass", "run-change-1", v2_target))
+        self.assertEqual(task_v2.target, chk_v2["target"])
         listed = wire.call("operations", repository="alpha")
         by_op = {row["operation"]: row for row in listed["confirmed"]}
         self.assertEqual((by_op["op-v1"]["run"], by_op["op-v1"]["current"], by_op["op-v1"]["verdict"]),
@@ -1306,8 +1329,18 @@ class SingleRepoLifecycle(RepositoryCase):
                          dict(run="run-change-1", plan=rt.revision(changed_plan), target="test", as_of=99,
                               covered=list(changed_plan["steps"]), attempts=[]))
 
-        # [Host] 6. Settle reservation in allowance.
-        ledger.settle(task.key(), {week: 1}, 11)
+        # [Host] 6. Settle v2 reservation in allowance and verify return value, remaining cap, and reservation state.
+        self.assertEqual(ledger.settle(task_v2.key(), {week: 1}, 13), None)
+        bal_v2_post = ledger.balance(week, 13)
+        self.assertEqual((bal_v2_post.local_left, bal_v2_post.available, bal_v2_post.unreflected), (8, 8, 2))
+        with closing(sqlite3.connect(db_path)) as db:
+            self.assertEqual(
+                db.execute("SELECT op, estimate, actual, settled FROM portions ORDER BY op").fetchall(),
+                [(task_v1.key(), 3, 1, 11), (task_v2.key(), 3, 1, 13)],
+            )
+            bindings = {op: json.loads(b) for op, b in db.execute("SELECT op, binding FROM placements").fetchall()}
+            self.assertEqual(bindings[task_v1.key()][4], v1_target)
+            self.assertEqual(bindings[task_v2.key()][4], v2_target)
 
         # [MCP] 7. Out-of-order / late pass from old version (v1) after v2 already passed never overwrites v2.
         self.write("alpha", b'{"version": "v1-late-ok"}')
@@ -1382,13 +1415,297 @@ class SingleRepoLifecycle(RepositoryCase):
         self.assertNotIn("op-v2", [r["operation"] for g in ("unprocessed", "confirmed", "unresolved")
                                    for r in wire.call("operations", repository="alpha")[g]])
 
-        # Damaged record whose run cannot be read is isolated as reconcile with run=None.
+        # Damaged record missing required ticket fields (including run) is isolated as reconcile without a run key on all 3 paths.
         with closing(sqlite3.connect(db_path)) as db, db:
             db.execute("INSERT INTO tasks VALUES(?,?,?,?)",
                        (t_v1.namespace, "worker", "op-damaged-run", '{"target": "' + cur_target + '"}'))
         listed_after = wire.call("operations", repository="alpha")
         bad_row, = [r for r in listed_after["unresolved"] if r["operation"] == "op-damaged-run"]
-        self.assertEqual((bad_row["state"], bad_row["run"]), ("reconcile", None))
+        self.assertEqual(bad_row["state"], "reconcile")
+        self.assertNotIn("run", bad_row)
+        self.assertEqual(wire.call("status", repository="alpha", operation="op-damaged-run"),
+                         {"state": "reconcile", "repository": "alpha"})
+        self.assertEqual(wire.call("dispatch", repository="alpha", operation="op-damaged-run"),
+                         {"state": "reconcile", "repository": "alpha"})
+
+    def test_run_consistency_matrix_surrogate_and_evidence_backup(self):
+        import ledger_copy
+
+        alpha_dir = Path(self.entries[0]["directory"])
+        cur_target = manifest.target(alpha_dir)
+        plan = compile_plan(dict(project="alpha", reason="matrix", profile="Micro", risks=[]), catalog=CATALOG)
+        plan_rev = rt.revision(plan)
+        prior_attempts = [
+            dict(id="first", run="run", plan=plan_rev, step=step, start=3 * i, delivered=3 * i + 1, received=3 * i + 2)
+            for i, step in enumerate(("scope", "spec", "red", "build"))
+        ]
+
+        def make_db(name):
+            p = self.root / f"{name}.db"
+            ctrl = rt.Control(p)
+            mcp_project.bind_repository(p, "client", "harness", "alpha", str(alpha_dir))
+            t = rt.Ticket("client", "harness", "alpha", "worker", "same-op", "run", plan_rev,
+                          cur_target, "test", "route-1", "res-1", "pool")
+            ctrl.register(t)
+            ctrl.publish(t, plan, dict(run="run", plan=plan_rev, target="test", as_of=20,
+                                       covered=list(plan["steps"]), attempts=prior_attempts))
+            ctrl.limit(t, 5)
+            entries = [dict(self.entries[0], db=str(p)), self.entries[1]]
+            return p, ctrl, t, self.connect(entries)
+
+        def seed_launch(db_path, t, state):
+            rows = {
+                "claimed": (t.pool, t.reservation, "claimed", None, None, None),
+                "running": (t.pool, t.reservation, "running", 1, None, None),
+                "pass": (t.pool, t.reservation, "finished", 1, 2, 0),
+                "fail": (t.pool, t.reservation, "finished", 1, 2, manifest.INVALID),
+                "stopped": (t.pool, t.reservation, "stopped", 1, 2, -9),
+                "timeout": (t.pool, t.reservation, "timeout", 1, 2, -9),
+                "historical": (t.pool, t.reservation, "historical", 1, 2, 0),
+                "unused": (None, t.reservation, "unused", None, None, None),
+                "reconcile": (t.pool, t.reservation, "finished", None, 2, 0),
+            }
+            if state == "unprocessed":
+                return
+            pool, res, st, started, finished, code = rows[state]
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute("INSERT INTO launches VALUES(?,?,?,?,?,?,?,?,?)",
+                           (t.namespace, t.actor, t.operation, pool, res, st, started, finished, code))
+
+        def apply_damage(db_path, t, damage):
+            if damage == "none":
+                return
+            with closing(sqlite3.connect(db_path)) as db, db:
+                if damage == "pool":
+                    db.execute("UPDATE launches SET pool='other-pool' WHERE op=?", (t.operation,))
+                elif damage == "reservation":
+                    db.execute("UPDATE launches SET reservation='other-res' WHERE op=?", (t.operation,))
+                elif damage == "code":
+                    db.execute("UPDATE launches SET code=NULL WHERE op=?", (t.operation,))
+                elif damage == "unused_pool":
+                    db.execute("UPDATE launches SET pool='pool' WHERE op=?", (t.operation,))
+                elif damage == "unused_started":
+                    db.execute("UPDATE launches SET started=1 WHERE op=?", (t.operation,))
+                elif damage == "unused_finished":
+                    db.execute("UPDATE launches SET finished=2 WHERE op=?", (t.operation,))
+                elif damage == "unused_code":
+                    db.execute("UPDATE launches SET code=0 WHERE op=?", (t.operation,))
+                else:
+                    raw = json.loads(t.encode())
+                    if damage == "run_missing":
+                        del raw["run"]
+                        encoded = json.dumps(raw, sort_keys=True)
+                    elif damage == "run_surrogate":
+                        encoded = replace(t, run="\ud800").encode()
+                    else:
+                        bad_values = {
+                            "run_int": 5,
+                            "run_list": ["a"],
+                            "run_dict": {"a": 1},
+                            "run_empty": "",
+                            "run_null": None,
+                            "run_padded": " run ",
+                            "run_spaces": "   ",
+                        }
+                        raw["run"] = bad_values[damage]
+                        encoded = json.dumps(raw, sort_keys=True)
+                    db.execute("UPDATE tasks SET ticket=? WHERE op=?", (encoded, t.operation))
+
+        def find_op_row(listed, op):
+            found = [r for g in ("unprocessed", "confirmed", "unresolved") for r in listed[g] if r["operation"] == op]
+            self.assertEqual(len(found), 1, (op, listed))
+            return found[0]
+
+        def assert_utf8_json(payload):
+            encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.assertIsInstance(encoded, bytes)
+
+        states = ("unprocessed", "claimed", "running", "pass", "fail", "stopped", "timeout", "historical", "unused", "reconcile")
+        expected_base_state = {
+            "unprocessed": "unprocessed", "claimed": "claimed", "running": "running",
+            "pass": "finished", "fail": "finished", "stopped": "stopped", "timeout": "timeout",
+            "historical": "historical", "unused": "unused", "reconcile": "reconcile",
+        }
+        damages = (
+            "none", "pool", "reservation", "code",
+            "unused_pool", "unused_started", "unused_finished", "unused_code",
+            "run_int", "run_list", "run_dict", "run_empty", "run_null", "run_surrogate", "run_missing",
+            "run_padded", "run_spaces",
+        )
+        bad_run_non_surrogate = {"run_int", "run_list", "run_dict", "run_empty", "run_null", "run_padded", "run_spaces"}
+        terminal_states = {"pass", "fail", "stopped", "timeout", "historical", "unused"}
+
+        idx = 0
+        for state in states:
+            for damage in damages:
+                # Skip impossible state/damage combinations (documented as N/A in the matrix).
+                if state == "unprocessed" and damage in ("pool", "reservation", "code", "unused_pool", "unused_started", "unused_finished", "unused_code"):
+                    continue
+                if state != "unused" and damage.startswith("unused_"):
+                    continue
+                if state == "unused" and damage in ("pool", "code"):
+                    continue
+                if state in ("claimed", "running") and damage == "code":
+                    continue
+                idx += 1
+                with self.subTest(state=state, damage=damage):
+                    db_path, ctrl, t, wire = make_db(f"mat_{idx}_{state}_{damage}")
+                    seed_launch(db_path, t, state)
+                    apply_damage(db_path, t, damage)
+                    with patch.object(rt.subprocess, "Popen") as spawn:
+                        st = wire.call("status", repository="alpha", operation="same-op")
+                        dp = wire.call("dispatch", repository="alpha", operation="same-op")
+                        listed = wire.call("operations", repository="alpha")
+                        spawn.assert_not_called()
+                    for resp in (st, dp, listed):
+                        assert_utf8_json(resp)
+                    op_row = find_op_row(listed, "same-op")
+
+                    if state == "unprocessed":
+                        if damage == "run_missing":
+                            for resp in (st, dp, op_row):
+                                self.assertEqual(resp["state"], "reconcile")
+                                self.assertNotIn("run", resp)
+                        else:
+                            self.assertEqual(op_row["state"], "unprocessed")
+                            self.assertIn("run", op_row)
+                            self.assertEqual(op_row["run"], "run" if damage == "none" else None)
+                            self.assertEqual(st, {"state": "not_found", "repository": "alpha"})
+                            self.assertNotIn("run", st)
+                            if damage in ("run_list", "run_dict", "run_surrogate"):
+                                self.assertEqual(dp, {"state": "reconcile", "repository": "alpha"})
+                            else:
+                                self.assertEqual(dp, {"state": "held", "reason": "authority", "repository": "alpha"})
+                            self.assertNotIn("run", dp)
+                        continue
+
+                    # All launched states must agree across dispatch, status, and operations on state and run presence/value.
+                    self.assertEqual((st["state"], dp["state"], op_row["state"]),
+                                     (st["state"], st["state"], st["state"]))
+                    self.assertEqual(("run" in st, "run" in dp, "run" in op_row),
+                                     ("run" in st, "run" in st, "run" in st))
+                    if "run" in st:
+                        self.assertEqual((st["run"], dp["run"], op_row["run"]), (st["run"], st["run"], st["run"]))
+
+                    if state == "reconcile":
+                        self.assertEqual(st["state"], "reconcile")
+                        self.assertNotIn("run", st)
+                    elif damage == "run_missing":
+                        self.assertEqual(st["state"], "reconcile")
+                        self.assertNotIn("run", st)
+                    elif damage == "none":
+                        self.assertEqual(st["state"], expected_base_state[state])
+                        self.assertEqual(st["run"], "run")
+                    elif state in ("claimed", "running"):
+                        self.assertEqual(st["state"], state)
+                        if damage in ("pool", "reservation"):
+                            self.assertEqual(st["run"], "run")
+                        else:
+                            self.assertIn("run", st)
+                            self.assertIsNone(st["run"])
+                    elif state in terminal_states:
+                        if damage == "run_surrogate":
+                            self.assertEqual(st["state"], expected_base_state[state])
+                            self.assertIn("run", st)
+                            self.assertIsNone(st["run"])
+                        else:
+                            # pool, reservation, code, unused_*, and non-surrogate invalid run all reconcile without run.
+                            self.assertEqual(st["state"], "reconcile")
+                            self.assertNotIn("run", st)
+
+        # Unchanged responses: unregistered, hidden, wrong actor, wrong repo, location mismatch, and dispatch holds never include run.
+        db_u, ctrl_u, t_u, wire_u = make_db("unchanged")
+        ctrl_u.set_history(t_u, readable=False)
+        for resp in (
+            wire_u.call("status", repository="alpha", operation="no-such-op"),
+            wire_u.call("dispatch", repository="alpha", operation="no-such-op"),
+            wire_u.call("status", repository="alpha", operation="same-op"),
+            wire_u.call("dispatch", repository="alpha", operation="same-op"),
+        ):
+            self.assertEqual(resp, {"state": "not_found", "repository": "alpha"})
+            self.assertNotIn("run", resp)
+        self.assertEqual(wire_u.call("operations", repository="alpha")["unprocessed"], [])
+        other_dir = self.root / "elsewhere_mat"
+        other_dir.mkdir()
+        (other_dir / "manifest.json").write_bytes(b"{}")
+        moved_wire = self.connect([dict(self.entries[0], db=str(db_u), directory=str(other_dir)), self.entries[1]])
+        ctrl_u.set_history(t_u, readable=True)
+        for method, kwargs in (
+            ("status", {"repository": "alpha", "operation": "same-op"}),
+            ("dispatch", {"repository": "alpha", "operation": "same-op"}),
+            ("operations", {"repository": "alpha"}),
+        ):
+            resp = moved_wire.call(method, **kwargs)
+            self.assertEqual(resp, {"state": "held", "reason": "repository", "repository": "alpha"})
+            self.assertNotIn("run", resp)
+        # Budget exhaustion hold also omits run.
+        ctrl_u.grant(t_u, enabled=True, expires=rt.now_ms() + 60000)
+        ctrl_u.limit(t_u, 0)
+        held_budget = wire_u.call("dispatch", repository="alpha", operation="same-op")
+        self.assertEqual(held_budget, {"state": "held", "reason": "budget", "repository": "alpha"})
+        self.assertNotIn("run", held_budget)
+
+        # Mixed ledger with normal and lone-surrogate run tickets: operations() serializes cleanly as UTF-8 JSON.
+        db_mix = self.root / "mixed_surrogate.db"
+        ctrl_mix = rt.Control(db_mix)
+        mcp_project.bind_repository(db_mix, "client", "harness", "alpha", str(alpha_dir))
+        t_ok = rt.Ticket("client", "harness", "alpha", "worker", "op-normal", "run-ok", plan_rev,
+                         cur_target, "test", "route-1", "res-ok", "pool")
+        ctrl_mix.register(t_ok)
+        surrogate_specs = (
+            ("op-sur-unp", "res-s1", None),
+            ("op-sur-clm", "res-s2", ("pool", "claimed", None, None, None)),
+            ("op-sur-run", "res-s3", ("pool", "running", 1, None, None)),
+            ("op-sur-pas", "res-s4", ("pool", "finished", 1, 2, 0)),
+            ("op-sur-stp", "res-s5", ("pool", "stopped", 1, 2, -9)),
+            ("op-sur-unu", "res-s6", (None, "unused", None, None, None)),
+        )
+        for op_name, res_name, launch in surrogate_specs:
+            t_sur = replace(t_ok, operation=op_name, run="\ud800", reservation=res_name)
+            ctrl_mix.register(t_sur)
+            if launch is not None:
+                pool_v, st_v, s_v, f_v, c_v = launch
+                with closing(sqlite3.connect(db_mix)) as db, db:
+                    db.execute("INSERT INTO launches VALUES(?,?,?,?,?,?,?,?,?)",
+                               (t_sur.namespace, t_sur.actor, op_name, pool_v, res_name, st_v, s_v, f_v, c_v))
+        wire_mix = self.connect([dict(self.entries[0], db=str(db_mix)), self.entries[1]])
+        listed_mix = wire_mix.call("operations", repository="alpha")
+        assert_utf8_json(listed_mix)
+        all_rows = {r["operation"]: r for g in ("unprocessed", "confirmed", "unresolved") for r in listed_mix[g]}
+        self.assertEqual(all_rows["op-normal"]["run"], "run-ok")
+        for op_name, _, _ in surrogate_specs:
+            self.assertIn("run", all_rows[op_name])
+            self.assertIsNone(all_rows[op_name]["run"])
+
+        # Evidence backup with bind_repository + damaged observed.data:
+        # (a) ledger_copy.backup fails with ValueError; (b) runtime.transaction + sqlite3.Connection.backup preserves "{broken".
+        db_ev = self.root / "evidence_src.db"
+        ctrl_ev = rt.Control(db_ev)
+        mcp_project.bind_repository(db_ev, "client", "harness", "alpha", str(alpha_dir))
+        t_ev = replace(t_ok, operation="op-ev", reservation="res-ev")
+        ctrl_ev.register(t_ev)
+        with closing(sqlite3.connect(db_ev)) as db, db:
+            db.execute("INSERT INTO observed VALUES(?,?,?,?,?)",
+                       (t_ev.namespace, t_ev.run, t_ev.step, 1, "{broken"))
+        with self.assertRaises(ValueError):
+            ledger_copy.backup(db_ev, self.root / "evidence_archive.zip")
+        backup_db = self.root / "evidence_backup.db"
+        with rt.transaction(db_ev):
+            with (closing(sqlite3.connect(db_ev.resolve().as_uri() + "?mode=ro", uri=True)) as src,
+                  closing(sqlite3.connect(backup_db)) as dst):
+                src.backup(dst)
+        # Mutate source observed row after backup to confirm backup preserved the original damaged evidence.
+        with closing(sqlite3.connect(db_ev)) as db, db:
+            db.execute("UPDATE observed SET seq=2, data='{}' WHERE ns=? AND run=? AND step=?",
+                       (t_ev.namespace, t_ev.run, t_ev.step))
+        with closing(sqlite3.connect(backup_db)) as db:
+            self.assertEqual(
+                db.execute("SELECT seq, data FROM observed WHERE ns=? AND run=? AND step=?",
+                           (t_ev.namespace, t_ev.run, t_ev.step)).fetchone(),
+                (1, "{broken"),
+            )
+            self.assertIsNotNone(db.execute("SELECT directory FROM repository_bindings WHERE ns=?",
+                                            (t_ev.namespace,)).fetchone())
 
 
 if __name__ == "__main__":

@@ -49,6 +49,23 @@ def ready(row, complete):
             and isinstance(ci, dict) and bool(ci) and ci.keys() <= PASSING)
 
 
+def format_waits(items):
+    by_key = {}
+    for w in items or ():
+        if not isinstance(w, dict):
+            continue
+        who, resume = cell(w.get("who")), cell(w.get("resume"))
+        do = w.get("do")
+        action = cell(do) if isinstance(do, str) and do.strip() else None
+        if action == resume:
+            action = None
+        key = (who, resume)
+        if key not in by_key or (action and by_key[key] is None):
+            by_key[key] = action
+    return [f"{who}: {action}（{resume}）" if action else f"{who}: {resume}"
+            for (who, resume), action in by_key.items()]
+
+
 def line(row, complete):
     kind = KINDS.get(row.get("kind"), UNKNOWN)
     review = REVIEWS.get(row.get("review"), UNKNOWN)
@@ -63,7 +80,7 @@ def line(row, complete):
         kind += f"（合流可、{moment(row.get('ready_since_ms'))} から）"
     elif row.get("ready") is True:
         kind += f"（合流可否は{UNKNOWN}）"
-    waits = dict.fromkeys(f"{cell(w.get('who'))}: {cell(w.get('resume'))}" for w in row.get("next") or ())
+    waits = format_waits(row.get("next"))
     return f"| #{cell(row.get('number'))} | {kind} | {review} | {ci} | {'<br>'.join(waits) or UNKNOWN} |"
 
 

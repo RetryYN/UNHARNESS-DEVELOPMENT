@@ -445,8 +445,12 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
             or review.get("unresolved") != []):
         if decision == "pass":
             decision = UNKNOWN
-        wait("作成側" if decision in ("reject", "rejected") else "独立査読者", "現行版の指摘を解消し独立査読に合格")
-    if (not current or record.get("ready") is not True or not SHA.fullmatch(record.get("tree") or "")
+        if decision in ("reject", "rejected") or (
+                isinstance(review.get("unresolved"), list) and bool(review["unresolved"])):
+            wait("作成側", "差戻し・未解決の指摘を解消し現行版で再査読に合格")
+        else:
+            wait("独立査読者", "現行版の独立査読を完了")
+    if (not current or not SHA.fullmatch(record.get("tree") or "")
             or not checks or any(item.get("state") != "passed" or item["ci"]["state"] not in
                 ("passed", "not_in_workflow", "not_triggered", "wrong_environment") for item in checks)):
         wait("検査担当", "現行の基準・対象・予定ツリーで独立検査の判定を確認")
@@ -454,12 +458,21 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
         require(isinstance(record["next"], list) and all(label(x["who"]) and label(x["resume"])
                                                         for x in record["next"]), "next")
         if record.get("ready") is False:
-            waits.extend(record["next"])
+            seen = {(w["who"], w["resume"]): i for i, w in enumerate(waits)}
+            for item in record["next"]:
+                key = (item["who"], item["resume"])
+                if key not in seen:
+                    seen[key] = len(waits)
+                    waits.append(item)
+                elif isinstance(item.get("do"), str) and item["do"].strip() and not waits[seen[key]].get("do"):
+                    waits[seen[key]] = item
     if pr["draft"]:
         wait("作成側", "Draftを解除し再照合")
     require(isinstance(policy.get("holds", {}), dict), "holds")
     if str(n) in policy.get("holds", {}):
         wait("進行役", "操作別の保留記録を再照合")
+    if current and record.get("ready") is not True and not waits:
+        wait("進行役", "照合記録が合流可でない理由を確認")
     return dict(**pr, kind=kind, into=rule.get("into") if kind == "source" else None, before=before, route=path,
                      sources=[dict(number=k, review=v["review"]) for k, v in sources.items()],
                      hold=policy.get("holds", {}).get(str(n)),

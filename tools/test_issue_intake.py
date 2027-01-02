@@ -1271,6 +1271,72 @@ class Integration(unittest.TestCase):
         self.assertCountEqual(rows[83]["ci"], ["design=SUCCESS", "regression=SUCCESS"])
         self.assertEqual(feed.order(snapshot, data, {}, lambda a, b: None)["counts"][feed.UNKNOWN], 9)
 
+    def test_wait_reasons_distinguish_unreviewed_rejected_and_unconfirmed_checks(self):
+        # (1) Unreviewed only: CI passed and tree valid, review missing.
+        self.record.update(ready=False, review=dict(state="missing", records=[], writers_complete=True, unresolved=[]))
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual(row["next"], [dict(who="独立査読者", resume="現行版の独立査読を完了")])
+        self.assertNotIn("検査担当", str(row["next"]))
+        self.assertNotIn("指摘", str(row["next"]))
+
+        # (2) Rejected or unresolved findings only: CI passed and tree valid.
+        for review, evidence in (
+            (dict(state="reject", records=[], writers_complete=True, unresolved=[]), None),
+            (dict(state="pass", writers_complete=True, unresolved=[dict(id="f1")],
+                  records=[dict(state="valid", head=HEAD, result="pass")]), None),
+            (dict(state="pass", writers_complete=True, unresolved=[],
+                  records=[dict(state="valid", head=HEAD, result="pass")]), dict(base=BASE, result="reject")),
+        ):
+            with self.subTest(review=review, evidence=evidence):
+                self.setUp()
+                self.record.update(ready=False, review=review)
+                if evidence is not None:
+                    self.rule["evidence"] = evidence
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["next"], [dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格")])
+                self.assertNotIn("検査担当", str(row["next"]))
+
+        # (3) Unconfirmed checks only: review passed, checks failed/empty or tree missing.
+        for patch_fields in (
+            dict(checks=[dict(state="failed", ci=dict(state="failed"))]),
+            dict(checks=[]),
+            dict(tree=None),
+        ):
+            with self.subTest(patch_fields=patch_fields):
+                self.setUp()
+                self.record.update(ready=False, **patch_fields)
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["next"], [dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認")])
+
+    def test_non_ready_report_still_holds_without_blaming_checks(self):
+        for flag in (False, None, "yes"):
+            with self.subTest(ready_flag=flag):
+                self.setUp()
+                self.record["ready"] = flag
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["next"], [dict(who="進行役", resume="照合記録が合流可でない理由を確認")])
+
+    def test_report_next_deduplicates_matching_wait_and_preserves_do(self):
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            next=[
+                dict(who="独立査読者", resume="現行版の独立査読を完了"),
+                dict(who="独立査読者", do="現行版を独立に判定", resume="現行版の独立査読を完了"),
+                dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件"),
+            ],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual(row["next"], [
+            dict(who="独立査読者", do="現行版を独立に判定", resume="現行版の独立査読を完了"),
+            dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件"),
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

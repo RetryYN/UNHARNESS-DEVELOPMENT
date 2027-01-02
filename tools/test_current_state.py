@@ -145,6 +145,45 @@ class Render(unittest.TestCase):
             paths[1].write_text("{}", encoding="utf-8")
             self.assertEqual(subprocess.run(run, capture_output=True).returncode, 2)
 
+    def test_wait_rendering_preserves_do_and_deduplicates_same_who_resume(self):
+        import issue_intake
+        row = dict(number=7, kind="candidate", ready=False, review="missing", ci={"passed": 2},
+                   next=[
+                       dict(who="claude", resume="対象SHA付きの合格と未解決0件"),
+                       dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件"),
+                       dict(who="進行役", do="確認する", resume="確認する"),
+                       dict(who="検査担当", do="a|b <x> @y", resume="再確認"),
+                   ])
+        text = render(intake(pulls=[row]))
+        self.assertIn(
+            "| #7 | 個別候補 | 合格なし | passed 2 | claude: independent_review（対象SHA付きの合格と未解決0件）"
+            "<br>進行役: 確認する<br>検査担当: a\\|b &lt;x> &#64;y（再確認） |",
+            text,
+        )
+
+        b_sha, h_sha, t_sha = "a" * 40, "b" * 40, "c" * 40
+        repo = "RetryYN/UNHARNESS-DEVELOPMENT"
+        snap = dict(repo=repo, base=b_sha, pulls=[dict(
+            number=262, head=h_sha, draft=False, branch="feat/x", target="main",
+            owner=repo, updated="2027-01-02T04:00:00Z")])
+        pol = dict(repo=repo, rules=[dict(number=262, kind="candidate", head=h_sha)])
+        rep = dict(taken_at="2027-01-02T04:01:00Z", base=b_sha, pulls=[dict(
+            pr=262, state="OPEN", base=b_sha, head=h_sha, draft=False, tree=t_sha, ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            checks=[dict(name="design", state="passed", ci=dict(state="passed")),
+                    dict(name="regression", state="passed", ci=dict(state="passed"))],
+            next=[dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件")],
+        )])
+        ordered = issue_intake.order(snap, pol, rep, contains=lambda a, b: False)
+        combined = render(dict(status="ok", integration=ordered, timing=dict(report_ms=1798862460000)))
+        self.assertIn(
+            "| #262 | 個別候補 | 合格なし | passed 2 | 独立査読者: 現行版の独立査読を完了"
+            "<br>claude: independent_review（対象SHA付きの合格と未解決0件） |",
+            combined,
+        )
+        self.assertNotIn("検査担当", combined)
+        self.assertNotIn("指摘を解消", combined)
+
 
 if __name__ == "__main__":
     unittest.main()

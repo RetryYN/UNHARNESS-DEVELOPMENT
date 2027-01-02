@@ -20,13 +20,13 @@ let floor;
 const sessions = new WeakMap();
 let serial = 0;
 // A trusted host may pass one shared createReplies instance. The stock route is read-only.
-export function Uncode({route, blocked, offline, failure, replies = null}) {
+export function Uncode({route, blocked, offline, failure, replies = null, tripFor}) {
   const active = useRef(null);
   const selected = route?.environmentId === key.environmentId && route.threadId === key.threadId;
   useLayoutEffect(() => () => {
     active.current?.close();
     active.current = null;
-  }, [replies]);
+  }, [replies, tripFor]);
   useLayoutEffect(() => {
     if (!selected || failure || blocked) {
       active.current?.close(selected ? failure : undefined);
@@ -74,7 +74,7 @@ export function Uncode({route, blocked, offline, failure, replies = null}) {
         ledger:state.snapshot && Option.getOrUndefined(state.snapshot)?.eventLogId,
         shells:row ? [row] : []};
     });
-    active.current = followPanel(mountPanel(document.body, key, {replies}), key, {
+    active.current = followPanel(mountPanel(document.body, key, {replies, tripFor}), key, {
       offline, floor, onBoundary:boundary => { floor = boundary; },
       watchConnection:notify => appAtomRegistry.subscribe(connection, result => {
         if (AsyncResult.isInitial(result)) return notify(undefined);

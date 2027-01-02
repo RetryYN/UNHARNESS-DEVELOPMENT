@@ -104,6 +104,18 @@ permits[operation] = replace(
 - `left` は止める直前に残っていた子孫の数です。Windows ではコンソールの補助プロセスも含みます。
 - サービスや別の常駐プロセスに起動を依頼した処理は子孫に含まれず、停止と残存確認の対象外です。
 
+作成の後に査読を続ける場合は、作業ごとに `launch` を順に呼びます。`stdin` は依頼文のファイルです。
+
+```python
+runs = Runs(arm / "runs.sqlite", arm / "out", judge)  # 保存先のフォルダは先に作る
+def item(task):
+    made = runs.launch(f"{task}/author/0", "claude", author_cmd, 1200, stdin=request[task], cwd=work[task])
+    return made if made["state"] != "answered" else runs.launch(
+        f"{task}/review/0", "codex", review_cmd, 900, stdin=review[task], cwd=copy[task])
+with ThreadPoolExecutor(3) as lanes:
+    found = list(lanes.map(item, tasks))
+```
+
 ## 記録を採点する
 
 `python3 -B tools/trial_record.py PLAN.json SOURCES.json` は、実行・入力・CI・査読・合流・受領の原本の記録（時差付き ISO 8601）を `OBSERVATIONS` の形式に変換します。入力の形は[合成例](../../tools/test_trial_record.py)を参照してください。確認できない依頼は `complete` を偽にし、`reasons` に理由コードを残します。`github_offset_us` には、GitHub の時刻から記録側の時刻を引いた差の範囲をマイクロ秒で入れます。試行の前後に GitHub へ書き込み、その直前と直後の手元の時刻で挟んで測ります。GitHub の時刻は秒未満が切り捨てられるため、この差の範囲に1秒を加えた区間として扱います。着手・査読判定・査読期限・受領のどれかがその区間に重なる依頼は、前後を推定せず保留します。最初の着手より前に始まった CI や査読も保留します。採点はこの出力を次の採点器に渡します。

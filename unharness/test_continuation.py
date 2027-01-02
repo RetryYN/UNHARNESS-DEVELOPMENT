@@ -382,7 +382,7 @@ class Operations(unittest.TestCase):
                     self.assertEqual(work._view(db, {"state": "held", "reason": "review_question"}),
                                      {"state": "reconcile"})
 
-        # (d) Real sqlite3.OperationalError through plan_gap (no mocking) propagates out of status().
+        # (d) Real sqlite3.OperationalError through plan_gap and _context (no mocking) propagates out.
         work = self.prepare()
         with patch.dict(rt.COMMANDS, integrate=("-c", "pass")):
             self.assertEqual(
@@ -393,6 +393,9 @@ class Operations(unittest.TestCase):
             db.execute("DROP TABLE plans")
         with self.assertRaises(rt.sqlite3.OperationalError):
             work.status("local-op")
+        with rt.transaction(self.db) as db:
+            with self.assertRaises(rt.sqlite3.OperationalError):
+                work._view(db, {"state": "held", "reason": "review_question"})
 
         # (e) After a scope-v1 finish, invalid UTF-8 in observed.data returns reconcile (distinct from DB errors).
         work = self.prepare()

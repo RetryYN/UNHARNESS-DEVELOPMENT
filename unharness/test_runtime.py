@@ -1746,33 +1746,44 @@ class DeepNestingIsolation(unittest.TestCase):
                     res = rec.dispatch("op-utf16")
                 self.assertEqual((res["state"], res.get("code")), ("finished", 0), res)
 
-        with self.subTest(encoding="UTF-16le-invalid-surrogate"), tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "utf16-bad.db"
-            conn = r.sqlite3.connect(path)
-            conn.execute("PRAGMA encoding='UTF-16le'")
-            conn.execute("CREATE TABLE seed(id INTEGER)")
-            conn.commit()
-            conn.close()
-            ctrl = r.Control(path)
-            plan = {"plan": "p-u16-bad"}
-            snap = {"run": "r-u16-bad", "plan": r.revision(plan), "as_of": 1}
-            t = r.Ticket("tenant", "terms", "project", "worker", "op-u16-bad", "r-u16-bad",
-                         r.revision(plan), "base", "test", "route-1", "res-u16-bad", "pool")
-            ctrl.register(t)
-            ctrl.publish(t, plan, snap)
-            ctrl.grant(t, enabled=True, expires=r.now_ms() + 60000)
-            ctrl.limit(t, 1)
-            with r.transaction(path) as db:
-                # Lone high surrogate 0xD800 inside a JSON string: valid if replaced, rejected under strict decode.
-                bad_u16 = '{"plan":"'.encode("utf-16-le") + b"\x00\xd8" + '"}'.encode("utf-16-le")
-                db.execute("UPDATE plans SET contract=CAST(? AS TEXT) WHERE ns=? AND run=?",
-                           (bad_u16, t.namespace, t.run))
-            rec = r.Receiver(path, "tenant", "terms", "project", "worker",
-                             verify=lambda: "base", commands={"test": ("-c", "pass")})
-            with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
-                self.assertEqual(rec.dispatch("op-u16-bad"), {"state": "reconcile"})
-            with r.transaction(path) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
+        for enc, codec, kind, bad_surrogate in (
+            ("UTF-16le", "utf-16-le", "high-D800", b"\x00\xd8"),
+            ("UTF-16le", "utf-16-le", "low-DC00", b"\x00\xdc"),
+            ("UTF-16be", "utf-16-be", "high-D800", b"\xd8\x00"),
+            ("UTF-16be", "utf-16-be", "low-DC00", b"\xdc\x00"),
+        ):
+            with self.subTest(encoding=f"{enc}-{kind}"), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"{enc}-{kind}-bad.db"
+                conn = r.sqlite3.connect(path)
+                conn.execute(f"PRAGMA encoding='{enc}'")
+                conn.execute("CREATE TABLE seed(id INTEGER)")
+                conn.commit()
+                conn.close()
+                ctrl = r.Control(path)
+                plan = {"plan": f"p-{enc}-{kind}-bad"}
+                snap = {"run": f"r-{enc}-{kind}-bad", "plan": r.revision(plan), "as_of": 1, "note": "Z"}
+                t = r.Ticket("tenant", "terms", "project", "worker", f"op-{enc}-{kind}-bad", f"r-{enc}-{kind}-bad",
+                             r.revision(plan), "base", "test", "route-1", f"res-{enc}-{kind}-bad", "pool")
+                ctrl.register(t)
+                ctrl.publish(t, plan, snap)
+                ctrl.grant(t, enabled=True, expires=r.now_ms() + 60000)
+                ctrl.limit(t, 1)
+                # Patch the stored UTF-16 TEXT marker in place with a lone high (U+D800) or low (U+DC00) surrogate:
+                # errors="replace" or selective surrogate filtering would still parse valid snap JSON, while strict decode reconciles.
+                needle = '"note":"Z"'.encode(codec)
+                patched = '"note":"'.encode(codec) + bad_surrogate + '"'.encode(codec)
+                raw_db = path.read_bytes()
+                if needle not in raw_db:
+                    needle = '"note": "Z"'.encode(codec)
+                    patched = '"note": "'.encode(codec) + bad_surrogate + '"'.encode(codec)
+                self.assertEqual(raw_db.count(needle), 1)
+                path.write_bytes(raw_db.replace(needle, patched, 1))
+                rec = r.Receiver(path, "tenant", "terms", "project", "worker",
+                                 verify=lambda: "base", commands={"test": ("-c", "pass")})
+                with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                    self.assertEqual(rec.dispatch(t.operation), {"state": "reconcile"})
+                with r.transaction(path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
 
         # (b) BLOB plans (UTF-8, UTF-8 with BOM, UTF-16) keep pre-change compatibility.
         for col in ("contract", "snap"):
@@ -1788,18 +1799,38 @@ class DeepNestingIsolation(unittest.TestCase):
                         res = rec.dispatch(bad.operation)
                     self.assertEqual((res["state"], res.get("code")), ("finished", 0), res)
 
-        # (c) Strict decode rejects invalid UTF-8 even inside a JSON string value, and rejects NULL/int contract.
-        with self.subTest(strict_utf8_in_snap=True), tempfile.TemporaryDirectory() as tmp:
-            path, _, bad, _, rec = self._setup_ledger(tmp)
-            with r.transaction(path) as db:
-                # If decoded with errors="replace", snap remains valid JSON with matching run/plan and would finish.
-                raw_snap = (f'{{"run":"{bad.run}","plan":"{bad.plan}","as_of":1,"note":"').encode("utf-8") + b"\xff" + b'"}'
-                db.execute("UPDATE plans SET snap=CAST(? AS TEXT) WHERE ns=? AND run=?",
-                           (raw_snap, bad.namespace, bad.run))
-            with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
-                self.assertEqual(rec.dispatch(bad.operation), {"state": "reconcile"})
-            with r.transaction(path) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
+        # (c) Strict decode rejects invalid UTF-8 and UTF-8 encoded surrogates even inside JSON strings, and rejects NULL.
+        for label, bad_bytes in (
+            ("invalid_byte_ff", b"\xff"),
+            ("encoded_surrogate_eda080", b"\xed\xa0\x80"),
+        ):
+            with self.subTest(strict_utf8_in_snap=label), tempfile.TemporaryDirectory() as tmp:
+                path, _, bad, _, rec = self._setup_ledger(tmp)
+                with r.transaction(path) as db:
+                    # errors="replace" or "surrogatepass" would parse valid snap JSON and finish; strict decode reconciles.
+                    raw_snap = (f'{{"run":"{bad.run}","plan":"{bad.plan}","as_of":1,"note":"').encode("utf-8") + bad_bytes + b'"}'
+                    db.execute("UPDATE plans SET snap=CAST(? AS TEXT) WHERE ns=? AND run=?",
+                               (raw_snap, bad.namespace, bad.run))
+                with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                    self.assertEqual(rec.dispatch(bad.operation), {"state": "reconcile"})
+                with r.transaction(path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
+
+        # (e) Non-scope-v1 tickets are unaffected by missing or damaged observed table/rows.
+        for label, sql in (
+            ("missing_observed_table", "DROP TABLE observed"),
+            ("damaged_observed_row", None),
+        ):
+            with self.subTest(non_scope_observed=label), tempfile.TemporaryDirectory() as tmp:
+                path, _, bad, _, rec = self._setup_ledger(tmp)
+                with r.transaction(path) as db:
+                    if sql is None:
+                        db.execute("INSERT INTO observed VALUES(?,?,?,1,'{')", (bad.namespace, bad.run, bad.step))
+                    else:
+                        db.execute(sql)
+                with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                    res = rec.dispatch(bad.operation)
+                self.assertEqual((res["state"], res.get("code")), ("finished", 0), res)
 
         for label, sql, param in (
             ("contract_null", "UPDATE plans SET contract=NULL WHERE ns=? AND run=?", ()),

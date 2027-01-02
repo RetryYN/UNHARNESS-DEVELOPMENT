@@ -44,6 +44,33 @@ class Observation(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.first_parents([r for r in parents if r["n"] != 119])
 
+    def test_only_start_moves_and_wait_is_never_counted_twice(self):
+        parents = s.read("parents.json")
+        original = deepcopy(self.start)
+        for answer, gain in (("03:59:59", 0), ("04:00:00", 0), ("04:00:01", 1), ("04:05:00", 300)):
+            trial = deepcopy(original)
+            trial["episode"]["waited_until"] = "2030-01-01T" + answer + "Z"
+            x = s.wait_sensitivity(trial, parents)
+            self.assertEqual(x["overlap_adjusted_s"], gain)
+            self.assertEqual(x["before_previous_merge_s"] + gain, x["wait_s"])
+            self.assertEqual(s.sec(x["gate_start"]) - s.sec(x["shifted_start"]), gain)
+            self.assertEqual(s.sec(x["shifted_merge"]) - s.sec(x["shifted_start"]), x["fixed_service_s"])
+            self.assertEqual(s.sec(parents[-1]["merged"]) - s.sec(x["shifted_merge"]), gain)
+            self.assertIsNone(x["actual_speed_gain"])
+        self.assertEqual(self.start, original)
+
+    def test_parent_dates_and_episode_must_match(self):
+        for pos in (-1, -2):
+            for key in ("created", "merged"):
+                parents = s.read("parents.json")
+                parents[pos][key] = s.iso(s.sec(parents[pos][key]) + 1)
+                with self.assertRaisesRegex(ValueError, "parent time"):
+                    s.wait_sensitivity(self.start, parents)
+        parents = s.read("parents.json")
+        parents[0]["n"] = parents[-1]["n"]
+        with self.assertRaisesRegex(ValueError, "duplicate parent"):
+            s.wait_sensitivity(self.start, parents)
+
     def test_prospective_sample(self):
         x = s.report(self.start, self.samples)["observations"]
         self.assertEqual(x[0]["merged"], [])

@@ -1970,6 +1970,30 @@ class DevelopmentGUI(unittest.TestCase):
         self.assertTrue(failed)
         self.assertEqual(reasons["observe.1"], "dead: request disabled")
 
+    def test_expiry_recheck_handles_deleted_request_key_error(self):
+        self.first_build({"test.1": "test"})
+        self.start_check()
+        self.live["expires"] = self.g.now + 1
+        self.save()
+        judge = dev.judge
+        deleted = False
+
+        def delayed(host):
+            nonlocal deleted
+            result = judge(host)
+            if not deleted:
+                deleted = True
+                self.g.now = self.live["expires"]
+                del self.data["live"]["A"]
+                self.save()
+            return result
+
+        with patch.object(dev, "judge", delayed):
+            reasons = {r["operation"]: r["reason"] for r in self.g.host.holds()}
+        self.assertTrue(deleted)
+        self.assertIn("observe.1", reasons)
+        self.assertNotEqual(reasons["observe.1"], "dead: request expired")
+
     def test_expiry_does_not_replace_a_hold(self):
         self.first_build({"test.1": "test"})
         held = self.start_check()

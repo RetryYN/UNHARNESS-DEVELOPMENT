@@ -111,7 +111,7 @@ class ProjectReceiver(runtime.Receiver):
                 db.execute("BEGIN")
                 runtime.check_pair(db)
                 return self._receipt(db, operation)
-        except (sqlite3.Error, OSError, TypeError, ValueError, KeyError):
+        except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, RecursionError):
             return {"state": "reconcile"}
 
     def operations(self):
@@ -132,7 +132,7 @@ class ProjectReceiver(runtime.Receiver):
                         if receipt and receipt["state"] == "not_found":
                             continue  # As hidden as in status, even when its registration is damaged.
                         target = json.loads(row["ticket"])["target"]
-                    except (TypeError, ValueError, KeyError):
+                    except (TypeError, ValueError, KeyError, RecursionError):
                         # One damaged registration must not hide the others.
                         receipt, target = {"state": "reconcile"}, None
                     if receipt is None:

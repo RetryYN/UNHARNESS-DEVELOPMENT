@@ -258,8 +258,24 @@ class Relay(unittest.TestCase):
         self.assertEqual(statements.count("BEGIN IMMEDIATE"), 1)
         self.assertEqual(statements.count("COMMIT"), int(commit))
 
+    def assert_unsettled_on_save_error(self, action, phase):
+        import gui_relay
+        with (patch.object(gui_relay, "settle_in", wraps=gui_relay.settle_in) as settle,
+              patch.object(gui_relay, "_save", side_effect=RuntimeError("save failed")),
+              self.assertRaises(RuntimeError)):
+            action()
+        self.assertEqual(settle.call_count, 1)
+        self.assertEqual(self.host.status("one")["phase"], phase)
+        with transaction(self.path) as db:
+            self.assertIsNone(db.execute("SELECT settled FROM portions").fetchone()[0])
+
     def test_gui_lock_before_booking_and_commit(self):
         import gui_relay
+        self.current = False
+        with self.assertRaisesRegex(ValueError, "unconfirmed assignment"):
+            self.offer()
+        self.current = True
+        self.assertEqual(self.booking_rows(), (0, 0, 0))
         for commit in (False, True):
             with self.subTest(commit=commit), patch.object(gui_relay, "place_in", wraps=gui_relay.place_in) as place:
                 self.gui_busy(self.offer, commit=commit)
@@ -269,6 +285,15 @@ class Relay(unittest.TestCase):
         self.offer()
         self.assertEqual(self.booking_rows(), (1, 1, 1))
         self.assertNotIn("run", self.host.status("one"))
+        worker = self.ui["ag"]
+        worker.ack(worker.listen()[0]["seq"])
+        for commit in (False, True):
+            with self.subTest(start_commit=commit), patch.object(gui_relay, "_save", wraps=gui_relay._save) as save:
+                self.gui_busy(lambda: worker.start("one", 1, "tree1", "q1"), commit=commit)
+                self.assertEqual(save.call_count, int(commit))
+            self.assertEqual(self.host.status("one")["phase"], "acknowledged")
+            self.assertNotIn("run", self.host.status("one"))
+        self.assertTrue(worker.start("one", 1, "tree1", "q1")["start"])
 
     def test_gui_lock_switch_and_expiry_rollback(self):
         import gui_relay
@@ -286,6 +311,7 @@ class Relay(unittest.TestCase):
                 self.assertEqual(self.host.status("one")["phase"], "offered")
                 with transaction(self.path) as db:
                     self.assertIsNone(db.execute("SELECT settled FROM portions").fetchone()[0])
+            self.assert_unsettled_on_save_error(action, "offered")
             self.now = BRIEF.deadline
         for _ in range(2):
             self.assertEqual(self.host.expire("one", 1, unused_proof="unused"), "expired")
@@ -307,6 +333,7 @@ class Relay(unittest.TestCase):
             self.assertEqual(self.host.status("one")["phase"], "started")
             with transaction(self.path) as db:
                 self.assertIsNone(db.execute("SELECT settled FROM portions").fetchone()[0])
+        self.assert_unsettled_on_save_error(stop, "started")
         for _ in range(2):
             self.assertEqual(stop(), "stopped")
         with transaction(self.path) as db:
@@ -330,6 +357,7 @@ class Relay(unittest.TestCase):
             self.assertEqual(self.host.status("one")["phase"], "submitted")
             with transaction(self.path) as db:
                 self.assertIsNone(db.execute("SELECT settled FROM portions").fetchone()[0])
+        self.assert_unsettled_on_save_error(confirm, "submitted")
         for _ in range(2):
             self.assertEqual(confirm(), "confirmed")
         with transaction(self.path) as db:
@@ -717,6 +745,30 @@ class Relay(unittest.TestCase):
         worker.ack(seq)
         with self.assertRaisesRegex(ValueError, "not ready"):
             worker.start("one", 1, "tree1", "q1")
+
+    def test_peer_expiry_is_not_a_transfer(self):
+        self.offer()
+        worker = self.ui["ag"]
+        seq = worker.listen()[0]["seq"]
+        worker.ack(seq)
+        with transaction(self.path) as db:
+            db.execute("UPDATE gui_peers SET expires=200")
+        self.assertGreater(self.host.status("one")["expires"], 201)
+        for at in (199, 200, 201):
+            self.now = at
+            for retry in (lambda: self.source.send("one", 1), lambda: worker.ack(seq)):
+                if at < 200:
+                    retry()
+                else:
+                    with self.assertRaisesRegex(ValueError, "inactive connection"):
+                        retry()
+        self.now = 150
+        worker = Session(self.reopen(), worker.peer)
+        first = worker.start("one", 1, "tree1", "q1")
+        self.assertTrue(first["start"])
+        again = worker.start("one", 1, "tree1", "q1")
+        self.assertFalse(again["start"])
+        self.assertEqual(first["run"], again["run"])
 
     def test_retry_expiry_send_offered(self):
         self.check_retry_expiry(True, False)

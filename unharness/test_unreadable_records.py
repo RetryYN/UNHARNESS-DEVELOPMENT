@@ -188,6 +188,26 @@ class Unreadable(Case):
         if held is not None:
             self.assertEqual(rows, [dict(operation="b", generation=1, reason=UNREADABLE)] if held else [])
 
+    def test_status_requires_a_complete_assignment(self):
+        self.offer("b")
+        seq, = [m["seq"] for m in self.worker.listen() if m["operation"] == "b"]
+        self.worker.ack(seq)
+        original = self.raw()
+        for value in (None, {}, "bad", []):
+            job = json.loads(original)
+            if value is None:
+                del job["brief"]
+            else:
+                job["brief"] = value
+            self.put(json.dumps(job))
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "incomplete assignment"):
+                self.reopen().status("b")
+            self.check([self.worker], held=True)
+            self.assertNotIn("b", [row["operation"] for row in self.worker.active()])
+            self.assertEqual(self.host.status("a")["phase"], "offered")
+        self.put(original)
+        self.assertEqual(self.host.status("b")["phase"], "acknowledged")
+
     def test_any_missing_or_replaced_field_hides_no_other_work(self):
         """Every field, in each phase that reads different ones, also through the live stdio binding."""
         task = self.offer("b")

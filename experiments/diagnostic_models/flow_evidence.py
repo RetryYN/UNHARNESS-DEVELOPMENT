@@ -43,6 +43,8 @@ def reconcile(records):
             states[key] = "hold:missing current ID"
         elif any(not _same(row.get(k), reference[k]) for k in ("target", "revision", "conditions")):
             states[key] = "hold:wrong or missing conditions"
+        elif any(not _same(row.get(k), reference[k]) for k in ("origin", "unverified")):
+            states[key] = "hold:wrong or missing scope"
         elif type(row.get("observed")) is not dict or not row["observed"]:
             states[key] = "hold:no observation"
         elif not _same(row["observed"], reference["observed"]):

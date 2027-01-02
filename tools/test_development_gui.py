@@ -2630,6 +2630,23 @@ class DevelopmentGUI(unittest.TestCase):
 
         with closing(sqlite3.connect(self.g.path)) as db:
             good, = db.execute("SELECT data FROM gui_jobs WHERE operation='A-scope'").fetchone()
+        for field in ("brief", "scope", "phase", "wrong-type"):
+            job = json.loads(good)
+            if field == "wrong-type":
+                job["brief"] = []
+            elif field == "scope":
+                del job["brief"]["scope"]
+            else:
+                del job[field]
+            job["operation"] = "B-scope"
+            put(json.dumps(job))
+            with self.subTest(field=field):
+                held = {row["operation"]: row["reason"] for row in self.g.host.holds()}
+                for op in ("B-scope", "C-scope"):
+                    self.assertIn("A-scope generation 1", held[op])
+                    self.assertIn("brief" if field == "wrong-type" else field, held[op])
+        put(good)
+        self.assertEqual(self.g.host.holds(), [dead])
         for raw in ("{", b"\xff", json.dumps({k: v for k, v in json.loads(good).items() if k != "brief"})):
             with self.subTest(raw=raw[:9]):
                 put(raw)

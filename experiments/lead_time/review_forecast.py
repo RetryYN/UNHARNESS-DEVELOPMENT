@@ -7,7 +7,7 @@ import json
 from math import isfinite
 from pathlib import Path
 
-from measure import phase_times, timestamp
+from measure import PHASES, phase_times, timestamp
 
 MODEL = "first-review/v1"
 CONTEXT = ("target", "revision", "environment")
@@ -90,6 +90,42 @@ def predict(terms, fixed_at, *, replay=False):
                 terms=deepcopy(terms), forecast=forecast)
 
 
+def observed_times(observed, begin, end):
+    """Keep round evidence separate from the union of observed wall time."""
+    if "rounds" not in observed:
+        return phase_times(observed.get("phases", {}), begin, end)
+    rounds = observed["rounds"]
+    if "phases" in observed or not isinstance(rounds, list) or not rounds:
+        raise ValueError("supply either phases or a nonempty list of rounds")
+    seen = set()
+    rows = []
+    combined = {name: [] for name in PHASES}
+    missing = set()
+    for item in rounds:
+        pr, attempt, head = item["pr"], item["attempt"], item["head"]
+        if (any(type(n) is not int or n < 1 for n in (pr, attempt))
+                or not isinstance(head, str) or not head.strip() or (pr, attempt) in seen):
+            raise ValueError("expected a unique PR and attempt with a revision")
+        seen.add((pr, attempt))
+        phases = item["phases"]
+        if not isinstance(phases, dict) or any(
+                spans is not None and (not isinstance(spans, list) or any(
+                    not isinstance(pair, list) or len(pair) != 2 for pair in spans))
+                for spans in phases.values()):
+            raise ValueError("expected phase intervals or null")
+        report = phase_times(phases, begin, end)
+        rows.append(dict(pr=pr, attempt=attempt, head=head, **report))
+        missing.update(report["missing"])
+        for name, spans in phases.items():
+            combined[name].extend(spans or [])
+    total = phase_times(combined, begin, end)
+    total["missing"] = [name for name in PHASES if name in missing]
+    for name in missing:
+        total["by_phase_seconds"][name] = None
+    total["rounds"] = rows
+    return total
+
+
 def feedback(frozen, observed):
     if frozen["model"] != MODEL:
         raise ValueError("unsupported forecast model")
@@ -147,7 +183,7 @@ def feedback(frozen, observed):
     return dict(step="feedback", model=frozen["model"], kind=frozen["kind"], fixed_at=frozen["fixed_at"],
                 scope={k: deepcopy(terms[k]) for k in (*CONTEXT, "window")},
                 missing_context=missing, differences=differences, metrics=rows, effects=effects,
-                followups=followups, phases=phase_times(observed.get("phases", {}), begin, end)
+                followups=followups, phases=observed_times(observed, begin, end)
                 if "window" not in missing and "window" not in differences else None)
 
 

@@ -83,6 +83,37 @@ class ReviewForecast(unittest.TestCase):
         with self.assertRaises(ValueError):
             feedback(frozen, observation(frozen, as_of=at(34)))
 
+    def test_rounds_keep_rechecks_and_partial_evidence(self):
+        frozen = predict(terms(), at(1))
+        rounds = [
+            dict(pr=8, attempt=1, head="a", phases=dict(review=[[at(2), at(10)]],
+                 rework=[[at(10), at(14)]], ci=[[at(8), at(12)]])),
+            dict(pr=8, attempt=2, head="b", phases=dict(review=[[at(15), at(20)]],
+                 rework=[], ci=[[at(13), at(15)]])),
+            dict(pr=9, attempt=1, head="c", phases=dict(review=[[at(16), at(21)]],
+                 rework=None, ci=[[at(14), at(18)]]))]
+        source = observation(frozen, rounds=rounds)
+        before = deepcopy(source)
+        report = feedback(frozen, source)["phases"]
+        self.assertEqual(source, before)
+        self.assertEqual(report["by_phase_seconds"]["review"], 11 * 60)
+        self.assertEqual(report["by_phase_seconds"]["ci"], 9 * 60)
+        self.assertIsNone(report["by_phase_seconds"]["rework"])
+        self.assertEqual(report["covered_seconds"], 16 * 60)
+        self.assertEqual(report["unclassified_seconds"], 14 * 60)
+        self.assertEqual([r["by_phase_seconds"]["rework"] for r in report["rounds"]], [240, 0, None])
+        self.assertEqual([r["head"] for r in report["rounds"]], ["a", "b", "c"])
+
+    def test_rounds_reject_ambiguous_evidence(self):
+        frozen = predict(terms(), at(1))
+        row = dict(pr=1, attempt=1, head="a", phases={})
+        for changes in (dict(rounds=[]), dict(rounds=[row], phases={}),
+                        dict(rounds=[row, dict(row, head="b")]),
+                        dict(rounds=[dict(row, attempt=True)]), dict(rounds=[dict(row, head="")]),
+                        dict(rounds=[dict(row, phases={"review": {}})])):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                feedback(frozen, observation(frozen, **changes))
+
     def test_phase_clock_counts_coverage_and_overlaps_once(self):
         frozen = predict(terms(), at(1))
         phases = dict(review_wait=[[at(2), at(15)]], review=[[at(15), at(25)]],

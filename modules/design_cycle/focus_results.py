@@ -45,7 +45,10 @@ def assignments(items, target, packs, key):
 
 def sound(row, task):
     """A row about a current test repeats its assignment and reports one possible stage."""
-    return (row.keys() == ROW and task.items() <= row.items() and text(row["run"])
+    fields = row.keys()
+    routed = (fields == ROW | {"return_to"} and row.get("match") is False
+              and row["return_to"] in ("implementation", "design", "observe", "unknown"))
+    return ((fields == ROW or routed) and task.items() <= row.items() and text(row["run"])
             and (row["state"] == "running" and row["observed"] is None and row["match"] is None
                  or row["state"] == "observed" and isinstance(row["observed"], str) and row["observed"].strip()
                  and type(row["match"]) in (bool, type(None)))
@@ -59,6 +62,9 @@ def status(rows):
     done = [row for row in rows if row["state"] == "observed"]
     verdicts = {row["match"] for row in done} - {None}
     if len({row["run"] for row in rows}) > 1 or len({row["observed"] for row in done}) > 1 or len(verdicts) > 1:
+        return "held"
+    routes = {row["return_to"] for row in done if row.get("return_to") and row["return_to"] != "unknown"}
+    if len(routes) > 1:
         return "held"
     if not done:
         return "running"
@@ -91,6 +97,7 @@ def settle(items, rows, target, packs, key):
             if row["match"] is not None and row["expect"] != expect[row["id"]]:
                 reason = "changed-expectation"  # The judgment is void. The observation still happened.
                 row = row | {"match": None, "expect": None}
+                row.pop("return_to", None)
             found.setdefault(row["id"], []).append(row)
         if reason:
             ignored.setdefault(reason, set()).add(content)  # A resent row is the same row.
@@ -98,7 +105,15 @@ def settle(items, rows, target, packs, key):
         for t in item["focus"]:
             t["execution"] = status(found.get(t["id"], [])) if t["expect"] else "undecided"
             if t["execution"] not in ("matched", "undecided"):  # The requirement already has the undecided ones.
-                item["feedback"].append(dict(step="observe", reason=t["id"] + " " + t["execution"], action=t["action"]))
+                entry = dict(step="observe", reason=t["id"] + " " + t["execution"], action=t["action"])
+                if t["execution"] == "mismatch":
+                    judgments = [r for r in found[t["id"]] if r["match"] is False]
+                    # status has already excluded conflicting runs, observations and destinations.
+                    route = next((r["return_to"] for r in judgments
+                                  if r.get("return_to", "unknown") != "unknown"), "unknown")
+                    row = judgments[0]
+                    entry.update(step=route, run=row["run"], observed=row["observed"], expect=t["expect"])
+                item["feedback"].append(entry)
         # A matched test leaves nothing to do, so its proposal is no longer carried either.
         done = tuple(t["id"] + " " for t in item["focus"] if t["execution"] == "matched")
         item["feedback"] = [row for row in item["feedback"] if not row["reason"].startswith(done)]

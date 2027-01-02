@@ -276,6 +276,7 @@ class TrialRun(unittest.TestCase):
                 new = self.submit(trial, "new", "x", MARK, self.at / "new")
                 until(lambda: trial.runs[0].pending and trial.runs[1].waits)
                 self.assertEqual((name == "blind", False), (trial.runs[0].slot, trial.runs[1].slot))
+                self.assertFalse(trial.runs[1].turn.is_set())
                 self.assertEqual("answered", self.submit(trial, "other", "y").result(30)["state"])
                 self.assertFalse(new.done() or first.done())
                 self.go.set()
@@ -382,6 +383,11 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 if end == math.inf:  # Neither early nor late.
                     self.assertEqual([5 if created == 5 else 10], kills)
 
+        for now, expected in (4.999, None), (5, "not_started"):  # The last check before a start.
+            run = SimpleNamespace(family="x", start_by=5, row={})
+            with mock.patch.object(trial_run, "monotonic", lambda: now):
+                self.assertEqual(expected, trial_run.Trial._refused(SimpleNamespace(stop=False, held=set()), run))
+
     def test_held_up_around_the_start_and_the_end(self):
         """The system knows when it was: only a start or an end that was really late is late."""
         pause = lambda line: time.sleep(1.5)
@@ -434,8 +440,11 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                     mock.patch.object(trial_run, "judge", fail if name == "judge" else judge), \
                     mock.patch.object(trial_run, "put", fail if name == "record" else put), hooked(**hook):
                 with self.trial(1, name=name) as trial:
+                    since = time.monotonic()
                     row = self.submit(trial, "a", "x", LIMIT).result()
+                    self.assertLess(time.monotonic() - since, 10)
                     self.assertEqual((state, stopped), (row["state"], row["stopped"]))
+                    self.assertEqual(stopped, row["released"])
                     if evidence != 0:  # Otherwise it may have been stopped before it said anything.
                         self.assertEqual(evidence, row["evidence"])
                     self.assertEqual(row["evidence"] == "quota", "x" in trial.held)
@@ -490,6 +499,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             with self.subTest(name), self.assertRaises(KeyboardInterrupt), self.trial(1, name=name) as trial:
                 jobs = [self.submit(trial, "a", "x", BEAT, beat, self.at / "no"), self.submit(trial, "b", "y")]
                 until(beat.exists)
+                since = time.monotonic()
                 if name == "block":
                     raise KeyboardInterrupt
                 real, left = trial_run.wait, [KeyboardInterrupt]
@@ -501,6 +511,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 self.addCleanup(patch.stop)
                 patch.start()
             self.assertEqual(["stopped", "not_started"], [job.result(0)["state"] for job in jobs])
+            self.assertLess(jobs[0].result()["ended"] - since, 3)
             self.assertTrue(self.still(beat))
             self.assertEqual(({"a", "b"}, True), (
                 {*trial_run.read(self.at / name)["received"]}, trial_run.read(self.at / name)["complete"]))
@@ -518,7 +529,26 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 self.assertEqual(0, mark.call_count)
             end.touch()
             rows = [job.result() for job in jobs]
+            trial._work(trial.runs[0])  # As if a second thread had been started for it: nothing happens.
         self.assertTrue(all(a["ended"] <= b["began"] for a, b in zip(rows, rows[1:])))
+
+    def test_order_while_a_start_is_recorded(self):
+        """A later job waits for the record of an earlier one, for a moment."""
+        for grace, first in (60, "a"), (.1, "b"):
+            self.go.clear()
+            self.held.clear()
+            with self.subTest(grace), mock.patch.object(trial_run, "GRACE", grace), \
+                    recording(lambda id, name, call: (
+                        id == "a" and name == "start.json" and self.hold(name), call())[1]), \
+                    self.trial(1, name=first) as trial:
+                jobs = [self.submit(trial, id, "x") for id in "ab"]
+                until(lambda: self.held)
+                if first == "b":
+                    jobs[1].result(30)
+                time.sleep(.3)
+                self.go.set()
+                a, b = [job.result(30) for job in jobs]
+            self.assertEqual(first == "a", a["began"] < b["began"])
 
     def test_interrupt_of_submit(self):
         """Before or after the thread has started. The job belongs to the trial, and nothing else gets its folder."""
@@ -570,6 +600,9 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 last[me] = time.perf_counter()
                 return found
             with self.subTest(slow), mock.patch.object(trial_run, slow, clock):
+                wall, now = trial_run.clocks()
+                self.assertAlmostEqual(time.time() - time.monotonic(), wall - now, delta=.1)
+                last.clear()
                 row = self.one(name=slow, limit=3, start_by=time.monotonic() + 3)
                 self.assertEqual("answered", row["state"])
                 self.assertTrue(0 < row["ended"] - row["began"] < 3)
@@ -585,7 +618,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         """Each of them waits for all the others."""
         code = MARK + "while not all(map(os.path.exists, sys.argv[2:])): time.sleep(.01)\n" + DONE
         marks = [self.at / str(n) for n in range(9)]
-        with self.trial(9) as trial:
+        with mock.patch.object(trial_run, "GRACE", 60), self.trial(9) as trial:  # Nobody has to wait that long.
             jobs = [self.submit(trial, str(n), "xy"[n % 2], code, mark, *marks, limit=40)
                     for n, mark in enumerate(marks)]
             self.assertEqual(["answered"] * 9, [job.result()["state"] for job in jobs])

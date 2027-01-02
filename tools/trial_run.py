@@ -24,7 +24,7 @@ if WINDOWS:
     KERNEL = ctypes.WinDLL("kernel32", use_last_error=True)
     KERNEL.CreateJobObjectW.restype = HANDLE = ctypes.c_void_p
 CONFIRMED = "answered", "quota", "timeout", "unknown", "stopped", "not_started", "held"  # The other is "unsettled".
-STOP = 10  # Seconds to confirm that everything has ended, and for others to let go of a file.
+STOP, GRACE = 10, 0.2  # Seconds to confirm that all has ended or a file is free, and to wait for an earlier job.
 
 
 def need(done):
@@ -257,11 +257,11 @@ class Trial:
             run.folder.mkdir()
             put(run.folder / "start.json", dict(job=run.folder.name, id=row["id"], family=run.family))
             if run.before:
-                run.before.wait(0.2)  # To keep the order, unless the record of the one before is held up.
+                run.before.wait(GRACE)  # To keep the order, unless the record of the one before is held up.
             while not run.tree and not row["state"]:
                 self._launch(run)
         except BaseException as exc:
-            row.update(state=None if run.tree else "not_started", error=type(exc).__name__)
+            row.update(state="not_started", error=type(exc).__name__)  # If it did start, _watch() corrects this.
         run.ready.set()
         if run.tree:
             self._watch(run)

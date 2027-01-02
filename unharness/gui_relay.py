@@ -547,9 +547,16 @@ class Supervisor:
 
     def status(self, operation):
         with transaction(self.path) as db:
-            job = _load(db, self.scope, operation)
+            try:
+                job = _load(db, self.scope, operation)
+            except sqlite3.OperationalError as exc:
+                if not str(exc).startswith("Could not decode to UTF-8"):
+                    raise
+                raise _Unavailable("unreadable assignment: ask the supervisor to reconcile it") from exc
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, _Unavailable) as exc:
+                raise _Unavailable("unreadable assignment: ask the supervisor to reconcile it") from exc
             if not _complete(job):
-                raise _Unavailable("incomplete assignment")
+                raise _Unavailable("incomplete assignment: ask the supervisor to reconcile it")
             return dict(job, windows=_windows(db, job["booking"], self.clock()))
 
     def _no_receiver(self, db, job, process):
@@ -1275,6 +1282,8 @@ class Session:
     def view(self, operation, generation):
         with transaction(self.host.path) as db:
             job = self._get(db, operation, generation)
+            if not _complete(job):
+                raise _Unavailable("incomplete assignment: ask the supervisor to reconcile it")
             fields = ("operation", "generation", "target", "purpose", "source", "actor",
                       "phase", "brief", "run", "submission", "report", "decision", "expires")
             view = {k: job[k] for k in fields if k in job}

@@ -89,17 +89,25 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
                 phase = "expired-unsettled"
             if job["phase"] in (*gui._UNSTARTED, *gui._RUNNING):
                 try:
-                    gui._current(db, scope, gui.Peer(job["actor"], job["epoch"]), now)
+                    peer = gui._current(db, scope, gui.Peer(job["actor"], job["epoch"]), now)
+                    if type(peer["expires"]) is not int:
+                        detail["connection"] = "unverified"
                 except ValueError:
                     detail["connection"] = "disconnected"
+                except invalid:
+                    detail["connection"] = "unverified"
     except invalid:
         phase = "invalid_assignment"
     try:
         if not runtime.available_task(db, key, expected=ticket):
             check = "invalid_ticket"
-        elif manifest.target(receiver.directory) != ticket.target:
-            check = "target_changed"
         else:
+            try:
+                current = manifest.target(receiver.directory)
+            except invalid:
+                current = None
+            if current != ticket.target:
+                detail["target_status"] = "changed" if current else "unverified"
             receipt = receiver._receipt(db, ticket.operation)
             if receipt is None:
                 check = "unprocessed"
@@ -109,8 +117,11 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
                 check = receipt["state"]
             else:
                 check = "unverified"
+                state = receipt.get("state")
+                detail["reason"] = state if state in ("finished", "reconcile") else "unknown"
     except invalid:
         check = "unverified"
+        detail["reason"] = "unreadable"
     return dict(gui=phase, mcp=check, same_revision=None, **detail)
 
 
@@ -118,12 +129,21 @@ class View:
     """Trusted host adapter for one correspondence. Never constructed from tool input."""
     def __init__(self, receiver, operation, generation, target, ticket, allowed, *, clock=runtime.now_ms):
         self.clock = clock
+        self.comparison_failed = False
         self.receiver = receiver
         self.args = operation, generation, target, ticket, allowed
 
+    def _observe(self, db, now):
+        try:
+            return observation(db, self.receiver, *self.args, now)
+        except Exception:
+            # Sticky host-only signal. No operation, path or exception text leaves the view.
+            self.comparison_failed = True
+            raise
+
     def read(self, db, receiver, operation):
         if receiver is self.receiver and operation == self.args[3].operation:
-            return observation(db, receiver, *self.args, self.clock())
+            return self._observe(db, self.clock())
         return None
 
     def for_gui(self, db, path, tenant, contract, project, operation, now):
@@ -131,5 +151,5 @@ class View:
         t = self.args[3]
         if (path == Path(self.receiver.path).resolve() and operation == self.args[0]
                 and (tenant, contract, project) == (t.tenant, t.contract, t.project)):
-            return observation(db, self.receiver, *self.args, now)
+            return self._observe(db, now)
         return None

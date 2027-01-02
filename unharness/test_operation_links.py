@@ -158,6 +158,78 @@ class Links(unittest.TestCase):
         with self.assertRaises(ValueError):
             links.register(self.path, "one", 2, "tree1", b)
 
+    def test_comparison_scope_and_independent_facts(self):
+        from unittest.mock import patch
+        g, t = self.g, self.a
+        args = "one", 1, "tree1", t
+        links.register(g.path, *args)
+        repos = mcp_project.Repositories([dict(db=str(g.path), directory=str(g.path.parent),
+                                              tenant=t.tenant, contract=t.contract, project=t.project, actor=t.actor)])
+        rx = repos.receivers[t.project]
+        view = links.View(rx, *args, lambda *a: True, clock=lambda: g.now)
+        repos.view = view
+        run = g.take("ag", g.job)
+        g.ui["ag"].report("one", 1, run, "done", "proof")
+        g.host.confirm("one", 1, target="tree1", run=run, evidence="proof", decision="done",
+                       actuals={replace(gui.WEEK, source="ag"): 1}, observed=("ag", "gemini"))
+        with closing(sqlite3.connect(g.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            def read():
+                return view.read(db, rx, t.operation)
+            self.assertIsNone(view.read(db, rx, "other"))
+            self.assertIsNone(view.read(db, object(), t.operation))
+            scope = [g.path, t.tenant, t.contract, t.project, "one"]
+            self.assertEqual(view.for_gui(db, *scope, g.now), read())
+            for index in range(len(scope)):
+                other = scope.copy()
+                other[index] = "other"
+                self.assertIsNone(view.for_gui(db, *other, g.now))
+            with patch.object(rx, "_elsewhere", return_value=True):
+                self.assertIsNone(read())
+            with patch.object(rx, "identity", (t.namespace, "other")):
+                self.assertIsNone(read())
+            with patch.object(runtime, "available_task", return_value=None):
+                self.assertEqual(read()["mcp"], "invalid_ticket")
+            job = links.gui._load(db, g.host.scope, "one")
+            for delta, expected in [({"actor":"other"}, "assignment_changed"), ({"target":"other"}, "assignment_changed"),
+                                    ({"generation":2}, "generation_changed"), ({"brief":None}, "invalid_assignment")]:
+                with patch.object(links.gui, "_load", return_value=dict(job, **delta)):
+                    self.assertEqual(read()["gui"], expected)
+            for target, status in ((t.target, None), ("other", "changed"), (None, "unverified")):
+                for receipt, result, reason in ((None, "unprocessed", None), ({"state":"running"}, "running", None),
+                        ({"verdict":"pass"}, "pass", None), ({"verdict":"fail"}, "fail", None),
+                        ({"state":"finished","code":99}, "unverified", "finished"),
+                        ({"state":"reconcile"}, "unverified", "reconcile")):
+                    with patch.object(project_manifest, "target", return_value=target), patch.object(
+                            rx, "_receipt", return_value=receipt):
+                        value = read()
+                        self.assertEqual((value["mcp"], value.get("target_status"), value.get("reason")),
+                                         (result, status, reason))
+            for damage in ("UPDATE gui_peers SET expires='bad' WHERE actor='ag'",
+                           "UPDATE gui_peers SET route=CAST(x'ff' AS TEXT) WHERE actor='ag'", "DROP TABLE gui_peers"):
+                db.execute("SAVEPOINT peer")
+                db.execute(damage)
+                result = read()
+                self.assertEqual((result["gui"], result["connection"]), ("confirmed", "unverified"))
+                db.execute("ROLLBACK TO peer")
+                db.execute("RELEASE peer")
+            db.execute("ALTER TABLE operation_links RENAME COLUMN gui_op TO broken")
+        self.assertNotIn("comparison", repos.status(t.project, t.operation))
+        self.assertTrue(view.comparison_failed)
+
+    def test_expired_assignment_is_not_a_live_connection(self):
+        g, t = self.g, self.a
+        links.register(g.path, "one", 1, "tree1", t)
+        g.now = g.host.status("one")["expires"]
+        g.host.expire("one", 1, unused_proof="unused")
+        g.host.revoke(g.ui["ag"].peer)
+        repos = mcp_project.Repositories([dict(db=str(g.path), directory=str(g.path.parent),
+                                              tenant=t.tenant, contract=t.contract, project=t.project, actor=t.actor)])
+        repos.view = links.View(repos.receivers[t.project], "one", 1, "tree1", t, lambda *a: True, clock=lambda: g.now)
+        result = repos.status(t.project, t.operation)["comparison"]
+        self.assertEqual(result["gui"], "expired")
+        self.assertNotIn("connection", result)
+
     def test_phase_and_connection_are_independent(self):
         import uncode_snapshot
         from unittest.mock import patch
@@ -297,12 +369,12 @@ class Links(unittest.TestCase):
             repos.view = links.View(repos.receivers[t.project], op, 1, "tree1", t, lambda *key: True, clock=lambda: g.now)
             return repos
 
-        def check(repos, t, op, phase, result):
+        def check(repos, t, op, phase, result, **detail):
             row = repos.status(t.project, t.operation)
             snap = uncode_snapshot.snapshot(g.path, t.tenant, t.contract, [t.project], "pc",
                                             clock=lambda: g.now, view=repos.view)
             shown = next(item for item in snap["sessions"] if item["title"] == op)
-            self.assertEqual(row["comparison"], dict(gui=phase, mcp=result, same_revision=None))
+            self.assertEqual(row["comparison"], dict(gui=phase, mcp=result, same_revision=None, **detail))
             self.assertEqual(row["comparison"], shown["comparison"])
 
         first = connect(a, "one")
@@ -344,13 +416,21 @@ class Links(unittest.TestCase):
                            decision="done", actuals={replace(gui.WEEK, source="claude"): 2})
             g.source.receive("two", 1, run, "proof")
             check(second, b, "two", "received", "pass")
+            self.assertFalse(second.view.comparison_failed)
             with patch.object(links, "observation", side_effect=ValueError("unavailable")):
                 status = second.status(b.project, b.operation)
+                self.assertTrue(second.view.comparison_failed)
                 self.assertEqual(status["verdict"], "pass")
                 self.assertNotIn("comparison", status)
                 snap = uncode_snapshot.snapshot(g.path, b.tenant, b.contract, [b.project], "pc",
                                                 clock=lambda: g.now, view=second.view)
                 self.assertEqual(len(snap["sessions"]), 2)
                 self.assertFalse(any("comparison" in row for row in snap["sessions"]))
+            with patch.object(second.view, "for_gui", side_effect=[ValueError("unavailable"), {"gui":"received"}]):
+                snap = uncode_snapshot.snapshot(g.path, b.tenant, b.contract, [b.project], "pc",
+                                                clock=lambda: g.now, view=second.view)
+                self.assertEqual(snap["sessions"][1]["comparison"], {"gui":"received"})
             manifest.write_bytes(b'{"changed":true}')
-            check(second, b, "two", "received", "target_changed")
+            check(second, b, "two", "received", "pass", target_status="changed")
+            manifest.unlink()
+            check(second, b, "two", "received", "pass", target_status="unverified")

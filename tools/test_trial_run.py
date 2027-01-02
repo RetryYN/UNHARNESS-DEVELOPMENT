@@ -1,8 +1,10 @@
 """Real processes of a fake CLI. No AI, network or quota is used."""
+from contextlib import contextmanager
+import ctypes
 import json
 import os
 from pathlib import Path
-import signal
+import re
 import subprocess
 import sys
 import tempfile
@@ -50,17 +52,16 @@ for step, value in json.loads(sys.argv[1]):
 LIMIT = 1000  # Seconds on the clock of limit_when(), not of the test.
 
 
-def judge(code, out, err):
-    kinds = [json.loads(line)["type"] for line in out.read_text().splitlines()]
-    return "quota" if "quota" in kinds else "answer" if "answer" in kinds else None
+RULES = dict.fromkeys("xy", [("quota", "out", '"quota"', None), ("answer", "out", '"answer"', None)])
 
 
 class ScriptedTree:
-    """No process and no real time: each look takes `step` seconds. The CLI ends at `end`."""
-    now, step, end, childless, stopped = 0, 0.199, 1e9, 0, None
+    """No process and no real time: each look takes `step` s, each sleep a part of its time. The CLI ends at `end`."""
+    now, step, end, childless, stopped, sleeps = 0, 0.199, 1e9, 0, None, 0
 
     def __init__(self, cmd, **options):
         type(self).now, type(self).stopped = 0, None
+        options["stdout"].write(b'{"type": "answer"}')
 
     def look(self):
         type(self).now += self.step
@@ -83,7 +84,7 @@ class TrialRunTest(unittest.TestCase):
         self.fake.write_text(FAKE)
         self.record = self.at / "record.sqlite"
         trial_run.create(self.record)
-        self.runs = trial_run.Runs(self.record, self.at, judge)
+        self.runs = trial_run.Runs(self.record, self.at, RULES)
 
     def job(self, id, *steps, family="x", limit=2 * LIMIT):
         return dict(id=id, family=family, limit=limit, cmd=[sys.executable, self.fake, json.dumps(steps)])
@@ -160,7 +161,7 @@ class TrialRunTest(unittest.TestCase):
         self.assertEqual({id: row["state"] for id, row in found.items()},
                          dict(running="answered", full="quota", same="held", other="answered"))
         self.assertEqual(self.runs.launch(**self.job("later", ["say", "answer"], family="y"))["state"], "answered")
-        again = trial_run.Runs(self.record, self.at, judge)  # Also after a restart.
+        again = trial_run.Runs(self.record, self.at, RULES)  # Also after a restart.
         self.assertEqual(again.launch(**self.job("same"))["state"], "held")
 
     def test_quota_seen_at_the_limit_is_not_a_timeout(self):
@@ -174,11 +175,12 @@ class TrialRunTest(unittest.TestCase):
         self.assertEqual(self.runs.launch(**self.job("b", ["say", "answer"]))["state"], "answered")
 
     def test_unclear_ends_are_unknown(self):
-        for id, steps in dict(failed=[["exit", 1]], silent=[], unreadable=[["say", "answer"]]).items():
-            if id == "unreadable":
-                self.runs.judge = mock.Mock(side_effect=KeyError)
+        self.runs = trial_run.Runs(self.record, self.at, dict(x=[("answer", "out", '"answer"', {0})]))
+        for id, steps in dict(failed=[["exit", 1]], silent=[], contrary=[["say", "answer"], ["exit", 1]]).items():
             self.assertEqual(self.runs.launch(**self.job(id, *steps))["state"], "unknown")
-        self.assertEqual(self.runs.launch(id="wrong", family="x", cmd=[])["state"], "unsettled")
+        for job in (dict(id="wrong", family="x", cmd=[]), dict(self.job("wrong"), more=1), self.job("wrong", family="z")):
+            with self.assertRaises(ValueError):
+                self.runs.launch(**job)
         self.assertEqual(self.runs.launch(id="none", family="x", cmd=[self.at / "absent"], limit=5)["state"], "not_started")
 
     def test_what_cannot_be_stopped_stays_unsettled_and_the_others_go_on(self):
@@ -206,7 +208,7 @@ class TrialRunTest(unittest.TestCase):
         for job in jobs:
             job["cmd"] = [str(c) for c in job["cmd"]]
         code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import trial_run, test_trial_run as t\n"
-                "trial_run.Runs(sys.argv[2], sys.argv[3], t.judge).run(json.loads(sys.argv[4]), 1)")
+                "trial_run.Runs(sys.argv[2], sys.argv[3], t.RULES).run(json.loads(sys.argv[4]), 1)")
         recorder = subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(trial_run.__file__).parent),
                                      self.record, self.at, json.dumps(jobs)])
         self.addCleanup(recorder.wait)
@@ -252,7 +254,7 @@ class TrialRunTest(unittest.TestCase):
                 if change is None:
                     self.record.unlink()
                 with mock.patch.object(trial_run, "Tree", side_effect=AssertionError("started")) as tree:
-                    found = trial_run.Runs(self.record, self.at, judge).launch(**self.job("new"))
+                    found = trial_run.Runs(self.record, self.at, RULES).launch(**self.job("new"))
                 tree.assert_not_called()
                 self.assertEqual(found["state"], "held")
                 self.assertTrue(found["error"])
@@ -269,84 +271,166 @@ class TrialRunTest(unittest.TestCase):
             with self.subTest(id):
                 self.record.unlink(missing_ok=True)
                 trial_run.create(self.record)
-                def reader(code, out, err):
+                close = trial_run.Tree.close
+                def closing(tree):
+                    close(tree)
                     self.record.unlink()
                     damage()
-                    return "answer"
-                runs = trial_run.Runs(self.record, self.at / id, reader)
+                runs = trial_run.Runs(self.record, self.at / id, RULES)
                 (self.at / id).mkdir()
-                found = runs.run([self.job("first", ["say", "answer"]), self.job("next", ["say", "answer"])], 1)
+                with mock.patch.object(trial_run.Tree, "close", closing):
+                    found = runs.run([self.job("first", ["say", "answer"]), self.job("next", ["say", "answer"])], 1)
                 self.assertEqual((found["first"]["state"], found["first"]["evidence"]), ("unsettled", "answer"))
                 self.assertEqual(found["next"]["state"], "held")
 
-    def test_family_waits_for_the_reader_and_the_others_do_not(self):
-        other, order = threading.Event(), []
-        def reader(code, out, err):
-            found = judge(code, out, err)
-            if found == "quota":
-                (self.at / "asked").touch()
-                order.append(other.wait(20))  # It is slow until "other" has been read.
-            elif (self.at / "other").exists():
-                other.set()
-            return found
-        self.runs.judge = reader
-        with mock.patch.object(trial_run, "JUDGE", 30, create=True):
-            found = self.runs.run([self.job("full", ["child", self.path("full")], ["say", "quota"], ["exit", 1]),
-                                   self.job("before", ["wait", self.path("asked")], ["say", "answer"], family="y"),
+    def test_family_waits_until_an_end_is_recorded_and_the_others_do_not(self):
+        stop, order = trial_run.Tree.stop, []
+        def slow(tree):
+            if tree.full:
+                (self.at / "ended").touch()
+                while not (self.at / "other").exists() and len(order) < 2000:  # Stopping takes until "other" runs.
+                    order.append(time.sleep(0.01))
+            return stop(tree)
+        with self.marked("full"), mock.patch.object(trial_run.Tree, "stop", slow):
+            found = self.runs.run([self.job("full", ["say", "quota"], ["exit", 1]),
+                                   self.job("before", ["wait", self.path("ended")], ["say", "answer"], family="y"),
                                    self.job("same", ["say", "answer"]),
-                                   self.job("other", ["sleep", 0.5], ["touch", self.path("other")], ["say", "answer"],
-                                            family="y")], slots=2)
+                                   self.job("other", ["touch", self.path("other")], ["say", "answer"], family="y")], 2)
         self.assertEqual({id: row["state"] for id, row in found.items()},
                          dict(full="quota", before="answered", same="held", other="answered"))
-        self.assertEqual(order, [True])
+        self.assertLess(len(order), 2000)
 
-    def test_reader_is_asked_once_about_what_is_final(self):
-        calls = []
-        def reader(code, out, err):
-            calls.append((code, self.beats("a")))
-            return "answer" if code == 0 and judge(code, out, err) else None
-        self.runs.judge = reader
-        found = self.runs.launch(**self.job("a", ["child", self.path("a")], ["say", "answer"], limit=20))
-        self.assertEqual((found["state"], found["evidence"], calls), ("answered", "answer", [(0, False)]))
+    @contextmanager
+    def marked(self, name):
+        """Trees know if the first output of their CLI is this one: its steps begin with the kind of `name`."""
+        start, seen = trial_run.Tree.__init__, []
+        def init(tree, cmd, **options):
+            start(tree, cmd, **options)
+            tree.full = not seen and '"quota"' in cmd[-1]
+            seen.extend([name] * tree.full)
+        with mock.patch.object(trial_run.Tree, "__init__", init):
+            yield
 
-    def test_slot_is_free_while_the_reader_works(self):
-        other, order = threading.Event(), []
-        def reader(code, out, err):
-            if (self.at / "other").exists():
-                other.set()
-            else:
-                order.append(other.wait(20))
-            return "answer"
-        self.runs.judge = reader
-        with mock.patch.object(trial_run, "JUDGE", 60):
-            self.runs.run([self.job("a"), self.job("b", ["touch", self.path("other")], family="y")], slots=1)
-        self.assertEqual(order, [True])
+    def test_start_is_not_booked_after_the_end_of_another_was_seen(self):
+        """The booking is under way when a CLI of the same family is seen to end with its quota used up."""
+        opened, look, ended = trial_run.opened, trial_run.Tree.look, threading.Event()
+        def looking(tree):
+            found = look(tree)
+            if found[0] is not None and tree.full:
+                threading.Timer(0.3, ended.set).start()  # Time to act on what was seen.
+            return found
+        def slow(db, sql, *values):
+            if sql.startswith("INSERT INTO runs") and values[0][0] == "same" and not ended.is_set():
+                (self.at / "booking").touch()
+                ended.wait(20)
+            return db.execute(sql, *values)
+        @contextmanager
+        def opening(record):
+            with opened(record) as db:
+                yield SimpleNamespace(execute=lambda *values: slow(db, *values))
+        with self.marked("full"), mock.patch.object(trial_run.Tree, "look", looking), \
+                mock.patch.object(trial_run, "opened", opening):
+            full = threading.Thread(target=self.runs.launch, kwargs=self.job(
+                "full", ["touch", self.path("up")], ["wait", self.path("booking")], ["say", "quota"]))
+            full.start()
+            while not (self.at / "up").exists() and full.is_alive():
+                time.sleep(0.01)
+            same = self.runs.launch(**self.job("same", ["say", "answer"]))
+            full.join()
+        self.assertEqual((same["state"], same["error"]), ("held", "quota"))
 
-    def test_stuck_reader_holds_neither_the_slot_nor_the_result(self):
-        other, order = threading.Event(), []
-        def reader(code, out, err):
-            if "stuck" in out.read_text():
-                order.append("asked")
-                other.wait(20)
-                time.sleep(2)  # Longer than JUDGE, also after the other job has come.
-                order.append("back")
-            else:
-                order.append("other")
-                other.set()
-            return judge(code, out, err)
-        self.runs.judge = reader
-        with mock.patch.object(trial_run, "JUDGE", 1, create=True):
-            found = self.runs.run([self.job("a", ["say", "answer"], ["say", "stuck"]),
-                                   self.job("b", ["say", "answer"], family="y")], slots=1)
-        while "back" not in order:
-            time.sleep(0.01)
-        self.assertEqual((found["a"]["state"], found["a"]["error"], found["b"]["state"]), ("unknown", "judge", "answered"))
-        self.assertEqual(order, ["asked", "other", "back"])
+    def test_unconfirmed_output_is_no_evidence_of_a_used_up_quota(self):
+        stop = trial_run.Tree.stop
+        with mock.patch.object(trial_run.Tree, "stop", lambda tree: stop(tree) + 1):
+            found = self.runs.launch(**self.job("a", ["say", "quota"]))
+        self.assertEqual((found["state"], found["evidence"], found["rest"]), ("unsettled", None, 1))
+        for id, runs in (("b", self.runs), ("c", trial_run.Runs(self.record, self.at, RULES))):
+            self.assertEqual(runs.launch(**self.job(id, ["say", "answer"]))["state"], "answered")
+
+    def test_cli_gets_what_a_plain_start_gives_it(self):
+        code = ("import json, os, sys; print(json.dumps([sys.argv[1:], os.getcwd(), sorted(os.environ.items()), "
+                "sys.stdin.buffer.read().hex()])); print('\\u3042', file=sys.stderr); sys.exit(3)")
+        cmd = [sys.executable, "-c", code, 'a "b" c', "", "x\\\\", '\\\\"', "\u3042 %PATH%", "tab\tend"]
+        (self.at / "\u3042 in").write_bytes(bytes(range(256)))
+        (self.at / "\u3042").mkdir()
+        for id, options in dict(own={}, given=dict(cwd=self.at / "\u3042", env=os.environ | {"T_NEW": "\u3042=;"})).items():
+            with self.subTest(id):
+                with open(self.at / "\u3042 in", "rb") as source:
+                    plain = subprocess.run(cmd, stdin=source, capture_output=True, **options)
+                row = self.runs.launch(id=id, family="x", cmd=cmd, limit=LIMIT, stdin=self.at / "\u3042 in", **options)
+                got = [(self.at / f"{row['n']:04}.{end}").read_bytes() for end in ("out", "err")]
+                self.assertEqual((row["code"], *got), (plain.returncode, plain.stdout, plain.stderr))
+                self.assertEqual(plain.returncode, 3)
+
+    def test_every_reply_has_the_same_fields(self):
+        done, held = (self.runs.launch(**self.job(id, ["say", "quota"])) for id in "ab")
+        self.assertEqual((done["state"], held["state"], held["evidence"]), ("quota", "held", None))
+        self.assertEqual(done.keys(), held.keys())
+
+    def test_nothing_that_can_hang_reads_the_output(self):
+        release, before = threading.Event(), threading.active_count()
+        self.addCleanup(release.set)
+        with mock.patch.object(trial_run, "JUDGE", 0.1, create=True), self.assertRaises((TypeError, AttributeError)):
+            runs = trial_run.Runs(self.record, self.at, lambda code, out, err: release.wait(60))
+            runs.run([self.job(str(i), ["say", "answer"]) for i in range(5)], 1)
+        self.runs.run([self.job(f"n{i}", ["say", "answer"]) for i in range(5)], 1)
+        self.assertEqual(threading.active_count(), before)
+
+    def test_example_in_the_document(self):
+        text = (Path(trial_run.__file__).parents[1] / "docs/governance/supervisor-trial.md").read_text(encoding="utf-8")
+        code = next(code for code in re.findall(r"```python\n(.*?)```", text, re.S) if "import Runs" in code)
+        for name, change, states in (("as it is", ("", ""), ["answered"] * 3),
+                                     ("quota", ('say("DONE")', 'say("LIMIT")'), ["quota", "held", "held"])):
+            with self.subTest(name), mock.patch.dict(os.environ), \
+                    mock.patch.object(tempfile, "mkdtemp", lambda: str(self.at / name)):
+                (self.at / name).mkdir()
+                space = {}
+                exec(code.replace(*change, 1).replace("Executor(3)", "Executor(1)" if change[0] else "Executor(3)"), space)
+                self.assertEqual([row["state"] for row in space["found"]], states)
+
+    if sys.platform == "win32":
+        def test_recorder_that_dies_while_it_starts_a_cli_leaves_no_process(self):
+            code = """if True:
+                import ctypes, json, os, sys
+                sys.path.insert(0, sys.argv[1])
+                import trial_run, test_trial_run as t
+                load = ctypes.WinDLL
+                class Library:
+                    def __init__(self, *names, **options): self.__dict__["real"] = load(*names, **options)
+                    def __getattr__(self, name):
+                        real = getattr(self.real, name)
+                        def die(*values):  # Created, and nothing was done with it yet.
+                            handle = values[1]
+                            if name == "CreateProcessW":
+                                real(*values)
+                                handle = ctypes.c_void_p(values[-1][0])
+                            print(load("kernel32").GetProcessId(handle), flush=True)
+                            sys.stdin.readline()
+                            os._exit(1)
+                        return die if name in ("CreateProcessW", "AssignProcessToJobObject") else real
+                ctypes.WinDLL = Library
+                trial_run.Runs(sys.argv[2], sys.argv[3], t.RULES).launch(**json.loads(sys.argv[4]))"""
+            job = self.job("a", ["sleep", 60])
+            job["cmd"] = [str(c) for c in job["cmd"]]
+            recorder = subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(trial_run.__file__).parent), self.record,
+                                         self.at, json.dumps(job)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            with recorder:
+                k = ctypes.WinDLL("kernel32")
+                k.OpenProcess.restype = ctypes.c_void_p
+                cli = ctypes.c_void_p(k.OpenProcess(0x100001, False, int(recorder.stdout.readline())))
+                self.assertTrue(cli)
+                recorder.stdin.close()
+                recorder.wait()
+            left = k.WaitForSingleObject(cli, 5000)
+            k.TerminateProcess(cli, 1)
+            k.CloseHandle(cli)
+            self.assertEqual(left, 0)
+            self.assertEqual(trial_run.unsettled(self.record), ["a"])
 
     def scripted(self, id, limit, **script):
         tree = type("Script", (ScriptedTree,), script)
-        clock = SimpleNamespace(monotonic=lambda: tree.now, sleep=lambda seconds: None, time=time.time)
-        self.runs.judge = lambda code, out, err: "answer"
+        clock = SimpleNamespace(monotonic=lambda: tree.now, time=time.time,
+                                sleep=lambda seconds: setattr(tree, "now", tree.now + seconds * tree.sleeps))
         with mock.patch.object(trial_run, "Tree", tree), mock.patch.object(trial_run, "time", clock):
             return self.runs.launch(id=id, family="x", cmd=["none"], limit=limit), tree.stopped
 
@@ -354,6 +438,10 @@ class TrialRunTest(unittest.TestCase):
         found, _ = self.scripted("seen late", 0.12, step=0.42, end=0.22)
         self.assertEqual((found["state"], found["evidence"], found["late"]), ("timeout", "answer", 1))
         found, _ = self.scripted("in time", 0.5, step=0.42, end=0.22)
+        self.assertEqual((found["state"], found["late"]), ("answered", 0))
+
+    def test_first_look_does_not_wait(self):
+        found, _ = self.scripted("a", 0.04, step=0, end=0, sleeps=1)
         self.assertEqual((found["state"], found["late"]), ("answered", 0))
 
     def test_nothing_is_stopped_before_its_limit(self):

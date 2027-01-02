@@ -1,36 +1,28 @@
-name: UNHARNESS PR regression
+name: Trial Issue 19 SQLite measurement (do not merge)
 on:
   pull_request:
-  push:
     branches: [main]
 
-permissions:
-  contents: read
-
-concurrency:
-  # Give every main push its own group, including runs waiting for a runner.
-  group: regression-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-defaults:
-  run:
-    shell: python3 -B .github/ci.py {0}
+permissions: {}
 
 jobs:
-  regression:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Test the merged tree outside design.yml
+      - name: Run Issue 19 SQLite measurement (3 runs)
+        shell: bash
         run: |
-          git show -s --format='commit=%H tree=%T parents=%P' HEAD
-          python3 --version
-          node --version
-          python3 -B tools/pr_regression.py
+          if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+            PY=python3
+          else
+            PY=python
+          fi
+          "$PY" -B experiments/reserve/measure_issue19_ci.py --runs 3

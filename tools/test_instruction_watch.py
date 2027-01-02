@@ -1720,7 +1720,7 @@ class Records(Case):
         self.watch.started("priority only", "ui-16", "ui", first + 1)
         report = self.watch.report()
         self.assertEqual([(r["operation"], r["instruction"]) for r in report["unlinked"]],
-                         [(name, "不明") for name in ("same time", "two receipts", "edited")])
+                         [("same time", "不明"), ("not instructed", "なし"), ("two receipts", "不明"), ("edited", "不明")])
         self.assertEqual([r["tasks"]["fix-61"]["started"] for r in report["instructions"]], [None, None])
         self.assertEqual(report["instructions"][0]["tasks"]["ui-16"]["receipt_to_start_ms"], 1)
 
@@ -2000,6 +2000,103 @@ class Precision(Case):
         self.asked.clear()
         found = self.patrol()
         self.assertEqual((found["unavailable"], ref in self.asked), ({}, True))
+
+
+class UnlinkedAndDismiss(Case):
+    """Pre-receipt starts stay visible and dismissals stay separate from received."""
+
+    def run_cli(self, record, *extra, fetch_fn=None):
+        board = self.folder / "board.json"
+        if not board.exists():
+            board.write_text(json.dumps(self.board), encoding="utf8")
+
+        def run(cmd, **kw):
+            if fetch_fn:
+                return fetch_fn(cmd)
+            url = f"https://github.com/{cmd[-1].split('/comments')[0].removeprefix('repos/')}"
+            issue, rows = self.issues[url]
+            return mock.Mock(stdout=json.dumps([rows] if "--paginate" in cmd else issue).encode())
+
+        out = io.StringIO()
+        args = ["x", str(record), str(board), "--source", ISSUE, "--source", OTHER, "--author", "owner", "--mode", "trial", *extra]
+        with mock.patch("sys.argv", args), mock.patch("subprocess.run", run), redirect_stdout(out), \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            instruction_watch.main()
+        return stop.exception.code, json.loads(out.getvalue())
+
+    def test_pre_receipt_and_uninstructed_starts_appear_as_none(self):
+        self.watch.started("epoch", "fix-61", "ci", 0)
+        self.watch.started("before", "fix-61", "ci", self.now - 10_000)
+        self.settle()
+        self.watch.started("dismissed-only", "docs-8", "ci", self.now + 1)
+        self.orders[self.comment(1, "採用", "2026-12-28T01:11:09Z")] = BOTH
+        self.patrol()
+        at = self.now
+        for name, ts in (("same-ms", at), ("after", at + 5), ("second", at + 6)):
+            self.watch.started(name, "fix-61", "ci", ts)
+        rep = self.watch.report()
+        self.assertEqual([(r["operation"], r["instruction"]) for r in rep["unlinked"]],
+                         [("epoch", "なし"), ("before", "なし"), ("dismissed-only", "なし"), ("same-ms", "不明")])
+        self.assertEqual(rep["instructions"][0]["tasks"]["fix-61"]["receipt_to_start_ms"], 5)
+        code, cli = self.run_cli(self.folder / "watch.db", "--started", "cli-old", "fix-61", "ci", "2026-12-28T00:00:00Z")
+        self.assertEqual(code, 0)
+        self.assertIn(("cli-old", "なし"), [(r["operation"], r["instruction"]) for r in cli["unlinked"]])
+
+    def test_dismiss_is_separate_from_received(self):
+        self.settle()
+        c1, c2, c3 = (self.comment(i, t, f"2026-12-28T01:1{i}:09Z") for i, t in ((1, "採用"), (2, "メモ"), (3, "不正")))
+        self.orders.update({c1: BOTH, c2: {"dismiss": "メモ"}, c3: change({"missing": 1})})
+        found = self.patrol()
+        self.assertEqual((found["received"], found["dismissed"], list(found["waiting"])), ([c1], [c2], [c3]))
+        again = self.patrol()
+        self.assertEqual((again["received"], again["dismissed"]), ([], []))
+        self.edit(c1, "却下へ編集", "2026-12-28T01:20:00Z")
+        self.orders[c1] = {"dismiss": "却下"}
+        edited = self.patrol()
+        self.assertEqual((edited["received"], edited["dismissed"]), ([], []))
+        c4 = self.comment(4, "競合", "2026-12-28T01:25:00Z")
+        raced = self.race(c4, {"dismiss": "却下"}, change({"docs-8": 0}))
+        self.assertEqual((raced["received"], raced["dismissed"], raced["waiting"][c4]["reason"]), ([], [], "conflicting"))
+        db = self.folder / "cli_dismiss.db"
+        w = self.run_cli(db)[1]["waiting"][ISSUE]
+        conf = self.folder / "dismiss.json"
+        conf.write_text(json.dumps({ISSUE: dict(reference=ISSUE, version=w["version"], observation=w["observation"], dismiss="目的")}), encoding="utf8")
+        code, got = self.run_cli(db, "--confirmed", str(conf))
+        self.assertEqual((code, got["received"], got["dismissed"]), (0, [], [ISSUE]))
+
+    def test_old_schema_db_reads_cleanly(self):
+        from contextlib import closing
+        import sqlite3
+        db_path = self.folder / "legacy.db"
+        t0, t1, t2 = (instant(f"2026-12-28T01:{m}:00Z") for m in ("00", "05", "10"))
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.executescript(
+                "CREATE TABLE settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), mode TEXT, sources TEXT, authors TEXT);"
+                "CREATE TABLE turns(singleton INTEGER PRIMARY KEY CHECK(singleton=1), last INTEGER, loaded INTEGER);"
+                "CREATE TABLE sources(url TEXT PRIMARY KEY, checked INTEGER);"
+                "CREATE TABLE refs(ref TEXT PRIMARY KEY, url TEXT, current TEXT, updated INTEGER, seen INTEGER, handled INTEGER);"
+                "CREATE TABLE log(seq INTEGER PRIMARY KEY, at INTEGER, kind TEXT, ref TEXT, data TEXT);")
+            db.execute("INSERT INTO settings VALUES(1,'trial',?,?)", (json.dumps([ISSUE, OTHER]), json.dumps(["owner"])))
+            db.execute("INSERT INTO turns VALUES(1,1,1)")
+            db.executemany("INSERT INTO sources VALUES(?,?)", [(ISSUE, t2), (OTHER, t2)])
+            db.executemany("INSERT INTO refs VALUES(?,?,?,?,?,?)", [(ISSUE, ISSUE, "v1", instant("2026-12-20T00:00:00Z"), 1, 1),
+                                                                     (OTHER, OTHER, "v1", instant("2026-12-20T00:00:00Z"), 2, 2)])
+            db.executemany("INSERT INTO log VALUES(?,?,?,?,?)", [
+                (1, t0, "noticed", ISSUE, json.dumps(dict(version="v1", issued=t0, author="owner"))),
+                (2, t0, "noticed", OTHER, json.dumps(dict(version="v1", issued=t0, author="owner"))),
+                (3, t1, "dismissed", OTHER, json.dumps(dict(dismiss="old", version="v1", observation=2, issued=t0))),
+                (4, t1, "received", ISSUE, json.dumps(dict(scope="old", priority={"docs-8": 1}, adopts={}, version="v1", observation=1, issued=t0))),
+                (5, t1, "listed", None, json.dumps({"docs-8": {}})),
+                (6, t1 + 1000, "started", "pre", json.dumps(dict(task="docs-8", worker="ci", started=t0))),
+                (7, t1 + 1000, "started", "tie", json.dumps(dict(task="docs-8", worker="ci", started=t1))),
+                (8, t1 + 1000, "started", "ok", json.dumps(dict(task="docs-8", worker="ci", started=t2)))])
+        w = Watch(db_path, [ISSUE, OTHER], ["owner"], mode="trial", clock=lambda: t2)
+        rep = w.report()
+        self.assertEqual([(r["operation"], r["instruction"]) for r in rep["unlinked"]], [("pre", "なし"), ("tie", "不明")])
+        self.assertEqual((rep["instructions"][0]["tasks"]["docs-8"]["receipt_to_start_ms"],
+                          w.view(self.board, begun=w.begin())["board"]["tasks"][4]["priority"]), (t2 - t1, 1))
+        res = w.patrol(self.fetch, self.confirm, self.board, begun=w.begin())
+        self.assertEqual((res["received"], res["dismissed"]), ([], []))
 
 
 load_tests = in_workers(globals())

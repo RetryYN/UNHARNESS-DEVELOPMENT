@@ -18,7 +18,21 @@ python3 -B -m unittest discover -s modules/design_cycle -p 'test_*.py'
 - `--pack` で対象を絞れます。指定しない場合は `packs` 内を探索します。新規案件は定義1ファイルで試せます。`--input` は指定ファイルを直接読みます。壊れた定義は `errors` に残し、他の案件は続行します。
 - `--json` は入出力と期待、照会元、未確認の問い、戻り先を含みます。標準出力が UTF-8 以外（CP932 など）のときは `ensure_ascii=True` に切り替えて文字化けを防ぎます。HTMLとJSONは採点側の記録です。[独立観測用](../../docs/design/README.md#コマンドと証拠の扱い)には中立な操作票を使います。
 - `--probes` は計画に結合試験を含む場合だけ、登録済みの隔離先を実行します。全件にはLinux、SQLiteが利用できるPython、FFmpeg、ffprobeが必要です。
-- 重点試験案の実施は `--target`（試験する版）と `--key`（鍵のファイル）を指定して追えます。`--target` と `--key` は `--assign` または `--observations` と組でのみ使え、`--json` 単独など他の用途では指定できません。`--assign` は、期待が決まっている案だけを、`expect` の欄を含まない作業票の一覧にします。`--json`・`--html` とは併用できません。再起動後などに `--assign` へ `--observations` を併用すると、既存の結果行を `--observations` 単独時と同じ規則で検証し、現在 `pending`（未実施）の案だけを作業票として再発行します（実行中・受領済みの案は二重発行しません）。ただし、記録が残る前の同時起動の排他や、`--observations` を付けずに再実行することの抑止は呼出し側の責任です。結果を渡すときも同じ鍵と同じ `--precedents` の有無を使います。
+- 重点試験案の実施は `--target`（試験する版）と `--key`（鍵のファイル）を指定して追えます。`--target` と `--key` は `--assign` または `--observations` と組でのみ使え、`--json` 単独など他の用途では指定できません。`--assign` は、期待が決まっている案だけを、`expect` の欄を含まない作業票の一覧にします。`--json`・`--html` とは併用できません。再起動後などに `--assign` へ `--observations` を併用すると、既存の結果行を `--observations` 単独時と同じ規則で検証し（`null` を含む非一覧や破損行は票を出さず終了値 2 で拒否）、現在 `pending`（未実施）の案だけを作業票として再発行します（実行中・受領済みの案は二重発行しません）。結果を渡すときも同じ鍵と同じ `--precedents` の有無を使います。
+- **記録前の二重起動を防ぐ手順**: 観測者を起動する**前**に、選んだ票へ `run`・`state: "running"`・`observed: null`・`match: null`・`expect: null` を付与し、排他ロックまたは一時ファイルからの原子的置換（`os.replace`）で観測ファイルへ保存してから観測者を起動します。再起動時は必ず `--assign --observations` を使い、未着手（`pending`）の票だけを再発行します（`running` を保存する前に停止すると、空の一覧から同じ票が再発行されます）。以下は記入例でそのまま実行できる手順です。
+
+~~~sh
+# 1. 初回発行で作業票の一覧を取得する
+python3 -B modules/design_cycle/cycle.py --input docs/design/cartridge.template.json --target v1 --key focus.key --assign > tasks.json
+
+# 2. 観測者を起動する前に、着手する先頭票へ running を付与して一時ファイルから原子的に保存する
+python3 -B -c "import json, os, pathlib; t=json.loads(pathlib.Path('tasks.json').read_text(encoding='utf-8'))[0]; row=dict(t, run='run-1', state='running', observed=None, match=None, expect=None); pathlib.Path('observations.json.tmp').write_text(json.dumps([row], ensure_ascii=False), encoding='utf-8'); os.replace('observations.json.tmp', 'observations.json')"
+
+# 3. 再起動時は --assign --observations で未着手（pending）の票だけを再発行する（着手済みの先頭票は出ない）
+python3 -B modules/design_cycle/cycle.py --input docs/design/cartridge.template.json --target v1 --key focus.key --assign --observations observations.json
+~~~
+
+- **中断した実行や再観測のやり直し方**: 担当が落ちて `running` のまま止まった実行や、不一致で `return_to: "observe"` となった案をやり直すときは、元の観測ファイルの原本を別名で保全したうえで、やり直す行だけを渡す一覧から外して `--assign --observations` で再発行します。元の行を残したまま別の `run` の行を足すと `held`（保留）になります。
 - **鍵は、最初の票を発行する前に呼出し側が1回だけ作ります。** 道具は鍵を作らず、ファイルの読取り権限も確かめません。保管する人だけが読めるフォルダで次を実行してください。既にあるファイルは上書きしません。鍵はリポジトリには入れず、観測者にも渡しません。
 
 ~~~bash

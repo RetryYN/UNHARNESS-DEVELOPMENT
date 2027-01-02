@@ -304,7 +304,12 @@ def summary(rows):
             print(f"  モデル一致 {tests['passed']}/{tests['total']}　欠陥検出 {tests['red']['witness']}　"
                   f"代表例で検出 {tests['red']['examplesDetected']}　重点試験案 {len(item['focus'])}件")
         for row in item["feedback"]:
-            print("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"])
+            detail = ""
+            if row.get("hold_reasons"):
+                detail += "　理由: " + ", ".join(row["hold_reasons"])
+            if row.get("conflicts"):
+                detail += "　矛盾: " + json.dumps(row["conflicts"], ensure_ascii=False, sort_keys=True)
+            print("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"] + detail)
         done = [t["execution"] for t in item["focus"]]
         if "ignored" in rows and done:
             print("  重点試験 " + "　".join(f"{k} {done.count(k)}件" for k in sorted(set(done))))
@@ -347,9 +352,13 @@ def main():
         try:
             key = focus_results.read_key(args.key)
             if args.assign:
-                supplied = read(args.observations) if args.observations is not None else None
-                tasks = focus_results.assignments(rows["items"], args.target, packs, key, rows=supplied)
-                print(json.dumps(tasks, ensure_ascii=False))
+                if args.observations is not None:
+                    tasks = focus_results.assignments(rows["items"], args.target, packs, key,
+                                                      rows=read(args.observations))
+                else:
+                    tasks = focus_results.assignments(rows["items"], args.target, packs, key)
+                ensure_ascii = getattr(sys.stdout, "encoding", None) not in (None, "utf-8", "utf8")
+                print(json.dumps(tasks, ensure_ascii=ensure_ascii, allow_nan=False))
                 report_errors(rows)
                 return 2 if rows["errors"] else 0
             rows["ignored"] = focus_results.settle(rows["items"], read(args.observations), args.target, packs, key)

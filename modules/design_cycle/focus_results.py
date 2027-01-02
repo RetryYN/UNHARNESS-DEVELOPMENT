@@ -11,6 +11,7 @@ from engine import require, text
 
 WORDING = ("id", "tag", "action", "observe")
 ROW = {*WORDING, "target", "definition", "run", "state", "observed", "match", "expect"}
+_UNSET = object()
 
 
 def hex64(value):
@@ -70,10 +71,10 @@ def _collect_rows(items, rows, target, task_list):
     return found, ignored
 
 
-def assignments(items, target, packs, key, *, rows=None):
+def assignments(items, target, packs, key, *, rows=_UNSET):
     """Only tests with a fixed expectation can be observed. An undecided one goes back to the requirement."""
     task_list = _all_assignments(items, target, packs, key)
-    if rows is None:
+    if rows is _UNSET:
         return task_list
     found, _ = _collect_rows(items, rows, target, task_list)
     return [task for task in task_list if status(found.get(task["id"], [])) == "pending"]

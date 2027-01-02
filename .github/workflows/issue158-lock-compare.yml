@@ -1,0 +1,65 @@
+name: Issue 158 throwaway 3s lock compare (do not merge)
+
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compare:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.action == 'opened' &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'probe/issue158-c3-lock-compare' &&
+      github.run_attempt == '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    env:
+      SOURCE: ${{ github.server_url }}/${{ github.repository }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - name: Fetch exact commit without credentials
+        run: |
+          git init -q .
+          git config core.autocrlf false
+          git fetch -q --depth 2 "$SOURCE" "$HEAD_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git rev-parse HEAD~1)" = "$BASE_SHA"
+      - name: Run self-test and 72-trial 3s lock comparison
+        run: |
+          PY=python3
+          "$PY" -c "import sys" >/dev/null 2>&1 || PY=python
+          "$PY" -X utf8 -B experiments/independent/lock_compare_3s.py --self-test
+          RC=0
+          "$PY" -X utf8 -B experiments/independent/lock_compare_3s.py --base-sha "$BASE_SHA" --out "$RUNNER_TEMP/result.json" || RC=$?
+          "$PY" -X utf8 -B - "$RUNNER_TEMP/result.json" <<'EOF'
+          import hashlib, pathlib, sys
+          sys.path.insert(0, "tools")
+          import check_public
+          p = pathlib.Path(sys.argv[1])
+          if not p.is_file():
+              raise SystemExit("missing result.json")
+          text = p.read_text(encoding="utf-8").replace("\r\n", "\n").strip() + "\n"
+          hits = check_public.inspect_text(text)
+          if hits:
+              raise SystemExit(f"check_public blocked output: {sorted(hits)}")
+          print("LOCK_COMPARE_JSON_SHA256=" + hashlib.sha256(text.encode("utf-8")).hexdigest())
+          print("---LOCK_COMPARE_JSON_BEGIN---")
+          sys.stdout.write(text)
+          print("---LOCK_COMPARE_JSON_END---")
+          EOF
+          exit "$RC"

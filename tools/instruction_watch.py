@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 
@@ -538,6 +539,22 @@ class Watch:
                      for r in found["ready"] if r["id"] not in placed})
         return held
 
+    def _authorize(self, item, allowed):
+        """Record one authority check per observation, version, author and verdict."""
+        obs = item["observation"]
+        if obs <= 0:
+            return
+        data = dict(author=item["author"], version=item["version"], observation=obs, allowed=bool(allowed))
+        with transaction(self.path) as db:
+            row = db.execute("SELECT current,seen FROM refs WHERE ref=?", (item["reference"],)).fetchone()
+            if not row or row["current"] != item["version"] or row["seen"] != obs:
+                return
+            old = db.execute("SELECT data FROM log WHERE kind='authorized' AND ref=? ORDER BY seq DESC",
+                             (item["reference"],)).fetchall()
+            if any(json.loads(r["data"]) == data for r in old):
+                return
+            self._log(db, "authorized", item["reference"], data)
+
     def patrol(self, fetch, confirm, board, free=None, *, begun, trigger="patrol", running=(), again=()):
         """Read every source, hand unhandled entries to the host, then select.
 
@@ -560,7 +577,16 @@ class Watch:
                 repeat = handled[ref] == item["observation"]
                 if repeat and ref not in again:
                     continue
-                if item["author"].casefold() not in self.authors:
+                allowed = item["author"].casefold() in self.authors
+                try:
+                    self._authorize(item, allowed)
+                except (*INVALID, sqlite3.Error) as exc:
+                    if not allowed and repeat:
+                        asked.add(ref)
+                    refused[ref] = dict(author=item["author"], issued=item["issued"],
+                                        reason=f"{type(exc).__name__}: {exc}")
+                    continue
+                if not allowed:
                     asked.update([ref] if repeat else [])
                     continue
                 try:
@@ -622,7 +648,8 @@ class Watch:
             elif row["kind"] == "started":
                 # A start belongs to the one receipt in force when it was made, not when it was copied.
                 starts.append((row["data"]["task"], row["data"]["started"], row["ref"]))
-        work = {row["seq"]: {task: dict(assigned=None, started=None, started_display=UNKNOWN, receipt_to_start_ms=None)
+        work = {row["seq"]: {task: dict(assigned=None, started=None, started_display=UNKNOWN, receipt_to_start_ms=None,
+                                        starts=[])
                              for task, _ in sorted(named(row["data"]), key=str)}
                 for row in rows if row["kind"] == "received"}
         at_receipt = {row["seq"]: row["at"] for row in rows if row["kind"] == "received"}
@@ -634,9 +661,11 @@ class Watch:
             if seq in (None, UNKNOWN):
                 unlinked.append(dict(operation=operation, task=task, started=at,
                                      instruction=NO_INSTRUCTION if seq is None else UNKNOWN))
-            elif work[seq][task]["started"] is None:
-                work[seq][task].update(started=at, started_display=str(at),
-                                       receipt_to_start_ms=at - at_receipt[seq])
+            else:
+                entry = work[seq][task]
+                entry["starts"].append(dict(operation=operation, started=at, receipt_to_start_ms=at - at_receipt[seq]))
+                if entry["started"] is None:
+                    entry.update(started=at, started_display=str(at), receipt_to_start_ms=at - at_receipt[seq])
         switched = {}
         for row in rows:
             if row["kind"] != "planned":
@@ -660,18 +689,27 @@ class Watch:
                 seqs = receipts[row["ref"]]
                 first = max((q for q in seqs if q < row["seq"]), default=seqs[0])
                 steps[first] = steps.get(first, 0) + 1
+        authorizations = [dict(reference=r["ref"], author=r["data"]["author"], version=r["data"]["version"],
+                               observation=r["data"]["observation"], allowed=r["data"]["allowed"], checked=r["at"])
+                          for r in rows if r["kind"] == "authorized"]
         result = []
         for row in rows:
             if row["kind"] != "received":
                 continue
             data = row["data"]
-            noticed = [r["at"] for r in rows if r["kind"] == "noticed" and r["ref"] == row["ref"]
-                       and r["seq"] <= data["observation"]][-1]
+            noticed_row = [r for r in rows if r["kind"] == "noticed" and r["ref"] == row["ref"]
+                           and r["seq"] <= data["observation"]][-1]
+            auth_rows = [r for r in rows if r["kind"] == "authorized" and r["ref"] == row["ref"]
+                         and r["seq"] <= row["seq"] and r["data"]["observation"] == data["observation"]
+                         and r["data"]["version"] == data["version"] and r["data"]["allowed"] is True]
+            auth = auth_rows[-1] if auth_rows else None
             result.append(dict(reference=row["ref"], version=data["version"], scope=data["scope"],
-                               issued=data["issued"], noticed=noticed, received=row["at"],
+                               author=auth["data"]["author"] if auth else noticed_row["data"]["author"],
+                               issued=data["issued"], noticed=noticed_row["at"],
+                               authorized=auth["at"] if auth else None, received=row["at"],
                                switched=switched.get(row["seq"]), issue_to_receipt_ms=row["at"] - data["issued"],
                                tasks=work[row["seq"]], interventions=steps.get(row["seq"], 0)))
-        return dict(mode=mode, checked=checked, instructions=result, unlinked=unlinked)
+        return dict(mode=mode, checked=checked, instructions=result, authorizations=authorizations, unlinked=unlinked)
 
 
 def main():

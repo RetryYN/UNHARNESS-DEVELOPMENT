@@ -2005,14 +2005,12 @@ class Precision(Case):
 class UnlinkedAndDismiss(Case):
     """Pre-receipt starts stay visible and dismissals stay separate from received."""
 
-    def run_cli(self, record, *extra, fetch_fn=None):
+    def run_cli(self, record, *extra):
         board = self.folder / "board.json"
         if not board.exists():
             board.write_text(json.dumps(self.board), encoding="utf8")
 
         def run(cmd, **kw):
-            if fetch_fn:
-                return fetch_fn(cmd)
             url = f"https://github.com/{cmd[-1].split('/comments')[0].removeprefix('repos/')}"
             issue, rows = self.issues[url]
             return mock.Mock(stdout=json.dumps([rows] if "--paginate" in cmd else issue).encode())
@@ -2038,6 +2036,9 @@ class UnlinkedAndDismiss(Case):
         self.assertEqual([(r["operation"], r["instruction"]) for r in rep["unlinked"]],
                          [("epoch", "なし"), ("before", "なし"), ("dismissed-only", "なし"), ("same-ms", "不明")])
         self.assertEqual(rep["instructions"][0]["tasks"]["fix-61"]["receipt_to_start_ms"], 5)
+        self.assertEqual([(s["operation"], s["started"], s["receipt_to_start_ms"])
+                          for s in rep["instructions"][0]["tasks"]["fix-61"]["starts"]],
+                         [("after", at + 5, 5), ("second", at + 6, 6)])
         code, cli = self.run_cli(self.folder / "watch.db", "--started", "cli-old", "fix-61", "ci", "2026-12-28T00:00:00Z")
         self.assertEqual(code, 0)
         self.assertIn(("cli-old", "なし"), [(r["operation"], r["instruction"]) for r in cli["unlinked"]])
@@ -2050,6 +2051,8 @@ class UnlinkedAndDismiss(Case):
         self.assertEqual((found["received"], found["dismissed"], list(found["waiting"])), ([c1], [c2], [c3]))
         again = self.patrol()
         self.assertEqual((again["received"], again["dismissed"]), ([], []))
+        repeat_dismiss = self.patrol(again=[c2])
+        self.assertEqual((repeat_dismiss["received"], repeat_dismiss["dismissed"]), ([], []))
         self.edit(c1, "却下へ編集", "2026-12-28T01:20:00Z")
         self.orders[c1] = {"dismiss": "却下"}
         edited = self.patrol()
@@ -2097,6 +2100,241 @@ class UnlinkedAndDismiss(Case):
                           w.view(self.board, begun=w.begin())["board"]["tasks"][4]["priority"]), (t2 - t1, 1))
         res = w.patrol(self.fetch, self.confirm, self.board, begun=w.begin())
         self.assertEqual((res["received"], res["dismissed"]), ([], []))
+        self.assertEqual((rep["authorizations"], rep["instructions"][0]["authorized"],
+                          rep["instructions"][0]["author"]), ([], None, "owner"))
+        self.assertEqual([s["operation"] for s in rep["instructions"][0]["tasks"]["docs-8"]["starts"]], ["ok"])
+
+    def test_authority_check_recorded_separately_and_survives_failures(self):
+        import sqlite3
+        ref = self.comment(1, "採用", "2026-12-28T00:50:00Z", author="second")
+        t1 = self.now + 60_000
+        self.now = t1
+        p1 = self.turn(lambda _: None)
+        self.assertIn(ref, p1["unverified"])
+        # Repeat while unauthorized adds no duplicate row.
+        self.now += 60_000
+        self.turn(lambda _: None)
+        # Widen authors without confirming yet: authorized timestamp differs from noticed and received.
+        t3 = self.now + 60_000
+        self.now = t3
+        wider = Watch(self.folder / "watch.db", [ISSUE, OTHER], ["owner", "second"], mode="trial", clock=lambda: self.now)
+        self.turn(lambda _: None, watch=wider)
+        t4 = self.now + 60_000
+        self.now = t4
+        self.orders[ref] = BOTH
+        self.turn(self.confirm, watch=wider)
+        rep = wider.report()
+        inst = rep["instructions"][0]
+        self.assertEqual((inst["author"], inst["noticed"], inst["authorized"], inst["received"]),
+                         ("second", t1, t3, t4))
+        inst_obs = next(r["seq"] for r in self.log("noticed") if r["ref"] == ref)
+        self.assertEqual([(a["observation"], a["allowed"], a["checked"]) for a in rep["authorizations"] if a["reference"] == ref],
+                         [(inst_obs, False, t1), (inst_obs, True, t3)])
+        # Edit -> restore gets a new observation and its own authorized record.
+        v1 = inst["version"]
+        self.edit(ref, "一時変更", "2026-12-28T00:51:00Z")
+        self.orders.pop(ref)
+        self.now += 60_000
+        self.turn(self.confirm, watch=wider)
+        self.edit(ref, "採用", "2026-12-28T00:52:00Z")
+        self.orders[ref] = BOTH
+        t_restored = self.now + 60_000
+        self.now = t_restored
+        self.turn(self.confirm, watch=wider)
+        latest = wider.report()["instructions"][-1]
+        self.assertEqual((latest["version"], latest["authorized"], latest["received"]), (v1, t_restored, t_restored))
+        # Failure to record authorized keeps ref unhandled without blocking other refs, then recovers.
+        c2 = self.comment(2, "失敗対象", "2026-12-28T00:53:00Z")
+        c3 = self.comment(3, "正常対象", "2026-12-28T00:54:00Z")
+        self.orders[c2] = {"dismiss": "メモ"}
+        self.orders[c3] = change({"docs-8": 1})
+        real_auth = Watch._authorize
+        def fail_c2(ws, item, allowed):
+            if item["reference"] == c2:
+                raise sqlite3.OperationalError("disk busy")
+            return real_auth(ws, item, allowed)
+        self.now += 60_000
+        with mock.patch.object(Watch, "_authorize", fail_c2):
+            mid = self.turn(self.confirm, watch=wider)
+        self.assertEqual((mid["received"], c2 in mid["waiting"]), ([c3], True))
+        self.assertIn("disk busy", mid["waiting"][c2]["reason"])
+        self.now += 60_000
+        rec = self.turn(self.confirm, watch=wider)
+        self.assertEqual((rec["dismissed"], c2 in rec["waiting"]), ([c2], False))
+        # Unauthorized ref whose _authorize fails under `again` stays in unverified and waiting.
+        unauth = self.comment(4, "外部", "2026-12-28T00:55:00Z", author="outsider")
+        self.now += 60_000
+        self.turn(lambda _: None, watch=wider)
+        def fail_c4(ws, item, allowed):
+            if item["reference"] == unauth:
+                raise OSError("auth write failed")
+            return real_auth(ws, item, allowed)
+        self.now += 60_000
+        with mock.patch.object(Watch, "_authorize", fail_c4):
+            u_fail = self.turn(lambda _: None, watch=wider, again=[unauth])
+        self.assertIn(unauth, u_fail["unverified"])
+        self.assertIn("auth write failed", u_fail["waiting"][unauth]["reason"])
+        # --since skipped entry (obs == 0) emits no spurious authorized row and still shows unverified when asked.
+        since_db = self.folder / "since_auth.db"
+        self.now = instant("2026-12-28T02:00:00Z")
+        old_ref = self.comment(5, "古い外部", "2026-12-27T00:00:00Z", OTHER, author="outsider")
+        sw = Watch(since_db, [ISSUE, OTHER], ["owner"], mode="trial", since=instant("2026-12-28T00:00:00Z"),
+                   clock=lambda: self.now)
+        res = self.turn(lambda _: None, watch=sw, again=[old_ref])
+        self.assertIn(old_ref, res["unverified"])
+        self.assertFalse([a for a in sw.report()["authorizations"] if a["reference"] == old_ref])
+        # Conflict resolution binds to the conflicted observation's authorized timestamp.
+        c6 = self.comment(6, "競合", "2026-12-28T00:56:00Z")
+        self.orders[c6] = change({"docs-8": 2})
+        self.now += 60_000
+        self.turn(self.confirm, watch=wider)
+        self.now += 60_000
+        w_conf = self.turn(lambda i: dict(change({"docs-8": 3}), reference=c6, version=i["version"],
+                                          observation=i["observation"]) if i["reference"] == c6 else None,
+                           watch=wider, again=[c6])
+        self.assertEqual(w_conf["waiting"][c6]["reason"], "conflicting")
+        self.now += 60_000
+        self.orders[c6] = change({"docs-8": 3})
+        self.turn(self.confirm, watch=wider)
+        c6_inst = [r for r in wider.report()["instructions"] if r["reference"] == c6][-1]
+        self.assertEqual(c6_inst["authorized"], self.now)
+        self.assertEqual(c6_inst["received"], self.now)
+        # Deletion of a received priority comment preserves prior priority without adding a bogus authorized row.
+        iss, rows = self.issues[ISSUE]
+        self.issues[ISSUE] = (iss, [r for r in rows if r["html_url"] != c6])
+        self.issues[ISSUE][0].update(comments=len(self.issues[ISSUE][1]), updated_at="2026-12-28T00:57:00Z")
+        auth_before = [a for a in wider.report()["authorizations"] if a["reference"] == c6]
+        self.now += 60_000
+        del_res = self.turn(self.confirm, watch=wider)
+        self.assertEqual((del_res["plan"]["priority"]["docs-8"],
+                          [a for a in wider.report()["authorizations"] if a["reference"] == c6]),
+                         (3, auth_before))
+        # Stale version or observation never writes an authorized row (M02/M03).
+        cur_obs = self.log("noticed")[-1]["seq"]
+        ref_row = next(r for r in self.issues[ISSUE][1] if r["html_url"] == ref)
+        with instruction_watch.transaction(self.folder / "watch.db") as db:
+            db_ref = db.execute("SELECT current,seen FROM refs WHERE ref=?", (ref,)).fetchone()
+        count_before = len(wider.report()["authorizations"])
+        wider._authorize(dict(reference=ref, author=ref_row["user"]["login"], version="stale", observation=db_ref["seen"]), True)
+        wider._authorize(dict(reference=ref, author=ref_row["user"]["login"], version=db_ref["current"], observation=db_ref["seen"] - 1), True)
+        self.assertEqual(len(wider.report()["authorizations"]), count_before)
+        # Failing _authorize on an already-handled unauthorized ref asked via `again` still surfaces unverified (M06).
+        def fail_old(ws, item, allowed):
+            if item["reference"] == old_ref:
+                raise OSError("old auth failed")
+            return real_auth(ws, item, allowed)
+        with mock.patch.object(Watch, "_authorize", fail_old):
+            old_fail = self.turn(lambda _: None, watch=sw, again=[old_ref])
+        self.assertIn(old_ref, old_fail["unverified"])
+        # report() matches only obs, version, allowed=True, and seq <= received.seq (M07-M10).
+        from contextlib import closing
+        fdb = self.folder / "filter_auth.db"
+        with closing(sqlite3.connect(fdb)) as db, db:
+            db.executescript(
+                "CREATE TABLE settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1), mode TEXT, sources TEXT, authors TEXT);"
+                "CREATE TABLE turns(singleton INTEGER PRIMARY KEY CHECK(singleton=1), last INTEGER, loaded INTEGER);"
+                "CREATE TABLE sources(url TEXT PRIMARY KEY, checked INTEGER);"
+                "CREATE TABLE refs(ref TEXT PRIMARY KEY, url TEXT, current TEXT, updated INTEGER, seen INTEGER, handled INTEGER);"
+                "CREATE TABLE log(seq INTEGER PRIMARY KEY, at INTEGER, kind TEXT, ref TEXT, data TEXT);")
+            db.execute("INSERT INTO settings VALUES(1,'trial',?,?)", (json.dumps([ISSUE]), json.dumps(["owner"])))
+            db.execute("INSERT INTO turns VALUES(1,1,1)")
+            db.execute("INSERT INTO sources VALUES(?,1000)", (ISSUE,))
+            db.execute("INSERT INTO refs VALUES(?,?,?,1000,1,1)", (ISSUE, ISSUE, "v1"))
+            db.executemany("INSERT INTO log VALUES(?,?,?,?,?)", [
+                (1, 50, "noticed", ISSUE, json.dumps(dict(version="v1", issued=10, author="owner"))),
+                (2, 100, "authorized", ISSUE, json.dumps(dict(author="owner", version="v1", observation=1, allowed=True))),
+                (3, 200, "authorized", ISSUE, json.dumps(dict(author="owner", version="v1", observation=99, allowed=True))),
+                (4, 300, "authorized", ISSUE, json.dumps(dict(author="owner", version="v2", observation=1, allowed=True))),
+                (5, 400, "authorized", ISSUE, json.dumps(dict(author="owner", version="v1", observation=1, allowed=False))),
+                (6, 500, "received", ISSUE, json.dumps(dict(scope="s", priority={"docs-8": 1}, adopts={}, version="v1", observation=1, issued=10))),
+                (7, 600, "authorized", ISSUE, json.dumps(dict(author="owner", version="v1", observation=1, allowed=True)))])
+        self.assertEqual(Watch(fdb, [ISSUE], ["owner"], mode="trial").report()["instructions"][0]["authorized"], 100)
+
+    def test_randomized_sequences_preserve_instructions_and_authority(self):
+        from datetime import datetime, timezone
+        import random, sqlite3
+        real_auth = Watch._authorize
+        for seed in range(40):
+            rng = random.Random(seed)
+            db = self.folder / f"rand_{seed}.db"
+            clock_val = [instant("2026-12-28T01:00:00Z")]
+            issues = {ISSUE: (dict(html_url=ISSUE, user={"login": "owner"}, title="t", body="b", comments=0,
+                                   created_at="2026-12-20T00:00:00Z", updated_at="2026-12-20T00:00:00Z"), [])}
+            orders, starts, ts, next_id = {ISSUE: {"dismiss": "body"}}, [], instant("2026-12-28T01:00:00Z"), 1
+            w = Watch(db, [ISSUE], ["owner"], mode="trial", clock=lambda: clock_val[0])
+
+            def add_or_edit():
+                nonlocal ts, next_id
+                ts += 1000
+                iso = datetime.fromtimestamp(ts / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+                iss, rows = issues[ISSUE]
+                op = rng.random()
+                if not rows or op < 0.55:
+                    ref = f"{ISSUE}#issuecomment-{next_id}"
+                    author = "owner" if rng.random() < 0.8 else "guest"
+                    rows.append(dict(id=next_id, html_url=ref, user={"login": author}, body=f"v{next_id}",
+                                     created_at=iso, updated_at=iso))
+                    iss.update(comments=len(rows), updated_at=iso)
+                    next_id += 1
+                    if author == "owner":
+                        orders[ref] = change({"docs-8": rng.randint(0, 9)}) if rng.random() < 0.7 else {"dismiss": "memo"}
+                else:
+                    row = rng.choice(rows)
+                    row.update(body=f"edit-{ts}", updated_at=iso)
+                    iss["updated_at"] = iso
+                    ref = row["html_url"]
+                    if row["user"]["login"] == "owner" and ref in orders and "priority" in orders[ref] and rng.random() < 0.6:
+                        orders[ref] = change({"docs-8": rng.randint(0, 9)})
+
+            def make_fetch(allow_fault):
+                def fetch(url):
+                    if allow_fault and rng.random() < 0.25:
+                        raise OSError("transient")
+                    snap = copy.deepcopy(issues[url])
+                    if allow_fault and rng.random() < 0.25:
+                        add_or_edit()
+                    return snap
+                return fetch
+
+            def confirm(item):
+                o = orders.get(item["reference"])
+                return o and dict(o, reference=item["reference"], version=item["version"], observation=item["observation"])
+
+            for step in range(10):
+                clock_val[0] = max(clock_val[0], ts + rng.randint(-30_000, 30_000))
+                if rng.random() < 0.7:
+                    add_or_edit()
+                if rng.random() < 0.35:
+                    op = f"op-{seed}-{step}"
+                    w.started(op, "docs-8", "ci", ts + rng.randint(-5000, 5000))
+                    starts.append(op)
+                def maybe_fail(ws, item, allowed):
+                    if rng.random() < 0.25:
+                        raise sqlite3.OperationalError("auth-busy")
+                    return real_auth(ws, item, allowed)
+                with mock.patch.object(Watch, "_authorize", maybe_fail):
+                    w.patrol(make_fetch(True), confirm, self.board, begun=w.begin())
+            for _ in range(3):
+                clock_val[0] = max(clock_val[0] + 1000, ts + 2000)
+                final = w.patrol(make_fetch(False), confirm, self.board, begun=w.begin())
+            # Match issued order among surviving owner priority comments (removed refs leave no active priority).
+            oracle = 3
+            for row in sorted(issues[ISSUE][1], key=lambda r: (instant(r["created_at"]), r["id"])):
+                o = orders.get(row["html_url"])
+                if row["user"]["login"] == "owner" and o and "priority" in o and "docs-8" in o["priority"]:
+                    oracle = o["priority"]["docs-8"]
+            self.assertEqual((seed, final["plan"]["priority"]["docs-8"], final["waiting"]), (seed, oracle, {}))
+            rep = w.report()
+            keys = [(a["reference"], a["observation"], a["version"], a["author"], a["allowed"])
+                    for a in rep["authorizations"]]
+            self.assertEqual(len(keys), len(set(keys)))
+            for inst in rep["instructions"]:
+                self.assertIsNotNone(inst["authorized"])
+                self.assertLessEqual(inst["noticed"], inst["authorized"])
+                self.assertLessEqual(inst["authorized"], inst["received"])
+            seen_ops = {r["operation"] for r in rep["unlinked"]} | {
+                s["operation"] for inst in rep["instructions"] for t in inst["tasks"].values() for s in t["starts"]}
+            self.assertEqual(seen_ops, set(starts))
 
 
 load_tests = in_workers(globals())

@@ -43,7 +43,9 @@ class Contract(unittest.TestCase):
         result = run(WorkerSuite([Plain("case"), Elsewhere("case")]))
         self.assertEqual(result.testsRun, 2)
         self.assertEqual([test.id() for test, _ in result.errors], [Elsewhere("case").id()])
-        self.assertIn("ran " + str([Plain("case").id()]), result.errors[0][1])
+        pid = Plain("case").id()
+        mp_id = pid.replace("__main__.", "__mp_main__.", 1)
+        self.assertTrue(any(f"ran {[name]}" in result.errors[0][1] for name in (pid, mp_id)))
 
     def test_a_name_filter_may_leave_a_module_empty(self):
         class Chosen(unittest.TestCase):
@@ -61,6 +63,24 @@ class Contract(unittest.TestCase):
         result = run(loader.loadTestsFromModule(module(Plain)))
         self.assertFalse(result.wasSuccessful())
         self.assertIn("no tests were loaded", result.errors[0][1])
+
+    def test_main_case_accepts_mp_main_in_spawned_child_only(self):
+        from unittest import mock
+
+        class MainStub(unittest.TestCase):
+            def id(self):
+                return "__main__.MainStub.case"
+
+            def case(self):
+                pass
+
+        for ran, ok in ((["__mp_main__.MainStub.case"], True), (["__mp_main__.Other.case"], False)):
+            with self.subTest(ran=ran):
+                fake = (0.01, [], [], [], [], 0, True, ran)
+                with mock.patch("test_workers.ProcessPoolExecutor") as pool:
+                    pool.return_value.__enter__.return_value.map.return_value = [fake]
+                    result = run(WorkerSuite([MainStub("case")]))
+                self.assertEqual(result.wasSuccessful(), ok)
 
 
 if __name__ == "__main__":

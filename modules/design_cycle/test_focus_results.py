@@ -65,6 +65,27 @@ class FocusResults(unittest.TestCase):
             self.assertEqual(task.keys(), {"id", "target", "definition", "tag", "action", "observe"})
             self.assertNotIn(test["expect"], json.dumps(task, ensure_ascii=False))
 
+    def test_mismatch_evidence_is_for_the_judge_only(self):
+        row = self.row(match=False, observed="actual\nsecond line")
+        for route in ("implementation", "design", "observe", "unknown"):
+            marked = row | {"return_to": route}
+            item = self.settle(row, marked, marked)
+            self.assertEqual(item, self.settle(marked, row))
+            entry, = [r for r in item["feedback"] if r["reason"].endswith(" mismatch")]
+            self.assertEqual((entry["step"], entry["run"], entry["observed"], entry["expect"]),
+                             (route, row["run"], row["observed"], row["expect"]))
+            self.assertEqual(focus_results.assignments([item], TARGET, self.packs, KEY), self.tasks)
+
+    def test_return_routes_require_a_current_unambiguous_mismatch(self):
+        row = self.row(match=False, return_to="design")
+        other = row | {"return_to": "implementation"}
+        self.assertEqual(self.first(row, other), "held")
+        stale = row | {"expect": "obsolete"}
+        self.assertEqual(self.first(stale, other, ignored={"changed-expectation": 1}), "mismatch")
+        for invalid in (row | {"return_to": "guess"}, row | {"match": True}, self.row(return_to="observe")):
+            with self.assertRaises(ValueError):
+                self.settle(invalid)
+
     def test_states_stay_apart_and_open_tests_reach_the_next_step(self):
         cases = {"pending": [], "running": [self.row(state="running")], "observed": [self.row()],
                  "matched": [self.row(match=True)], "mismatch": [self.row(match=False)]}
@@ -80,7 +101,8 @@ class FocusResults(unittest.TestCase):
                 carried = [row["reason"] for row in item["feedback"][before:]]
                 self.assertEqual(carried, [f"{t['id']} {t['execution']}" for t in item["focus"]
                                            if t["execution"] not in ("matched", "undecided")])
-                self.assertTrue(all(row["step"] == "observe" for row in item["feedback"][before:]))
+                for entry in item["feedback"][before:]:
+                    self.assertEqual(entry["step"], "unknown" if entry["reason"].endswith(" mismatch") else "observe")
 
     def test_resent_and_progressing_reports_count_once_in_any_order(self):
         steps = [self.row(state="running"), self.row(), self.row(match=True), self.row(match=True)]
@@ -537,7 +559,7 @@ class Command(unittest.TestCase):
             done = self.run_case(tmp, edit=lambda rows: rows[:2] + [rows[2] | dict(match=False)] + rows[3:])
             item, = json.loads(done.stdout)["items"]
             self.assertEqual([(row["step"], row["reason"]) for row in item["feedback"] if row["reason"].startswith("cms/")],
-                             [("design", "cms/v2/focus-03 事例からの追加観点"), ("observe", "cms/v2/focus-03 mismatch")])
+                             [("design", "cms/v2/focus-03 事例からの追加観点"), ("unknown", "cms/v2/focus-03 mismatch")])
 
     def test_an_assignment_only_reads_the_key_of_the_caller(self):
         with TemporaryDirectory() as tmp:

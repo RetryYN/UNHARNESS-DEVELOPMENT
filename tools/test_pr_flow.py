@@ -3,6 +3,7 @@ from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -618,6 +619,55 @@ class Flow(unittest.TestCase):
         self.assertTrue(by_id["new-pass-d"]["verified"])
         ready = self.step()
         self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
+    def test_journal_changed_during_verify_holds(self):
+        for kind in ("record", "markdown"):
+            for point in ("after_evidence", "during_check_review"):
+                with self.subTest(kind=kind, point=point), TemporaryDirectory() as tmp:
+                    self.directory = Path(tmp)
+                    if kind == "markdown":
+                        md_name, md_sha = self._write_md(name="pass-r4.md")
+                        v = self.verdict(
+                            source=md_name, source_sha256=md_sha,
+                            component=f"{md_name}#Component", composition=f"{md_name}#Composition",
+                        )
+                    else:
+                        v = self.verdict()
+                    flow.record(self.directory, v)
+                    saved = json.loads(self.journal().splitlines()[1])
+                    withdrawal = saved | dict(
+                        id=f"wd-flow-{kind}-{point}", result="withdrawn", withdraws="review-1",
+                        at="2025-01-01T00:00:02Z",
+                    )
+
+                    def append_in_thread():
+                        t = threading.Thread(target=flow.records.append, args=(self.directory, 11, withdrawal))
+                        t.start()
+                        t.join()
+
+                    orig_ev = flow.gate.records.evidence
+                    orig_vjm = flow.gate.records.verify_journal_markdown
+                    vjm_calls = 0
+
+                    def wrap_ev(*args, **kwargs):
+                        data = orig_ev(*args, **kwargs)
+                        if point == "after_evidence":
+                            append_in_thread()
+                        return data
+
+                    def wrap_vjm(*args, **kwargs):
+                        nonlocal vjm_calls
+                        vjm_calls += 1
+                        if vjm_calls == 2 and point == "during_check_review":
+                            append_in_thread()
+                        return orig_vjm(*args, **kwargs)
+
+                    with patch.object(flow.gate.records, "evidence", side_effect=wrap_ev), \
+                            patch.object(flow.gate.records, "verify_journal_markdown", side_effect=wrap_vjm):
+                        held = self.step()
+                    self.assertEqual(vjm_calls, 2)
+                    self.assertEqual((held["action"], held["reason"]),
+                                     ("hold", "review journal changed during verification"))
 
 
 if __name__ == "__main__":

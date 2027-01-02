@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -380,11 +381,11 @@ class Gate(unittest.TestCase):
             with self.subTest(new_main=new_main):
                 self.setUp()
                 self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
-                with self.assertRaisesRegex(ValueError, "^main advanced; update PR base$"):
+                with self.assertRaisesRegex(ValueError, "^main differs from PR base; update the PR$"):
                     self.check(self.writers, self.approval)
                 with TemporaryDirectory() as tmp:
                     self.directory = Path(tmp)
-                    with self.assertRaisesRegex(ValueError, "^main advanced; update PR base$"):
+                    with self.assertRaisesRegex(ValueError, "^main differs from PR base; update the PR$"):
                         self.check()
 
     def test_main_moved_during_verification_holds(self):
@@ -604,6 +605,55 @@ class Gate(unittest.TestCase):
                 "verify_journal_markdown",
             ],
         )
+
+    def test_journal_changed_during_verification_holds(self):
+        for kind in ("record", "markdown"):
+            for point in ("after_evidence", "during_check_review", "deleted_during_check_review"):
+                with self.subTest(kind=kind, point=point), TemporaryDirectory() as tmp:
+                    self.setUp()
+                    self.directory = Path(tmp)
+                    if kind == "markdown":
+                        _, row = self._write_md_approval()
+                    else:
+                        row = self.approval
+                    records.append(self.directory, 1, self.writers)
+                    records.append(self.directory, 1, row)
+                    withdrawal = row | dict(
+                        id=f"wd-{kind}-{point}", result="withdrawn", withdraws=row["id"],
+                        at="2025-01-01T00:00:02Z",
+                    )
+
+                    def append_in_thread():
+                        t = threading.Thread(target=records.append, args=(self.directory, 1, withdrawal))
+                        t.start()
+                        t.join()
+
+                    orig_ev = gate.records.evidence
+                    orig_vjm = gate.records.verify_journal_markdown
+                    vjm_calls = 0
+
+                    def wrap_ev(*args, **kwargs):
+                        data = orig_ev(*args, **kwargs)
+                        if point == "after_evidence":
+                            append_in_thread()
+                        return data
+
+                    def wrap_vjm(*args, **kwargs):
+                        nonlocal vjm_calls
+                        vjm_calls += 1
+                        if vjm_calls == 2 and point == "during_check_review":
+                            append_in_thread()
+                        res = orig_vjm(*args, **kwargs)
+                        if vjm_calls == 2 and point == "deleted_during_check_review":
+                            (self.directory / "1.jsonl").unlink()
+                        return res
+
+                    with patch.object(gate.records, "evidence", side_effect=wrap_ev), \
+                            patch.object(gate.records, "verify_journal_markdown", side_effect=wrap_vjm), \
+                            self.assertRaisesRegex(ValueError, "^review journal changed during verification$"):
+                        gate.verify(REPO, 1, self.directory,
+                                    lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])
+                    self.assertEqual(vjm_calls, 2)
 
 
 if __name__ == "__main__":

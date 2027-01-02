@@ -41,10 +41,13 @@ def reason(error):
 def next_step(repo, number, base, head, directory, get=gate.github):
     """One next action for this exact version. Anything unconfirmed is a hold with its reason.
 
-    No external read runs after `verify`; its final PR read is checked against `seen`.
+    When `verify` completes at least one PR read, no external read runs after `verify`;
+    its final PR read is checked against `seen` (early failures before that PR read fall
+    back to re-reading the PR).
     Known limit: `merge_evidence` is a read-only snapshot (a PR head move during the final
-    main read or a main advance after it is unobserved), so actual merges still require
-    `--match-head-commit`, a pre-merge base recheck, and GitHub branch protection.
+    main read, a main advance after it, or a journal change after the final bytes read is
+    unobserved), so actual merges still require `--match-head-commit`, a pre-merge base
+    recheck, and GitHub branch protection.
     """
     version = dict(repository=repo, pr=number, base=base, head=head)
     verified_pulls = []

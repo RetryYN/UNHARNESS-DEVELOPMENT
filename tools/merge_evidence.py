@@ -183,10 +183,11 @@ def check_review(evidence, repo, number, now, directory=None, current=None):
 def verify(repo, number, directory, read=github):
     """Confirm PR, required CI, main head, and private review journal as of observation.
 
-    Order: PR re-read -> main re-read (last external call) -> local journal check.
-    Known limit: a PR head move during the final main read or a main advance after it is
-    unobserved here; actual merges still require `--match-head-commit`, a pre-merge base
-    recheck, and GitHub branch protection rules.
+    Order: PR re-read -> main re-read (last external call) -> local journal check
+    (snapshot raw journal bytes before verification and re-read after check_review).
+    Known limit: a PR head move during the final main read, a main advance after it, or
+    a journal change after the final bytes read is unobserved here; actual merges still
+    require `--match-head-commit`, a pre-merge base recheck, and GitHub branch protection rules.
     """
     require(re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo)
             and number > 0, "invalid target")
@@ -221,7 +222,7 @@ def verify(repo, number, directory, read=github):
 
     base, head, merge = target()
     main_before = main_head()
-    require(main_before == base, "main advanced; update PR base")
+    require(main_before == base, "main differs from PR base; update the PR")
     merged = get(f"commits/{merge}")
     require([p["sha"] for p in merged["parents"]] == [base, head], "merge parents changed")
     tree = merged["commit"]["tree"]["sha"]
@@ -231,10 +232,13 @@ def verify(repo, number, directory, read=github):
     require(target() == (base, head, merge), "PR moved during verification")
     main_after = main_head()
     require(main_after == main_before, "main moved during verification")
-    require((directory / f"{number}.jsonl").is_file(), "no review journal")
+    journal = directory / f"{number}.jsonl"
+    require(journal.is_file(), "no review journal")
+    journal_before = journal.read_bytes()
     records.verify_journal_markdown(directory, number, current=(base, head, tree))
     data = records.evidence(directory, number, base, head, tree, as_of=datetime.now(timezone.utc))
     check_review(data, repo, number, datetime.now(timezone.utc), directory=directory, current=(base, head, tree))
+    require(journal.is_file() and journal.read_bytes() == journal_before, "review journal changed during verification")
     return dict(repository=repo, pr=number, base=base, head=head, tree=tree, jobs=jobs)
 
 

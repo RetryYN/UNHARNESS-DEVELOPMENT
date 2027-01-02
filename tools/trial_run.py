@@ -91,8 +91,8 @@ class WindowsTree:
             both = (HANDLE * 2)(self.timer.value, self.process.value)
             found = KERNEL.WaitForMultipleObjects(2, both, False, math.ceil(seconds * 1000))
             if found in (1, _winapi.WAIT_TIMEOUT):
-                self.proof = self.proof or found == 1
-                return found == 1
+                self.proof = found == 1
+                return self.proof
             self.fired, seconds = True, 0  # Or it failed. Then the clocks have to tell.
         return _winapi.WaitForSingleObject(self.process.value, math.ceil(seconds * 1000)) == _winapi.WAIT_OBJECT_0
 

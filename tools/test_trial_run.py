@@ -423,10 +423,12 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 least, most = trial_run.span(SimpleNamespace(wall=4, asked=4), created - 4, (6 + step, 6))
                 self.assertEqual(expected, trial_run.reached((4 + least, 4 + most), 5))
         # One of the two bounds is enough to be late. One that may have started too late is stopped at once.
-        for created, end, now, start_by, expected in (
-                (6, 15.8, 99, 5, "timeout"), (5.5, 17, 99, 5.5, "timeout"), (5, 0, 7, 5, "unsettled")):
+        # The last one: the clock was set only after the start.
+        for created, end, up, now, start_by, expected in (
+                (6, 15.8, .5, 99, 5, "timeout"), (5.5, 17, .5, 99, 5.5, "timeout"), (5, 0, .5, 7, 5, "unsettled"),
+                (4.5, 9, 0, 99, 5, "unknown")):
             tree = SimpleNamespace(wall=4, asked=4, stamps=lambda: (created, end), code=lambda: 0,
-                                   up=(now + .5, now), proof=False,
+                                   up=(now + up, now), proof=False,
                                    over=lambda seconds=0: bool(end) or self.assertEqual(0, seconds))
             run = SimpleNamespace(tree=tree, stop=False, limit=10, start_by=start_by,
                                   row=dict.fromkeys(("error", "ended")))
@@ -531,7 +533,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         with mock.patch.object(trial_run, "STOP", .3), self.trial(2) as trial, hooked(
                 start=lambda tree, call: (alive(tree) and kept.append(tree), call())[1], close=close,
                 kill=lambda tree, call: alive(tree) or call(), left=lambda tree, call: alive(tree) or call(),
-                over=lambda tree, call: False if alive(tree) else call()):
+                over=lambda tree, call: False if alive(tree) and tree.process else call()):
             first = self.submit(trial, "a", "x", "'forever'\n" + LONG, limit=.3)
             until(lambda: self.held)
             self.assertEqual("answered", self.submit(trial, "b", "y").result(20)["state"])
@@ -690,6 +692,23 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 {id: row["state"] for id, row in found["received"].items()}, found["complete"]))
             self.assertTrue(name == "before" or self.still(self.at / at / "beat"))
 
+    def test_interrupt_of_submit_while_it_waits(self):
+        """It has a thread, but no slot yet. Then it is not started any more."""
+        real, end = threading.Thread.start, self.at / "end"
+        def start(thread):
+            real(thread)
+            until(lambda: trial.runs[-1].waits)
+            raise KeyboardInterrupt
+        with self.trial(1) as trial:
+            first = self.submit(trial, "a", "x", BEAT + DONE, self.at / "beat", end)
+            until((self.at / "beat").exists)
+            with mock.patch.object(threading.Thread, "start", start), self.assertRaises(KeyboardInterrupt):
+                self.submit(trial, "b", "y", MARK, self.at / "mark")
+            end.touch()
+            self.assertEqual("answered", first.result()["state"])
+        self.assertEqual("not_started", trial.runs[1].future.result(0)["state"])
+        self.assertFalse((self.at / "mark").exists())
+
     def test_trouble_at_every_line_of_the_main_thread(self):
         """Ctrl+C, or any exception. What runs is stopped, and each Future tells what is recorded."""
         def body():
@@ -761,11 +780,11 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         def other():
             with self.trial(name="other"):
                 seen.append(signal.getsignal(signal.SIGINT))
+        signal.signal(signal.SIGINT, mine)
         thread = threading.Thread(target=other)
         thread.start()
         thread.join()
-        self.assertEqual(signal.SIG_IGN, seen[1])
-        signal.signal(signal.SIGINT, mine)
+        self.assertEqual([signal.SIGINT, mine], seen)
         with self.trial(name="changed"):
             signal.signal(signal.SIGINT, before)  # By somebody else: this stays.
         self.assertEqual(before, signal.getsignal(signal.SIGINT))
@@ -885,7 +904,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             for id, start_by, expected in ("b", 10 ** 400, "answered"), ("c", -10 ** 400, "not_started"):
                 self.assertEqual(expected, trial.submit(**good | dict(id=id, start_by=start_by)).result()["state"])
         with self.assertRaises(ValueError):
-            trial.submit(**good | dict(id="c"))
+            trial.submit(**good | dict(id="new"))
         for slots, rule in ((0, None), (True, None), (1.5, None), (1, ("no", "out", "a", None)),
                             (1, ("quota", "no", "a", None)), (1, ("quota", "out", "", None)),
                             (1, ("quota", "out", "a", 0))):
@@ -1142,8 +1161,26 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
             places += [(trial_run.msvcrt, "get_osfhandle"), *((os, name) for name in (
                 "set_handle_inheritable", "replace", "rename", "mkdir"))]
             places += [(trial_run, "open"), (Path, "write_bytes")]
-            for (place, name), late, code in itertools.product(places, (False, True), (DONE, LONG)):
-                real, number, close = getattr(place, name, open), -1, kernel.CloseHandle
+            close, makers = kernel.CloseHandle, {name: getattr(kernel, name) for name in (*handles, "CreateProcessW")}
+            opened = []
+            def made(name):
+                def make(*args):
+                    found = makers[name](*args)
+                    opened.extend([found] if name in handles else args[9][:2] if found else [])
+                    return found
+                return make
+            def closing(handle):
+                found = close(handle)
+                if found:
+                    opened.remove(handle.value)
+                return found
+            for name, step in (*((name, made(name)) for name in makers), ("CloseHandle", closing)):
+                patch = mock.patch.object(kernel, name, step)
+                patch.start()
+                self.addCleanup(patch.stop)
+            cases = *itertools.product(places, (False, True), (DONE, LONG)), ((kernel, "CloseHandle"), False, None)
+            for (place, name), late, code in cases:
+                real, number = getattr(place, name, open), -1
                 while (number := number + 1) < 9:
                     calls, started = [], []
                     def call(*args, **options):
@@ -1155,16 +1192,20 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                         if late:
                             found = real(*args, **options)
                             if name in handles:  # Nobody else can know of it.
-                                close(ctypes.c_void_p(found))
+                                closing(ctypes.c_void_p(found))
                         raise OSError
-                    at = f"{name} {number} {late} {len(code)}"
+                    at = f"{name} {number} {late} {cases.index(((place, name), late, code))}"
                     with self.subTest(at), self.trial(1, name=at) as trial:
                         with mock.patch.object(place, name, call, create=True), creation(after=started.append):
-                            row = self.submit(trial, "a", "x", code, limit=60 if code == DONE else .2).result(30)
+                            row = trial.submit("a", "x", python(code) if code else ["no such"],
+                                               .2 if code == LONG else 60).result(30)
                         self.assertEqual("answered", self.submit(trial, "b", "y").result(30)["state"])
-                    if started and (late or name != "CreateProcessW"):
+                    if code and started and (late or name != "CreateProcessW"):
                         self.assertNotIn(row["state"], ("not_started", "held"))
+                    if name == "CloseHandle" and late and len(calls) > number:
+                        self.assertIs(False, row["released"])
                     same_as_recorded(self, self.at / at, trial.runs)
+                    self.assertEqual([], opened)
                     if len(calls) <= number:
                         break
 
@@ -1183,6 +1224,29 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                         row = self.submit(trial, "a").result()
                     self.assertEqual(("answered", False), (row["state"], row["released"]))
                     self.assertTrue(trial.runs[0].tree.close())
+
+        def test_slot_of_one_that_ends_with_its_job(self):
+            """To stop it had no effect, but to close its job had."""
+            with mock.patch.object(trial_run, "STOP", .3), self.trial(1) as trial:
+                with hooked(kill=lambda tree, call: None):
+                    first = self.submit(trial, "a", "x", LONG, limit=.3).result()
+                self.assertEqual(("unsettled", False), (first["state"], first["stopped"]))
+                self.assertEqual("answered", self.submit(trial, "b").result()["state"])
+
+        def test_timer(self):
+            """It is never later than the limit, and who waits for the CLI looks again when it is over."""
+            self.assertLessEqual(-trial_run.Tree(2).due.value, (2 - .016) * 1e7)
+            tree = trial_run.Tree(.3)
+            self.addCleanup(tree.close)
+            with open(os.devnull, "rb") as stdin, open(os.devnull, "wb") as out, open(os.devnull, "wb") as err:
+                tree.start(python(LONG), (stdin, out, err), None, None, lambda: True)
+            since = time.monotonic()
+            self.assertFalse(tree.over(20))
+            self.assertLess(time.monotonic() - since, 10)
+            self.assertFalse(tree.proof or tree.over())
+            tree.kill()
+            self.assertTrue(tree.over(20))
+            self.assertFalse(tree.proof)
 
         def test_end_that_the_system_saw(self):
             """This thread is held up after the wait, and somebody sets the clock. With a limit that is over, too."""

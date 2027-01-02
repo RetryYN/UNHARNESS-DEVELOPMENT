@@ -1,0 +1,66 @@
+name: trial-119 stage A (do not merge)
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/trial-119-stage-a.yml'
+      - 'experiments/trial119-stage-a/**'
+
+permissions: {}
+
+jobs:
+  stage-a:
+    # The commit in the title only prevents an accidental run of another commit. It proves no approval.
+    if: >-
+      github.repository == 'RetryYN/UNHARNESS-DEVELOPMENT' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main' &&
+      github.head_ref == 'trial-119-stage-a' &&
+      contains(github.event.pull_request.title, github.event.pull_request.head.sha) &&
+      github.event.pull_request.draft == true &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 60
+    # One machine for each product. Neither stops the other.
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [t3, orca]
+    env:
+      PRODUCT: ${{ matrix.product }}
+    steps:
+      # Anonymous fetch of the reviewed commit: no token is used or stored.
+      - name: Fetch and compare the scripts
+        id: compare
+        timeout-minutes: 2
+        shell: bash
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          fail() { echo "STAGE-A $PRODUCT all 不合格 $1"; exit 1; }
+          { git init -q . && git config core.autocrlf false && git fetch -q --depth 1 "$SOURCE" "$SHA" && git checkout -q --detach FETCH_HEAD; } 2>/dev/null || fail fetch-failed
+          sha256sum --check --status 2>/dev/null <<'END' || fail hash-mismatch
+          1a501c4fab56627fbc64c7b0748b607c1e0063e049f0912ac235c3f536e93148 *experiments/trial119-stage-a/stage-a.mjs
+          efbe140d733d5287ddd0d0abadff298fb0a4d0a12ee5c7483569443170a61be1 *experiments/trial119-stage-a/probe.mjs
+          d084f3b8ff3ddfdf735ceb7012a74e008e1c1420472da71d36f65f2171fba5b4 *experiments/trial119-stage-a/inside.mjs
+          e61b30a9f8fe45bcef97fecc610ac363ba4f7d59a5f5f537658e13a335424e87 *experiments/trial119-stage-a/stand-in.mjs
+          8dc7b810a72be0a48e44c4cab38354966258101cdf7418337c76cac3d33cc12a *experiments/trial119-stage-a/details.mjs
+          END
+      # Removes two unused tools of the disposable machine. Whatever happens here, the free space is checked next.
+      - name: Make room
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: cmd
+        run: node experiments/trial119-stage-a/stage-a.mjs --room %PRODUCT%
+      - name: Measure
+        timeout-minutes: 47
+        shell: cmd
+        run: node experiments/trial119-stage-a/stage-a.mjs --measure %PRODUCT%
+      # Runs in every case, also when the step above ran out of time.
+      - name: Clean up and report
+        if: always() && steps.compare.outcome == 'success'
+        timeout-minutes: 4
+        shell: cmd
+        run: node experiments/trial119-stage-a/stage-a.mjs --finish %PRODUCT%

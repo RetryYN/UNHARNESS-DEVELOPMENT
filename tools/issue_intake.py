@@ -365,7 +365,8 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
     path = route(pr, pulls, repo)
     record = checked.get(n, {})
     require(not any(x.get("duplicate") for x in (rule, record)), "duplicate")
-    current = (report.get("taken_at") and instant(report["taken_at"]) >= instant(pr["updated"])
+    is_error_report = isinstance(report, dict) and report.get("status") == "error"
+    current = (not is_error_report and report.get("taken_at") and instant(report["taken_at"]) >= instant(pr["updated"])
                and report.get("base") == base == record.get("base") and record.get("head") == head
                and n in active and record.get("draft") is pr["draft"])
     current = bool(current)
@@ -508,7 +509,8 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
         if has_rejection:
             if "reject" not in next_kinds:
                 wait("作成側", "差戻し・未解決の指摘を解消し現行版で再査読に合格")
-        elif not (only_non_finding and independent and review.get("writers_complete") is True) and "review" not in next_kinds:
+        elif not (only_non_finding and independent and review.get("writers_complete") is True
+                  and decision in ("unavailable", "rejected", UNKNOWN)) and "review" not in next_kinds:
             wait("独立査読者", "現行版の独立査読を完了")
         if unread and "unreadable_record" not in next_kinds:
             wait("進行役", "読めない判定の記録を発行元で確認")
@@ -544,6 +546,8 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
                 ("passed", "not_in_workflow", "not_triggered", "wrong_environment") for item in checks)):
         if partial_checks or not ("checks" in next_kinds or ("workflow_drift" in next_kinds and bool(pr_drift))):
             wait("検査担当", "現行の基準・対象・予定ツリーで独立検査の判定を確認")
+    if is_error_report:
+        wait("進行役", f"共通の照合報告を再取得（{report['reason']}）" if label(report.get("reason")) else "共通の照合報告を再取得")
     if bad_required_checks:
         wait("進行役", "検査の記録の形を確認")
     for item in report_next:
@@ -601,6 +605,9 @@ def timing(repo, integration, report, previous, now):
             check_timing(repo, previous)
     except INVALID:
         return dict(status=UNKNOWN)
+    if isinstance(report, dict) and report.get("status") == "error":
+        integration["timing_status"] = UNKNOWN
+        return previous
     try:
         result = measure_ready(repo, integration, report, previous, now)
         check_timing(repo, result)

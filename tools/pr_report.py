@@ -627,15 +627,18 @@ def evaluate_review(directory, repo, number, base, head, tree, gh_reviews, now):
 
 
 def _list_open_pr_numbers(get):
-    raw = get("pulls?state=open&sort=created&direction=asc&per_page=100")
-    require(isinstance(raw, list), "cannot list open pull requests")
-    require(len(raw) < 100, "100 or more open pull requests; paginate explicitly")
-    numbers = []
-    for row in raw:
-        require(isinstance(row, dict) and _positive(row.get("number")), "invalid pull request row")
-        numbers.append(row["number"])
-    require(len(numbers) == len(set(numbers)), "duplicate pull request number")
-    return sorted(numbers)
+    try:
+        raw = get("pulls?state=open&sort=created&direction=asc&per_page=100")
+        require(isinstance(raw, list), "cannot list open pull requests")
+        require(len(raw) < 100, "100 or more open pull requests; paginate explicitly")
+        numbers = []
+        for row in raw:
+            require(isinstance(row, dict) and _positive(row.get("number")), "invalid pull request row")
+            numbers.append(row["number"])
+        require(len(numbers) == len(set(numbers)), "duplicate pull request number")
+        return sorted(numbers)
+    except UNREADABLE:
+        raise ValueError("cannot list open pull requests") from None
 
 
 def _pr_snapshot(pr):
@@ -695,9 +698,10 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
     """Build a verified, read-only report JSON matching issue_intake.py --report.
 
     Common reads (`main` head twice, open PR list, and `main` workflow tree) abort the whole
-    report so callers retain the previous output instead of resetting `ready_since_ms`; per-PR
-    failures hold only that PR. Phase 2 re-verifies every ready PR's GitHub reviews, Actions
-    identities, and PR snapshot, re-reads `main` as the last external call, then re-runs
+    report (exit 1; `main()` overwrites `--out` with an explicit `{"status": "error", ...}`
+    report so callers never reuse a stale `ready` report to stamp a new `ready_since_ms`),
+    while per-PR failures hold only that PR. Phase 2 re-verifies every ready PR's GitHub reviews,
+    Actions identities, and PR snapshot, re-reads `main` as the last external call, then re-runs
     `merge_evidence.verify_journal()` offline. Changes after a PR's final read, after
     `main_after`, or after final journal bytes read are outside this snapshot, and timestamps
     already stored in `timing.history` are not retroactively rewritten.
@@ -947,16 +951,15 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
     }
 
 
-def _paths_overlap(a, b):
-    if a == b or a.is_relative_to(b) or b.is_relative_to(a):
+def _path_within(child, parent):
+    if child == parent or child.is_relative_to(parent):
         return True
-    for left, right in ((a, b), (b, a)):
-        for cand in (left, *left.parents):
-            try:
-                if os.path.samefile(cand, right):
-                    return True
-            except OSError:
-                continue
+    for cand in (child, *child.parents):
+        try:
+            if os.path.samefile(cand, parent):
+                return True
+        except OSError:
+            continue
     return False
 
 
@@ -991,17 +994,32 @@ def main():
     args = parser.parse_args()
     try:
         dir_real = args.directory.resolve()
-        require(not _paths_overlap(dir_real, ROOT), "use a separate review directory")
+        require(not _path_within(dir_real, ROOT), "use a separate review directory")
         require(dir_real.is_dir(), "review directory does not exist or is not a directory")
         out_real = None
         if args.out is not None:
             out_real = args.out.resolve()
-            require(not _paths_overlap(out_real, dir_real),
+            require(not _path_within(out_real, ROOT), "output path must be outside the repository")
+            require(not (_path_within(out_real, dir_real) or _path_within(dir_real, out_real)),
                     "output path must be outside the review directory")
             require(out_real.parent.is_dir() and not out_real.is_dir(), "cannot write report")
-        report = generate(args.repository, dir_real, numbers=args.pr)
     except UNREADABLE as exc:
         print("hold:", str(exc) if type(exc) is ValueError else "missing or unreadable evidence", file=sys.stderr)
+        return 1
+    try:
+        report = generate(args.repository, dir_real, numbers=args.pr)
+    except UNREADABLE as exc:
+        msg = str(exc) if type(exc) is ValueError else "missing or unreadable evidence"
+        print("hold:", msg, file=sys.stderr)
+        if out_real is not None:
+            err_payload = json.dumps(
+                {"status": "error", "repository": args.repository, "reason": msg, "pulls": []},
+                ensure_ascii=False, indent=2,
+            ) + "\n"
+            try:
+                _write_atomic(out_real, err_payload)
+            except (OSError, UnicodeError) as write_exc:
+                print(f"hold: cannot write report ({type(write_exc).__name__})", file=sys.stderr)
         return 1
     if report["workflow_drift"]:
         paths = "、".join(sorted({item["path"] for item in report["workflow_drift"]}))

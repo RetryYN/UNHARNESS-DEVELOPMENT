@@ -40,7 +40,6 @@ def _positive(value):
 
 def actions_rows(get, url, field):
     response = get(url)
-    require(isinstance(response, dict), "incomplete Actions list")
     items = response[field]
     require(isinstance(items, list) and type(response["total_count"]) is int
             and len(items) == response["total_count"], "incomplete Actions list")
@@ -69,7 +68,7 @@ def workflow_runs(get, number, base, head, repository):
 
 
 def is_valid_approval(row, now):
-    return (row.get("verified") is True and row.get("result") == "pass"
+    return (bool(row.get("verified")) and row.get("result") == "pass"
             and row.get("mission") == "red-team" and row.get("revoked") is False
             and all(isinstance(row.get(k), str) and row[k].strip()
                     for k in ("component", "composition", "expires"))

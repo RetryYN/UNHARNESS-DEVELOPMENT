@@ -1815,6 +1815,58 @@ class Integration(unittest.TestCase):
                 self.assertFalse(row["ready"])
                 self.assertEqual(row["next"], [dict(who="進行役", resume="GitHubのレビューを再取得")])
 
+        # L1: withdrawn evidence or missing/expired/stale/withdrawn/writers_unknown state keeps reviewer wait.
+        for state in ("missing", "expired", "stale", "withdrawn", "writers_unknown"):
+            with self.subTest(case=f"l1_state_{state}"):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state=state, records=[dict(state="valid", result="pass", head=HEAD)],
+                                writers_complete=True, unresolved=[gh_missing]),
+                    next=[],
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual([w["who"] for w in row["next"]], ["独立査読者", "進行役"])
+
+        self.setUp()
+        self.policy["rules"][0]["evidence"] = dict(base=BASE, result="withdrawn", source="wd/1")
+        self.record.update(
+            ready=False,
+            review=dict(state="unavailable", records=[dict(state="valid", result="pass", head=HEAD)],
+                        writers_complete=True, unresolved=[gh_missing]),
+            next=[],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual([w["who"] for w in row["next"]], ["独立査読者", "進行役"])
+
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="unavailable", records=[dict(state="valid", result="pass", head=HEAD)],
+                        writers_complete=False, unresolved=[gh_missing]),
+            next=[],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual([w["who"] for w in row["next"]], ["独立査読者", "進行役"])
+
+        # M1: explicit error report never stamps a new ready_since_ms and preserves valid prior timing.
+        self.setUp()
+        err_report = dict(status="error", repository=REPO, reason="cannot read main workflow tree", pulls=[])
+        ordered_err = feed.order(self.snapshot, self.policy, err_report, contains=lambda a, b: False)
+        self.assertFalse(ordered_err["pulls"][0]["ready"])
+        self.assertIn("cannot read main workflow tree", str(ordered_err["pulls"][0]["next"]))
+        self.assertEqual(feed.timing(REPO, ordered_err, err_report, {}, 2000), {})
+        prior_t = dict(repo=REPO, observed_ms=1000, report_ms=1000,
+                       history=[dict(version=dict(pr=1, base=BASE, head=HEAD, tree=TREE), at=1000)],
+                       current={"1": dict(version=dict(pr=1, base=BASE, head=HEAD, tree=TREE), at=1000)})
+        kept_t = feed.timing(REPO, ordered_err, err_report, prior_t, 2000)
+        self.assertEqual(kept_t, prior_t)
+        self.assertEqual(ordered_err["timing_status"], "未確認")
+        self.assertEqual(ordered_err["pulls"][0]["ready_since_ms"], "不明")
+
         # (d) Real finding + unavailable GitHub reviews -> both writer wait and GitHub re-fetch wait remain.
         self.setUp()
         self.record.update(

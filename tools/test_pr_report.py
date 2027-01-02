@@ -1347,8 +1347,24 @@ class ProductionReport(unittest.TestCase):
                 jdir = ext / "journals"
                 jdir.mkdir()
                 write_valid_review(jdir, pr=1)
-                out_file = ext / "prev.json"
-                out_file.write_text('{"keep": "ready_since_ms"}\n', encoding="utf-8")
+                out_file = ext / "r.json"
+                fx_ok = SyntheticGitHub()
+                # Step 0m: valid ready report written to r.json (not yet passed to intake).
+                ok_report = orig_generate(
+                    REPO, jdir, read_json=fx_ok.read_json, read_text=fx_ok.read_text,
+                    graphql=lambda q, v: fx_ok.graphql(q, v), clock=lambda: NOW,
+                )
+                out_file.write_text(json.dumps(ok_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                self.assertTrue(ok_report["pulls"][0]["ready"])
+                # Step 10m: add rejection to journal.
+                with (jdir / "1.jsonl").open("ab") as fh:
+                    fh.write(records.encode({
+                        "pr": 1, "id": "rej-10m", "base": BASE, "head": HEAD, "tree": TREE,
+                        "family": "Codex", "independent": True, "kind": "external",
+                        "at": "2027-01-02T09:10:00Z", "source": "rej/10m",
+                        "verified": True, "result": "reject", "repository": REPO,
+                    }))
+                # Step 30m: base workflow tree failure overwrites r.json with explicit error report.
                 fx = SyntheticGitHub()
                 mutate(fx)
                 def run_gen(repo, d, *, numbers=None, _fx=fx):
@@ -1365,7 +1381,53 @@ class ProductionReport(unittest.TestCase):
                     rc = reporter.main()
                 self.assertEqual(rc, 1)
                 self.assertIn("cannot read main workflow tree", err.getvalue())
-                self.assertEqual(out_file.read_text(encoding="utf-8"), '{"keep": "ready_since_ms"}\n')
+                err_report = json.loads(out_file.read_text(encoding="utf-8"))
+                self.assertEqual(err_report["status"], "error")
+                self.assertEqual(err_report["pulls"], [])
+                # Passing failed r.json to issue_intake must never stamp a new ready_since_ms.
+                snap = {
+                    "repo": REPO, "base": BASE, "issues": {},
+                    "pulls": [{"number": 1, "head": HEAD, "branch": "feat/x", "owner": REPO,
+                               "target": "main", "draft": False, "updated": PR_UPDATED}],
+                }
+                policy = {"repo": REPO, "rules": [{"number": 1, "head": HEAD, "kind": "candidate"}]}
+                ordered = intake.order(snap, policy, err_report, contains=lambda a, b: False)
+                self.assertFalse(ordered["pulls"][0]["ready"])
+                t_empty = intake.timing(REPO, ordered, err_report, {}, NOW_MS + 1800_000)
+                self.assertEqual(t_empty, {})
+                self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
+                prior = intake.timing(REPO, intake.order(snap, policy, ok_report, contains=lambda a, b: False),
+                                      ok_report, {}, NOW_MS)
+                t_kept = intake.timing(REPO, ordered, err_report, prior, NOW_MS + 1800_000)
+                self.assertEqual(t_kept, prior)
+                self.assertEqual(ordered["timing_status"], "未確認")
+                self.assertEqual(ordered["pulls"][0]["ready_since_ms"], "不明")
+
+        # L5: open PR list failure gives a specific reason and writes explicit error report.
+        with TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            jdir = ext / "journals"
+            jdir.mkdir()
+            out_file = ext / "list-err.json"
+            for label, bad_val in (
+                ("os_error", OSError("down")),
+                ("non_list", {"bad": 1}),
+                ("too_many", [{"number": i} for i in range(1, 101)]),
+                ("duplicate", [{"number": 1}, {"number": 1}]),
+            ):
+                with self.subTest(list_err=label):
+                    fx = SyntheticGitHub()
+                    fx.api["pulls?state=open&sort=created&direction=asc&per_page=100"] = bad_val
+                    err = StringIO()
+                    with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                            patch.object(reporter, "generate", side_effect=lambda r, d, numbers=None, _fx=fx: orig_generate(
+                                r, d, numbers=numbers, read_json=_fx.read_json, read_text=_fx.read_text,
+                                graphql=lambda q, v: _fx.graphql(q, v), clock=lambda: NOW,
+                            )), redirect_stderr(err):
+                        rc = reporter.main()
+                    self.assertEqual(rc, 1)
+                    self.assertIn("cannot list open pull requests", err.getvalue())
+                    self.assertEqual(json.loads(out_file.read_text(encoding="utf-8"))["status"], "error")
 
         # Contrast: confirmed base blob drift still returns exit 0 with workflow_drift warning.
         with TemporaryDirectory() as tmp:
@@ -1499,6 +1561,10 @@ class ProductionReport(unittest.TestCase):
                 self.assertFalse(pr_row["ready"])
                 self.assertEqual(pr_row["review"]["state"], "rejected")
                 self.assertEqual([w["kind"] for w in pr_row["next"]], ["reject"])
+                if label == "changes_requested":
+                    self.assertTrue(any("変更要求" in str(f.get("text")) for f in pr_row["review"]["unresolved"]))
+                else:
+                    self.assertTrue(any("未解決の会話" in str(f.get("text")) for f in pr_row["review"]["unresolved"]))
                 _, page = order_and_render(report)
                 self.assertIn("差戻し", page)
                 self.assertIn("作成側", page)
@@ -1527,14 +1593,101 @@ class ProductionReport(unittest.TestCase):
     def test_n4_windows_aliases_and_n5_surrogate_write(self):
         import os
 
-        # Cross-platform samefile mock proves _paths_overlap checks OS file identity beyond string prefix.
+        # Cross-platform samefile mock proves _path_within checks OS file identity beyond string prefix.
         a = Path("/alias-a/report.json")
         b = Path("/real-b")
         with patch.object(reporter.os.path, "samefile",
                           side_effect=lambda x, y: Path(x) == Path("/alias-a") and Path(y) == Path("/real-b")):
-            self.assertTrue(reporter._paths_overlap(a, b))
+            self.assertTrue(reporter._path_within(a, b))
+            self.assertFalse(reporter._path_within(b, a))
         with patch.object(reporter.os.path, "samefile", return_value=False):
-            self.assertFalse(reporter._paths_overlap(a, b))
+            self.assertFalse(reporter._path_within(a, b))
+
+        # L2: ancestor journal dir (work above work/repo) is allowed; inside work/repo is refused.
+        # M2: --out inside repo (normal, relative, nested) is refused without modifying files.
+        with TemporaryDirectory() as ext:
+            work = Path(ext)
+            fake_root = work / "repo"
+            fake_root.mkdir()
+            victim = fake_root / "victim.py"
+            victim.write_text("KEEP\n", encoding="utf-8")
+            nested_j = work / "journals"
+            (nested_j / "sub").mkdir(parents=True)
+            with patch.object(reporter, "ROOT", fake_root):
+                # Ancestor journal dir is allowed (matches merge_evidence.py).
+                with patch("sys.argv", ["pr_report.py", REPO, str(work), "--out", str(nested_j / "x.json")]), \
+                        patch.object(reporter, "generate", side_effect=AssertionError("must stop on out-in-dir")), \
+                        redirect_stderr(StringIO()):
+                    self.assertEqual(reporter.main(), 1)
+                with TemporaryDirectory() as out_ext:
+                    with patch("sys.argv", ["pr_report.py", REPO, str(work), "--out", str(Path(out_ext) / "ok.json")]), \
+                            patch.object(reporter, "generate", return_value={
+                                "taken_at": "2027-01-02T09:00:00+00:00", "repository": REPO, "base": BASE,
+                                "pinned_workflows": {}, "workflow_drift": [], "pulls": [],
+                            }), redirect_stderr(StringIO()):
+                        self.assertEqual(reporter.main(), 0)
+                    self.assertTrue((Path(out_ext) / "ok.json").is_file())
+                # Nested --out inside journal dir & ancestor --out both refused (L4).
+                for bad_j_out in (nested_j / "sub" / "new.json", work):
+                    err = StringIO()
+                    with patch("sys.argv", ["pr_report.py", REPO, str(nested_j), "--out", str(bad_j_out)]), \
+                            patch.object(reporter, "generate", side_effect=AssertionError("must not run")), \
+                            redirect_stderr(err):
+                        self.assertEqual(reporter.main(), 1)
+                    self.assertIn("output path must be outside the review directory", err.getvalue())
+                # --out inside fake_root refused (M2).
+                bad_outs = [str(victim), str(fake_root / "report.json")]
+                if os.name == "nt":
+                    r_str = str(fake_root.resolve())
+                    rd, rr = r_str[0], r_str[2:]
+                    bad_outs += [rf"\\?\{r_str}\victim.py", rf"\\localhost\{rd}${rr}\victim.py"]
+                for bad_repo_out in bad_outs:
+                    err = StringIO()
+                    with patch("sys.argv", ["pr_report.py", REPO, str(nested_j), "--out", bad_repo_out]), \
+                            patch.object(reporter, "generate", side_effect=AssertionError("must not run")), \
+                            redirect_stderr(err):
+                        self.assertEqual(reporter.main(), 1)
+                    self.assertIn("output path must be outside the repository", err.getvalue())
+                self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+                # Journal dir inside fake_root refused (L2 boundary).
+                err = StringIO()
+                with patch("sys.argv", ["pr_report.py", REPO, str(fake_root)]), \
+                        patch.object(reporter, "generate", side_effect=AssertionError("must not run")), \
+                        redirect_stderr(err):
+                    self.assertEqual(reporter.main(), 1)
+                self.assertIn("use a separate review directory", err.getvalue())
+
+        # L4: Phase 2 harmless journal append (still valid for check_review) caught by expected_bytes.
+        with TemporaryDirectory() as tmp:
+            self.dir = Path(tmp)
+            fx = SyntheticGitHub()
+            write_valid_review(self.dir, pr=1)
+            jpath = self.dir / "1.jsonl"
+            orig_main = gate.main_head
+            appended = [False]
+
+            def append_on_second_main(get):
+                sha = orig_main(get)
+                if not appended[0]:
+                    appended[0] = True
+                else:
+                    with jpath.open("ab") as fh:
+                        fh.write(records.encode({
+                            "pr": 1, "id": "chk-harmless", "kind": "check",
+                            "base": BASE, "head": HEAD, "tree": TREE,
+                            "family": "Codex", "independent": True,
+                            "at": "2027-01-02T08:59:00Z", "source": "chk/1",
+                            "verified": True, "result": "pass", "repository": REPO,
+                        }))
+                return sha
+
+            with patch.object(gate, "main_head", side_effect=append_on_second_main):
+                report = reporter.generate(
+                    REPO, self.dir, numbers=[1], read_json=fx.read_json, read_text=fx.read_text,
+                    graphql=lambda q, v: fx.graphql(q, v), clock=lambda: NOW,
+                )
+            self.assertFalse(report["pulls"][0]["ready"])
+            self.assertIn("unreadable_record", [w["kind"] for w in report["pulls"][0]["next"]])
 
         if os.name == "nt":
             with TemporaryDirectory() as ext:

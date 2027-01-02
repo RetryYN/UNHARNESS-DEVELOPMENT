@@ -1352,7 +1352,7 @@ os._exit(0)""", str(path)], check=True)
         self.assertEqual([x["operation"] for x in snap_mid["unprocessed"]], ["op"])
 
 
-def _find_json_load_recursion_depth():
+def _find_json_load_recursion_depth(max_depth=1_000_000):
     """Find the smallest bracket nesting depth that triggers RecursionError in json.loads here."""
     lo, hi = 1, 1024
     while True:
@@ -1360,7 +1360,9 @@ def _find_json_load_recursion_depth():
             r.json.loads("[" * hi + "]" * hi)
         except RecursionError:
             break
-        lo, hi = hi, hi * 2
+        if hi >= max_depth:
+            raise RuntimeError(f"json.loads did not raise RecursionError up to depth {max_depth}")
+        lo, hi = hi, min(hi * 2, max_depth)
     while lo + 1 < hi:
         mid = (lo + hi) // 2
         try:
@@ -1380,7 +1382,7 @@ def _build_nested(depth):
 
 def _find_safe_plan_depth(load_limit):
     """Find a deep valid nesting depth near the current runtime's json dump/load limit."""
-    lo, hi = 1, min(load_limit, 4000)
+    lo, hi = 1, load_limit
     while lo + 1 < hi:
         mid = (lo + hi) // 2
         try:
@@ -1564,3 +1566,133 @@ class DeepNestingIsolation(unittest.TestCase):
             with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
                 res = rec.dispatch("deep-ok")
             self.assertEqual((res["state"], res.get("code")), ("finished", 0), res)
+
+    def test_depth_search_aborts_when_limit_not_reached(self):
+        with patch.object(r.json, "loads", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "up to depth"):
+                _find_json_load_recursion_depth(max_depth=4096)
+
+    def test_damaged_observed_data_before_start_never_spends_budget(self):
+        import handoff
+        import platform
+
+        scope = handoff.Scope("prod", "repo", "src", "dep", platform.python_version(), r.COMMANDS["test"], ("worker",))
+        valid_target = handoff.pin(scope, 1, "base")
+
+        def setup_scope_db(tmp):
+            path = Path(tmp) / "scope.db"
+            ctrl = r.Control(path)
+            p1 = {"plan": "p-s1"}
+            s1 = {"run": "r-s1", "plan": r.revision(p1), "as_of": 1, "origin_ms": r.now_ms() - 5000}
+            t1 = r.Ticket("tenant", "terms", "project", "worker", "op-s1", "r-s1",
+                          r.revision(p1), valid_target, "test", "route-1", "res-s1", "pool")
+            p2 = {"plan": "p-s2"}
+            s2 = {"run": "r-s2", "plan": r.revision(p2), "as_of": 1, "origin_ms": r.now_ms() - 5000}
+            t2 = r.Ticket("tenant", "terms", "project", "worker", "op-s2", "r-s2",
+                          r.revision(p2), valid_target, "test", "route-1", "res-s2", "pool")
+            for t, p, s in ((t1, p1, s1), (t2, p2, s2)):
+                ctrl.register(t)
+                ctrl.publish(t, p, s)
+                ctrl.grant(t, enabled=True, expires=r.now_ms() + 60000)
+            ctrl.limit(t1, 1)
+            handoff.observe(path, t1, scope, 1)
+            handoff.observe(path, t2, scope, 1)
+            return path, ctrl, t1, t2
+
+        # (a) Damaged observed.data before launch returns reconcile without claiming budget/ID or calling verify.
+        damaged_cases = (
+            ("broken_json", "UPDATE observed SET data='{' WHERE run='r-s1'"),
+            ("deep_nesting", None),
+            ("null_json", "UPDATE observed SET data='null' WHERE run='r-s1'"),
+            ("empty_string", "UPDATE observed SET data='' WHERE run='r-s1'"),
+            ("wrong_type", "UPDATE observed SET data='123' WHERE run='r-s1'"),
+            ("missing_keys", "UPDATE observed SET data='{}' WHERE run='r-s1'"),
+            ("invalid_utf8", "UPDATE observed SET data=CAST(X'7bff' AS TEXT) WHERE run='r-s1'"),
+        )
+        for label, sql in damaged_cases:
+            with self.subTest(damaged=label), tempfile.TemporaryDirectory() as tmp:
+                path, _, t1, t2 = setup_scope_db(tmp)
+                with r.transaction(path) as db:
+                    if sql is None:
+                        db.execute("UPDATE observed SET data=? WHERE run='r-s1'", (self.DEEP_LIST,))
+                    else:
+                        db.execute(sql)
+                verify_calls = []
+                rec = r.Receiver(path, "tenant", "terms", "project", "worker",
+                                 verify=lambda: (verify_calls.append(1), "base")[1],
+                                 commands={"test": ("-c", "pass")})
+                with (patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}),
+                      patch.object(r.subprocess, "Popen") as spawn):
+                    self.assertEqual(rec.dispatch("op-s1"), {"state": "reconcile"})
+                    spawn.assert_not_called()
+                self.assertEqual(verify_calls, [])
+                with r.transaction(path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
+                # Sibling operation in the same ledger is unaffected and can still use the unspent slot.
+                with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                    ok = rec.dispatch("op-s2")
+                self.assertEqual((ok["state"], ok["code"]), ("finished", 0))
+
+        # (b) Missing or stale observation (non-damaged) keeps original held/target_changed behavior.
+        for label in ("missing_row", "stale_seq"):
+            with self.subTest(non_damaged=label), tempfile.TemporaryDirectory() as tmp:
+                path, _, t1, _ = setup_scope_db(tmp)
+                with r.transaction(path) as db:
+                    if label == "missing_row":
+                        db.execute("DELETE FROM observed WHERE run='r-s1'")
+                    else:
+                        db.execute("UPDATE observed SET seq=2 WHERE run='r-s1'")
+                rec = r.Receiver(path, "tenant", "terms", "project", "worker",
+                                 verify=lambda: "base", commands={"test": ("-c", "pass")})
+                with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                    self.assertEqual(rec.dispatch("op-s1"), {"state": "held", "reason": "target_changed"})
+                with r.transaction(path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
+
+        # (c) Damage occurring AFTER phase-1 check keeps original claimed + no-relaunch behavior.
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _, t1, _ = setup_scope_db(tmp)
+            rec = r.Receiver(path, "tenant", "terms", "project", "worker",
+                             verify=lambda: "base", commands={"test": ("-c", "pass")})
+            orig_reason = r.reason
+
+            def corrupt_on_owned(db, t, owned=False, *args, **kwargs):
+                if owned:
+                    db.execute("UPDATE observed SET data='{' WHERE run='r-s1'")
+                return orig_reason(db, t, owned=owned, *args, **kwargs)
+
+            with (patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}),
+                  patch.object(r, "reason", side_effect=corrupt_on_owned),
+                  patch.object(r.subprocess, "Popen") as spawn):
+                self.assertEqual(rec.dispatch("op-s1"), {"state": "reconcile"})
+                self.assertEqual(rec.dispatch("op-s1")["state"], "claimed")
+                spawn.assert_not_called()
+
+    def test_broken_plan_reconcile_migration_procedure(self):
+        """Verify the documented RUNTIME.md procedure: check launches, observe publish refusal, migrate to new run/op."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path, ctrl, bad, _, rec = self._setup_ledger(tmp)
+            with r.transaction(path) as db:
+                db.execute("UPDATE plans SET snap='{' WHERE ns=? AND run=?", (bad.namespace, bad.run))
+            # 1. Repeated dispatch stays reconcile; launches confirms not started.
+            self.assertEqual(rec.dispatch(bad.operation), {"state": "reconcile"})
+            self.assertEqual(rec.dispatch(bad.operation), {"state": "reconcile"})
+            with r.transaction(path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM launches WHERE op=?", (bad.operation,)).fetchone()[0], 0)
+            # 2. Control.publish refuses to overwrite the broken plan in place.
+            plan_new = {"plan": "p-migrated"}
+            with self.assertRaises(ValueError):
+                ctrl.publish(bad, {"plan": "p1"}, {"run": bad.run, "plan": bad.plan, "as_of": 99})
+            # 3. Migrate to a new run and new operation ID while keeping the broken record as evidence.
+            snap_new = {"run": "r-migrated", "plan": r.revision(plan_new), "as_of": 1}
+            migrated = replace(bad, operation="op-migrated", run="r-migrated",
+                               plan=r.revision(plan_new), reservation="res-migrated")
+            ctrl.register(migrated)
+            ctrl.publish(migrated, plan_new, snap_new)
+            ctrl.grant(migrated, enabled=True, expires=r.now_ms() + 60000)
+            with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                res = rec.dispatch(migrated.operation)
+            self.assertEqual((res["state"], res["code"]), ("finished", 0))
+            with r.transaction(path) as db:
+                kept = db.execute("SELECT snap FROM plans WHERE ns=? AND run=?", (bad.namespace, bad.run)).fetchone()
+            self.assertEqual(kept[0], "{")

@@ -334,11 +334,15 @@ def executable_step(rec, step):
 
 
 def plan_gap(db, t, *, catalog=None):
-    ctx = db.execute("SELECT contract,snap FROM plans WHERE ns=? AND run=?",
-                     (t.namespace, t.run)).fetchone()
+    ctx = db.execute(
+        "SELECT typeof(contract), CAST(contract AS BLOB), typeof(snap), CAST(snap AS BLOB) "
+        "FROM plans WHERE ns=? AND run=?",
+        (t.namespace, t.run)).fetchone()
     if not ctx:
         return "missing_plan"
-    plan, snap = map(json.loads, ctx)
+    if ctx[0] != "text" or ctx[2] != "text":
+        raise ValueError("damaged plan")
+    plan, snap = json.loads(ctx[1].decode("utf-8")), json.loads(ctx[3].decode("utf-8"))
     if revision(plan) != t.plan or snap["run"] != t.run or snap["plan"] != t.plan:
         return "plan_changed"
     if t.target.startswith("scope-v1:") and type(snap.get("origin_ms")) is not int:
@@ -780,6 +784,11 @@ class Receiver:
                 gap = reason(db, t) if self._catalog is None else reason(db, t, catalog=self._catalog)
                 if gap:
                     return {"state": "held", "reason": gap}
+                if t.target.startswith("scope-v1:") and db.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE name='observed' AND type='table'").fetchone():
+                    # Validate readable observation syntax before claiming budget/operation ID; keep verify() in phase 2.
+                    from handoff import binding
+                    binding(db, t, "probe")
                 # A durable claim is mandatory before the OS boundary. Never relaunch
                 # an ambiguous receipt, even after process/connection loss.
                 if not db.execute("INSERT OR IGNORE INTO launches VALUES(?,?,?,?,?,'claimed',NULL,NULL,NULL)",

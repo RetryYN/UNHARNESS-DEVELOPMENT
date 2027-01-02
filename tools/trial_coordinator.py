@@ -1,4 +1,8 @@
-"""Local three-change rehearsal. Host inputs only. No publication, retries or merge."""
+"""Local three-change rehearsal. Host inputs only. No publication, retries or merge.
+
+On uncertainty inspect the marker and ledger. A human must decide whether to
+release outstanding reservations using existing runtime operations.
+"""
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
@@ -67,7 +71,7 @@ class Cli:
 class Rehearsal:
     """Use a fresh directory and an isolated relay. A stopped trial is never resumed."""
 
-    def __init__(self, folder, source, sessions, permit, invoke, verify, *, recovery=None):
+    def __init__(self, folder, source, sessions, permit, invoke, verify):
         self.folder = Path(folder)
         self.source = source
         self.host = source.host
@@ -75,7 +79,6 @@ class Rehearsal:
         self.permit = permit
         self.invoke = invoke
         self.verify = verify
-        self.recovery = recovery
 
     def record(self, event, **fields):
         row = dict(event=event, step=self.step, operation=self.operation,
@@ -103,22 +106,6 @@ class Rehearsal:
                 PRIMARY KEY(scope, operation, generation))""")
             db.execute("INSERT INTO trial_launch VALUES(?,?,?,?)",
                        (self.host.scope, self.operation, generation, run))
-
-    def settle(self):
-        # Never infer zero use or tree termination from a missing response.
-        if self.recovery is None or self.step not in ("build", "review", "dispatch"):
-            return
-        job = self.host.status(self.operation)
-        if not job:
-            return
-        evidence = self.recovery(job.copy())
-        if not evidence:
-            return
-        args = self.operation, job["generation"]
-        if "run" not in job and self.host.clock() >= job["expires"]:
-            self.host.expire(*args, unused_proof=evidence["unused_proof"])
-        elif job["phase"] == "started" and job["purpose"] == "work":
-            self.host.record_stop(*args, target=job["target"], run=job["run"], **evidence)
 
     def work(self, change, attempt, target, previous, authors, *, review=False):
         from placement import ReviewPlan
@@ -152,7 +139,8 @@ class Rehearsal:
         start = session.start(self.operation, generation, target, brief.question)
         require(start["start"] is True, "already started")
         request = dict(operation=self.operation, generation=generation, run=start["run"],
-                       role=role, target=target, previous=previous, request=brief.request,
+                       base=change.build.target, scope=brief.scope, role=role,
+                       target=target, previous=previous, request=brief.request,
                        prior_proof=self.host.status(previous)['submission'] if previous else None)
         self.claim(generation, start["run"])
         self.record("launch_intent", binding=request, identity=identity)
@@ -169,11 +157,15 @@ class Rehearsal:
             require(decision in ("pass", "fail") and head == target and result.blind is True,
                     "invalid review")
         else:
-            require(decision == "done" and isinstance(head, str) and head.strip() and head != target,
+            require(decision == "done" and isinstance(head, str) and head.strip()
+                    and head not in self.used,
                     "missing change")
         require(self.verify(request.copy(), head, decision, result.artifact) is True, "unverified artifact")
-        with (self.folder / proof).open("xb") as artifact:
-            artifact.write(result.artifact)
+        if not review:
+            self.used.add(head)
+        if proof not in self.proofs:
+            with (self.folder / proof).open("xb") as artifact:
+                artifact.write(result.artifact)
         self.proofs.add(proof)
         self.step = "receive"
         self.check()
@@ -205,6 +197,7 @@ class Rehearsal:
         self.log.touch(exist_ok=False)
         self.history = ""
         self.proofs = set()
+        self.used = {c.build.target for c in changes}
         accepted = {}
         self.step, self.operation = "plan", None
         try:
@@ -226,11 +219,9 @@ class Rehearsal:
                     return "rejected", accepted
         except Exception as exc:
             # Keep a separate marker even when the journal itself is unreadable.
-            with (self.folder / "uncertain.json").open("x", encoding="utf-8") as marker:
+            from tempfile import NamedTemporaryFile
+            with NamedTemporaryFile("w", dir=self.folder, delete=False, encoding="utf-8") as marker:
                 json.dump(dict(operation=self.operation, step=self.step, reason=type(exc).__name__), marker)
-            try:
-                self.settle()
-            except Exception as error:
-                (self.folder / "settlement-error").write_text(type(error).__name__)
+            os.replace(marker.name, self.folder / "uncertain.json")
             return "uncertain", accepted
         return "local_only", accepted

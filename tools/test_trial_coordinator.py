@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 from trial_coordinator import Cli, Change, Rehearsal, Result
@@ -27,9 +28,13 @@ if len(sys.argv) > 4 and request["role"] == "build":
     def git(*args, data=None):
         return subprocess.check_output(["git", "-C", sys.argv[4], *args], input=data).decode().strip()
     blob = git("hash-object", "-w", "--stdin", data=artifact)
-    tree = git("mktree", data=f"100644 blob {blob}\\tresult\\n".encode())
+    name = "forbidden.py" if sys.argv[5] == "outside" else "result"
+    tree = git("mktree", data=f"100644 blob {blob}\\t{name}\\n".encode())
     head = git("commit-tree", tree, "-p", request["target"], "-m", request["operation"])
-    git("update-ref", "refs/heads/" + request["request"], head)
+    if sys.argv[5] != "orphan":
+        git("update-ref", "refs/heads/" + request["request"], head)
+    if sys.argv[5] == "other" and request["request"] == "b":
+        git("update-ref", "refs/heads/a", head)
 Path(path).write_bytes(artifact)
 print(json.dumps(dict(binding=request, decision=decision, head=head,
                       proof=hashlib.sha256(artifact).hexdigest())))
@@ -56,6 +61,7 @@ class Local(unittest.TestCase):
         return json.loads(artifact) == [request, decision, head]
 
     def submit(self, id, family, cmd, limit, *, stdin, cwd, env):
+        """Used subset only: id/family, argv, seconds, stdin/cwd/env -> Future of row below."""
         self.assertEqual(json.loads(self.trial.log.read_text().splitlines()[-1])["binding"]["run"], id)
         with stdin.open("rb") as stream:
             proc = subprocess.run(cmd, cwd=cwd, env=env, stdin=stream, capture_output=True, timeout=limit)
@@ -65,6 +71,8 @@ class Local(unittest.TestCase):
             outputs[name] = [len(data), sha256(data).hexdigest()]
         row = dict(id=id, family=family, state="answered", stopped=True, released=True,
                    evidence="answer", code=proc.returncode, outputs=outputs, folder=str(cwd))
+        if getattr(self, "bad_err", False):
+            (cwd / "err").write_bytes(b"changed")
         row.update(getattr(self, "fault", {}))
         future = Future()
         future.set_result(row)
@@ -78,15 +86,15 @@ class Local(unittest.TestCase):
         decision = ("fail" if op in self.reject else "pass") if review else "done"
         def prepare(identity, binding, cwd):
             cmd = [sys.executable, "-B", "-c", CLI, decision, head, str(cwd / "artifact")]
-            return cmd + getattr(self, "repo", []), getattr(self, "env", None)
+            return cmd + ([] if review else getattr(self, "repo", [])), getattr(self, "env", None)
         def observe(row, cwd):
-            return who, {replace(gui.WEEK, source=who[0]): 2}, review, (), ()
+            return who, {replace(gui.WEEK, source=who[0]): 2}, review, getattr(self, "children", ()), getattr(self, "imported", ())
         return Cli(self.trial.folder, self, prepare, observe, 10, self.trial.check)(who, request)
 
     def test_unconfirmed(self):
         for fault in [dict(state=s) for s in ("quota", "timeout", "unknown", "held", "stopped",
                                               "not_started", "unsettled")] + [
-                dict(stopped=False), dict(released=False), dict(code=1), dict(outputs={}),
+                dict(stopped=False), dict(released=False), dict(code=1), dict(code=False), dict(outputs={}),
                 dict(id="other"), dict(family="other"), dict(evidence=None)]:
             with self.subTest(fault=fault):
                 self.setup_trial()
@@ -107,14 +115,9 @@ class Local(unittest.TestCase):
             self.invoke(who, request)
             return None
         self.trial.invoke = missing
-        self.trial.recovery = lambda job: dict(
-            observed=(job["actor"], job["family"]), reason="stopped", evidence="saved",
-            checkpoint=job["target"], remaining="held", contributors=(),
-            actuals={replace(gui.WEEK, source=job["actor"]): 2},
-            terminated=True, children_terminated=True, edits_saved=True)
         self.assertEqual(self.run_trial(), ("uncertain", {}))
         self.assertEqual(self.calls, ["a-build-1"])
-        self.assertEqual(self.g.host.status("a-build-1")["phase"], "stopped")
+        self.assertEqual(self.g.host.status("a-build-1")["phase"], "started")
         with self.assertRaises(sqlite3.IntegrityError):
             self.trial.claim(self.g.host.status("a-build-1")["generation"], "again")
 
@@ -171,57 +174,136 @@ class Local(unittest.TestCase):
                 self.assertEqual(self.run_trial(), ("uncertain", {}))
                 self.assertEqual(len(self.calls), 1)
 
-    def test_stage_fault_matrix(self):
-        for stage in ("dispatch", "build", "review", "receive"):
-            for fault in ("silent", "deadline", "reject", "duplicate", "revoked", "corrupt"):
-                with self.subTest(stage=stage, fault=fault):
-                    self.setup_trial()
-                    trial = self.trial
-                    reached = []
-                    def gate(op, step):
-                        if reached or step != stage or (step == "receive" and op != "a-review-1"):
-                            return True
-                        reached.append(op)
-                        if fault == "revoked":
-                            return False
-                        if fault == "deadline":
-                            self.g.now = trial.deadline
-                        elif fault == "corrupt":
-                            trial.log.write_bytes(b"broken")
-                        elif fault == "duplicate":
-                            other = Rehearsal(trial.folder, self.g.source, self.g.ui,
-                                              lambda *args: True, self.invoke, self.verify)
-                            with self.assertRaises(FileExistsError):
-                                other.run(self.changes)
-                        elif fault == "reject":
-                            self.reject.add("a-review-1")
-                        elif fault == "silent":
-                            if stage == "dispatch":
-                                self.g.host.schedule = lambda *args, **kw: None
-                            elif stage == "receive":
-                                self.g.source.receive = lambda *args: None
-                            else:
-                                trial.invoke = lambda *args: None
-                        return True
-                    trial.permit = gate
-                    if stage == "receive" and fault == "reject":
-                        # The reviewer already issued the return before receipt.
-                        self.reject.add("a-review-1")
-                    state, done = self.run_trial()
-                    self.assertTrue(reached)
-                    self.assertEqual(len(self.calls), len(set(self.calls)))
-                    if fault in ("duplicate", "reject"):
-                        self.assertEqual(state, "local_only")
-                        self.assertEqual(len(done), 3)
-                        self.assertEqual(len(self.calls), 8 if fault == "reject" else 6)
-                        self.assertEqual(done["a"], "head-a-build-2" if fault == "reject" else "head-a-build-1")
-                    else:
-                        self.assertEqual((state, done), ("uncertain", {}))
-                        marker = json.loads((trial.folder / "uncertain.json").read_text())
-                        self.assertEqual(marker["step"], stage)
-                        self.assertFalse(any(op.startswith("b-") for op in self.calls))
+    def test_guards(self):
+        for fault in ("bad_err", "children", "imported", "identity", "verify", "blind",
+                      "review_head", "base", "return_base", "return_head", "other_change"):
+            with self.subTest(fault=fault):
+                self.setup_trial()
+                self.bad_err = fault == "bad_err"
+                self.children = ("extra",) if fault == "children" else ()
+                self.imported = ("extra",) if fault == "imported" else ()
+                if fault.startswith("return"):
+                    self.reject.add("a-review-1")
+                checked = []
+                def verify(*args):
+                    checked.append(args[0]["operation"])
+                    return fault != "verify"
+                def altered(who, request):
+                    result = self.invoke(who, request)
+                    if fault == "identity":
+                        return replace(result, identity=("unexpected", who[1]))
+                    if fault == "blind":
+                        return replace(result, blind=False)
+                    op = request["operation"]
+                    override = {"review_head": ("a-review-1", "different"),
+                                "base": ("a-build-1", "base"),
+                                "return_base": ("a-build-2", "base"),
+                                "return_head": ("a-build-2", "head-a-build-1"),
+                                "other_change": ("b-build-1", "head-a-build-1")}
+                    if fault in override and op == override[fault][0]:
+                        data = json.loads(result.stdout)
+                        data["head"] = override[fault][1]
+                        return replace(result, stdout=json.dumps(data).encode())
+                    return result
+                self.trial.verify, self.trial.invoke = verify, altered
+                self.assertEqual(self.run_trial()[0], "uncertain")
+                self.assertEqual(len(checked), len(self.calls) - int(fault != "verify"))
 
+    def test_independence_before_launch(self):
+        self.setup_trial()
+        with patch("trial_coordinator.independent", return_value=False):
+            self.assertEqual(self.run_trial(), ("uncertain", {}))
+        self.assertEqual(self.calls, ["a-build-1"])
+
+    def test_same_artifact(self):
+        for reject in (False, True):
+            self.setup_trial()
+            if reject:
+                self.reject.update(("a-review-1", "a-review-2"))
+            def same(who, request):
+                result = self.invoke(who, request)
+                data = json.loads(result.stdout)
+                data["proof"] = sha256(b"same").hexdigest()
+                return replace(result, artifact=b"same", stdout=json.dumps(data).encode())
+            self.trial.invoke = same
+            self.trial.verify = lambda *args: args[-1] == b"same"
+            self.assertEqual(self.run_trial()[0], "rejected" if reject else "local_only")
+
+    def test_competing_dispatch(self):
+        self.setup_trial()
+        observed = []
+        def compete(who, req):
+            if not observed:
+                op = req["operation"]
+                before = self.g.host.status(op)
+                second = Rehearsal(self.trial.folder.parent / "other", self.g.source,
+                                   self.g.ui, lambda *args: True, self.invoke, self.verify)
+                observed.append((second.run(self.changes), before == self.g.host.status(op)))
+            return self.invoke(who, req)
+        self.trial.invoke = compete
+        self.assertEqual(self.run_trial()[0], "local_only")
+        self.assertEqual(observed, [(("uncertain", {}), True)])
+        self.assertEqual(len(self.calls), 6)
+
+    def test_stage_fault_matrix(self):
+        faults = ("silent", "deadline", "reject", "duplicate", "revoked", "corrupt")
+        for stage, fault, attempt in product(("dispatch", "build", "review", "receive"), faults, (1, 2)):
+            with self.subTest(stage=stage, fault=fault, attempt=attempt):
+                self.setup_trial()
+                if attempt == 2:
+                    self.reject.add("a-review-1")
+                trial = self.trial
+                reached = []
+                def gate(op, step):
+                    if reached or step != stage or not op.endswith(f"-{attempt}") or (step == "receive" and op != f"a-review-{attempt}"):
+                        return True
+                    reached.append(op)
+                    if fault == "revoked":
+                        return False
+                    if fault == "deadline":
+                        self.g.now = trial.deadline
+                    elif fault == "corrupt":
+                        trial.log.write_bytes(b"broken")
+                    elif fault == "duplicate":
+                        other = Rehearsal(trial.folder, self.g.source, self.g.ui,
+                                          lambda *args: True, self.invoke, self.verify)
+                        with self.assertRaises(FileExistsError):
+                            other.run(self.changes)
+                    elif fault == "reject":
+                        self.reject.add(f"a-review-{attempt}")
+                    elif fault == "silent":
+                        if stage == "dispatch":
+                            self.g.host.schedule = lambda *args, **kw: None
+                        elif stage == "receive":
+                            self.g.source.receive = lambda *args: None
+                        else:
+                            trial.invoke = lambda *args: None
+                    return True
+                trial.permit = gate
+                if stage == "receive" and fault == "reject":
+                    # The reviewer already issued the return before receipt.
+                    self.reject.add(f"a-review-{attempt}")
+                state, done = self.run_trial()
+                self.assertTrue(reached)
+                self.assertEqual(len(self.calls), len(set(self.calls)))
+                if fault == "reject" and attempt == 2:
+                    self.assertEqual((state, done), ("rejected", {}))
+                elif fault in ("duplicate", "reject"):
+                    self.assertEqual(state, "local_only")
+                    self.assertEqual(len(done), 3)
+                    self.assertEqual(len(self.calls), 8 if fault == "reject" or attempt == 2 else 6)
+                    self.assertEqual(done["a"], "head-a-build-2" if fault == "reject" or attempt == 2 else "head-a-build-1")
+                else:
+                    self.assertEqual((state, done), ("uncertain", {}))
+                    marker = json.loads((trial.folder / "uncertain.json").read_text())
+                    self.assertEqual(marker["step"], stage)
+                    self.assertFalse(any(op.startswith("b-") for op in self.calls))
     def test_local_git_heads(self):
+        for fault in ("ok", "orphan", "outside", "other"):
+            with self.subTest(fault=fault):
+                self.git_case(fault)
+
+    def git_case(self, fault):
         self.setup_trial()
         root = self.g.path.parent / "repo"
         root.mkdir()
@@ -237,14 +319,31 @@ class Local(unittest.TestCase):
         base = git("rev-parse", "HEAD")
         self.changes = [replace(c, build=replace(c.build, target=base)) for c in self.changes]
 
-        self.repo, self.env = [str(root)], env
+        self.repo, self.env = [str(root), fault], env
+        def refs():
+            return set(git("for-each-ref", "--format=%(refname) %(objectname)").splitlines())
+        expected = refs()
         def verify(req, head, decision, artifact):
+            if req["base"] != base or req["scope"] != gui.BRIEF.scope:
+                return False
+            branch = "refs/heads/" + req["request"]
+            if req["role"] == "build":
+                expected.discard(branch + " " + req["target"])
+                expected.add(branch + " " + head)
+            if refs() != expected or git("rev-parse", "HEAD") != base:
+                return False
             if req["role"] == "review":
                 return git("rev-parse", "refs/heads/"+req["request"]) == head and self.verify(req, head, decision, artifact)
+            if git("diff", "--name-only", base, head) != "result":
+                return False
             return git("rev-parse", head+"^") == req["target"] and git("show", head+":result") == artifact.decode()
         self.trial.verify = verify
         self.reject.add("b-review-1")
         state, accepted = self.run_trial()
+        if fault != "ok":
+            self.assertEqual(state, "uncertain")
+            self.assertEqual(len(self.calls), 3 if fault == "other" else 1)
+            return
         self.assertEqual(state, "local_only")
         self.assertEqual(accepted, {key:git("rev-parse", "refs/heads/"+key) for key in "abc"})
         self.assertEqual(git("rev-parse", accepted["b"]+"^^"), base)

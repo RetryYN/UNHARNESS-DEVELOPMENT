@@ -662,6 +662,32 @@ class WorkerDispatch(unittest.TestCase):
         self.edited(lambda c: c["window"].__setitem__(1, until))
         self.crossing(until, wd.Dispatch, "ready")
 
+    def test_status_after_rejected_start(self):
+        self.send()
+        until = self.config["permits"][OP]["deadline"]
+        with patch.object(wd, "now_ms", return_value=until):
+            self.refused("expired", *self.reply("start", self.ack(), "m-start"))
+        with patch.object(wd, "now_ms", return_value=until - 1):
+            before = self.snapshot_all()
+            self.assertIn("not ready", self.ok("status")[0]["next"])
+            self.assertEqual(before, self.snapshot_all())
+
+    def test_status_and_start_follow_allowance_refresh(self):
+        from allowance import Reading
+        self.send()
+        window = wd.Dispatch(self.host).window("dev")
+        ledger = self.supervisor().ledger
+        at = wd.now_ms()
+        ledger.observe(window, Reading(at, at + 600000, 0, blocked=True))
+        before = self.snapshot_all()
+        self.assertIn("not ready", self.ok("status")[0]["next"])
+        self.assertEqual(before, self.snapshot_all())
+        args = self.reply("start", self.ack(), "m-start")
+        self.refused("ValueError: not ready", *args)
+        ledger.observe(window, Reading(wd.now_ms(), at + 600000, 5))
+        self.assertEqual(self.ok("status")[0]["next"], "start")
+        self.assertTrue(self.ok(*args)["start"])
+
     def test_permit_start_rollback(self):
         self.check_start_rollback(self.config["permits"][OP]["deadline"])
 

@@ -1081,8 +1081,7 @@ class Session:
                 scope = self.host.scope
                 if seq is not None:
                     row = db.execute("""SELECT operation,generation FROM gui_mail
-                        WHERE scope=? AND seq=? AND recipient=? AND kind='request'
-                        AND acknowledged IS NULL""", (scope, seq, self.peer.actor)).fetchone()
+                        WHERE scope=? AND seq=? AND recipient=? AND kind='request'""", (scope, seq, self.peer.actor)).fetchone()
                     if not row:
                         raise
                     operation, generation = row
@@ -1091,9 +1090,9 @@ class Session:
                 except ValueError:
                     raise error
                 if seq is None:
-                    if job["phase"] != "prepared" or job["source"] != self.peer.actor:
+                    if job["phase"] not in _UNSTARTED or job["source"] != self.peer.actor:
                         raise
-                elif (job["phase"] != "offered" or job["actor"] != self.peer.actor
+                elif (job["phase"] not in ("offered", "acknowledged") or job["actor"] != self.peer.actor
                       or job["epoch"] != self.peer.epoch):
                     raise
                 if latest >= self._deadline(job):

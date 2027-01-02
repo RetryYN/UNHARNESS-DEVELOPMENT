@@ -1665,6 +1665,38 @@ class DevelopmentGUI(unittest.TestCase):
     def test_crossing_live_and_request(self):
         self.crossing_live(500)
 
+    def check_send_clock(self, during_prepare):
+        self.live["expires"] = 500
+        self.save()
+        self.g.host.use_development(self.path)
+        self.g.offer(self.task, brief=self.brief, defer=True)
+        prepare = dev.prepare
+
+        def timed_prepare(*args, **kwargs):
+            self.g.now = 499
+            verify = prepare(*args, **kwargs)
+
+            def timed_verify(db, job, clock):
+                self.g.now = 499 if during_prepare else 500
+                try:
+                    verify(db, job, clock)
+                finally:
+                    self.g.now = 499
+            return timed_verify
+
+        self.g.now = 500 if during_prepare else 499
+        with patch.object(dev, "prepare", timed_prepare):
+            with self.assertRaisesRegex(ValueError, "development"):
+                self.g.source.send("A-scope", 1)
+        with sqlite3.connect(self.g.host.path) as db:
+            self.assertEqual(db.execute("SELECT observed FROM gui_start_checks").fetchall(), [(500,)])
+
+    def test_send_clock_prepare_only(self):
+        self.check_send_clock(True)
+
+    def test_send_clock_verify_only(self):
+        self.check_send_clock(False)
+
     def test_live_deadline_deferred_send(self):
         self.live["expires"] = 500
         self.save()

@@ -73,8 +73,8 @@ class WorkerSuite(unittest.TestSuite):
                         result.addExpectedFailure(case, (AssertionError, AssertionError(trace), None))
                     for _ in range(unexpected):
                         result.addUnexpectedSuccess(case)
-                    expected = case.id().replace("__main__.", "__mp_main__.", 1) if case.id().startswith("__main__.") else case.id()
-                    if ran not in ([case.id()], [expected]):  # What the child ran is not what was handed to it.
+                    mp_id = case.id().replace("__main__.", "__mp_main__.", 1) if case.id().startswith("__main__.") else case.id()
+                    if ran not in ([case.id()], [mp_id]):  # What the child ran is not what was handed to it.
                         result.addError(case, (RuntimeError, RuntimeError(f"ran {ran}"), None))
                     elif succeeded:
                         result.addSuccess(case)

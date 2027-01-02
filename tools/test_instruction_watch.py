@@ -2173,7 +2173,24 @@ class UnlinkedAndDismiss(Case):
         with mock.patch.object(Watch, "_authorize", fail_c4):
             u_fail = self.turn(lambda _: None, watch=wider, again=[unauth])
         self.assertIn(unauth, u_fail["unverified"])
-        self.assertIn("auth write failed", u_fail["waiting"][unauth]["reason"])
+        self.assertIn("auth write failed", u_fail["unavailable"][unauth])
+        self.assertNotIn(unauth, u_fail["waiting"])
+        # Unhandled unauthorized ref whose _authorize fails goes to unverified + unavailable, never waiting, then recovers.
+        unauth2 = self.comment(7, "外部2", "2026-12-28T00:55:30Z", author="outsider2")
+        def fail_u2(ws, item, allowed):
+            if item["reference"] == unauth2:
+                raise OSError("u2 auth failed")
+            return real_auth(ws, item, allowed)
+        self.now += 60_000
+        with mock.patch.object(Watch, "_authorize", fail_u2):
+            u2_fail = self.turn(lambda _: None, watch=wider)
+        self.assertIn(unauth2, u2_fail["unverified"])
+        self.assertIn("u2 auth failed", u2_fail["unavailable"][unauth2])
+        self.assertNotIn(unauth2, u2_fail["waiting"])
+        self.now += 60_000
+        u2_ok = self.turn(lambda _: None, watch=wider)
+        self.assertEqual((u2_ok["unavailable"], [k for k in u2_ok["waiting"] if "#issuecomment-" in k]), ({}, []))
+        self.assertIn(unauth2, u2_ok["unverified"])
         # --since skipped entry (obs == 0) emits no spurious authorized row and still shows unverified when asked.
         since_db = self.folder / "since_auth.db"
         self.now = instant("2026-12-28T02:00:00Z")
@@ -2335,6 +2352,228 @@ class UnlinkedAndDismiss(Case):
             seen_ops = {r["operation"] for r in rep["unlinked"]} | {
                 s["operation"] for inst in rep["instructions"] for t in inst["tasks"].values() for s in t["starts"]}
             self.assertEqual(seen_ops, set(starts))
+
+    def test_author_casefold_clock_jump_conflict_batch_and_recovery(self):
+        import sqlite3
+        from datetime import datetime, timezone
+
+        # Finding #8: uppercase author matching lowercase configured owner is authorized and received.
+        ref_upper = self.comment(10, "大文字", "2026-12-28T00:50:00Z", author="OWNER")
+        self.orders[ref_upper] = change({"docs-8": 2})
+        self.now = instant("2026-12-28T01:00:00Z")
+        res_upper = self.turn(self.confirm)
+        self.assertEqual(res_upper["received"], [ref_upper])
+        inst_upper = self.watch.report()["instructions"][0]
+        self.assertEqual((inst_upper["author"], inst_upper["authorized"] is not None), ("OWNER", True))
+
+        # Finding #5: forward clock jump on authorized-only patrol does not push receipt past start.
+        t0 = instant("2026-12-28T02:00:00Z")
+        clock_val = [t0]
+        db_f5 = self.folder / "f5.db"
+        iss_f5 = {ISSUE: (dict(html_url=ISSUE, user={"login": "owner"}, title="t", body="b", comments=1,
+                               created_at="2026-12-28T01:00:00Z", updated_at="2026-12-28T01:50:00Z"), [
+            dict(id=1, html_url=f"{ISSUE}#issuecomment-1", user={"login": "second"}, body="p",
+                 created_at="2026-12-28T01:50:00Z", updated_at="2026-12-28T01:50:00Z"),
+        ])}
+        c_ref = f"{ISSUE}#issuecomment-1"
+        w1 = Watch(db_f5, [ISSUE], ["owner"], mode="trial", clock=lambda: clock_val[0])
+        w1.patrol(lambda u: copy.deepcopy(iss_f5[u]), lambda _: None, self.board, begun=w1.begin())
+        w2 = Watch(db_f5, [ISSUE], ["owner", "second"], mode="trial", clock=lambda: clock_val[0])
+        clock_val[0] = t0 + 3_600_000
+        w2.patrol(lambda u: copy.deepcopy(iss_f5[u]), lambda _: None, self.board, begun=w2.begin())
+        clock_val[0] = t0 + 60_000
+        w2.patrol(lambda u: copy.deepcopy(iss_f5[u]),
+                  lambda i: dict(change({"docs-8": 1}), reference=c_ref, version=i["version"], observation=i["observation"])
+                  if i["reference"] == c_ref else None, self.board, begun=w2.begin())
+        w2.started("op-f5", "docs-8", "ci", t0 + 120_000)
+        rep5 = w2.report()
+        inst5 = rep5["instructions"][0]
+        self.assertEqual(inst5["received"], t0 + 60_000)
+        self.assertEqual(inst5["tasks"]["docs-8"]["started"], t0 + 120_000)
+        self.assertEqual(inst5["tasks"]["docs-8"]["receipt_to_start_ms"], 60_000)
+        self.assertEqual(rep5["unlinked"], [])
+
+        # Finding #4: mid-confirm conflict advancing seen still writes authorized for the new seen atomically.
+        db_f4 = self.folder / "f4.db"
+        self.now = instant("2026-12-28T03:00:00Z")
+        w_a = Watch(db_f4, [ISSUE], ["owner"], mode="trial", clock=lambda: self.now)
+        w_b = Watch(db_f4, [ISSUE], ["owner"], mode="trial", clock=lambda: self.now)
+        iss_f4 = {ISSUE: (dict(html_url=ISSUE, user={"login": "owner"}, title="t", body="b", comments=1,
+                               created_at="2026-12-28T02:50:00Z", updated_at="2026-12-28T02:50:00Z"), [
+            dict(id=1, html_url=c_ref, user={"login": "owner"}, body="p",
+                 created_at="2026-12-28T02:50:00Z", updated_at="2026-12-28T02:50:00Z"),
+        ])}
+        triggered = [False]
+
+        def confirm_a(item):
+            if item["reference"] != c_ref:
+                return None
+            if not triggered[0]:
+                triggered[0] = True
+                w_b.patrol(lambda u: copy.deepcopy(iss_f4[u]),
+                           lambda i: dict(change({"docs-8": 2}), reference=c_ref, version=i["version"],
+                                          observation=i["observation"]) if i["reference"] == c_ref else None,
+                           self.board, begun=w_b.begin())
+                w_b.patrol(lambda u: copy.deepcopy(iss_f4[u]),
+                           lambda i: dict(change({"docs-8": 4}), reference=c_ref, version=i["version"],
+                                          observation=i["observation"]) if i["reference"] == c_ref else None,
+                           self.board, begun=w_b.begin(), again=[c_ref])
+                with instruction_watch.transaction(db_f4) as db:
+                    new_seen = db.execute("SELECT seen FROM refs WHERE ref=?", (c_ref,)).fetchone()["seen"]
+                return dict(change({"docs-8": 5}), reference=c_ref, version=item["version"], observation=new_seen)
+            return None
+
+        res4 = w_a.patrol(lambda u: copy.deepcopy(iss_f4[u]), confirm_a, self.board, begun=w_a.begin())
+        self.assertEqual(res4["received"], [c_ref])
+        with instruction_watch.transaction(db_f4) as db:
+            final_seen = db.execute("SELECT seen FROM refs WHERE ref=?", (c_ref,)).fetchone()["seen"]
+        rep4 = w_a.report()
+        last_inst = rep4["instructions"][-1]
+        self.assertIsNotNone(last_inst["authorized"])
+        self.assertTrue(any(a["reference"] == c_ref and a["observation"] == final_seen and a["allowed"] is True
+                            for a in rep4["authorizations"]))
+
+        # Finding #3: 300 unauthorized comments across 3 patrols produce exactly 300 authorized rows with no duplicates.
+        db_f3 = self.folder / "f3.db"
+        comments_300 = []
+        base_ms = instant("2026-12-28T04:00:00Z")
+        for i in range(1, 301):
+            iso = datetime.fromtimestamp((base_ms + i * 1000) / 1000, timezone.utc).isoformat().replace("+00:00", "Z")
+            comments_300.append(dict(id=i, html_url=f"{ISSUE}#issuecomment-{i}", user={"login": f"guest{i % 5}"},
+                                     body=f"g{i}", created_at=iso, updated_at=iso))
+        iss_300 = {ISSUE: (dict(html_url=ISSUE, user={"login": "owner"}, title="t", body="b", comments=300,
+                                created_at="2026-12-28T03:50:00Z", updated_at="2026-12-28T04:05:00Z"), comments_300)}
+        w3 = Watch(db_f3, [ISSUE], ["owner"], mode="trial", clock=lambda: base_ms + 400_000)
+        for _ in range(3):
+            r3 = w3.patrol(lambda u: copy.deepcopy(iss_300[u]), lambda _: None, self.board, begun=w3.begin())
+            self.assertEqual((r3["unavailable"], [k for k in r3["waiting"] if "#issuecomment-" in k]), ({}, []))
+        self.assertEqual(len([a for a in w3.report()["authorizations"] if a["allowed"] is False]), 300)
+
+    def test_paired_faults_savepoint_rollback_and_input_table(self):
+        import sqlite3
+        real_auth = Watch._authorize
+
+        # Paired fault (a): clock jump + unauthorized _authorize OSError + normal listed ref.
+        t0 = instant("2026-12-28T05:00:00Z")
+        clock_val = [t0]
+        db_p = self.folder / "paired.db"
+        c_unauth = self.comment(20, "外", "2026-12-28T04:50:00Z", author="outsider")
+        c_ok = self.comment(21, "正", "2026-12-28T04:51:00Z", author="owner")
+        self.orders[c_ok] = change({"docs-8": 2})
+        wp = Watch(db_p, [ISSUE, OTHER], ["owner"], mode="trial", clock=lambda: clock_val[0])
+
+        # Write-then-raise inside batch verifies SAVEPOINT rolls back cleanly with 0 duplicates.
+        tripped = [False]
+
+        def write_then_boom(ws, item, allowed):
+            real_auth(ws, item, allowed)
+            if item["reference"] == c_unauth and not tripped[0]:
+                tripped[0] = True
+                raise OSError("after write")
+
+        def fetch_paired(url):
+            if url == OTHER:
+                raise OSError("other down")
+            return copy.deepcopy(self.issues[url])
+
+        clock_val[0] = t0 + 3_600_000
+        with mock.patch.object(Watch, "_authorize", write_then_boom):
+            p_res = wp.patrol(fetch_paired, self.confirm, self.board, begun=wp.begin())
+        self.assertEqual(p_res["received"], [c_ok])
+        self.assertIn(c_unauth, p_res["unavailable"])
+        self.assertIn(OTHER, p_res["unavailable"])
+        self.assertNotIn(c_unauth, p_res["waiting"])
+        # Next patrol recovers c_unauth cleanly with zero duplicate rows.
+        clock_val[0] = t0 + 3_660_000
+        rec_res = wp.patrol(self.fetch, self.confirm, self.board, begun=wp.begin())
+        self.assertEqual((rec_res["unavailable"], [k for k in rec_res["waiting"] if "#issuecomment-" in k]), ({}, []))
+        unauth_rows = [a for a in wp.report()["authorizations"] if a["reference"] == c_unauth]
+        self.assertEqual(len(unauth_rows), 1)
+
+        # Input table: null, empty, wrong type, and wrong record shapes are rejected cleanly.
+        for args in (
+            (None, "docs-8", "ci", t0),
+            ("", "docs-8", "ci", t0),
+            ("op-bad", [], "ci", t0),
+            ("op-bad", "docs-8", 123, t0),
+            ("op-bad", "docs-8", "ci", True),
+            ("op-bad", "docs-8", "ci", -1),
+        ):
+            with self.subTest(started_args=args), self.assertRaises(ValueError):
+                wp.started(*args)
+        for bad_order in ("bad", [], {}, {"kind": "check"}, {"reference": c_ok, "version": "v", "observation": "x"}):
+            with self.subTest(bad_order=bad_order):
+                with instruction_watch.transaction(db_p) as db:
+                    row = db.execute("SELECT current,seen FROM refs WHERE ref=?", (c_ok,)).fetchone()
+                item = dict(reference=c_ok, version=row["current"], observation=row["seen"], author="owner", issued=t0)
+                with self.assertRaises((ValueError, KeyError, TypeError)):
+                    wp._receive(item, bad_order, {t["id"]: t for t in self.board["tasks"]})
+
+    def test_documented_cli_second_instruction_and_stop_resume(self):
+        from contextlib import redirect_stdout, redirect_stderr
+        from io import StringIO
+
+        cli_db = self.folder / "cli_watch.db"
+        board_path = self.folder / "board.json"
+        conf_path = self.folder / "confirmed.json"
+        board_path.write_text(json.dumps(self.board), encoding="utf-8")
+        c1 = self.comment(30, "初回", "2026-12-28T06:00:00Z", author="owner")
+        base_args = ["instruction_watch.py", str(cli_db), str(board_path),
+                     "--source", ISSUE, "--author", "owner", "--mode", "trial"]
+
+        def run_cli(extra, fetch_fn=None):
+            buf, err = StringIO(), StringIO()
+            code = 0
+            with mock.patch("sys.argv", [*base_args, *extra]), \
+                    mock.patch.object(instruction_watch, "github", fetch_fn or (lambda u: copy.deepcopy(self.issues[u]))), \
+                    redirect_stdout(buf), redirect_stderr(err):
+                try:
+                    instruction_watch.main()
+                except SystemExit as exc:
+                    code = exc.code if isinstance(exc.code, int) else 1
+            return code, buf.getvalue(), err.getvalue()
+
+        # 1. --begin -> patrol with confirmed c1 -> --started -> --report.
+        rc, out, _ = run_cli(["--begin"])
+        self.assertEqual(rc, 0)
+        b1 = json.loads(out)["begun"]
+        rc, out, _ = run_cli(["--begun", str(b1)])
+        self.assertEqual(rc, 0)
+        obs1 = json.loads(out)["waiting"][c1]
+        conf_path.write_text(json.dumps({c1: dict(change({"docs-8": 2}), reference=c1,
+                                                   version=obs1["version"], observation=obs1["observation"])}),
+                             encoding="utf-8")
+        rc, out, _ = run_cli(["--confirmed", str(conf_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["received"], [c1])
+        rc, _, _ = run_cli(["--started", "cli-op-1", "docs-8", "ci", "2026-12-28T06:05:00Z"])
+        self.assertEqual(rc, 0)
+
+        # 2. Add 2nd instruction + unauthorized comment, simulate stopped patrol (fetch error), then resume.
+        c2 = self.comment(31, "2件目", "2026-12-28T06:10:00Z", author="owner")
+        self.comment(32, "外部", "2026-12-28T06:11:00Z", author="guest")
+        rc, out, _ = run_cli([], fetch_fn=lambda _: (_ for _ in ()).throw(OSError("net down")))
+        self.assertEqual(rc, 1)
+        self.assertIn(ISSUE, json.loads(out)["unavailable"])
+        rc, out, _ = run_cli([])
+        self.assertEqual(rc, 0)
+        p2 = json.loads(out)
+        self.assertIn(f"{ISSUE}#issuecomment-32", p2["unverified"])
+        obs2 = p2["waiting"][c2]
+        conf_path.write_text(json.dumps({c2: dict(change({"docs-8": 1}), reference=c2,
+                                                   version=obs2["version"], observation=obs2["observation"])}),
+                             encoding="utf-8")
+        rc, out, _ = run_cli(["--confirmed", str(conf_path)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["received"], [c2])
+        rc, out, _ = run_cli(["--view"])
+        self.assertEqual(rc, 0)
+        self.assertIsNotNone(json.loads(out)["board"])
+        rc, out, _ = run_cli(["--report"])
+        self.assertEqual(rc, 0)
+        rep = json.loads(out)
+        self.assertEqual([i["reference"] for i in rep["instructions"]], [c1, c2])
+        self.assertTrue(all(i["authorized"] is not None for i in rep["instructions"]))
 
 
 load_tests = in_workers(globals())

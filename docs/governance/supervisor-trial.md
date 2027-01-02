@@ -88,9 +88,10 @@ permits[operation] = replace(
 
 ## 複数の CLI を並べて動かす
 
-[`tools/trial_run.py`](../../tools/trial_run.py) は、期限に達した CLI だけを子孫ごと止め、他の作業の受領を続ける部品です。64ビット版の Windows 用 Python だけに対応し、ほかの OS では何も起動せずに `NotImplementedError` で断ります。作業ごとにスレッドとフォルダを1つ使います。作業が共有するのはメモリの中の配分だけなので、ある作業の起動・監視・停止・判定・記録が遅れても、ほかの系列は待ちません。
+[`tools/trial_run.py`](../../tools/trial_run.py) は、期限に達した CLI だけを子孫ごと止め、他の作業の受領を続ける部品です。64ビット版の Windows 用 Python だけに対応し、ほかの OS では何も起動せずに `NotImplementedError` で断ります。作業ごとにスレッドとフォルダを1つ使います。共有するのはメモリの中の配分だけなので、ある作業の監視・停止・判定・記録が遅れても、ほかの系列は待ちません。例外は枠です。CLI を起動する呼出しの間と、止めても終わらない CLI がある間は枠を使うので、空き枠がなければほかの系列も待ちます。
 
 ```python
+from concurrent.futures import wait
 from pathlib import Path
 import sys
 import tempfile
@@ -103,7 +104,9 @@ rules = dict.fromkeys(("claude", "codex"), [("quota", "out", "LIMIT", None), ("a
 with Trial(folder, rules, slots=2) as trial:
     jobs = [trial.submit(f"{n}/author", "claude", say("DONE"), limit=600) for n in range(2)]
     jobs += [trial.submit("2/review", "codex", say("DONE"), limit=600)]  # start_by、stdin、cwd、env も渡せる
-    rows = [job.result() for job in jobs]
+    while wait(jobs, timeout=0.5).not_done:  # 時間なしで待つと、Windows では Ctrl+C が届かない
+        pass
+rows = [job.result() for job in jobs]
 assert read(folder)["complete"]
 ```
 
@@ -113,19 +116,20 @@ assert read(folder)["complete"]
 | `timeout` | 期限内に終わらなかったか、`start_by` 以後に起動した。応答や枠の到達があっても変わらない |
 | `stopped` | 例外や Ctrl+C で `with` を抜けたために止めた |
 | `not_started`、`held` | 起動していない。`held` は、系列が枠の到達で止まっている |
-| `unsettled` | 子孫が残っていないこと、起動・終了の時刻、出力、記録のどれかを確かめられない |
+| `unsettled` | 子孫が残っていないこと、起動・終了の時刻、出力、記録のどれかを確かめられない。起動していない作業も、結果を記録できなければ含む |
 
-- `evidence` は、出力に合った規則の種類です。`state` とは別に決まります。`quota` なら、`timeout` や `unsettled` の作業でも、その系列の新しい起動を止めます。動いている作業と別の系列は続けます。
+- `evidence` は、出力に合った規則の種類です。`state` とは別に決まります。`quota` なら、`timeout` や `unsettled` の作業でも、その系列の新しい起動を止めます。動いている作業と別の系列は続けます。出力を10秒待っても読めなければ枠の到達を確かめられないので、`unsettled` とし、系列は続けます。
 - `began` と `ended` は起動と終了の時刻（`time.monotonic()` の秒）、`code` は CLI が自分で終わったときの終了コード、`stopped` は子孫の残存ゼロを確かめたか、`memory` は子孫を含むコミットのピーク（バイト）、`outputs` は出力のバイト数と SHA-256 です。CLI が終わった時点で残っている子孫は、猶予なしに止めます。
 - `released` は、ほかのプログラムが出力の `folder/out` と `folder/err` を開いたままにしていないことを確かめたかです。10秒待っても確かめられなければ偽になります。
 - `limit` は起動から終了までの秒数で、どちらも OS が記録した時刻を使います。監視が遅れても、期限内の完了は時間切れになりません。`start_by` は起動の直前に確かめ、その時刻以降なら起動しません。確認の後に遅れて起動した CLI は、動けるようになった時点で止めます。
-- CLI が終わると枠が空きます。その判定が済むまで、同じ系列の次の作業は枠を使わずに待ち、別の系列が先に始まります。最後の確認から OS の起動呼出しまでの間は、同じ系列の判定を待たせます。このため、枠の到達を確かめた後に同じ系列の起動を始めることはありません。
+- 待っている作業は `submit` の順に始まります。ただし、始めの記録が0.2秒以上遅れた作業は、後の作業に先を譲ります。CLI が終わると枠が空きます。その判定が済むまで、同じ系列の次の作業は枠を使わずに待ち、別の系列が先に始まります。最後の確認から OS の起動呼出しまでの間は、同じ系列の判定を待たせます。このため、枠の到達を確かめた後に同じ系列の起動を始めることはありません。
 
-**再開はしません。** フォルダが既にあれば `FileExistsError` になり、中身は変わりません。途中で終わった試行は `python -B tools/trial_run.py FOLDER` で読みます。`received` は結果が確定した作業で、応答かどうかは `state` で見ます。`unsettled` は確かめられない作業（実行中も含む）の ID で、ID も確かめられなければ作業のフォルダ名です。`complete` は、全作業が確定し、欠けも別の試行の混入もないことを示します。記録全体の削除、一式の置換、矛盾のない偽造は検出できません。
+**再開はしません。** フォルダが既にあれば `FileExistsError` になり、中身は変わりません。途中で終わった試行は `python -B tools/trial_run.py FOLDER` で読みます。`received` は結果が確定した作業で、応答かどうかは `state` で見ます。`unsettled` は確かめられない作業（待機中と実行中も含む）の ID で、ID も確かめられなければ作業のフォルダ名です。`complete` は、全作業が確定し、欠けも別の試行の混入もないことを示します。記録全体の削除、一式の置換、矛盾のない偽造は検出できません。
 
 限界:
 
 - 進行役が強制終了されると、CLI と子孫は OS が止めます。サービスや常駐プロセスに起動を依頼した処理は子孫に含まず、止まりません。
+- ファイルをディスクまで書き込ませる指示は出しません。電源断の後に記録が残る保証はありません。
 - 監視の遅れと1秒以上の時計の変更が重なると、期限内の完了も `timeout` になります。1秒未満の変更は、その分だけ期限がずれます。
 - CLI の応答に現れ得る文字列は、規則の目印にしないでください。
 

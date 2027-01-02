@@ -204,16 +204,17 @@ class TrialRun(unittest.TestCase):
                 self.assertEqual("answered", hold.result(30)["state"])
 
     def test_an_ended_cli_has_no_slot(self):
-        for step in "code", "kill", "left", "memory", "judge", "close", "record end":
+        for step in "record start", "code", "kill", "left", "memory", "judge", "close", "record end":
             self.go.clear()
             self.held.clear()
             with self.subTest(step), self.held_at(step), self.trial(1, name=step) as trial:
                 hold = self.submit(trial, "hold", "x", "print('DONE hold')")
+                until(lambda: self.held)
                 same = self.submit(trial, "same", "x")
                 other = self.submit(trial, "other", "y", start_by=time.monotonic() + 30)
                 self.assertEqual("answered", other.result(20)["state"])
                 self.assertFalse(hold.done())
-                if step == "record end":  # It is judged: to record it holds up nobody.
+                if "record" in step:  # To record it holds up nobody, not even its family.
                     self.assertEqual("answered", same.result(20)["state"])
                 else:
                     self.assertFalse(same.done())
@@ -260,17 +261,20 @@ class TrialRun(unittest.TestCase):
             self.held.clear()
             def over(tree, call):
                 if "first" in tree.cmd:
-                    if threading.current_thread() is trial.runs[0].thread:
+                    if threading.current_thread() is tree.owner:
                         self.hold("over")
                     elif name == "blind":
                         raise OSError
                 return call()
             base = trial_run.Tree
-            with self.subTest(name), hooked(over=over), self.trial(2, name=name) as trial:
+            def start(tree, call):
+                tree.owner = threading.current_thread()
+                return call()
+            with self.subTest(name), hooked(over=over, start=start), self.trial(2, name=name) as trial:
                 first = self.submit(trial, "first", "x", "'first'\n" + LIMIT)
                 until(lambda: self.held and base.over(trial.runs[0].tree))
                 new = self.submit(trial, "new", "x", MARK, self.at / "new")
-                until(lambda: trial.runs[0].pending and trial.waiting)
+                until(lambda: trial.runs[0].pending and trial.runs[1].waits)
                 self.assertEqual((name == "blind", False), (trial.runs[0].slot, trial.runs[1].slot))
                 self.assertEqual("answered", self.submit(trial, "other", "y").result(30)["state"])
                 self.assertFalse(new.done() or first.done())
@@ -352,6 +356,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 (0, 10, 99, 0, "timeout"), (0, 10.012, 99, 0, "timeout"), (0, math.inf, 0, 0, "timeout"),
                 (3, 12.99, 99, 0, "unknown"), (3, 13, 99, 0, "timeout"), (4.99, 5.5, 99, 0, "unknown"),
                 (5, 5.5, 99, 0, "timeout"), (5, math.inf, 5, 0, "timeout"),
+                (0, 8, 99, 1.1, "timeout"), (0, 9.5, 99, -.9, "unknown"),
                 # Somebody sets the clock. Then only what was seen in time was in time.
                 (0, 8, 8, 3600, "unknown"), (0, 8, 8, -3600, "unknown"), (0, 12, 99, -3600, "timeout"),
                 (0, 12, 99, 3600, "timeout"), (0, math.inf, 0, -3600, "timeout"), (0, math.inf, 0, 3600, "timeout")):
@@ -441,24 +446,30 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 self.assertEqual(state != "unsettled", found["complete"])
 
     def test_its_family_waits_while_it_is_stopped(self):
-        """It goes on after its limit, because stopping it has no effect."""
-        with mock.patch.object(trial_run, "STOP", 1), self.trial(2) as trial:
-            with hooked(kill=lambda tree, call: None):
-                first = self.submit(trial, "a", "x", LONG, limit=.5)
-                until(lambda: trial.runs[0].tree)
-            until(lambda: trial.runs[0].pending)
-            self.assertTrue(trial.runs[0].slot)
+        """It goes on after its limit, as long as stopping it has no effect. Only then it keeps its slot."""
+        with mock.patch.object(trial_run, "STOP", 60), \
+                hooked(kill=lambda tree, call: self.go.is_set() and call()), self.trial(2) as trial:
+            first = self.submit(trial, "a", "x", LONG, limit=.5)
+            until(lambda: trial.runs[0].tree and trial.runs[0].pending and trial.runs[0].row["stopped"] is False)
             second = self.submit(trial, "b")
             self.assertEqual("answered", self.submit(trial, "c", "y").result()["state"])
-            self.assertFalse(first.done() or second.done())
-            self.assertEqual(["unsettled", "answered"], [first.result()["state"], second.result()["state"]])
-            self.assertTrue(trial.runs[0].tree.process)
+            self.assertEqual((True, False, False), (trial.runs[0].slot, first.done(), second.done()))
+            self.go.set()
+            self.assertEqual(["timeout", "answered"], [first.result()["state"], second.result()["state"]])
 
     def test_record_is_whole_or_missing(self):
         (self.at / "a.tmp").mkdir()
         with self.assertRaises(OSError):
             trial_run.put(self.at / "a.json", {})
         self.assertFalse((self.at / "a.json").exists())
+        real, left = os.replace, [PermissionError] * 3
+        def replace(*args):
+            if left:
+                raise left.pop()
+            real(*args)
+        with mock.patch.object(trial_run.os, "replace", replace):
+            trial_run.put(self.at / "b.json", {})
+        self.assertEqual({}, json.loads((self.at / "b.json").read_text()))
 
     def test_start_that_is_not_recorded(self):
         def record(id, name, call):
@@ -467,7 +478,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             call()
         with recording(record), self.trial() as trial:
             rows = [self.submit(trial, id, "x", MARK + DONE, self.at / id).result() for id in "ab"]
-        self.assertEqual([("not_started", "record: OSError"), ("answered", None)],
+        self.assertEqual([("unsettled", "record: OSError"), ("answered", None)],
                          [(row["state"], row["error"]) for row in rows])
         self.assertFalse((self.at / "a").exists())
         self.assertFalse(trial_run.read(self.folder)["complete"])
@@ -481,15 +492,87 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 until(beat.exists)
                 if name == "block":
                     raise KeyboardInterrupt
-                thread = trial.runs[0].thread
-                def join(_):
-                    del thread.join  # Only once.
-                    raise KeyboardInterrupt
-                thread.join = join
+                real, left = trial_run.wait, [KeyboardInterrupt]
+                def wait(*args):
+                    if left:
+                        raise left.pop()
+                    return real(*args)
+                patch = mock.patch.object(trial_run, "wait", wait)
+                self.addCleanup(patch.stop)
+                patch.start()
             self.assertEqual(["stopped", "not_started"], [job.result(0)["state"] for job in jobs])
             self.assertTrue(self.still(beat))
             self.assertEqual(({"a", "b"}, True), (
                 {*trial_run.read(self.at / name)["received"]}, trial_run.read(self.at / name)["complete"]))
+
+    def test_order_and_waiting(self):
+        """Those that wait start in the order of submit. They do nothing until something has changed."""
+        end = self.at / "end"
+        with self.trial(1) as trial:
+            jobs = [self.submit(trial, "0", "x", BEAT + DONE, self.at / "beat", end)]
+            until((self.at / "beat").exists)
+            jobs += [self.submit(trial, str(n), "xyzxy"[n]) for n in range(1, 5)]
+            until(lambda: sum(run.waits for run in trial.runs) == 4)
+            with mock.patch.object(trial, "_mark", side_effect=trial._mark) as mark:
+                time.sleep(1)
+                self.assertEqual(0, mark.call_count)
+            end.touch()
+            rows = [job.result() for job in jobs]
+        self.assertTrue(all(a["ended"] <= b["began"] for a, b in zip(rows, rows[1:])))
+
+    def test_interrupt_of_submit(self):
+        """Before or after the thread has started. The job belongs to the trial, and nothing else gets its folder."""
+        real = threading.Thread.start
+        for name, error in ("before", RuntimeError), ("before", KeyboardInterrupt), ("after", KeyboardInterrupt):
+            todo = [1]
+            def start(thread):
+                if todo:
+                    todo.pop()
+                    if name == "after":
+                        real(thread)
+                        time.sleep(.2)
+                    raise error
+                real(thread)
+            at = f"{name} {error.__name__}"
+            with self.subTest(at), self.trial(1, name=at) as trial:
+                with mock.patch.object(threading.Thread, "start", start), self.assertRaises(error):
+                    self.submit(trial, "a", "x", MARK, self.at / at / "mark")
+                rows = [self.submit(trial, id, "xy"[n]).result(30) for n, id in enumerate("bc")]
+                self.assertEqual(["answered"] * 2, [row["state"] for row in rows])
+                with self.assertRaises(ValueError):
+                    self.submit(trial, "a")
+            found = trial_run.read(self.at / at)
+            self.assertEqual(({"a": "not_started", "b": "answered", "c": "answered"}, True), (
+                {id: row["state"] for id, row in found["received"].items()}, found["complete"]))
+            self.assertFalse((self.at / at / "mark").exists())
+
+    def test_failure_after_the_start(self):
+        """The CLI runs, but its start is not reported. It is stopped and proves no answer."""
+        def start(tree, call):
+            call()
+            until((self.at / "beat").exists)
+            raise OSError
+        with self.trial(1) as trial:
+            with hooked(start=start):
+                row = self.submit(trial, "a", "x", BEAT, self.at / "beat", self.at / "end").result()
+            self.assertEqual(("unsettled", "OSError", True), (row["state"], row["error"], row["stopped"]))
+            self.assertTrue(self.still(self.at / "beat"))
+            self.assertEqual("answered", self.submit(trial, "b").result()["state"])
+
+    def test_pause_between_the_clocks(self):
+        """At each first look at a clock this thread is held up, also right before a start and after an end."""
+        for slow in "time", "monotonic":
+            real, last = getattr(time, slow), {}
+            def clock():
+                found, me = real(), threading.current_thread()
+                if last.get(me, 0) < time.perf_counter() - .2:
+                    time.sleep(.4)
+                last[me] = time.perf_counter()
+                return found
+            with self.subTest(slow), mock.patch.object(trial_run, slow, clock):
+                row = self.one(name=slow, limit=3, start_by=time.monotonic() + 3)
+                self.assertEqual("answered", row["state"])
+                self.assertTrue(0 < row["ended"] - row["began"] < 3)
 
     def test_future_cannot_be_cancelled(self):
         with self.trial(1) as trial:
@@ -497,7 +580,6 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             self.assertFalse(any(job.cancel() for job in jobs))
             rows = [job.result() for job in jobs]
         self.assertEqual(["answered"] * 5, [row["state"] for row in rows])
-        self.assertTrue(all(a["ended"] <= b["began"] for a, b in zip(rows, rows[1:])))  # One slot keeps the order.
 
     def test_jobs_overlap(self):
         """Each of them waits for all the others."""
@@ -593,6 +675,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 ("out of B", lambda: copy(b1, a1, "out"), one, ["same"], False),
                 ("all of a job of B", lambda: shutil.copytree(b2, self.at / "A" / b2.name), both, [b2.name], False),
                 ("job is gone", lambda: shutil.rmtree(a1), one, [], False),
+                ("odd trial", lambda: edit(top, trial=["a"]), both, [], False),
                 ("no top", top.unlink, both, [], False), ("cut top", lambda: cut(top, 9), both, [], False),
                 ("top of B", lambda: shutil.copy(self.at / "B" / "trial.json", top), set(), [a1.name, a2.name], False)):
             with self.subTest(name):
@@ -750,6 +833,49 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                     self.assertEqual(("timeout", True), (row["state"], row["released"]))
                     for name in "out", "err":
                         Path(row["folder"], name).unlink()
+
+        def test_ctrl_c(self):
+            """A real one, in a console of its own, while the trial waits as the example does."""
+            code = f"""
+import ctypes, threading
+sys.path.insert(0, {str(Path(__file__).parent)!r})
+import trial_run
+from concurrent.futures import wait
+kernel = ctypes.windll.kernel32
+kernel.SetConsoleCtrlHandler(None, 0)
+threading.Timer(1, lambda: kernel.GenerateConsoleCtrlEvent(0, 0)).start()
+with trial_run.Trial(sys.argv[1], dict(x=[]), 1) as trial:
+    job = trial.submit("a", "x", [sys.executable, "-c", "import time; time.sleep(60)"], 60)
+    while int(sys.argv[2]) and wait([job], timeout=0.5).not_done:
+        pass
+"""
+            for inside in 0, 1:
+                hidden = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW)
+                command = python(code, self.at / f"trial {inside}", inside)
+                subprocess.run([command[0], "-B", *command[1:]], timeout=30, startupinfo=hidden,
+                               creationflags=subprocess.CREATE_NEW_CONSOLE)
+                found = trial_run.read(self.at / f"trial {inside}")
+                self.assertEqual(("stopped", True), (found["received"]["a"]["state"], found["complete"]))
+
+        def test_output_that_nobody_else_may_read(self):
+            """For a while: then the quota is found. For too long: nobody knows, and its family goes on."""
+            create = ctypes.WinDLL("kernel32").CreateFileW
+            create.restype = ctypes.c_void_p
+            for name, wait, expected in ("short", 30, ["quota", "held"]), ("long", .3, ["unsettled", "answered"]):
+                opened = []
+                def memory(tree, call):
+                    if "LIMIT" in tree.cmd:
+                        path = self.at / name / trial.runs[0].folder.name / "out"
+                        opened.append(ctypes.c_void_p(create(str(path), 1 << 31, 0, None, 3, 0, None)))
+                        threading.Timer(1.5, trial_run.KERNEL.CloseHandle, opened).start()
+                with self.subTest(name), mock.patch.object(trial_run, "STOP", wait), hooked(memory=memory), \
+                        self.trial(name=name) as trial:
+                    jobs = [self.submit(trial, "a", "x", LIMIT)]
+                    until(lambda: opened)
+                    jobs.append(self.submit(trial, "b"))
+                    self.assertEqual(expected, [job.result()["state"] for job in jobs])
+                    self.assertEqual(name == "short", jobs[0].result()["evidence"] == "quota")
+                    time.sleep(1.5)
 
         def test_outputs_in_use(self):
             for name, wait, expected in ("long", .5, False), ("short", 30, True):

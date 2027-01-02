@@ -1,9 +1,8 @@
 """Run the CLIs of a trial side by side, on Windows. One that reaches its time limit is stopped alone.
 
-Each job has a thread and a folder. What the jobs share is only in memory, and nobody waits there for a file or a call
-of the system. Nothing is resumed: `trial_run.py FOLDER` reads what is confirmed: docs/governance/supervisor-trial.md
-"""
-from concurrent.futures import Future
+Each job has a thread and a folder. What they share is only in memory, and nobody waits there for a file or the system.
+`trial_run.py FOLDER` reads what is confirmed. See docs/governance/supervisor-trial.md"""
+from concurrent.futures import Future, wait
 from contextlib import suppress
 import ctypes
 import hashlib
@@ -37,8 +36,7 @@ class WindowsTree:
     """The CLI is created inside a job object. The kernel ends the whole job when this process ends."""
     def __init__(self):
         self.process, self.job = None, HANDLE(KERNEL.CreateJobObjectW(None, None))
-        rule = (ctypes.c_uint64 * 18)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION with KILL_ON_JOB_CLOSE
-        rule[2] = 0x2000
+        rule = (ctypes.c_uint64 * 18)(0, 0, 0x2000)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, KILL_ON_JOB_CLOSE
         need(self.job and KERNEL.SetInformationJobObject(self.job, 9, rule, ctypes.sizeof(rule)))
 
     def start(self, cmd, files, cwd, env, gate):
@@ -60,7 +58,7 @@ class WindowsTree:
                 os.set_handle_inheritable(handle, True)
             if not gate():
                 return
-            self.wall, self.asked = time(), monotonic()
+            self.wall, self.asked = clocks()
             # CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
             need(KERNEL.CreateProcessW(None, line, None, None, True, 0x08080400, env, cwd, info, made))
             self.process = HANDLE(made[0])
@@ -102,10 +100,15 @@ class WindowsTree:
 Tree = WindowsTree if WINDOWS else None
 
 
+def clocks():
+    """time() and monotonic() of one moment: the closest of three, as this thread may be held up in between."""
+    return min(((monotonic(), time(), monotonic()) for _ in range(3)), key=lambda found: found[2] - found[0])[1:]
+
+
 def times(tree, ended=False):
     """When the CLI started, as monotonic() counts, and for how many seconds it ran: until its end, or until now."""
     created, end = tree.stamps()
-    wall, now = time(), monotonic()
+    wall, now = clocks()
     sure = now - tree.asked  # Never too short, but too long if this thread was held up.
     if abs(wall - tree.wall - sure) >= 1:  # Somebody has set the clock that the stamps are from.
         return now, sure
@@ -149,7 +152,8 @@ def scan(path, texts=()):
 
 def judge(rules, code, folder):
     """The evidence of the first rule that fits, and what the outputs were."""
-    found = {name: scan(folder / name, {rule[2] for rule in rules if rule[1] == name}) for name in ("out", "err")}
+    found = {name: patiently(lambda: scan(folder / name, {rule[2] for rule in rules if rule[1] == name}))
+             for name in ("out", "err")}
     return next((evidence for evidence, stream, text, codes in rules
                  if text in found[stream][1] and (codes is None or code in codes)), None), {
         name: found[name][0] for name in found}
@@ -164,8 +168,8 @@ class Trial:
         if type(slots) is not int or slots < 1:
             raise ValueError("wrong number of slots")
         self.folder, self.trial, self.slots = Path(os.path.abspath(folder)), os.urandom(8).hex(), slots
-        self.runs, self.waiting, self.held = [], [], set()
-        self.cond, self.closed, self.stop = threading.Condition(), False, False
+        self.runs, self.held, self.closed, self.stop = [], set(), False, False
+        self.lock = threading.RLock()  # Only for changes in memory. Threads that wait for a slot do not hold it.
         self.family = {family: threading.Lock() for family in rules}  # Held from the last check to the started CLI.
         self.folder.mkdir()  # FileExistsError: a trial is never continued.
         put(self.folder / "trial.json", dict(trial=self.trial))
@@ -178,21 +182,24 @@ class Trial:
                 and {type(limit), type(start_by)} <= {int, float} and 0 < limit < math.inf and start_by == start_by
                 and not any("\0" in key + env[key] or "=" in key[1:] or not key for key in env or ())):
             raise ValueError("wrong job")
-        row = dict.fromkeys("id family state evidence error code began ended stopped released memory outputs".split())
+        names = "id family state evidence error code began ended stopped released memory outputs".split()
         run = SimpleNamespace(
-            row=row | dict(id=id, family=family), family=family, limit=float(limit), start_by=start_by, cmd=cmd,
-            stdin=os.fsdecode(stdin), cwd=None if cwd is None else os.fsdecode(cwd), env=env,
-            tree=None, slot=False, pending=False, future=Future())  # slot: it has one. pending: its family waits.
+            row=dict.fromkeys(names) | dict(id=id, family=family), family=family, limit=float(limit), start_by=start_by,
+            cmd=cmd, stdin=os.fsdecode(stdin), cwd=None if cwd is None else os.fsdecode(cwd), env=env, tree=None,
+            claimed=False, waits=False, slot=False, pending=False,  # The last one: its family has to wait.
+            ready=threading.Event(), turn=threading.Event(), future=Future())
         run.future.set_running_or_notify_cancel()
-        run.thread = threading.Thread(target=self._work, args=(run,))
-        with self.cond:
+        with self.lock:
             if self.closed or any(other.row["id"] == id for other in self.runs):
                 raise ValueError("closed, or this id was used")
+            run.before = self.runs[-1].ready if self.runs else None
             run.folder = self.folder / f"{self.trial}-{len(self.runs) + 1}"
-            run.thread.start()
-            self.runs.append(run)
-            self.waiting.append(run)
-            self._dispatch()
+            try:
+                self.runs.append(run)  # From here it belongs to the trial, whatever happens to this thread.
+                threading.Thread(target=self._work, args=(run,)).start()
+            except BaseException as exc:  # Ctrl+C: nobody knows whether the thread has started.
+                run.row.update(state="not_started", error=type(exc).__name__)
+                raise
         return run.future
 
     def __enter__(self):
@@ -200,45 +207,40 @@ class Trial:
 
     def __exit__(self, kind, *_):
         """After an exception nothing new starts, and what runs is stopped."""
-        with self.cond:
-            self.closed, self.stop, interrupt = True, kind is not None, None
-        for run in self.runs:
-            while run.thread.is_alive():
-                try:
-                    run.thread.join(0.5)  # Without a time, Windows would not let Ctrl+C through.
-                except BaseException as exc:
-                    self.stop, interrupt = True, exc
+        self.stop, interrupt = kind is not None, None
+        while not self.closed or not all(run.future.done() for run in self.runs):
+            try:
+                with self.lock:
+                    self.closed = True
+                for run in self.runs:
+                    if not run.claimed:  # Its thread may never have started. Only one of them gets it.
+                        threading.Thread(target=self._work, args=(run,)).start()
+                wait([run.future for run in self.runs], 0.5)  # Without a time, Windows lets no Ctrl+C through.
+            except BaseException as exc:
+                self.stop, interrupt = True, exc
         with suppress(OSError):
             put(self.folder / "trial.json", dict(trial=self.trial, jobs=len(self.runs)))
         if interrupt:
             raise interrupt
 
     def _refused(self, run):
-        """Why it must not start any more. With self.cond."""
-        if run.family in self.held:
-            run.row["state"] = "held"
-        elif self.stop or monotonic() >= run.start_by:
-            run.row.update(state="not_started", error="stopped" if self.stop else "too late")
+        """Why it must not start any more."""
+        why = "stopped" if self.stop else "too late" if monotonic() >= run.start_by else None
+        run.row.update(dict(state="held") if run.family in self.held else dict(state=why and "not_started", error=why))
         return run.row["state"]
 
-    def _dispatch(self):
-        """Give the free slots away. With self.cond, as all that changes what it looks at."""
-        free = self.slots - sum(run.slot for run in self.runs)
-        pending = {run.family for run in self.runs if run.pending}
-        for run in [*self.waiting]:
-            if self._refused(run):
-                self.waiting.remove(run)
-            elif free > 0 and run.family not in pending:
-                run.slot = run.pending = True
-                free -= 1
-                pending.add(run.family)
-                self.waiting.remove(run)
-        self.cond.notify_all()
-
     def _mark(self, run, **marks):
-        with self.cond:
+        """Change a job and give the free slots away. Only the threads of the jobs do this: no Ctrl+C hits them."""
+        with self.lock:
             vars(run).update(marks)
-            self._dispatch()
+            free = self.slots - sum(run.slot for run in self.runs)
+            pending = {run.family for run in self.runs if run.pending}
+            for run in self.runs:
+                if run.waits and (self._refused(run) or free > 0 and run.family not in pending):
+                    run.waits, run.slot, run.pending = False, not run.row["state"], not run.row["state"]
+                    free -= run.slot
+                    pending |= {run.family} if run.pending else set()
+                    run.turn.set()
 
     def _over(self, run, seconds=0):
         """None if nobody knows: then its family waits until its thread is done."""
@@ -247,66 +249,68 @@ class Trial:
 
     def _work(self, run):
         row = run.row
+        with self.lock:
+            if run.claimed:
+                return
+            run.claimed = True
         try:
+            run.folder.mkdir()
+            put(run.folder / "start.json", dict(job=run.folder.name, id=row["id"], family=run.family))
+            if run.before:
+                run.before.wait(0.2)  # To keep the order, unless the record of the one before is held up.
             while not run.tree and not row["state"]:
                 self._launch(run)
-            if run.tree:
-                self._watch(run)
-                self._judge(run)
         except BaseException as exc:
-            row.update(state="unsettled" if run.tree else "not_started", error=type(exc).__name__)
+            row.update(state=None if run.tree else "not_started", error=type(exc).__name__)
+        run.ready.set()
+        if run.tree:
+            self._watch(run)
+            self._judge(run)
         self._mark(run, slot=False, pending=False)
         try:
-            run.folder.mkdir(exist_ok=True)
             put(run.folder / "end.json", dict(job=run.folder.name) | row)
         except BaseException as exc:
-            row.update(state="unsettled" if run.tree else row["state"], error=f"record: {type(exc).__name__}")
+            row.update(state="unsettled", error=f"record: {type(exc).__name__}")
         run.future.set_result(row | dict(folder=str(run.folder)))
 
     def _launch(self, run):
-        """Leaves no tree and no state if it has to wait again."""
-        with self.cond:
-            while run in self.waiting:
-                self.cond.wait(min(max(run.start_by - monotonic(), 0), 3600))
-                self._dispatch()
-            if run.row["state"]:
-                return
-        if not run.folder.exists():
-            run.folder.mkdir()
-            put(run.folder / "start.json", dict(job=run.folder.name, id=run.row["id"], family=run.family))
-
+        """Waits for a slot and starts the CLI. Leaves no tree and no state if it has to wait again."""
+        run.turn.clear()
+        self._mark(run, slot=False, pending=False, waits=True)
+        run.ready.set()
+        while not run.turn.wait(min(max(run.start_by - monotonic(), 0), 3600)):
+            self._mark(run)
+        if run.row["state"]:
+            return
         def gate():
             """From here until the CLI is started, `family` keeps a quota of the family from being found."""
-            if not family.acquire(blocking=False):  # One of them is being judged.
+            run.locked = family.acquire(blocking=False)
+            if not run.locked:  # One of them is being judged.
                 return False
-            run.locked = True
             others = [other for other in [*self.runs] if other.family == run.family and other is not run]
             for other in others:
                 over = not other.slot or self._over(other)
-                with self.cond:
+                with self.lock:
                     if over is not False and other.slot:  # Its own thread has not noticed yet.
                         self._mark(other, slot=over is None, pending=True)
-            with self.cond:
-                return not (self._refused(run) or any(other.pending for other in others))
+            return not (self._refused(run) or any(other.pending for other in others))
         tree, family, run.locked = Tree(), self.family[run.family], False
         try:
             with open(run.stdin, "rb") as stdin, open(run.folder / "out", "wb") as out, \
                     open(run.folder / "err", "wb") as err:
                 tree.start(run.cmd, (stdin, out, err), run.cwd, run.env, gate)
-            if not tree.process:
-                with self.cond:
-                    self.waiting[:0] = [] if run.row["state"] else [run]
-                    self._mark(run, slot=False, pending=False)
         finally:
             if run.locked:
                 family.release()
             run.tree = tree if tree.process else tree.close()
 
     def _watch(self, run):
-        """Waits for no other job: what self.cond keeps is changed at once."""
+        """Waits for no other job: self.lock is held for no call of the system."""
         tree, row = run.tree, run.row
         row.update(state="unsettled", stopped=False, released=False)
         try:
+            if row["error"]:  # It was started, but then something failed.
+                raise ChildProcessError
             self._mark(run, pending=False)
             row["began"] = began = times(tree)[0]
             late = began >= run.start_by
@@ -321,7 +325,7 @@ class Trial:
                 row["ended"] = began + ran
             row["state"] = "timeout" if late or ran >= run.limit else "unknown" if over else "stopped"
         except BaseException as exc:
-            row["error"] = type(exc).__name__
+            row["error"] = row["error"] or type(exc).__name__
         until = monotonic() + STOP
         while not row["stopped"] and monotonic() < until:
             with suppress(BaseException):
@@ -338,18 +342,17 @@ class Trial:
         row = run.row
         try:
             with self.family[run.family]:
-                with suppress(Exception):
+                with suppress(BaseException):
                     row["memory"] = run.tree.memory()
                 self._mark(run, slot=False)  # No other thread looks at a closed one.
                 run.tree.close()
                 row["evidence"], row["outputs"] = judge(self.rules[run.family], row["code"], run.folder)
                 if row["evidence"] == "quota":
-                    with self.cond:
-                        self.held.add(run.family)
+                    self.held.add(run.family)
             if row["state"] == "unknown":
                 row["state"] = {"answer": "answered", "quota": "quota"}.get(row["evidence"], "unknown")
-        except Exception as exc:
-            row.update(state="unsettled", error=type(exc).__name__)
+        except BaseException as exc:
+            row.update(state="unsettled", error=row["error"] or type(exc).__name__)
         self._mark(run, slot=False, pending=False)
         with suppress(OSError):
             if row["stopped"]:  # To rename a file fails while it is in use.
@@ -358,7 +361,7 @@ class Trial:
 
 
 def read(folder):
-    """Confirmed results by id, the ids of the others (or their folders), and whether nothing is missing."""
+    """Confirmed results by id, the ids (or folders) of the others, and if all is there. Foreign files do not count."""
     def load(path):
         with suppress(OSError, ValueError, RecursionError):
             return dict(found) if isinstance(found := json.loads(path.read_bytes()), dict) else {}
@@ -369,7 +372,6 @@ def read(folder):
     trials = {top["trial"]} if isinstance(top.get("trial"), str) else {name[:16] for name in names}
     received, unsettled = {}, []
     for name in names:
-        # What does not belong to this folder is as good as missing.
         start, end = [found if found.get("job") == name and isinstance(found.get("id"), str) and {name[:16]} == trials
                       else {} for found in (load(folder / name / "start.json"), load(folder / name / "end.json"))]
         id, good = start.get("id", end.get("id", name)), False
@@ -380,7 +382,8 @@ def read(folder):
             received[id] = end
         else:
             unsettled.append(id)
-    return dict(received=received, unsettled=unsettled, complete=not unsettled and top.get("jobs") == len(received))
+    return dict(received=received, unsettled=unsettled, complete=(
+        not unsettled and [top.get("trial")] == [*trials] and top.get("jobs") == len(received)))
 
 
 if __name__ == "__main__":

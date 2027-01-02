@@ -667,7 +667,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 first = self.submit(trial, "a", "x", LONG if error else "time.sleep(1)\n" + DONE)
                 callers, mark = set(), trial._mark
                 trial._mark = lambda *args, **marks: (callers.add(threading.current_thread()), mark(*args, **marks))
-                until(lambda: trial.runs[0].tree)
+                until(lambda: trial.runs[0].row["stopped"] is False)  # It runs.
                 patch = mock.patch.object(threading.Thread, "start", start)
                 patch.start()
                 self.addCleanup(patch.stop)

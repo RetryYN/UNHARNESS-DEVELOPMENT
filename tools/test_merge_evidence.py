@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -23,7 +24,8 @@ class Gate(unittest.TestCase):
         self.pr = {"base": {"ref": "main", "sha": BASE}, "head": {"sha": HEAD}, "number": 1,
                    "state": "open", "draft": False, "merged": False, "mergeable": True, "merge_commit_sha": MERGE}
         self.checks = []
-        self.api = {"pulls/1": self.pr, f"compare/{BASE}...{HEAD}": {"behind_by": 0},
+        self.api = {"pulls/1": self.pr, "git/ref/heads/main": {"object": {"sha": BASE}},
+                    f"compare/{BASE}...{HEAD}": {"behind_by": 0},
                     f"commits/{MERGE}": {"parents": [{"sha": BASE}, {"sha": HEAD}], "commit": {"tree": {"sha": TREE}}},
                     f"commits/{HEAD}/check-runs?filter=latest&per_page=100": {"total_count": 2, "check_runs": self.checks}}
         self.pr["base"]["repo"] = dict(full_name=REPO)
@@ -372,6 +374,286 @@ class Gate(unittest.TestCase):
             gate.check_review(fake_evidence, REPO, 1, datetime.fromisoformat(row["at"]), current=(BASE, HEAD, TREE))
         self.assertIs(type(ctx.exception), ValueError)
         self.assertRegex(str(ctx.exception), "unhashed review markdown")
+
+    def test_stale_pr_base_after_main_advances_holds(self):
+        # Synthetic #262: PR base, merge_commit parents, compare behind_by=0, Actions and journal all match BASE.
+        for new_main in ("e" * 40, BASE[:-1] + "e"):
+            with self.subTest(new_main=new_main):
+                self.setUp()
+                self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
+                with self.assertRaisesRegex(ValueError, "^main differs from PR base; update the PR$"):
+                    self.check(self.writers, self.approval)
+                with TemporaryDirectory() as tmp:
+                    self.directory = Path(tmp)
+                    with self.assertRaisesRegex(ValueError, "^main differs from PR base; update the PR$"):
+                        self.check()
+
+    def test_main_moved_during_verification_holds(self):
+        new_main = BASE[:-1] + "e"
+        for point in ("actions/runs/2", "second_pr"):
+            with self.subTest(point=point), TemporaryDirectory() as tmp:
+                self.setUp()
+                self.directory = Path(tmp)
+                pulls_reads = 0
+
+                def move(url, point=point):
+                    nonlocal pulls_reads
+                    if url.endswith("pulls/1"):
+                        pulls_reads += 1
+                        if point == "second_pr" and pulls_reads == 2:
+                            self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
+                    elif point == "actions/runs/2" and url.endswith("actions/runs/2"):
+                        self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
+
+                with self.assertRaisesRegex(ValueError, "^main moved during verification$"):
+                    self.check(self.writers, self.approval, before_read=move)
+
+        # Control: when both main and PR move before target() re-read, target() holds first.
+        with TemporaryDirectory() as tmp:
+            self.setUp()
+            self.directory = Path(tmp)
+
+            def move_both(url):
+                if url.endswith("actions/runs/2"):
+                    self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
+                    self.pr["merge_commit_sha"] = "f" * 40
+
+            with self.assertRaisesRegex(ValueError, "^PR moved during verification$"):
+                self.check(self.writers, self.approval, before_read=move_both)
+
+    def test_review_withdrawn_during_final_main_read_holds(self):
+        for kind in ("record", "markdown"):
+            with self.subTest(kind=kind), TemporaryDirectory() as tmp:
+                self.setUp()
+                self.directory = Path(tmp)
+                if kind == "markdown":
+                    _, row = self._write_md_approval()
+                else:
+                    row = self.approval
+                records.append(self.directory, 1, self.writers)
+                records.append(self.directory, 1, row)
+                main_reads = 0
+
+                def withdraw_on_final_main(url):
+                    nonlocal main_reads
+                    if url.endswith("git/ref/heads/main"):
+                        main_reads += 1
+                        if main_reads == 2:
+                            records.append(
+                                self.directory, 1,
+                                row | dict(id=f"wd-{kind}", result="withdrawn", withdraws=row["id"],
+                                           at="2025-01-01T00:00:02Z"),
+                            )
+                    return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+                with self.assertRaisesRegex(ValueError, "^no current independent integration review$"):
+                    gate.verify(REPO, 1, self.directory, withdraw_on_final_main)
+                self.assertEqual(main_reads, 2)
+
+    def test_unreadable_main_head_holds(self):
+        import subprocess
+        bad_responses = (
+            None, [], {}, {"object": None}, {"object": {}},
+            {"object": {"sha": "short"}},
+            {"object": {"sha": BASE[:39]}},
+            {"object": {"sha": BASE + "a"}},
+            {"object": {"sha": BASE + "\n"}},
+            {"object": {"sha": BASE.upper()}},
+            {"ref": "refs/heads/other", "object": {"sha": BASE}},
+            {"object": {"sha": BASE, "type": "tag"}},
+        )
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+
+        def check_bad(read):
+            with self.assertRaises(ValueError) as ctx:
+                gate.verify(REPO, 1, self.directory, read)
+            self.assertIs(type(ctx.exception), ValueError)
+            self.assertEqual(str(ctx.exception), "cannot read main head")
+
+        del self.api["git/ref/heads/main"]
+        check_bad(lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])
+        for exc in (OSError("offline"), subprocess.CalledProcessError(1, ["gh"])):
+            with self.subTest(exc=type(exc).__name__):
+                def fail(url, exc=exc):
+                    if url.endswith("git/ref/heads/main"):
+                        raise exc
+                    return self.api[url.removeprefix(f"repos/{REPO}/")]
+                check_bad(fail)
+        for bad in bad_responses:
+            with self.subTest(bad=bad):
+                self.api["git/ref/heads/main"] = bad
+                check_bad(lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])
+
+        # Second read failure (after check_actions) must also report cannot read main head.
+        for second in ("delete", "corrupt", "trailing"):
+            with self.subTest(second=second):
+                self.api["git/ref/heads/main"] = {"object": {"sha": BASE}}
+
+                def break_second(url, second=second):
+                    if url.endswith("actions/runs/2"):
+                        if second == "delete":
+                            del self.api["git/ref/heads/main"]
+                        elif second == "corrupt":
+                            self.api["git/ref/heads/main"] = {"object": {"sha": "bad"}}
+                        else:
+                            self.api["git/ref/heads/main"] = {"object": {"sha": BASE + "a"}}
+                    return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+                check_bad(break_second)
+
+        # CLI main() must propagate the specific reason.
+        out, err = StringIO(), StringIO()
+        orig_verify = gate.verify
+
+        def cli_read(url):
+            if url.endswith("git/ref/heads/main"):
+                raise subprocess.CalledProcessError(1, ["gh"])
+            return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+        with patch("sys.argv", ["merge_evidence.py", REPO, "1", str(self.directory)]), \
+                patch.object(gate, "verify", side_effect=lambda r, n, d: orig_verify(r, n, d, cli_read)), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(gate.main(), 1)
+        self.assertEqual(err.getvalue().strip(), "hold: cannot read main head")
+
+    def test_wrong_repo_or_pr_number_holds_without_reading_main(self):
+        for label, mutate in (
+                ("repo", lambda pr: pr["base"]["repo"].__setitem__("full_name", "other/project")),
+                ("number", lambda pr: pr.__setitem__("number", 2)),
+                ("bool_number", lambda pr: pr.__setitem__("number", True))):
+            with self.subTest(case=label):
+                self.setUp()
+                mutate(self.pr)
+                urls = []
+
+                def read(url):
+                    urls.append(url)
+                    return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+                records.append(self.directory, 1, self.writers)
+                records.append(self.directory, 1, self.approval)
+                with self.assertRaisesRegex(ValueError, "^PR is not ready$"):
+                    gate.verify(REPO, 1, self.directory, read)
+                self.assertNotIn(f"repos/{REPO}/git/ref/heads/main", urls)
+
+    def test_non_main_base_pr_holds_without_reading_main(self):
+        self.pr["base"]["ref"] = "release"
+        urls = []
+
+        def read(url):
+            urls.append(url)
+            return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+        with self.assertRaisesRegex(ValueError, "^PR is not ready$"):
+            gate.verify(REPO, 1, self.directory, read)
+        self.assertNotIn(f"repos/{REPO}/git/ref/heads/main", urls)
+
+    def test_happy_path_output_and_call_count_add_only_two_main_reads(self):
+        urls = []
+        events = []
+
+        def read(url):
+            urls.append(url)
+            events.append(url)
+            return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+        orig_vjm = records.verify_journal_markdown
+        orig_cr = gate.check_review
+
+        def wrap_vjm(*args, **kwargs):
+            events.append("verify_journal_markdown")
+            return orig_vjm(*args, **kwargs)
+
+        def wrap_cr(*args, **kwargs):
+            events.append("check_review")
+            return orig_cr(*args, **kwargs)
+
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+        with patch.object(gate.records, "verify_journal_markdown", side_effect=wrap_vjm), \
+                patch.object(gate, "check_review", side_effect=wrap_cr):
+            result = gate.verify(REPO, 1, self.directory, read)
+        self.assertEqual(result, dict(repository=REPO, pr=1, base=BASE,
+                         head=HEAD, tree=TREE, jobs={"design": 1, "regression": 2}))
+        main_url = f"repos/{REPO}/git/ref/heads/main"
+        expected = [
+            f"repos/{REPO}/pulls/1",
+            main_url,
+            f"repos/{REPO}/commits/{MERGE}",
+            f"repos/{REPO}/compare/{BASE}...{HEAD}",
+            f"repos/{REPO}/actions/runs?event=pull_request&head_sha={HEAD}&per_page=100",
+            f"repos/{REPO}/commits/{HEAD}/check-runs?filter=latest&per_page=100",
+            f"repos/{REPO}/actions/runs/1",
+            f"repos/{REPO}/actions/runs/1/attempts/1/jobs?per_page=100",
+            f"repos/{REPO}/actions/runs/2",
+            f"repos/{REPO}/actions/runs/2/attempts/1/jobs?per_page=100",
+            f"repos/{REPO}/actions/runs?event=pull_request&head_sha={HEAD}&per_page=100",
+            f"repos/{REPO}/pulls/1",
+            main_url,
+        ]
+        self.assertEqual(urls, expected)
+        self.assertEqual(
+            events[-5:],
+            [
+                f"repos/{REPO}/pulls/1",
+                main_url,
+                "verify_journal_markdown",
+                "check_review",
+                "verify_journal_markdown",
+            ],
+        )
+
+    def test_journal_changed_during_verification_holds(self):
+        for kind in ("record", "markdown"):
+            for point in ("after_evidence", "during_check_review", "deleted_during_check_review"):
+                with self.subTest(kind=kind, point=point), TemporaryDirectory() as tmp:
+                    self.setUp()
+                    self.directory = Path(tmp)
+                    if kind == "markdown":
+                        _, row = self._write_md_approval()
+                    else:
+                        row = self.approval
+                    records.append(self.directory, 1, self.writers)
+                    records.append(self.directory, 1, row)
+                    withdrawal = row | dict(
+                        id=f"wd-{kind}-{point}", result="withdrawn", withdraws=row["id"],
+                        at="2025-01-01T00:00:02Z",
+                    )
+
+                    def append_in_thread():
+                        t = threading.Thread(target=records.append, args=(self.directory, 1, withdrawal))
+                        t.start()
+                        t.join()
+
+                    orig_ev = gate.records.evidence
+                    orig_vjm = gate.records.verify_journal_markdown
+                    vjm_calls = 0
+
+                    def wrap_ev(*args, **kwargs):
+                        data = orig_ev(*args, **kwargs)
+                        if point == "after_evidence":
+                            append_in_thread()
+                        return data
+
+                    def wrap_vjm(*args, **kwargs):
+                        nonlocal vjm_calls
+                        vjm_calls += 1
+                        if vjm_calls == 2 and point == "during_check_review":
+                            append_in_thread()
+                        res = orig_vjm(*args, **kwargs)
+                        if vjm_calls == 2 and point == "deleted_during_check_review":
+                            (self.directory / "1.jsonl").unlink()
+                        return res
+
+                    with patch.object(gate.records, "evidence", side_effect=wrap_ev), \
+                            patch.object(gate.records, "verify_journal_markdown", side_effect=wrap_vjm), \
+                            self.assertRaisesRegex(ValueError, "^review journal changed during verification$"):
+                        gate.verify(REPO, 1, self.directory,
+                                    lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])
+                    self.assertEqual(vjm_calls, 2)
 
 
 if __name__ == "__main__":

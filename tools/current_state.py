@@ -101,15 +101,41 @@ def render(intake):
     gaps = [f"#{cell(n)}" for n in integration.get("missing_pulls") or ()]
     broken = len(integration.get("invalid_rows") or ()) + sum(not isinstance(row, dict) for row in rows)
     rows = [row for row in rows if isinstance(row, dict)]
+    drift = integration.get("workflow_drift")
+    has_drift = drift not in (None, [], ())
+    def _valid_pr_drift(item):
+        return (isinstance(item, dict) and item.get("scope") in ("head", "merge")
+                and type(item.get("pr")) is int and item["pr"] > 0
+                and isinstance(item.get("path"), str) and bool(item["path"].strip()))
+    base_drift = has_drift and (
+        not isinstance(drift, list)
+        or any(not _valid_pr_drift(item) for item in drift)
+    )
     if gaps or broken:
         out += [f"- 一覧は不完全。取得できないPR: {'、'.join(gaps) or UNKNOWN}、読めない記録: {broken}件。件数は{UNKNOWN}"]
     else:
-        unclear = sum(r.get("ready") is True and not ready(r, True) for r in rows)
-        out += [f"- Open PR {len(rows)}件、うち合流可 {sum(ready(r, True) for r in rows)}件"
+        complete = not base_drift
+        unclear = sum(r.get("ready") is True and not ready(r, complete) for r in rows)
+        out += [f"- Open PR {len(rows)}件、うち合流可 {sum(ready(r, complete) for r in rows)}件"
                 + (f"（ほかに{UNKNOWN} {unclear}件）" if unclear else "")]
+    if has_drift:
+        labels = []
+        if isinstance(drift, list):
+            for item in drift:
+                if not _valid_pr_drift(item):
+                    labels.append(
+                        cell(item.get("path")) if isinstance(item, dict) and item.get("scope", "base") == "base"
+                        and isinstance(item.get("path"), str) and item["path"].strip() else UNKNOWN
+                    )
+                else:
+                    labels.append(f"#{cell(item.get('pr'))} {cell(item.get('path'))}")
+        else:
+            labels.append(UNKNOWN)
+        detail = "、".join(dict.fromkeys(labels)) or UNKNOWN
+        out += [f"- 警告: ワークフロー定義が照合済みの版と不一致（{detail}）。黙って不明に戻さないため該当PRを保留中"]
     out += ["- 待ち始めた時刻は、合流可の行を除き記録が無いため不明", "",
             "| PR | 区分 | 査読 | CI | 次の担当と再開条件 |", "|---|---|---|---|---|"]
-    return generated(out + [line(row, not (gaps or broken)) for row in rows])
+    return generated(out + [line(row, not (gaps or broken or base_drift)) for row in rows])
 
 
 def _generated_start(lines):

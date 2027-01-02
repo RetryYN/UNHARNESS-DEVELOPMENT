@@ -1,13 +1,17 @@
 """Run the CLIs of a trial side by side. One that reaches its time limit ends alone.
 
+    create(RECORD.sqlite)  # Once. Runs() only opens a record that exists.
     runs = Runs(RECORD.sqlite, OUTPUT_FOLDER, judge)
     runs.run([dict(id="a", family="x", cmd=[...], limit=1200), ...], slots=3)
 
 judge(code, out, err) reads the two output files and returns "answer", "quota" or None. It must not guess.
-code is None if the CLI itself had not ended. States in the record:
-answered, timeout, quota, unknown (ended without evidence), not_started, and
-unsettled (the end of all its processes was not confirmed). No state yet: running, or the recorder died.
-An ID in the record is never started again. `trial_run.py RECORD.sqlite` lists what is not settled.
+It is asked once, in its own thread, after all processes of the job have been stopped. code is None if the
+CLI itself did not end before that. States in the record:
+answered (its end was seen before the limit), timeout (evidence tells if it had answered), quota,
+unknown (ended without evidence), not_started, and unsettled (the end of all its processes, or its
+record, was not confirmed). No state yet: running, or the recorder died.
+held is not recorded: not started, because of error. An ID in the record is never started again.
+`trial_run.py RECORD.sqlite` lists what is not settled.
 """
 from contextlib import closing, contextmanager, suppress
 import ctypes
@@ -22,8 +26,9 @@ import sys
 import threading
 import time
 
-GRACE = 2  # Seconds for children to end by themselves after an answer.
+GRACE = 2  # Seconds for children to end by themselves after the CLI.
 STOP = 10  # Seconds to confirm that everything has ended.
+JUDGE = 10  # Seconds for judge().
 COLUMNS = ("code", "evidence", "late", "left", "rest", "error", "seconds", "state")
 
 
@@ -88,7 +93,7 @@ class LinuxTree:
                     pass_fds=[far.fileno()], start_new_session=True, **options)
             if self._ask(b"?") == [None, None]:
                 raise OSError("the CLI did not start")
-        except OSError:
+        except (OSError, Lost):
             self.close()
             raise
 
@@ -138,11 +143,11 @@ def host(link, cmd):
     def parents():
         for path in Path("/proc").glob("[0-9]*/stat"):
             try:
-                state, parent = path.read_text(errors="replace").rpartition(")")[2].split()[:2]
+                fields = path.read_text(errors="replace").rpartition(")")[2].split()
             except (OSError, ValueError):
                 continue  # It has just ended.
-            if state not in "ZX":
-                yield int(path.parent.name), int(parent)
+            if fields[0] not in "ZX" or int(fields[17]) > 1:  # The main thread may end before the others.
+                yield int(path.parent.name), int(fields[1])
 
     def left():
         if not reap():
@@ -174,58 +179,128 @@ def host(link, cmd):
 Tree = WindowsTree if sys.platform == "win32" else LinuxTree
 
 
+SCHEMA = """CREATE TABLE runs(n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, family TEXT NOT NULL,
+    started REAL NOT NULL, code, evidence CHECK(evidence IN ('answer', 'quota')), late, left, rest, error, seconds,
+    state CHECK(state IN ('answered', 'timeout', 'quota', 'unknown', 'not_started', 'unsettled')))"""
+
+
+def create(record):
+    Path(record).open("xb").close()
+    with closing(sqlite3.connect(record)) as db:
+        db.execute(SCHEMA)
+
+
 @contextmanager
 def opened(record):
-    with closing(sqlite3.connect(record, timeout=30, isolation_level=None)) as db:
-        db.row_factory = sqlite3.Row
+    """One transaction on a record that is whole. A damaged one must not look like "nothing started"."""
+    with closing(sqlite3.connect(Path(record).resolve().as_uri() + "?mode=rw", uri=True, timeout=30,
+                                 isolation_level=None)) as db:
         db.execute("BEGIN IMMEDIATE")
+        if [r[0] for r in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")] != [
+                SCHEMA, "CREATE TABLE sqlite_sequence(name,seq)"]:
+            raise sqlite3.DatabaseError("not a record of trial_run")
+        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise sqlite3.DatabaseError("damaged record")
+        # Rows are never deleted, and SQLite keeps the last number apart from them.
+        if len({*db.execute("SELECT count(*) FROM runs UNION ALL SELECT coalesce(max(n), 0) FROM runs UNION ALL "
+                            "SELECT coalesce(max(seq), 0) FROM sqlite_sequence")}) != 1:
+            raise sqlite3.DatabaseError("rows are missing")
+        db.row_factory = sqlite3.Row
         yield db
         db.execute("COMMIT")
 
 
 def unsettled(record):
     """IDs that were started and whose end is not confirmed."""
-    with closing(sqlite3.connect(Path(record).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with opened(record) as db:
         return [r[0] for r in db.execute("SELECT id FROM runs WHERE state IS NULL OR state='unsettled' ORDER BY n")]
 
 
 class Runs:
+    """Use one object, in one process, for a record at a time: families in `reading` are known only here."""
     def __init__(self, record, folder, judge):
         if sys.platform not in ("win32", "linux"):
             raise RuntimeError("Windows or Linux required")
         self.record, self.folder, self.judge = Path(record), Path(folder), judge
-        with opened(record) as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS runs(n INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, family TEXT
-                NOT NULL, started REAL NOT NULL, code, evidence, late, left, rest, error, seconds, state)""")
+        self.gate, self.reading, self.last, self.broken = threading.Condition(), {}, 0, None
 
-    def launch(self, id, family, cmd, limit, stdin=os.devnull, **options):
-        """Run one CLI to its end and return its record. Only a new ID of a family with quota starts."""
-        with opened(self.record) as db:
-            if old := db.execute("SELECT * FROM runs WHERE id=?", (id,)).fetchone():
-                return dict(old)
-            if db.execute("SELECT 1 FROM runs WHERE family=? AND evidence='quota'", (family,)).fetchone():
-                return dict(id=id, family=family, state="held")
-            n = db.execute("INSERT INTO runs(id, family, started) VALUES(?,?,?)", (id, family, time.time())).lastrowid
-        # The start is on disk before the process exists. A crash from here on leaves the ID unsettled.
-        begun, seen = time.monotonic(), dict.fromkeys(COLUMNS)
+    def _waits(self, family):
+        """True from the moment an end or a limit is seen until the result is in the record."""
+        return family in list(self.reading.values())
+
+    def _claim(self, id, family):
+        """Number of a new start, or 0 and the reply without one. None: ask again later."""
+        def held(reason):
+            return 0, dict(id=id, family=family, state="held", error=reason)
+        if self._waits(family):
+            return None
+        if self.broken:
+            return held(self.broken)
         try:
-            out, err = (self.folder / f"{n:04}.{end}" for end in ("out", "err"))
-            self._follow(seen, limit, out, err, cmd, stdin, options)
+            with opened(self.record) as db:
+                last = db.execute("SELECT coalesce(max(n), 0) FROM runs").fetchone()[0]
+                if last < self.last:
+                    raise sqlite3.DatabaseError("the record was replaced")
+                self.last = last
+                if old := db.execute("SELECT * FROM runs WHERE id=?", (id,)).fetchone():
+                    return 0, dict(old)
+                if db.execute("SELECT 1 FROM runs WHERE family=? AND evidence='quota'", (family,)).fetchone():
+                    return held("quota")
+                if self._waits(family):  # Seen while this waited for the record.
+                    return None
+                self.last = db.execute("INSERT INTO runs(id, family, started) VALUES(?,?,?)",
+                                       (id, family, time.time())).lastrowid
+        except (sqlite3.Error, OSError) as exc:
+            self.broken = f"record: {exc}"
+            return held(self.broken)
+        return self.last, None  # On disk before the process exists. A crash from here on leaves the ID unsettled.
+
+    def launch(self, **job):
+        """Run one CLI to its end and return its record. Several threads may call this."""
+        return self.run([job], 1)[job["id"]]
+
+    def _finish(self, n, stopped, id, family, cmd, limit, stdin=os.devnull, **options):
+        seen, out, err = dict.fromkeys(COLUMNS), *(self.folder / f"{n:04}.{end}" for end in ("out", "err"))
+        begun = time.monotonic()
+        try:  # Nothing in here waits for the judge or for the record.
+            self._follow(seen, lambda: self.reading.update({n: family}), limit, out, err, cmd, stdin, options)
         except Exception as exc:
             seen.update(state="unsettled", error=type(exc).__name__)
+        self.reading[n] = family
         seen["seconds"] = round(time.monotonic() - begun, 3)
-        with opened(self.record) as db:
-            db.execute(f"UPDATE runs SET {','.join(c + '=?' for c in COLUMNS)} WHERE n=?", (*seen.values(), n))
-            return dict(db.execute("SELECT * FROM runs WHERE n=?", (n,)).fetchone())
+        stopped()
+        if seen["state"] != "not_started":
+            self._read(seen, out, err)
+            seen["state"] = seen["state"] or (
+                "unsettled" if seen["rest"] != 0 else "quota" if seen["evidence"] == "quota" else
+                "timeout" if seen["late"] else "answered" if seen["evidence"] else "unknown")
+        try:
+            with opened(self.record) as db:
+                if db.execute(f"UPDATE runs SET {','.join(c + '=?' for c in COLUMNS)} WHERE n=? AND id=?",
+                              (*seen.values(), n, id)).rowcount != 1:
+                    raise sqlite3.DatabaseError("the record was replaced")
+                row = dict(db.execute("SELECT * FROM runs WHERE n=?", (n,)).fetchone())
+        except (sqlite3.Error, OSError) as exc:  # What was seen is returned, but nothing else starts.
+            self.broken = f"record: {exc}"
+            row = dict(seen, n=n, id=id, family=family, state="unsettled", error=self.broken)
+        return row
 
-    def _follow(self, seen, limit, out, err, cmd, stdin, options):
-        def evidence():
-            try:
-                found = self.judge(seen["code"], out, err)
-            except Exception:  # A reader that fails has found nothing.
-                return None
-            return found if found in ("answer", "quota") else None
+    def _read(self, seen, out, err):
+        found = []
 
+        def ask():
+            with suppress(Exception):  # A reader that fails has found nothing.
+                found.append(self.judge(seen["code"], out, err))
+
+        reader = threading.Thread(target=ask, daemon=True)
+        reader.start()
+        reader.join(JUDGE)
+        if not (found := found[:]):
+            seen["error"] = seen["error"] or "judge"
+        elif found[0] in ("answer", "quota"):
+            seen["evidence"] = found[0]
+
+    def _follow(self, seen, ended, limit, out, err, cmd, stdin, options):
         begun = time.monotonic()
         try:
             with open(stdin, "rb") as i, out.open("xb") as o, err.open("xb") as e:
@@ -233,59 +308,57 @@ class Runs:
         except OSError as exc:
             return seen.update(state="not_started", error=type(exc).__name__)
         try:
-            try:
-                while True:
-                    code, seen["left"] = tree.look()
-                    if code is not None and seen["code"] is None:
-                        seen.update(code=code, evidence=evidence())
-                        ended = time.monotonic()
-                    if code is not None and not seen["left"]:
-                        break
-                    if seen["evidence"]:  # Only children are left. They cost the slot no more than GRACE.
-                        if time.monotonic() - ended >= GRACE:
-                            break
-                    elif time.monotonic() - begun >= limit:
-                        seen["late"] = True
-                        break
+            with suppress(Lost):
+                until = None
+                while until is None or seen["left"] and now < until:
                     time.sleep(0.05)
-            except Lost:
-                seen.update(left=None, error="Lost")
+                    code, seen["left"] = tree.look()
+                    now = time.monotonic() - begun  # After the look: an end seen in time was in time.
+                    if until is None and (code is not None or now >= limit):
+                        ended()
+                        seen.update(code=code, late=now >= limit)
+                        until = now if seen["late"] else min(now + GRACE, limit)
             try:
                 seen["rest"] = tree.stop()
             except Lost:
                 seen["error"] = "Lost"
         finally:
             tree.close()
-        seen["evidence"] = seen["evidence"] or evidence()
-        seen["state"] = ("unsettled" if seen["rest"] != 0 else "quota" if seen["evidence"] == "quota" else
-                         "timeout" if seen["late"] else "answered" if seen["evidence"] else "unknown")
 
     def run(self, jobs, slots):
-        """Give each free slot the next job. Whatever happens to one job, the others go on."""
+        """Give each free slot the next job that may start. Whatever happens to one job, the others go on."""
         if len({job["id"] for job in jobs}) != len(jobs):
             raise ValueError("duplicate id")
-        waiting, results, lock, ended = iter(jobs), {}, threading.Lock(), threading.Event()
+        waiting, busy, results = list(jobs), set(), {}
 
-        def slot():
-            while not ended.is_set():
-                with lock:
-                    job = next(waiting, None)
-                if job is None:
-                    return
-                try:
-                    results[job["id"]] = self.launch(**job)
-                except Exception as exc:  # The record itself failed: it still shows what had started.
-                    results[job["id"]] = dict(id=job["id"], state=None, error=type(exc).__name__)
+        def work(n, job):
+            def stopped():
+                with self.gate:
+                    busy.discard(n)
+                    self.gate.notify_all()
+            try:
+                row = self._finish(n, stopped, **job)
+            except Exception as exc:  # For example a wrong key in the job. The record shows it as open.
+                row = dict(id=job["id"], family=job["family"], state="unsettled", error=type(exc).__name__)
+            with self.gate:
+                results[job["id"]] = row
+                self.reading.pop(n, None)
+                busy.discard(n)
+                self.gate.notify_all()
 
-        threads = [threading.Thread(target=slot, daemon=True) for _ in range(slots)]
-        try:
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-        finally:
-            ended.set()  # After an interruption nothing new starts.
-        return results
+        with self.gate:  # An interruption leaves this loop, so nothing new starts.
+            while len(results) < len(jobs):
+                job = next((j for j in waiting if not self._waits(j["family"])), None) if len(busy) < slots else None
+                if not job or not (claim := self._claim(job["id"], job["family"])):
+                    self.gate.wait(0.5)
+                    continue
+                waiting.remove(job)
+                if claim[0]:
+                    busy.add(claim[0])
+                    threading.Thread(target=work, args=(claim[0], job), daemon=True).start()
+                else:
+                    results[job["id"]] = claim[1]
+        return {job["id"]: results[job["id"]] for job in jobs}
 
 
 if __name__ == "__main__":

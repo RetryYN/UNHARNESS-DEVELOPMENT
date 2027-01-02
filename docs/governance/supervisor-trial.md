@@ -92,26 +92,32 @@ permits[operation] = replace(
 
 | 記録の状態 | 意味 |
 | --- | --- |
-| `answered` | 応答を確認した。`left` が1以上なら、応答後に残った子プロセスを止めた |
-| `timeout` | 期限に達し、残存0件を確認して閉じた。応答済みなら `evidence` が `answer` になり、出力も残る |
-| `quota` | 利用枠の到達を確認した。以後、同じ記録では同じ系列の新規着手だけを `held` とし、実行中の作業と他の系列は続ける |
-| `unknown` | 終了したが、応答も利用枠の到達も確認できない |
+| `answered` | 期限内の終了を確かめ、応答も確認した。`left` が1以上なら、残った子プロセスを止めた |
+| `timeout` | 期限内の終了を確かめられず、残存0件を確認して閉じた。監視の遅れも含む。応答済みなら `evidence` が `answer` になり、出力も残る |
+| `quota` | 利用枠の到達を確認した。以後、同じ記録では同じ系列の新規着手だけを止め、実行中の作業と他の系列は続ける |
+| `unknown` | 期限内に終了したが、応答も利用枠の到達も確認できない |
 | `not_started` | CLI を起動できなかった |
-| `unsettled`、空欄 | 残存0件を確認できない。空欄は実行中か、記録プログラムの異常終了 |
+| `unsettled`、空欄 | 残存0件か、結果の記録を確認できない。空欄は実行中か、記録プログラムの異常終了 |
 
-- 応答と利用枠の到達は、呼出し側が渡す `judge` が CLI の出力から判定します。確かな根拠がなければ `None` を返してください。
+着手しなかった作業は `held` として返し、理由を `error` に入れます。記録には残しません。
+
+- 応答と利用枠の到達は、呼出し側が渡す `judge` が判定します。子孫を止めた後に、終了コードと確定した出力で1回だけ呼びます。10秒以内に返らなければ不明とします。確かな根拠がなければ `None` を返してください。Python 全体を止める処理（長い正規表現の照合など）は監視も遅らせます。
+- CLI の終了か期限を見つけてから結果を記録するまで、同じ系列の新しい作業は待ちます。監視の間隔は約0.05秒で、その間の着手は防げません。
+- 記録は `create` で1回だけ作ります。`Runs` は既存の記録だけを開き、破損、切り詰め、行の欠落、構造の違いを見つけたら何も始めません。`family` などの値だけが変わる破損と、起動前に古い正常な写しへ置き換えられた場合は検出できません。1つの記録は、同時に1つの `Runs` だけで使います。
 - 起動前に作業 ID を記録します。記録済みの ID は状態にかかわらず再び起動しません。`python3 -B tools/trial_run.py RECORD.sqlite` は未確定の ID を表示します。
-- `left` は止める直前に残っていた子孫の数です。Windows ではコンソールの補助プロセスも含みます。
+- `left` は CLI の終了から最長2秒待った後か、期限に残っていた子孫の数です。Windows ではコンソールの補助プロセスも含みます。
 - サービスや別の常駐プロセスに起動を依頼した処理は子孫に含まれず、停止と残存確認の対象外です。
 
-作成の後に査読を続ける場合は、作業ごとに `launch` を順に呼びます。`stdin` は依頼文のファイルです。
+作成の後に査読を続ける場合は、作業ごとに `launch` を順に呼びます。`stdin` は依頼文のファイルです。期限に達した応答も後続へ渡すかは、`accepted` で選びます。
 
 ```python
-runs = Runs(arm / "runs.sqlite", arm / "out", judge)  # 保存先のフォルダは先に作る
+create(arm / "runs.sqlite")  # 腕ごとに1回。再開時は呼ばない。出力先のフォルダも先に作る
+runs = Runs(arm / "runs.sqlite", arm / "out", judge)
+accepted = {("answered", "answer")}  # 期限に達した応答も渡すなら ("timeout", "answer") を加える
 def item(task):
-    made = runs.launch(f"{task}/author/0", "claude", author_cmd, 1200, stdin=request[task], cwd=work[task])
-    return made if made["state"] != "answered" else runs.launch(
-        f"{task}/review/0", "codex", review_cmd, 900, stdin=review[task], cwd=copy[task])
+    made = runs.launch(id=f"{task}/author/0", family="claude", cmd=author_cmd, limit=1200, stdin=request[task], cwd=work[task])
+    return made if (made["state"], made["evidence"]) not in accepted else runs.launch(
+        id=f"{task}/review/0", family="codex", cmd=review_cmd, limit=900, stdin=review[task], cwd=copy[task])
 with ThreadPoolExecutor(3) as lanes:
     found = list(lanes.map(item, tasks))
 ```

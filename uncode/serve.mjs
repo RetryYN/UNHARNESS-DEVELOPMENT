@@ -1,4 +1,5 @@
 // Serves the read-only list from one snapshot file, on loopback only. Every request reads the file again.
+import {setTimeout as delay} from "node:timers/promises";
 import {createServer} from "node:http";
 import {closeSync, openSync, readSync} from "node:fs";
 import {parseArgs} from "node:util";
@@ -48,7 +49,12 @@ function load(path, now) {
     // Check the input against its own time first, so moving the time cannot hide a broken input.
     readBoard(snapshot);
     const age = now - Date.parse(snapshot.now);
-    if (age < 0) throw new Error("snapshot is newer than the clock");
+    if (age < 0) {
+      const reason = "入力の作成時刻が現在より先です。端末の時計を確認して再読込みしてください。";
+      const html = render({now: now.toISOString(), rows: null});
+      return {status: 503, reason, retry: age >= -5,
+        html: html.replace("</header>", '<p class="wait">' + reason + '</p></header>')};
+    }
     const html = render(readBoard({...snapshot, now: now.toISOString()}));
     // An empty list has no row that could show its age, so the page states the age of the input.
     const created = new Date(snapshot.now).toLocaleString("ja-JP", {timeZoneName: "short"});
@@ -60,9 +66,9 @@ function load(path, now) {
   }
 }
 
-export function createBoardServer(path, {clock = () => new Date(), log = console.error} = {}) {
+export function createBoardServer(path, {clock = () => new Date(), log = console.error, wait = delay} = {}) {
   // A request without Host is refused below, so that the refusal also carries no-store.
-  const answer = (req, res) => {
+  const answer = async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     // Another name that resolves to this address must not reach the list (DNS rebinding).
     // req.headers keeps only the first of several Host lines.
@@ -71,7 +77,14 @@ export function createBoardServer(path, {clock = () => new Date(), log = console
       return res.writeHead(403).end();
     if (req.method !== "GET" && req.method !== "HEAD") return res.writeHead(405, {Allow: "GET, HEAD"}).end();
     if (req.url !== "/") return res.writeHead(404).end();
-    const {status, html, reason} = load(path, clock());
+    let result = load(path, clock());
+    if (result.retry) {
+      // One independent timer per request. Re-read the file: it may have been replaced.
+      await wait(16);
+      if (res.destroyed) return;
+      result = load(path, clock());
+    }
+    const {status, html, reason} = result;
     if (reason) log(`一覧を取得できませんでした: ${reason}`);
     res.writeHead(status, {"Content-Type": "text/html; charset=utf-8"}).end(html);
   };

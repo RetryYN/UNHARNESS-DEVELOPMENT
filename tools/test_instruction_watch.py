@@ -2002,17 +2002,8 @@ class Precision(Case):
         self.assertEqual((found["unavailable"], ref in self.asked), ({}, True))
 
 
-class IntakeAndUnlinked(Case):
-    """Pre-receipt starts stay visible, dismissals stay separate, and quiet intake skips only safe sources."""
-
-    def intake_doc(self, detected=(), repo="example/project", urls=(ISSUE, OTHER), updated=None, **over):
-        by_url = {k.casefold(): v[0]["updated_at"] for k, v in self.issues.items()}
-        issues = {u.rsplit("/", 1)[1]: dict(url=u, updated=updated or by_url[u.casefold()]) for u in urls}
-        return {**dict(status="ok", invalid_issues=[], unknown_gaps=[], disappeared=[],
-                       detected=[dict(url=u) for u in detected],
-                       watch_args=[p for u in urls for p in ("--source", u)],
-                       checkpoint=dict(repo=repo, issues=issues),
-                       integration=dict(pulls=[], missing_pulls=[], invalid_rows=[])), **over}
+class UnlinkedAndDismiss(Case):
+    """Pre-receipt starts stay visible and dismissals stay separate from received."""
 
     def run_cli(self, record, *extra, fetch_fn=None):
         board = self.folder / "board.json"
@@ -2073,119 +2064,6 @@ class IntakeAndUnlinked(Case):
         code, got = self.run_cli(db, "--confirmed", str(conf))
         self.assertEqual((code, got["received"], got["dismissed"]), (0, [], [ISSUE]))
 
-    def test_intake_skips_only_unchanged_checked_sources(self):
-        import issue_intake
-        fetched = []
-
-        def sweep(doc, again=()):
-            fetched.clear()
-            self.now += 60_000
-            return self.watch.patrol(lambda u: (fetched.append(u), self.fetch(u))[1], self.confirm, self.board,
-                                     begun=self.watch.begin(), again=again, intake=doc)
-
-        # First run sweeps all even when detected=[].
-        self.orders.update({ISSUE: {"dismiss": "目的"}, OTHER: {"dismiss": "目的"}})
-        sweep(self.intake_doc())
-        self.assertEqual(fetched, [ISSUE, OTHER])
-        ref = self.comment(1, "採用", "2026-12-28T00:50:00Z")
-        self.orders[ref] = BOTH
-        sweep(self.intake_doc([ISSUE]))
-        self.assertEqual(fetched, [ISSUE])
-        # Quiet patrol fetches nothing and preserves active instructions; case-insensitive URLs also match.
-        quiet = sweep(self.intake_doc())
-        self.assertEqual((fetched, quiet["plan"]["assigned"]["ci"]), ([], "fix-61"))
-        sweep(self.intake_doc(repo="EXAMPLE/PROJECT", urls=[u.replace("example/project", "EXAMPLE/PROJECT") for u in (ISSUE, OTHER)]))
-        self.assertEqual(fetched, [])
-        sweep(self.intake_doc(), again=[ref])
-        self.assertEqual(fetched, [ISSUE])
-        # Unaccepted position keeps no accepted checkpoint.
-        pos = issue_intake.Position(self.folder / "pos.sqlite3", "example/project")
-        pos.offer(None, {"repo": "example/project", "issues": {"1": {"updated": "2026-12-28T00:50:00Z", "url": ISSUE}}}, {}, False)
-        self.assertIsNone(pos.load()[0])
-        # Unhandled waiting ref, unconfirmed removed ref, and prior failed fetch prevent skipping.
-        c2 = self.comment(2, "未確認", "2026-12-28T00:51:00Z")
-        sweep(self.intake_doc([ISSUE]))
-        self.assertIn(c2, sweep(self.intake_doc())["waiting"])
-        self.assertEqual(fetched, [ISSUE])
-        self.orders[c2] = {"dismiss": "済"}
-        sweep(self.intake_doc())
-        self.issues[ISSUE][1].pop()
-        self.issues[ISSUE][0].update(comments=1, updated_at="2026-12-28T00:52:00Z")
-        sweep(self.intake_doc([ISSUE]))
-        sweep(self.intake_doc())
-        self.assertEqual(fetched, [ISSUE])
-        self.down.add(OTHER)
-        self.issues[OTHER][0]["updated_at"] = "2026-12-28T01:10:00Z"
-        sweep(self.intake_doc([OTHER]))
-        self.down.clear()
-        sweep(self.intake_doc())
-        self.assertIn(OTHER, fetched)
-
-    def test_intake_malformed_or_stale_falls_back_to_full_sweep(self):
-        self.settle()
-        self.now += 60_000
-        good, fetched = self.intake_doc(), []
-        spy = lambda u: (fetched.append(u), self.fetch(u))[1]
-        bad_cases = [
-            ("none", None, (), [ISSUE, OTHER]), ("list", [], (), [ISSUE, OTHER]),
-            ("status", self.intake_doc(status="未確認"), (), [ISSUE, OTHER]),
-            ("invalid_issues", self.intake_doc(invalid_issues=[1]), (), [ISSUE, OTHER]),
-            ("unknown_gaps", self.intake_doc(unknown_gaps=[1]), (), [ISSUE, OTHER]),
-            ("disappeared", self.intake_doc(disappeared=[1]), (), [ISSUE, OTHER]),
-            ("integ_pulls", self.intake_doc(integration={"pulls": None, "missing_pulls": [], "invalid_rows": []}), (), [ISSUE, OTHER]),
-            ("integ_missing", self.intake_doc(integration={"pulls": [], "missing_pulls": [3], "invalid_rows": []}), (), [ISSUE, OTHER]),
-            ("integ_rows", self.intake_doc(integration={"pulls": [], "missing_pulls": [], "invalid_rows": [3]}), (), [ISSUE, OTHER]),
-            ("wrong_repo", self.intake_doc(repo="other/repo"), (), [ISSUE, OTHER]),
-            ("odd_watch_args", self.intake_doc(watch_args=["--source"]), (), [ISSUE, OTHER]),
-            ("bad_flag", self.intake_doc(watch_args=["--bad", ISSUE]), (), [ISSUE, OTHER]),
-            ("bad_watch_url", self.intake_doc(watch_args=["--source", "not-url"]), (), [ISSUE, OTHER]),
-            ("bad_detected", self.intake_doc(detected=["bad"]), (), [ISSUE, OTHER]),
-            ("missing_watch_url", self.intake_doc(urls=[ISSUE]), (), [OTHER]),
-            ("missing_watch_arg_only", self.intake_doc(watch_args=["--source", ISSUE]), (), [OTHER]),
-            ("bad_updated", self.intake_doc(updated="bad-time"), (), [ISSUE, OTHER]),
-            ("no_issue_url", {**good, "checkpoint": {"repo": "example/project", "issues": {"1": {"updated": "2026-12-20T00:00:00Z"}}}}, (), [ISSUE, OTHER]),
-            ("stale", self.intake_doc(updated="2026-12-19T00:00:00Z"), (), [ISSUE, OTHER]),
-            ("bad_again", good, [123], [ISSUE, OTHER]),
-        ]
-        for name, doc, again, expected in bad_cases:
-            with self.subTest(name):
-                fetched.clear()
-                self.watch.patrol(spy, self.confirm, self.board, begun=self.watch.begin(), again=again, intake=doc)
-                self.assertEqual(fetched, expected)
-        for name, sql, params in [
-            ("same_sec", "UPDATE sources SET checked=? WHERE url=?", (instant("2026-12-20T00:00:00.500Z"), ISSUE)),
-            ("null_checked", "UPDATE sources SET checked=NULL WHERE url=?", (ISSUE,)),
-            ("corrupt_updated", "UPDATE refs SET updated='bad' WHERE url=?", (ISSUE,)),
-        ]:
-            with self.subTest(name):
-                with instruction_watch.transaction(self.folder / "watch.db") as db:
-                    bak = {t: db.execute(f"SELECT * FROM {t}").fetchall() for t in ("sources", "refs")}
-                    db.execute(sql, params)
-                fetched.clear()
-                self.watch.patrol(spy, self.confirm, self.board, begun=self.watch.begin(), intake=good)
-                self.assertIn(ISSUE, fetched)
-                with instruction_watch.transaction(self.folder / "watch.db") as db:
-                    db.execute("DELETE FROM sources"); db.execute("DELETE FROM refs")
-                    db.executemany("INSERT INTO sources VALUES(?,?)", bak["sources"])
-                    db.executemany("INSERT INTO refs VALUES(?,?,?,?,?,?)", bak["refs"])
-        def raced_fetch(url):
-            if url == ISSUE:
-                self.comment(9, "並行", "2026-12-28T03:00:00Z", OTHER)
-                other_w = self.open()
-                other_w.patrol(self.fetch, lambda _: None, self.board, begun=other_w.begin())
-            return self.fetch(url)
-        raced = self.watch.patrol(raced_fetch, self.confirm, self.board, begun=self.watch.begin(), intake=self.intake_doc([ISSUE]))
-        self.assertIn(f"{OTHER}#issuecomment-9", raced["waiting"])
-        self.issues[OTHER][1].pop(); self.issues[OTHER][0].update(comments=0, updated_at="2026-12-20T00:00:00Z")
-        db, corrupt = self.folder / "cli_intake.db", self.folder / "corrupt.json"
-        corrupt.write_text("{bad", encoding="utf8")
-        for path in (self.folder / "missing.json", corrupt):
-            calls = []
-            code, res = self.run_cli(db, "--intake", str(path), fetch_fn=lambda cmd, c=calls: (
-                c.append(cmd[-1]), mock.Mock(stdout=json.dumps([self.issues[ISSUE if "/issues/1" in cmd[-1] else OTHER][1]]
-                if "--paginate" in cmd else self.issues[ISSUE if "/issues/1" in cmd[-1] else OTHER][0]).encode()))[1])
-            self.assertEqual((code, len(calls), set(res["waiting"])), (0, 4, {ISSUE, OTHER}))
-
     def test_old_schema_db_reads_cleanly(self):
         from contextlib import closing
         import sqlite3
@@ -2212,13 +2090,13 @@ class IntakeAndUnlinked(Case):
                 (6, t1 + 1000, "started", "pre", json.dumps(dict(task="docs-8", worker="ci", started=t0))),
                 (7, t1 + 1000, "started", "tie", json.dumps(dict(task="docs-8", worker="ci", started=t1))),
                 (8, t1 + 1000, "started", "ok", json.dumps(dict(task="docs-8", worker="ci", started=t2)))])
-        w, fetched = Watch(db_path, [ISSUE, OTHER], ["owner"], mode="trial", clock=lambda: t2), []
+        w = Watch(db_path, [ISSUE, OTHER], ["owner"], mode="trial", clock=lambda: t2)
         rep = w.report()
         self.assertEqual([(r["operation"], r["instruction"]) for r in rep["unlinked"]], [("pre", "なし"), ("tie", "不明")])
         self.assertEqual((rep["instructions"][0]["tasks"]["docs-8"]["receipt_to_start_ms"],
                           w.view(self.board, begun=w.begin())["board"]["tasks"][4]["priority"]), (t2 - t1, 1))
-        res = w.patrol(lambda u: (fetched.append(u), self.fetch(u))[1], self.confirm, self.board, begun=w.begin(), intake=self.intake_doc())
-        self.assertEqual((fetched, res["received"], res["dismissed"]), ([], [], []))
+        res = w.patrol(self.fetch, self.confirm, self.board, begun=w.begin())
+        self.assertEqual((res["received"], res["dismissed"]), ([], []))
 
 
 load_tests = in_workers(globals())

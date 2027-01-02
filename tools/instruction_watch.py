@@ -538,71 +538,17 @@ class Watch:
                      for r in found["ready"] if r["id"] not in placed})
         return held
 
-    def _skippable(self, intake, again):
-        """Sources that a complete `issue_intake` output shows unchanged since a later-second sweep."""
-        if intake is None:
-            return set()
-        try:
-            require(isinstance(intake, dict) and intake.get("status") == "ok", "intake")
-            require(all(isinstance(intake.get(k), list) and not intake[k]
-                        for k in ("invalid_issues", "unknown_gaps", "disappeared")), "gaps")
-            if "integration" in intake:
-                integ = intake["integration"]
-                require(isinstance(integ, dict) and isinstance(integ.get("pulls"), list)
-                        and all(isinstance(integ.get(k), list) and not integ[k]
-                                for k in ("missing_pulls", "invalid_rows")), "integration")
-            detected, watch_args, checkpoint = intake["detected"], intake["watch_args"], intake["checkpoint"]
-            valid_url = lambda u: isinstance(u, str) and SOURCE.fullmatch(u)
-            require(isinstance(detected, list) and all(isinstance(r, dict) and valid_url(r.get("url")) for r in detected), "detected")
-            require(isinstance(watch_args, list) and len(watch_args) % 2 == 0
-                    and all(x == "--source" for x in watch_args[::2])
-                    and all(valid_url(x) for x in watch_args[1::2]), "watch_args")
-            require(isinstance(checkpoint, dict) and text(checkpoint.get("repo"))
-                    and isinstance(checkpoint.get("issues"), dict), "checkpoint")
-            repo, issues = checkpoint["repo"].casefold(), checkpoint["issues"]
-            detected_urls = {r["url"].casefold() for r in detected}
-            watch_urls = {u.casefold() for u in watch_args[1::2]}
-            again_refs = {ref.casefold() for ref in again if require(text(ref), "again") is None}
-            with transaction(self.path) as db:
-                checked = dict(db.execute("SELECT url,checked FROM sources").fetchall())
-                refs = db.execute("SELECT url,handled,seen,updated FROM refs").fetchall()
-            unhandled, max_updated = set(), {}
-            for r in refs:
-                if r["handled"] != r["seen"] or type(r["updated"]) is not int:
-                    unhandled.add(r["url"])
-                else:
-                    max_updated[r["url"]] = max(max_updated.get(r["url"], -1), r["updated"])
-            skip = set()
-            for url in self.sources:
-                u_repo, u_num = SOURCE.fullmatch(url).groups()
-                lower, row = url.casefold(), issues.get(u_num)
-                if not (u_repo.casefold() == repo and lower in watch_urls and lower not in detected_urls
-                        and isinstance(row, dict) and text(row.get("url")) and row["url"].casefold() == lower):
-                    continue
-                updated, seen_at = exact_instant(row["updated"]), checked.get(url)
-                if (type(seen_at) is int and seen_at >= (updated // 1000 + 1) * 1000
-                        and url not in unhandled and max_updated.get(url, -1) <= updated
-                        and not any(a == lower or a.startswith(lower + "#") for a in again_refs)):
-                    skip.add(url)
-            return skip
-        except INVALID:
-            return set()
-
-    def patrol(self, fetch, confirm, board, free=None, *, begun, trigger="patrol", running=(), again=(), intake=None):
+    def patrol(self, fetch, confirm, board, free=None, *, begun, trigger="patrol", running=(), again=()):
         """Read every source, hand unhandled entries to the host, then select.
 
         `confirm(item)` gets untrusted text from a listed account, which alone does not show who
         decided. It returns None to keep it as a candidate, a dismissal, or the change with the tasks
         and scope that the host checked against that exact reference, version and observation.
-        `again` names references with an answer at hand, to compare it with one already recorded.
-        `intake` is an optional `issue_intake.py` output used to skip unchanged, already-checked sources."""
+        `again` names references with an answer at hand, to compare it with one already recorded."""
         tasks, loaded = validate(board), self._loaded(begun)
         result, refused = dict(unavailable={}, received=[], dismissed=[], waiting={}, unverified=[]), {}
         asked = set()  # From an account outside the list, named by `again` with nothing left to handle.
-        skip = self._skippable(intake, again)
         for url in self.sources:
-            if url in skip:
-                continue
             try:
                 items = self._sweep(url, *fetch(url))
             except INVALID as exc:
@@ -742,7 +688,6 @@ def main():
     parser.add_argument("--begun", type=int, help="number from --begin, taken before the host read the board and "
                         "the running work (default: taken here, before the files are read)")
     parser.add_argument("--confirmed", type=Path, help="changes the host verified, by reference")
-    parser.add_argument("--intake", type=Path, help="issue_intake.py output to skip unchanged, already-checked Issues")
     parser.add_argument("--trigger", default="patrol", help="what caused this check, such as a finished task")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--begin", action="store_true", help="print the number for --begun, then stop")
@@ -770,14 +715,9 @@ def main():
             result = watch.view(read(args.board), args.running, begun=begun)
         else:
             confirmed = read(args.confirmed) if args.confirmed else {}
-            try:
-                intake = read(args.intake) if args.intake else None
-            except INVALID:
-                intake = None
             # The text is not printed. The host opens the reference and checks who decided what.
             result = watch.patrol(github, lambda item: confirmed.get(item["reference"]), read(args.board),
-                                  args.free, begun=begun, trigger=args.trigger, running=args.running, again=confirmed,
-                                  intake=intake)
+                                  args.free, begun=begun, trigger=args.trigger, running=args.running, again=confirmed)
     except INVALID as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2))

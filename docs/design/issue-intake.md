@@ -40,10 +40,10 @@ python -B tools/test_issue_intake.py
 # host_args には --source を入れず、従来のURLを previous_urls にまとめる。
 urls = dict.fromkeys([*previous_urls, *result["watch_args"][1::2]])
 sources = [part for url in urls for part in ("--source", url)]
-argv = [sys.executable, "-B", "tools/instruction_watch.py", *host_args, "--intake", intake_json, *sources]
+argv = [sys.executable, "-B", "tools/instruction_watch.py", *host_args, *sources]
 ~~~
 
-`--intake` に `issue_intake.py` の正常出力を渡すと、変更がなく既に後の秒で照会済み・未処理なしのIssueだけ再照会を省く。初回、未受領が残る場合、出力が破損・未確認の場合は安全側で全件を照会する。参照、版、観測番号、決定者、範囲を進行役が照合し、受領後の選定と実際の着手は従来の台帳で別に記録する。URLの自動追加により巡回の読取り量は増える。受付の `gh_calls` はCLIの呼出し数、`api_pages` は成功時の応答ページ数。全件とOpen PRが各1ページなら、基準枝・全件・末尾・Open PRを2回で8ページ。指示の本文とコメントの取得、PRの検査は別。
+参照、版、観測番号、決定者、範囲を進行役が照合し、受領後の選定と実際の着手は従来の台帳で別に記録する。URLの自動追加により巡回の読取り量は増える。受付の `gh_calls` はCLIの呼出し数、`api_pages` は成功時の応答ページ数。全件とOpen PRが各1ページなら、基準枝・全件・末尾・Open PRを2回で8ページ。指示の本文とコメントの取得、PRの検査は別。
 
 ## 合流順
 

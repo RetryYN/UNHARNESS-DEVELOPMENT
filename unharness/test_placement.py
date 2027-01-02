@@ -976,6 +976,14 @@ class Placement(unittest.TestCase):
         for bad in (None, True, False, -1, "10", 10.5):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 place(self.db, TASK, [option()], lambda v=bad: v, reserve=True)
+        # Clock callable also runs in preview (reserve=False) and propagates errors cleanly.
+        ticks = []
+        preview = place(self.db, TASK, [replace(option(), approved_until=30)],
+                        lambda: ticks.append(25) or 25, reserve=False)
+        self.assertEqual((preview["state"], ticks), ("preview", [25]))
+        with self.assertRaisesRegex(RuntimeError, "clock failed"):
+            place(self.db, TASK, [option()], lambda: (_ for _ in ()).throw(RuntimeError("clock failed")),
+                  reserve=True)
         with transaction(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)

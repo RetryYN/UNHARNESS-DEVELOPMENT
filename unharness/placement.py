@@ -182,7 +182,9 @@ def place(ledger, task, candidates, now, *, reserve=False, pin=None, required_by
     None retains the original path where the host itself constructed every Need.
     Replays return receipts only. A reservation conveys no right to execute.
     Optional review_plan excludes assignments that would leave no eligible reviewer.
-    Pass a zero-argument callable for now to sample the clock after acquiring the write lock.
+    Pass a zero-argument callable for now (preferred when lock contention is possible) to sample
+    a non-negative integer in the ledger's time unit after acquiring the write lock; it must
+    return quickly without re-locking this ledger. Expiry during commit wait is not rechecked.
     """
     with transaction(ledger.path) as db:
         at = now() if callable(now) else now

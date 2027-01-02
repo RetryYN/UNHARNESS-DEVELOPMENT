@@ -767,6 +767,37 @@ class RepositoryDependencies(RepositoryCase):
         res = wire.call("dispatch", repository="gamma", operation="same-op")
         self.assertEqual((res["state"], res["verdict"], res["repository"]), ("finished", "pass", "gamma"))
 
+        # Reverse order: passing only the second dependency must still hold on the first.
+        for repo in ("alpha", "beta", "gamma"):
+            self.issue(repo, "rev-op", run="r-rev")
+        wire_rev = self.connect(self.with_deps({
+            "gamma": [
+                {"repository": "alpha", "operation": "rev-op"},
+                {"repository": "beta", "operation": "rev-op"},
+            ],
+        }))
+        self.assertEqual(wire_rev.call("dispatch", repository="beta", operation="rev-op")["verdict"], "pass")
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            held_rev = wire_rev.call("dispatch", repository="gamma", operation="rev-op")
+            spawn.assert_not_called()
+        self.assertEqual(held_rev, {
+            "state": "held", "reason": "dependency", "repository": "gamma",
+            "dependencies": [{"repository": "alpha", "operation": "rev-op", "state": "unprocessed"}],
+        })
+
+        # Upstream claimed (not yet running) must hold as running.
+        t_claimed = self.issue("alpha", "claimed-op", run="r-clm")
+        self.issue("beta", "wait-clm", run="r-clm")
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'claimed',NULL,NULL,NULL)",
+                       (t_claimed.namespace, t_claimed.actor, t_claimed.operation,
+                        t_claimed.pool, t_claimed.reservation))
+        wire_clm = self.connect(self.with_deps({"beta": [{"repository": "alpha", "operation": "claimed-op"}]}))
+        self.assertEqual(wire_clm.call("dispatch", repository="beta", operation="wait-clm"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "claimed-op", "state": "running"}],
+        })
+
         # Upstream finished with verdict=="unverified" on current input must hold as unresolved.
         self.issue("alpha", "unverified-op", run="r-unv")
         self.issue("beta", "wait-unv", run="r-unv")
@@ -818,7 +849,7 @@ class RepositoryDependencies(RepositoryCase):
         with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
             db.execute("DROP TABLE watch_pair")
 
-        # Deeply nested upstream ticket triggers RecursionError and must hold as unreadable, not crash.
+        # Deeply nested ticket triggers RecursionError and must return reconcile/unreadable, not crash.
         with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
             orig_ticket = db.execute("SELECT ticket FROM tasks WHERE op='same-op'").fetchone()[0]
             db.execute("UPDATE tasks SET ticket=? WHERE op='same-op'", ("[" * 5000,))
@@ -826,6 +857,13 @@ class RepositoryDependencies(RepositoryCase):
             "state": "held", "reason": "dependency", "repository": "beta",
             "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unreadable"}],
         })
+        self.assertEqual(wire_same.call("status", repository="alpha", operation="same-op"),
+                         {"state": "reconcile", "repository": "alpha"})
+        self.assertEqual(wire_same.call("dispatch", repository="alpha", operation="same-op"),
+                         {"state": "reconcile", "repository": "alpha"})
+        listed = wire_same.call("operations", repository="alpha")
+        self.assertEqual(listed["state"], "listed")
+        self.assertIn("same-op", [r["operation"] for r in listed["unresolved"] if r["state"] == "reconcile"])
         with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
             db.execute("UPDATE tasks SET ticket=? WHERE op='same-op'", (orig_ticket,))
 
@@ -835,7 +873,7 @@ class RepositoryDependencies(RepositoryCase):
             "state": "held", "reason": "dependency", "repository": "beta",
             "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unreadable"}],
         })
-        self.assertEqual(self.launches("beta"), [("same-op", "finished", 0)])
+        self.assertEqual(self.launches("beta"), [("rev-op", "finished", 0), ("same-op", "finished", 0)])
 
 
 class DependencyBackwardCompatibility(RepositoryCase):

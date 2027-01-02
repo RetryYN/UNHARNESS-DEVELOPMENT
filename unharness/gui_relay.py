@@ -548,7 +548,8 @@ class Supervisor:
     def status(self, operation):
         with transaction(self.path) as db:
             job = _load(db, self.scope, operation)
-            _expect(_complete(job), "incomplete assignment")
+            if not _complete(job):
+                raise _Unavailable("incomplete assignment")
             return dict(job, windows=_windows(db, job["booking"], self.clock()))
 
     def _no_receiver(self, db, job, process):

@@ -25,7 +25,7 @@ from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
-from gui_relay import Peer, Session, Supervisor, _current, _encode, _load, _windows
+from gui_relay import Peer, Session, Supervisor, _Unavailable, _current, _encode, _load, _windows
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
 
@@ -786,7 +786,11 @@ class Dispatch:
         rows = [dict(operation=op, phase="unreserved", next="reserve")
                 for op in self.config["permits"] if op not in booked]
         for operation in booked:
-            job = host.status(operation)
+            try:
+                job = host.status(operation)
+            except _Unavailable:
+                rows.append(dict(operation=operation, phase="unreadable", next="cannot verify assignment"))
+                continue
             phase = job["phase"]
             if PHASES[phase][0] == "closed":
                 continue

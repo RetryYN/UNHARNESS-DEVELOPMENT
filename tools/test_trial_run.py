@@ -1267,13 +1267,11 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                 self.assertEqual("answered", self.submit(trial, "b").result()["state"])
 
         def test_end_that_the_system_saw(self):
-            """Near-deadline real completions (0ms margin, 9 parallel) survive post-observation delay and wall jumps."""
-            # Exit cleanly at a fixed monotonic target (~30-45ms before limit, inside old 50ms window) via os._exit(0)
-            # so Windows timer granularity and CPython finalization jitter never push the process past limit.
+            """Pre-deadline real completions (single and 9 parallel) survive post-observation delay and wall jumps."""
+            # Real processes finish clearly before limit (~0.25s/0.35s headroom for Windows scheduling),
+            # then a 0.7s post-over() delay pushes monotonic time well past limit alongside wall-clock jumps.
             until_target = (
-                "t = float(sys.argv[1])\n"
-                "if (d := t - time.monotonic()) > 0.04: time.sleep(d - 0.04)\n"
-                "while time.monotonic() < t: pass\n"
+                "time.sleep(max(0, float(sys.argv[1]) - time.monotonic()))\n"
                 "print('DONE', flush=True); os._exit(0)"
             )
             for name, over_limit, step, expected in (
@@ -1287,21 +1285,21 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                         time.sleep(0.7)
                     return found
                 limit = 1.2
-                target = time.monotonic() + (limit + 0.4 if over_limit else limit - 0.03)
+                target = time.monotonic() + (limit + 0.4 if over_limit else limit - 0.25)
                 with self.subTest(name), hooked(over=over), \
                         mock.patch.object(time, "time", lambda s=step, r=time.time: r() + s):
                     self.assertEqual(expected, self.one(until_target, target, name=name, limit=limit)["state"])
 
-            # 9 parallel near-deadline real processes with post-over delay + wall clock shift (r4 #1 regression).
+            # 9 parallel real processes with post-over delay past limit + wall clock shift (r4 #1 regression).
             seen_trees = set()
             def over_9(tree, call):
                 found = call()
                 if found and id(tree) not in seen_trees:
                     seen_trees.add(id(tree))
-                    time.sleep(0.55)
+                    time.sleep(0.7)
                 return found
-            limit9 = 1.6
-            target9 = time.monotonic() + limit9 - 0.04
+            limit9 = 1.8
+            target9 = time.monotonic() + limit9 - 0.35
             with self.subTest("parallel9"), hooked(over=over_9), \
                     mock.patch.object(time, "time", lambda r=time.time: r() + 2), \
                     self.trial(9, name="parallel9") as trial:

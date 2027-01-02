@@ -434,7 +434,7 @@ function fixture(t, snapshot, initial) {
     const flags = {background:false,navigating:false,poppedOut:false,hiddenByTagFilter:false,
       environmentUnreachable:false,offShellBlocked:false,draftThread:null,serverThreadDraftId:null,
       loadFailure:null,serverThreadShell:values.target,...patch};
-    const props = {route:key,replies:flags.replies};
+    const props = {route:key,replies:flags.replies,tripFor:flags.tripFor};
     for (const [,name,expr] of assembly.matchAll(/(\w+)=\{([^}]+)\}/g))
       props[name] = Function(...Object.keys(flags),"return ("+expr+")")(...Object.values(flags));
     index=0;
@@ -818,4 +818,15 @@ test("detail failure after a synchronized missing row blocks the current cursor"
   shell.sequence++;
   f.frame();
   assert.match(f.elements["#content"].innerHTML,/実行中/);
+});
+
+test("route attaches and replaces the optional comparison host", t => {
+  const f = fixture(t,{eventLogId:"A"});
+  assert.equal(f.elements["#trip"],undefined);
+  const host = outcome => b => ({...b,outcome,revisionChecked:true,
+    checkedAt:Date.now(),expiresAt:Date.now()+10000});
+  f.render({tripFor:host("same")});
+  assert.match(f.elements["#trip"].textContent,/元画面と同じ/);
+  f.render({tripFor:host("changed")});
+  assert.match(f.elements["#trip"].textContent,/変わりました/);
 });

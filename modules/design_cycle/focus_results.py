@@ -51,6 +51,7 @@ def sound(row, task):
     return ((fields == ROW or routed) and task.items() <= row.items() and text(row["run"])
             and (row["state"] == "running" and row["observed"] is None and row["match"] is None
                  or row["state"] == "observed" and isinstance(row["observed"], str) and row["observed"].strip()
+                 and not re.search(r"[\ud800-\udfff]", row["observed"])
                  and type(row["match"]) in (bool, type(None)))
             and (row["expect"] is None if row["match"] is None else text(row["expect"])))
 

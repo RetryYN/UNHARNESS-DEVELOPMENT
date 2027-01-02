@@ -3,6 +3,7 @@ from copy import deepcopy
 from itertools import permutations
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -71,6 +72,9 @@ class FocusResults(unittest.TestCase):
             marked = row | {"return_to": route}
             item = self.settle(row, marked, marked)
             self.assertEqual(item, self.settle(marked, row))
+            unknown = row | {"return_to": "unknown"}
+            self.assertEqual(item, self.settle(unknown, marked))
+            self.assertEqual(item, self.settle(marked, unknown))
             entry, = [r for r in item["feedback"] if r["reason"].endswith(" mismatch")]
             self.assertEqual((entry["step"], entry["run"], entry["observed"], entry["expect"]),
                              (route, row["run"], row["observed"], row["expect"]))
@@ -534,6 +538,22 @@ class Command(unittest.TestCase):
         path = Path(tmp) / "rows.json"
         path.write_text(json.dumps(edit(rows)), encoding="utf-8")
         return command(*bound, "--observations", path, "--json")
+
+    def test_invalid_observation_is_rejected_before_output(self):
+        with TemporaryDirectory() as tmp:
+            result = self.run_case(tmp, lambda rows: [rows[0] | dict(match=False, observed="bad\ud800")])
+            self.assertIn("malformed row", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_legacy_stdout_preserves_observation(self):
+        with TemporaryDirectory() as tmp:
+            evidence = "a \u2014 b \U0001f680"
+            result = self.run_case(tmp, lambda rows: [rows[0] | dict(match=False, observed=evidence)])
+            legacy = subprocess.run(result.args, capture_output=True, env=dict(os.environ, PYTHONIOENCODING="cp932"))
+            self.assertEqual(legacy.returncode, result.returncode, legacy.stderr)
+            self.assertEqual(json.loads(legacy.stdout.decode("cp932")), json.loads(result.stdout))
+            self.assertIn(evidence, result.stdout)
 
     def test_a_damaged_mismatch_from_another_run_is_refused(self):
         def add(change=(), drop=()):

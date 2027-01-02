@@ -254,3 +254,45 @@ class Operations(unittest.TestCase):
         self.assertEqual(screen("no", False, False), "defer")
         with self.assertRaises(ValueError):
             screen("yes", 0, True)
+
+    def test_deeply_nested_plan_returns_reconcile_across_dispatch_and_status(self):
+        # Dynamically exceed this interpreter's json.loads recursion limit.
+        depth = 1024
+        while True:
+            try:
+                json.loads("[" * depth + "]" * depth)
+            except RecursionError:
+                break
+            depth *= 2
+        deep = "[" * (depth + 64) + "]" * (depth + 64)
+        # Before launch: dispatch/wake returns reconcile without claiming or consuming budget.
+        work = self.prepare()
+        with rt.transaction(self.db) as db:
+            db.execute("UPDATE plans SET contract=? WHERE ns=? AND run=?", (deep, work.t.namespace, work.t.run))
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(work.dispatch("local-op"), {"state": "reconcile"})
+            self.assertEqual(work.wake(), {"state": "reconcile"})
+            spawn.assert_not_called()
+        with rt.transaction(self.db) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
+
+        # After finish: status and dispatch/wake agree on reconcile for RecursionError, ValueError, TypeError, KeyError.
+        for label, bad_snap in (
+            ("deep_nesting", deep),
+            ("invalid_json", "{"),
+            ("null_snap", None),
+            ("missing_keys", "{}"),
+        ):
+            with self.subTest(case=label):
+                done_work = self.prepare()
+                with patch.dict(rt.COMMANDS, integrate=("-c", "pass")):
+                    finished = done_work.observe(expected_time=60, at=61, question="cap", record=self.evidence)
+                self.assertEqual(finished["state"], "finished")
+                with rt.transaction(self.db) as db:
+                    db.execute("UPDATE plans SET snap=? WHERE ns=? AND run=?",
+                               (bad_snap, done_work.t.namespace, done_work.t.run))
+                with patch.object(rt.subprocess, "Popen") as spawn:
+                    self.assertEqual(done_work.status("local-op"), {"state": "reconcile"})
+                    self.assertEqual(done_work.dispatch("local-op"), {"state": "reconcile"})
+                    self.assertEqual(done_work.wake(), {"state": "reconcile"})
+                    spawn.assert_not_called()

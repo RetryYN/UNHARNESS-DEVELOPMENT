@@ -967,6 +967,32 @@ class TwoRepoConditions(RepositoryCase):
         self.assertEqual((down["state"], down["verdict"], down["repository"]), ("finished", "pass", "beta"))
         self.assertEqual(self.launches("beta"), [("same-op", "finished", 0)])
 
+        # Replacing the live actor while the child is still running stops the child and never passes.
+        slow_t = self.issue("alpha", "slow-handover", run="r-slow-h")
+        slow_entries = self.with_deps("slow-handover")
+        slow_repos = mcp_project.Repositories(slow_entries)
+        slow_rx = slow_repos.receivers["alpha"]
+        entered, before_beta2 = threading.Event(), self.db_bytes("beta")
+        orig_wait = slow_rx._wait
+
+        def wait_and_handover(child, ticket):
+            entered.set()
+            return orig_wait(child, ticket)
+
+        stopped_res = []
+        with (patch.object(slow_rx, "_command", return_value=("-c", "import time; time.sleep(5)")),
+              patch.object(slow_rx, "_wait", side_effect=wait_and_handover)):
+            th = threading.Thread(target=lambda: stopped_res.append(
+                slow_repos.dispatch("alpha", slow_t.operation)))
+            th.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                self.issue_as("alpha", "worker-2", "slow-handover-new", run="r-slow-h")
+            finally:
+                th.join(15)
+        self.assertEqual((stopped_res[0]["state"], stopped_res[0]["verdict"]), ("stopped", "unverified"))
+        self.assertEqual(self.db_bytes("beta"), before_beta2)
+
     def test_authority_revocation_isolates_running_confirmed_and_unrelated_side(self):
         entries = self.with_deps()
         wire, before_beta = self.connect(entries), self.db_bytes("beta")
@@ -1001,7 +1027,31 @@ class TwoRepoConditions(RepositoryCase):
         self.assertEqual(self.db_bytes("alpha"), before_alpha)
         self.assertEqual(wire2.call("status", repository="alpha", operation=up2.operation), up2_res)
 
+        # Revoking the running side itself stops the child and leaves the other ledger untouched.
+        rev_t = self.issue("alpha", "up-rev-run", run="r-rev-run")
+        rev_repos = mcp_project.Repositories(self.with_deps("up-rev-run"))
+        rev_rx = rev_repos.receivers["alpha"]
+        entered, before_beta3, rev_res = threading.Event(), self.db_bytes("beta"), []
+        orig_wait = rev_rx._wait
+
+        def wait_and_revoke(child, ticket):
+            entered.set()
+            return orig_wait(child, ticket)
+
+        with (patch.object(rev_rx, "_command", return_value=("-c", "import time; time.sleep(5)")),
+              patch.object(rev_rx, "_wait", side_effect=wait_and_revoke)):
+            th = threading.Thread(target=lambda: rev_res.append(rev_repos.dispatch("alpha", rev_t.operation)))
+            th.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                self.control("alpha").revoke(rev_t)
+            finally:
+                th.join(15)
+        self.assertEqual((rev_res[0]["state"], rev_res[0]["verdict"]), ("stopped", "unverified"))
+        self.assertEqual(self.db_bytes("beta"), before_beta3)
+
     def test_disconnect_replay_and_operations_classification_across_repos(self):
+        """Verify reconnect classification, non-relaunch replay, and recovery after a lost reply."""
         entries = self.with_deps()
         for side, other, expected_other in (("alpha", "beta", "unprocessed"), ("beta", "alpha", "confirmed")):
             def during_run(_):
@@ -1023,6 +1073,24 @@ class TwoRepoConditions(RepositoryCase):
                 spawn.assert_not_called()
             self.assertEqual(self.groups(after, side)["confirmed"], ["same-op"])
         self.assertEqual((len(self.launches("alpha")), len(self.launches("beta"))), (1, 1))
+
+        # Reply lost after completion: reconnecting and replaying fetches the finished result without relaunch.
+        lost_op = self.issue("alpha", "lost-reply", run="r-lost")
+        repos_lost = mcp_project.Repositories(self.with_deps("lost-reply"))
+        orig_dispatch = repos_lost.dispatch
+
+        def drop_reply(*args, **kwargs):
+            orig_dispatch(*args, **kwargs)
+            raise BrokenPipeError("reply lost before reaching caller")
+
+        with patch.object(repos_lost, "dispatch", side_effect=drop_reply):
+            with self.assertRaises(BrokenPipeError):
+                repos_lost.dispatch("alpha", lost_op.operation)
+        reconnected = self.connect(self.with_deps("lost-reply"))
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            replayed = reconnected.call("dispatch", repository="alpha", operation=lost_op.operation)
+            self.assertEqual((replayed["state"], replayed["verdict"]), ("finished", "pass"))
+            spawn.assert_not_called()
 
     def test_late_result_from_old_actor_never_overwrites_new_actor_on_either_side(self):
         cases = (("alpha", self.alpha, "same-op", "alpha-new"), ("beta", self.beta, "alpha-new", "beta-new"))
@@ -1089,6 +1157,18 @@ class TwoRepoConditions(RepositoryCase):
         with patch.object(rt.subprocess, "Popen") as spawn:
             self.assertEqual(wire_fail.call("dispatch", repository="beta", operation="same-op"),
                              self.dep_held("up-fail", "failed"))
+            spawn.assert_not_called()
+        self.assertEqual(self.db_bytes("beta"), before_beta)
+
+        # Upstream stopped (no verdict) also holds downstream as unresolved without modifying beta.
+        up_stop = self.issue("alpha", "up-stop", run="r-up-stop")
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'stopped',1,2,-9)",
+                       (up_stop.namespace, "worker", "up-stop", "pool", up_stop.reservation))
+        wire_stop = self.connect(self.with_deps("up-stop"))
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire_stop.call("dispatch", repository="beta", operation="same-op"),
+                             self.dep_held("up-stop", "unresolved"))
             spawn.assert_not_called()
         self.assertEqual(self.db_bytes("beta"), before_beta)
 

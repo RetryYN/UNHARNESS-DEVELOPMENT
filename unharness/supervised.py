@@ -130,7 +130,7 @@ class Watch:
         for ticket in tickets:
             try:
                 self._resolve(process, rt.Ticket(**json.loads(ticket[0])), orphans)
-            except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+            except (ValueError, KeyError, TypeError, OSError, sqlite3.Error, RecursionError):
                 # Conflicting evidence affects only this operation.
                 continue
 

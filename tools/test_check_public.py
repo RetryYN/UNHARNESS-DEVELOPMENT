@@ -37,6 +37,50 @@ class PublicCheck(unittest.TestCase):
             (self.root / ("extra" + extension)).write_bytes(b"test")
         self.assertEqual(check.snapshot(self.root)[1]["unsupported"], 4)
 
+    def test_csharp_text_is_supported_in_snapshot_and_history(self):
+        (self.root / "Meter.cs").write_text("class Meter {}\n", encoding="utf-8-sig")
+        self.commit()
+        files, issues = check.snapshot(self.root)
+        self.assertEqual(issues, {})
+        self.assertIn("Meter.cs", files)
+        self.assertEqual(check.history(self.root), {})
+
+    def test_csharp_findings_survive_deletion(self):
+        source = self.root / "Meter.cs"
+        home = "/home/" + "local" + "/project"
+        credential = "ghp" + "_" + "z" * 36
+        source.write_text(f"// {self.address}\n// {home}\n// {credential}\n", encoding="utf-8")
+        self.commit()
+        expected = {"address": 1, "personal-path": 1, "credential": 1}
+        self.assertEqual(check.snapshot(self.root)[1], expected)
+        self.assertEqual(check.history(self.root), expected)
+        self.git("rm", "-q", "Meter.cs")
+        self.git("commit", "-qm", "Remove example")
+        self.assertEqual(check.snapshot(self.root)[1], {})
+        self.assertEqual(check.history(self.root), expected)
+
+    def test_invalid_csharp_encoding_blocks_even_after_deletion(self):
+        (self.root / "Meter.cs").write_bytes(b"// \xff\n")
+        self.commit()
+        output = io.StringIO()
+        with patch.object(check, "ROOT", self.root), contextlib.redirect_stdout(output):
+            self.assertEqual(check.main([]), 1)
+            self.assertEqual(output.getvalue().strip(), "Blocked: encoding=1")
+            self.assertEqual(check.main(["--history"]), 1)
+            self.git("rm", "-q", "Meter.cs")
+            self.git("commit", "-qm", "Remove example")
+            self.assertEqual(check.main([]), 0)
+            self.assertEqual(check.main(["--history"]), 1)
+        self.assertEqual(output.getvalue().splitlines()[-1],
+                         "Blocked: incomplete scan or invalid repository state")
+
+    def test_similar_csharp_suffixes_are_unsupported(self):
+        for filename in ("Upper.CS", "Script.csx", "Packed.cs.bin"):
+            (self.root / filename).write_bytes(b"class Meter {}\n")
+        self.commit()
+        self.assertEqual(check.snapshot(self.root)[1], {"unsupported": 3})
+        self.assertEqual(check.history(self.root), {"unsupported": 3})
+
     def test_address_encodings(self):
         for at in (chr(64), chr(0xff20), "%40", "%2540", "&#64;", "&commat;",
                    "\\u0040", "\\x40", " [at] ", " " + chr(64) + " ", "\u200b" + chr(64)):

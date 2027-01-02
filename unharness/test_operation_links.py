@@ -170,7 +170,10 @@ class Links(unittest.TestCase):
         receiver = repos.receivers[t.project]
         args = "one", 1, "tree1", t
         visible = True
-        view = links.View(receiver, *args, lambda db, *key: visible)
+        def policy(ns, op, generation, target, actor, check, encoded):
+            return visible if ns == t.namespace and actor == t.actor and check == t.operation else False
+
+        view = links.View(receiver, *args, policy, clock=lambda: g.now)
 
         def read(access):
             repos.view = access
@@ -189,10 +192,22 @@ class Links(unittest.TestCase):
         self.assertEqual(read(view), read(None))
         links.register(g.path, *args)
         compare("offered", "unprocessed")
+        original = g.now
+        g.now = g.host.status("one")["expires"]
+        compare("expired-unsettled", "unprocessed")
+        g.now = original
         run = g.take("ag", g.job)
         compare("started", "unprocessed")
+        g.now = 610
+        compare("disconnected", "unprocessed")
+        g.now = original
         g.host.revoke(g.ui["ag"].peer)
-        compare("started", "unprocessed")
+        compare("disconnected", "unprocessed")
+        for visible in (False, None, 1, "yes"):
+            self.assertEqual(read(view), read(None))
+        def deny(*args):
+            raise ValueError("unavailable")
+        self.assertEqual(read(links.View(receiver, *args, deny)), read(None))
         visible = False
         self.assertEqual(read(view), read(None))
         visible = True
@@ -231,7 +246,7 @@ class Links(unittest.TestCase):
             links.register(g.path, op, 1, "tree1", t)
             repos = mcp_project.Repositories([dict(db=str(g.path), directory=str(root), tenant=t.tenant,
                                                   contract=t.contract, project=t.project, actor=t.actor)])
-            repos.view = links.View(repos.receivers[t.project], op, 1, "tree1", t, lambda db, *key: True)
+            repos.view = links.View(repos.receivers[t.project], op, 1, "tree1", t, lambda *key: True, clock=lambda: g.now)
             return repos
 
         def check(repos, t, op, phase, result):
@@ -281,5 +296,13 @@ class Links(unittest.TestCase):
                            decision="done", actuals={replace(gui.WEEK, source="claude"): 2})
             g.source.receive("two", 1, run, "proof")
             check(second, b, "two", "received", "pass")
+            with patch.object(links, "observation", side_effect=ValueError("unavailable")):
+                status = second.status(b.project, b.operation)
+                self.assertEqual(status["verdict"], "pass")
+                self.assertNotIn("comparison", status)
+                snap = uncode_snapshot.snapshot(g.path, b.tenant, b.contract, [b.project], "pc",
+                                                clock=lambda: g.now, view=second.view)
+                self.assertEqual(len(snap["sessions"]), 2)
+                self.assertFalse(any("comparison" in row for row in snap["sessions"]))
             manifest.write_bytes(b'{"changed":true}')
             check(second, b, "two", "received", "target_changed")

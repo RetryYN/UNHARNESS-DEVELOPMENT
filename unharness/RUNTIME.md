@@ -178,11 +178,17 @@ repos.view = view
 image = uncode_snapshot.snapshot(path, tenant, contract, [project], environment, view=view)
 ~~~
 
-allowed(db, ns, gui_op, generation, gui_target, actor, op, encoded_ticket) はホストの既存の閲覧判定です。
-依頼元が今回も両記録を閲覧できるときだけ True を返します。判定は読み取り専用とし、
+allowed(ns, gui_op, generation, gui_target, actor, op, encoded_ticket) はホストの既存の閲覧判定です。
+依頼元が今回も両記録を閲覧できるときだけ True を返します。判定に台帳接続は渡しません。
 権限が不明なら出力を追加しません。画像の配布先も同じ依頼元に限定します。共有画面では使いません。
 単体 CLI は既定で無効です。MCP の status と画面の comparison に GUI 段階と検査結果を別々に示します。
 GUI の received は受領、MCP の pass は検査した入力だけの合格です。
 両対象の版の一致はホストが別途確認します。世代変更・対象変更・破損・未確認は保留です。
 照合は作業を進めません。再開は元の入口で行います。
-利用をやめるときはホストからの呼出しを止めます。既存の処理は対応表を参照しないので、履歴を消す必要はありません。
+未着手で期限に達した場合は expired-unsettled、接続の取消し・期限切れは disconnected と表示し、
+作業が継続しているかは保留します。どちらもプロセスの終了を証明しません。
+照合は一度に一組です。MCP の一覧には追加しません。追加照合に失敗した場合は元の表示だけを返します。
+閲覧判定は短時間で行い、台帳の書込みや外部応答を待たないでください。
+古い画面は追加欄を読めないため、画面の更新後に有効化します。
+利用をやめるときは repos.view を None に戻し、snapshot の view 指定を外して出力を作り直します。
+対応表の履歴を消す必要はありません。

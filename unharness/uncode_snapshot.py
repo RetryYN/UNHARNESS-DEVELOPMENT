@@ -201,7 +201,10 @@ def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=
                     _read(db, _encode([ref(v) for v in (tenant, contract, project)]), project, environment, now)]
         if view is not None:
             for row in sessions:
-                result = view.for_gui(db, path, tenant, contract, row["project"], row["title"])
+                try:
+                    result = view.for_gui(db, path, tenant, contract, row["project"], row["title"], now)
+                except Exception:  # Preserve the original row if the optional comparison is unavailable.
+                    continue
                 if result is not None:
                     row["comparison"] = result
     return dict(contract=contract, scope=dict(contract=contract, projects=list(projects)), now=_iso(now, now),

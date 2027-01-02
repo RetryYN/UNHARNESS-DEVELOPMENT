@@ -53,14 +53,14 @@ def revoke(path, operation, generation, target, ticket):
             db.execute("UPDATE operation_links SET revoked=1 WHERE ns=? AND gui_op=? AND generation=?", values[:3])
 
 
-def observation(db, receiver, operation, generation, target, ticket, allowed):
+def observation(db, receiver, operation, generation, target, ticket, allowed, now):
     """A host-supplied policy must authorize this exact pair for this viewer on every read."""
     import sqlite3
     values = _identity(operation, generation, target, ticket)
     if receiver.identity != (ticket.namespace, ticket.actor):
         return None
     try:
-        if allowed(db, *values) is not True:
+        if allowed(*values) is not True:
             return None
     except Exception:  # No positive decision, no additional output.
         return None
@@ -84,6 +84,13 @@ def observation(db, receiver, operation, generation, target, ticket, allowed):
             phase = "assignment_changed"
         else:
             phase = job["phase"]
+            if phase in gui._UNSTARTED and not gui._open(job, now):
+                phase = "expired-unsettled"
+            elif phase in (*gui._UNSTARTED, *gui._RUNNING):
+                try:
+                    gui._current(db, scope, gui.Peer(job["actor"], job["epoch"]), now)
+                except ValueError:
+                    phase = "disconnected"
     except invalid:
         phase = "invalid_assignment"
     try:
@@ -108,19 +115,20 @@ def observation(db, receiver, operation, generation, target, ticket, allowed):
 
 class View:
     """Trusted host adapter for one correspondence. Never constructed from tool input."""
-    def __init__(self, receiver, operation, generation, target, ticket, allowed):
+    def __init__(self, receiver, operation, generation, target, ticket, allowed, *, clock=runtime.now_ms):
+        self.clock = clock
         self.receiver = receiver
         self.args = operation, generation, target, ticket, allowed
 
     def read(self, db, receiver, operation):
         if receiver is self.receiver and operation == self.args[3].operation:
-            return observation(db, receiver, *self.args)
+            return observation(db, receiver, *self.args, self.clock())
         return None
 
-    def for_gui(self, db, path, tenant, contract, project, operation):
+    def for_gui(self, db, path, tenant, contract, project, operation, now):
         from pathlib import Path
         t = self.args[3]
         if (path == Path(self.receiver.path).resolve() and operation == self.args[0]
                 and (tenant, contract, project) == (t.tenant, t.contract, t.project)):
-            return observation(db, self.receiver, *self.args)
+            return observation(db, self.receiver, *self.args, now)
         return None

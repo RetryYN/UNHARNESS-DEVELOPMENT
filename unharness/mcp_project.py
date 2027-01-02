@@ -110,7 +110,10 @@ class ProjectReceiver(runtime.Receiver):
                 db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
                 runtime.check_pair(db)
-                extra = view.read(db, self, operation) if view is not None else None
+                try:
+                    extra = view.read(db, self, operation) if view is not None else None
+                except Exception:  # Optional comparison must not replace a valid receipt.
+                    extra = None
                 try:
                     receipt = self._receipt(db, operation)
                 except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, RecursionError):

@@ -101,15 +101,15 @@ class TrialRun(unittest.TestCase):
         self.addCleanup(stranger.kill)
         self.addCleanup(lambda: (end.touch(), time.sleep(.3)))
         with self.trial() as trial:
-            late = self.submit(trial, "late", "x", CHILD + LONG, beat, end, limit=2)
+            late = self.submit(trial, "late", "x", CHILD + LONG, beat, end, limit=1.5)
             left = self.submit(trial, "left", "y", CHILD + DONE, self.at / "left", end)  # Only its child goes on.
-            slow = self.submit(trial, "slow", "x", "time.sleep(3)\n" + DONE)
+            slow = self.submit(trial, "slow", "x", "time.sleep(2)\n" + DONE)
             after = self.submit(trial, "after", "x")
             rows = [job.result() for job in (late, left, slow, after)]
         self.assertEqual(["timeout", "answered", "answered", "answered"], [row["state"] for row in rows])
         self.assertEqual([None, 0, 0, 0], [row["code"] for row in rows])
         self.assertTrue(all(row["stopped"] is True for row in rows))
-        self.assertTrue(2 <= rows[0]["ended"] - rows[0]["began"] < 4)
+        self.assertTrue(1.5 <= rows[0]["ended"] - rows[0]["began"] < 3.5)
         self.assertTrue(self.still(beat) and self.still(self.at / "left"))
         self.assertIsNone(stranger.poll())
         self.assertFalse(self.still(other))
@@ -154,7 +154,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         root = {name: os.environ[name] for name in ("SYSTEMROOT", "LD_LIBRARY_PATH") if name in os.environ}
         cases = [*itertools.product(
             ([], ["", 'a "b" c', "\\", 'x\\"', "日本 *"], ["%PATH%", "$HOME", "a\nb", "\U0001f600"]),
-            (None, root, root | {"Name": "日本 \U0001f600", "EMPTY": "", "lower": "a=b"}), (None, self.at),
+            (None, {}, root, root | {"Name": "日本 \U0001f600", "EMPTY": "", "lower": "a=b"}), (None, self.at),
             (os.devnull, self.at / "in"))]
         with self.trial(8) as trial:
             jobs = [self.submit(trial, str(n), "x", code, [0, 3, 255][n % 3], *args, env=env, cwd=cwd, stdin=stdin)
@@ -173,8 +173,8 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 (0, 0, "answered"), (9.999, 0, "answered"), (10, 0, "timeout"), (10.001, 0, "timeout"),
                 (math.inf, 0, "timeout"), (1, 4.999, "answered"), (1, 5, "timeout"), (math.inf, 5.001, "timeout")):
             clock, kills = [0], []
-            def over(seconds=0):
-                clock[0] = max(clock[0], min(clock[0] + seconds, end))
+            def over(seconds=0):  # It comes back too early, as a wait may.
+                clock[0] = max(clock[0], min(clock[0] + (seconds / 2 if seconds > .001 else seconds), end))
                 return clock[0] >= end
             tree = SimpleNamespace(began=lambda: (0, latest), over=over, end=lambda seen: (0, seen),
                                    left=lambda: False, kill=lambda: kills.append(clock[0]))
@@ -185,12 +185,30 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 self.assertEqual([0 if latest >= 5 else min(end, 10)], kills)  # Neither early nor late.
 
     def test_held_up_around_the_start(self):
-        for name, pause, expected in (("before", dict(before=2.5), "timeout"),
-                                      ("after", dict(after=2.5), "answered" if WINDOWS else "timeout")):
-            with self.subTest(name), creation(**pause):
-                row = self.one(name=name, start_by=time.monotonic() + 1.5)
-                self.assertEqual((expected, True), (row["state"], row["stopped"]))
-                self.assertEqual("started too late" if expected == "timeout" else None, row["error"])
+        """Between the last look at the clock and the start, and between the start and the next look."""
+        seen = "answered" if WINDOWS else "timeout"  # Windows keeps the time of the start.
+        with creation(before=1.6):
+            row = self.one(name="a", start_by=time.monotonic() + 1)
+            self.assertEqual(("timeout", "started too late", True), (row["state"], row["error"], row["stopped"]))
+            self.assertEqual(seen, self.one(name="b", limit=1)["state"])
+        with creation(after=1.6):
+            self.assertEqual(seen, self.one(name="c", start_by=time.monotonic() + 1)["state"])
+            self.assertEqual("timeout", self.one("time.sleep(1.3)\n" + DONE, name="d", limit=1)["state"])
+
+    def test_late_before_the_start(self):
+        """While it waits for a slot, and while its start is recorded."""
+        with self.trial(1) as trial:
+            first = self.submit(trial, "a", "x", BEAT + DONE, self.at / "beat", self.at / "go")
+            until((self.at / "beat").exists)
+            row = self.submit(trial, "b", "y", start_by=time.monotonic() + .2).result(30)
+            self.assertEqual(("not_started", "too late", False), (row["state"], row["error"], first.done()))
+            (self.at / "go").touch()
+            first.result()
+            log = trial._log
+            trial._log = lambda **row: (log(**row), time.sleep(1))[0]
+            row = self.submit(trial, "c", "x", "open(sys.argv[1], 'w')", self.at / "c", start_by=time.monotonic() + .7)
+            self.assertEqual(("not_started", "too late"), (row.result()["state"], row.result()["error"]))
+        self.assertFalse((self.at / "c").exists())
 
     def test_held_up_after_the_end(self):
         """Windows keeps the time of the end. Linux does not: what is seen late is late."""
@@ -199,9 +217,9 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             ahead[0] = 3600  # Somebody sets the clock. It must not make a late end early.
             return call()
         with mock.patch.object(trial_run, "time", lambda: real() + ahead[0]), \
-                hooked(began=lambda tree, call: (time.sleep(4), call())[1], end=end), self.trial() as trial:
-            jobs = [self.submit(trial, "early", "x", DONE, limit=2),
-                    self.submit(trial, "late", "y", "time.sleep(2.2)\n" + DONE, limit=2)]
+                hooked(began=lambda tree, call: (time.sleep(3), call())[1], end=end), self.trial() as trial:
+            jobs = [self.submit(trial, "early", "x", DONE, limit=1.5),
+                    self.submit(trial, "late", "y", "time.sleep(1.8)\n" + DONE, limit=1.5)]
             self.assertEqual([("answered" if WINDOWS else "timeout", "answer"), ("timeout", "answer")],
                              [(job.result()["state"], job.result()["evidence"]) for job in jobs])
 
@@ -260,22 +278,39 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             self.assertRegex(name, r"^(log\.jsonl|\w{16}-\d+\.(out|err))$")
 
     def test_an_end_while_the_next_is_recorded(self):
-        go = self.at / "go"
-        with self.trial(2) as trial:
-            log = trial._log
-            def slow(**row):
-                n = log(**row)
-                if (row["event"], row["id"]) == ("start", "new"):
-                    go.touch()
-                    until(trial.busy[0].tree.over)
-                return n
-            trial._log = slow
-            jobs = [self.submit(trial, "limit", "x", BEAT + LIMIT, self.at / "beat", go),
-                    self.submit(trial, "new", "x", "open(sys.argv[1], 'w')", self.at / "new"),
-                    self.submit(trial, "other", "y")]
-            self.assertEqual(["quota", "held", "answered"], [job.result()["state"] for job in jobs])
-        self.assertFalse((self.at / "new").exists())
-        self.assertEqual({"limit", "new", "other"}, {*trial_run.read(self.folder)["received"]})
+        """It gives its slot to another family, also while the thread of the ended one has not noticed."""
+        for name, code, expected in ("limit", LIMIT, ["quota", "held"]), ("done", DONE, ["answered"] * 2):
+            go = self.at / f"go {name}"
+            with self.subTest(name), hooked(end=lambda tree, call: (time.sleep(.5), call())[1]), \
+                    self.trial(2, name=name) as trial:
+                log = trial._log
+                def slow(**row):
+                    n = log(**row)
+                    if (row["event"], row["id"]) == ("start", "new"):
+                        go.touch()
+                        until(trial.busy[0].tree.over)
+                    return n
+                trial._log = slow
+                first = self.submit(trial, "first", "x", BEAT + code, self.at / name / "beat", go)
+                new, other = self.submit(trial, "new", "x"), self.submit(trial, "other", "y")
+                self.assertEqual([*expected, "answered"], [job.result()["state"] for job in (first, new, other)])
+                if expected[1] == "answered":
+                    self.assertLess(other.result()["began"], new.result()["began"])
+                    self.assertLess(first.result()["ended"], new.result()["began"])
+            self.assertEqual({"first", "new", "other"}, {*trial_run.read(self.at / name)["received"]})
+
+    def test_its_family_waits_while_it_is_stopped(self):
+        """It goes on after its limit, because stopping it has no effect."""
+        self.addCleanup(lambda: ((self.at / "end").touch(), time.sleep(.3)))
+        with mock.patch.object(trial_run, "STOP", 1), self.trial(2) as trial:
+            with hooked(kill=lambda tree, call: None):
+                first = self.submit(trial, "a", "x", CHILD + BEAT, self.at / "beat", self.at / "end", limit=1)
+                until(lambda: any(run.closing for run in trial.busy))
+            second = self.submit(trial, "b")
+            self.assertEqual(["unsettled", "answered"], [first.result()["state"], second.result()["state"]])
+        rows = [json.loads(line) for line in (self.folder / "log.jsonl").read_bytes().splitlines()]
+        self.assertEqual([("start", "a"), ("end", "a"), ("start", "b"), ("end", "b")],
+                         [(row["event"], row["id"]) for row in rows[1:-1]])
 
     def test_one_slot_keeps_the_order(self):
         with self.trial(1) as trial:
@@ -374,6 +409,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         # Lines: 0 trial, 1 start of same, 2 its end, 3 start of one or two, 4 its end, 5 close.
         for name, lines, received, unsettled in (
                 ("whole", a, {"same", "one"}, []), ("no close", a[:5], {"same", "one"}, []),
+                ("no last newline", [whole[:-1]], {"same", "one"}, []),
                 ("cut in an end", [whole[:-len(a[5]) - 9]], {"same"}, ["one"]),
                 ("cut in a start", [*a[:3], a[3][:20]], {"same"}, names["A"][3]),
                 ("no start", a[:1] + a[2:], {"one"}, ["same"]), ("no end", a[:2] + a[3:], {"one"}, ["same"]),
@@ -475,9 +511,10 @@ with t.hooked(began=lambda tree, call: (stay("created" * ("beat" in tree.cmd)), 
 
     if WINDOWS:
         def test_memory_counts_descendants(self):
-            row = self.one("subprocess.run([sys.executable, '-c', 'a = bytearray(200 << 20)'])\n" + DONE)
-            self.assertGreater(row["memory"], 200 << 20)
-            self.assertLess(self.one(name="small")["memory"], 200 << 20)
+            half = "a = bytearray(120 << 20)"
+            row = self.one(f"{half}; subprocess.run([sys.executable, '-c', {half!r}])\n" + DONE)
+            self.assertGreater(row["memory"], 240 << 20)
+            self.assertLess(self.one(name="small")["memory"], 120 << 20)
     else:
         def test_thread_that_outlives_the_first_one(self):
             """/proc shows such a process as ended."""

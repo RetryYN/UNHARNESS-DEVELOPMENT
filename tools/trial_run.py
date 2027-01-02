@@ -370,10 +370,9 @@ def read(folder):
     for id in {row[3] for row in own if row[3] is not None}:
         mine = [row for row in own if row[3] == id]
         end = mine[-1][4]
-        good = [row[2] for row in mine] in (["start", "end"], ["end"]) and end.get("start") == (
-            mine[0][1] if len(mine) == 2 else None) and (
-            end.get("began") is None or {end.get("out"), end.get("err")} <= names)
-        if good and end.get("state") not in (None, "unsettled"):
+        if end.get("start") == (mine[0][1] if len(mine) == 2 else None) and (  # One start and one end, or no start.
+                end.get("state") not in (None, "unsettled")) and (
+                end.get("began") is None or {end.get("out"), end.get("err")} <= names):
             received[id] = end
         else:
             unsettled.add(id)

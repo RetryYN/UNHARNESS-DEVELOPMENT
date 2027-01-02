@@ -44,6 +44,10 @@ def _has_table(db, name):
     return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
 
+class _Stopped(ValueError):
+    """The supervisor has established that this result cannot count."""
+
+
 class Dispatch:
     def __init__(self, path):
         path = Path(path).resolve(strict=True)
@@ -295,7 +299,7 @@ class Dispatch:
             same = False
         if not same:
             return (("mandate expired, withdrawn or changed" if mandated else "permit withdrawn or changed")
-                    + ": verify the permit with the supervisor")
+                    + ": restore it, or stop the work with the supervisor")
         # A result handed in on time may still be confirmed after an interruption. A mandate has just been checked.
         if limit == "handed in":
             return None
@@ -315,8 +319,33 @@ class Dispatch:
         offer = PHASES[job["phase"]][0] == "offer"
         try:
             if offer:  # Nothing was handed over yet, so check as if starting.
-                return host._process(operation, starting=True)
+                prepare = host._process(operation, starting=True)
+
+                def offered(db, job):
+                    try:
+                        prepare(db, job)
+                    except ValueError as failure:
+                        # Preparation failures are ambiguous. Use the booked request's state.
+                        try:
+                            data = dev.current(host, db, project_done=False)
+                            problem = dev.request_problem(data, job, host.clock())
+                            if problem is None:
+                                grants = data["live"][job["brief"]["request"]]["grants"]
+                                step = job["process_step"]
+                                if step not in grants or grants[step]["operation"] != operation:
+                                    problem = "dead", "grant removed or replaced"
+                        except dev.INVALID as error:
+                            raise ValueError(str(error)) from error
+                        if problem and problem[0] == "dead":
+                            raise _Stopped(problem[1]) from failure
+                        raise
+
+                return offered
             state, reason = dev.judge(host)[1].get(operation, ("usable", None))
+            if state == "dead":
+                def stopped(db, job):
+                    raise _Stopped(reason)
+                return stopped
             if state != "usable":
                 why = reason
             elif unsent:
@@ -347,6 +376,8 @@ class Dispatch:
                 holds = snap.get("holds")
                 dev.require(not isinstance(holds, dict) or step not in holds, "request held")
                 state, reason = dev.verdict(data, job, now)
+                if state == "dead":
+                    raise _Stopped(reason)
                 dev.require(state == "usable", reason)
 
         return check
@@ -390,8 +421,8 @@ class Dispatch:
             reason = reason.removeprefix("restore the request: ")
             if reason.startswith("assignment ") and " generation " in reason:
                 return f"held: ask the supervisor to reconcile the named assignment ({reason})"
-            if reason in {"request disabled", "request expired", "request removed", "superseded by a newer order"}:
-                return f"request changed or stopped: restore it, or stop the work with the supervisor ({reason})"
+            if isinstance(exc, _Stopped):
+                return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
             return f"held: ask the supervisor to verify whether the request changed or stopped ({exc})"
         return None
 

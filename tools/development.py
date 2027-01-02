@@ -675,14 +675,9 @@ def snapshot(host, *, policy_path=None, catalog=None, design_dir=None, save=True
     return data
 
 
-def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
-    """What may happen to a started operation. Progress and release both rely on this alone.
-
-    usable  it can go on, so its worker cannot be released
-    held    the input is wrong or unknown: neither until it is put right, then it goes on
-    dead    the result provably cannot count: record_stop releases the worker
-    """
-    key, step, operation = job["brief"]["request"], job.get("process_step"), job["operation"]
+def request_problem(data, job, now):
+    """Request-wide verdict, also valid before a worker has started."""
+    key = job["brief"]["request"]
     live, tasks = data["live"].get(key), data["board"]["tasks"]
     found = [tasks is None or any(t["id"] == key for t in tasks), key in data["orders"], key in data["live"]]
     if not any(found):
@@ -700,6 +695,22 @@ def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
         return "dead", "request disabled"
     if now >= live["expires"]:
         return "dead", "request expired"
+    return None
+
+
+def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
+    """What may happen to a started operation. Progress and release both rely on this alone.
+
+    usable  it can go on, so its worker cannot be released
+    held    the input is wrong or unknown: neither until it is put right, then it goes on
+    dead    the result provably cannot count: record_stop releases the worker
+    """
+    problem = request_problem(data, job, now)
+    if problem:
+        return problem
+    key, step, operation = job["brief"]["request"], job.get("process_step"), job["operation"]
+    live = data["live"][key]
+    snap = live.get("snapshot")
     try:
         order = data["orders"][key]
         plan = _compile(order["config"], catalog, design_dir)

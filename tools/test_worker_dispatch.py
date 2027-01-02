@@ -1023,16 +1023,112 @@ class WorkerDispatch(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already started"):
             dispatch.ready(job)
 
-    def test_stop_guidance_needs_a_known_reason(self):
-        self.send()
+    def test_status_distinguishes_peer_from_unknown_after_start(self):
+        self.begin()
         dispatch = wd.Dispatch(self.host)
         job = dispatch.job(OP)
-        with dispatch._tx() as (db, _, _):
-            for reason in ("request disabled", "request expired", "unknown fault", "invalid live request"):
+        check = dispatch.observe(job)
+        with dispatch._tx() as (db, host, _):
+            with patch.object(wd.dev, "prepare", side_effect=ValueError("assignment other generation 2: invalid phase")):
+                failed = host._process(OP, starting=False)
+                self.assertIn("reconcile the named assignment", dispatch.blocked(db, job, failed))
+            for prefix in ("changed development assignment: ", "restore the request: ",
+                           "reconcile development assignment: ", ""):
                 def fail(db, job):
+                    raise ValueError(prefix + "assignment other generation 2: invalid phase")
+
+                self.assertIn("reconcile the named assignment", dispatch.blocked(db, job, fail))
+            for reason in ("request disabled", "request expired", "request removed", "superseded by a newer order"):
+                def unknown(db, job):
                     raise ValueError(reason)
-                why = dispatch.blocked(db, job, fail)
-                self.assertEqual("stop the work" in why, reason in ("request disabled", "request expired"))
+
+                self.assertIn("verify whether", dispatch.blocked(db, job, unknown))
+            other = dict(job, operation="other", phase="bogus")
+            db.execute("INSERT INTO gui_jobs VALUES (?, 'other', 1, 'other-booking', ?)",
+                       (host.scope, json.dumps(other)))
+            self.assertIn("reconcile the named assignment (assignment other generation 1",
+                          dispatch.blocked(db, job, check))
+
+    def test_request_problem_preserves_decision_and_reason(self):
+        job = {"brief": {"request": "A", "scope": "v1"}}
+        live = {"snapshot": {"run": "v1"}, "enabled": False, "expires": 12}
+        data = {"live": {"A": live}, "board": {"tasks": [{"id": "A"}]}, "orders": {"A": {}}}
+        self.assertEqual(wd.dev.request_problem(data, job, 11), ("dead", "request disabled"))
+        live["enabled"] = True
+        self.assertEqual(wd.dev.request_problem(data, job, 12), ("dead", "request expired"))
+        live["snapshot"]["run"] = "v2"
+        self.assertEqual(wd.dev.request_problem(data, job, 11), ("dead", "superseded by a newer order"))
+        data = {"live": {}, "board": {"tasks": []}, "orders": {}}
+        self.assertEqual(wd.dev.request_problem(data, job, 11), ("dead", "request removed"))
+
+    def test_status_guidance_by_phase(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        for phase in ("offered", "acknowledged", "unsent", "sent", "submitted"):
+            if phase == "acknowledged":
+                session = dispatch.session(self.supervisor(), "dev")
+                session.ack(session.listen()[0]["seq"])
+            elif phase == "unsent":
+                run = self.ok(*self.reply("start", self.ack(), "m-start"))["run"]
+            elif phase == "sent":
+                self.ok("sending", OP)
+                self.ok("sent", OP, "--ticket", self.run_ticket, "--message", "m-run")
+            elif phase == "submitted":
+                head = self.commit()
+                with patch.object(wd.Supervisor, "confirm", side_effect=OSError("interrupted")):
+                    self.refused("interrupted", *self.reply("result", self.done(run, head), "m-result"))
+            original = json.loads(self.control.read_bytes())
+            for case in ("normal", "disabled", "expired", "removed", "new", "revoked", "replaced",
+                         "withdrawn", "changed", "build", "peer", "same", "unknown"):
+                with self.subTest(phase=phase, case=case):
+                    data = deepcopy(original)
+                    live = data["live"]["A"]
+                    if case == "disabled":
+                        live["enabled"] = False
+                    elif case == "expired":
+                        live["expires"] = self.now - 1
+                    elif case == "removed":
+                        data["board"]["tasks"].clear()
+                        del data["orders"]["A"], data["live"]["A"]
+                    elif case == "new":
+                        live["snapshot"]["run"] = "process:other"
+                    elif case == "revoked":
+                        del live["grants"]["build"]
+                    elif case == "replaced":
+                        live["grants"]["build"]["operation"] = "other"
+                    elif case == "withdrawn":
+                        self.edited(lambda c: c["permits"].pop(OP))
+                    elif case == "changed":
+                        self.edited(lambda c: c["permits"][OP].update(question="different"))
+                    elif case == "build":
+                        live["accepted_head"] = self.parent  # Untrusted input cannot supersede a received build.
+                    elif case == "unknown":
+                        del data["orders"]["A"]
+                    elif case in ("peer", "same"):
+                        with dispatch._tx() as (db, host, _):
+                            job = wd._load(db, host.scope, OP)
+                            brief = dict(job["brief"], request="B" if case == "peer" else "A")
+                            other = dict(job, operation="other", brief=brief, phase="bogus")
+                            db.execute("INSERT INTO gui_jobs VALUES (?, 'other', 1, 'other-booking', ?)",
+                                       (host.scope, json.dumps(other)))
+                    self.write("control.json", data)
+                    try:
+                        row = next(r for r in wd.Dispatch(self.host).status() if r["operation"] == OP)
+                        why = row["next"]
+                        if case in ("normal", "build"):
+                            self.assertNotIn("stop the work", why)
+                        elif case in ("peer", "same"):
+                            self.assertIn("reconcile the named assignment (assignment other generation 1", why)
+                        elif case == "unknown":
+                            self.assertNotIn("stop the work", why)
+                        else:
+                            self.assertIn("restore it, or stop the work", why)
+                    finally:
+                        self.write("control.json", original)
+                        self.write("host.json", self.config)
+                        if case in ("peer", "same"):
+                            with dispatch._tx() as (db, _, _):
+                                db.execute("DELETE FROM gui_jobs WHERE operation='other'")
 
     def test_status_names_broken_peer_during_work_and_submission(self):
         self.send()

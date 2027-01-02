@@ -701,7 +701,7 @@ def _parse_strict_iso(value, field):
         raise ValueError(f"invalid {field}") from None
 
 
-def _validate_started_at(row):
+def validate_started_at(row):
     if not isinstance(row, dict):
         raise ValueError("invalid record")
     started = _parse_strict_iso(row["started_at"], "started_at")
@@ -718,7 +718,7 @@ def duration_seconds(row):
     if not isinstance(row, dict) or "started_at" not in row or "at" not in row:
         return None
     try:
-        return _validate_started_at(row)
+        return validate_started_at(row)
     except ValueError:
         return None
 
@@ -727,7 +727,7 @@ def append(root, pr, row):
     if not isinstance(row, dict) or type(row.get("pr")) is not int or row["pr"] != pr:
         raise ValueError("wrong PR")
     if "started_at" in row:
-        _validate_started_at(row)
+        validate_started_at(row)
     if _row_has_markdown(row):
         validate_markdown_row(row, root=None, writing=True)
         validate_markdown_row(row, root=root, writing=True)

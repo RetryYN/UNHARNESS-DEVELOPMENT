@@ -5,7 +5,9 @@ import re
 import subprocess
 import sys
 import unittest
+from collections import UserDict, UserList
 from pathlib import Path
+from types import MappingProxyType
 
 import flow_diagnosis
 from diagnosis import diagnose
@@ -148,22 +150,32 @@ class At43Comparison(unittest.TestCase):
                 with self.subTest(pair=pair):
                     self.assertEqual(self.compare(*pair), HELD)
 
-    def test_condition_of_another_type_is_held(self):
-        before, after = self.record("none"), self.record("both")
-        demand = after["conditions"]["demand_mb_per_second"]
-        cases = [("buffer_mb_per_queue", v) for v in (2.0, "2", [2])]
-        cases += [(k, v) for k in ("link_mb_s", "receiver_mb_s") for v in (2.0, "2", [2], {})]
-        cases += [("demand_mb_per_second", v) for v in
-                  ([float(d) for d in demand], [*demand[:4], False, False], tuple(demand), "222200")]
+    def test_condition_of_another_type_or_size_is_held(self):
+        pair = [self.record("none"), self.record("both")]
+        demand = pair[0]["conditions"]["demand_mb_per_second"]
+        # repr() refuses an integer this large, and hides the type of a UserList.
+        scalars = [2.0, 1.0, True, "2", [2], {}, 0, -2, 10 ** 4300]
+        cases = [(key, value) for key in ("buffer_mb_per_queue", "link_mb_s", "receiver_mb_s") for value in scalars]
+        cases += [("demand_mb_per_second", value) for value in (
+            [*map(float, demand)], [*demand[:4], False, False], [*demand[:3], 2.0, 0, 0], tuple(demand),
+            UserList(demand), "222200", [*demand, 0], demand[:-1], [], [*demand[:5], 10 ** 4300], 10 ** 4300)]
         for key, value in cases:
-            with self.subTest(key=key, value=value):
-                changed = {**after, "conditions": {**after["conditions"], key: value}}
-                self.assertEqual(self.compare(before, changed), HELD)
-        for key in ("link_mb_s", "receiver_mb_s"):
-            for value in (1.0, True):
-                with self.subTest(before=key, value=value):
-                    changed = {**before, "conditions": {**before["conditions"], key: value}}
-                    self.assertEqual(self.compare(changed, after), HELD)
+            for side in (0, 1):
+                changed = [*pair]
+                changed[side] = {**pair[side], "conditions": {**pair[side]["conditions"], key: value}}
+                # Name the type only: a subtest prints its parameters, and this value may be too large.
+                with self.subTest(key=key, side=side, type=type(value).__name__):
+                    self.assertEqual(self.compare(*changed), HELD)
+
+    def test_any_mapping_is_read_like_a_dict(self):
+        before, after = self.record("none"), self.record("both")
+        expected = self.compare(before, after)
+        self.assertEqual(expected["dropped_mb"], "improved")
+        for wrap in (UserDict, MappingProxyType):
+            for wrapped in (wrap(after), {**after, "conditions": wrap(after["conditions"])},
+                            {**after, "observed": wrap(after["observed"])}):
+                with self.subTest(wrap=wrap.__name__):
+                    self.assertEqual(self.compare(before, wrapped), expected)
 
     def test_damaged_value_holds_only_its_effect(self):
         complete = self.compare(self.record("none"), self.record("both"))
@@ -173,9 +185,10 @@ class At43Comparison(unittest.TestCase):
                     with self.subTest(field=field, value=value, sides=sides):
                         result = self.compare(self.record("none", **sides[0]), self.record("both", **sides[1]))
                         self.assertEqual(result, {**complete, field: "hold:missing"})
-        # JSON integers have no size limit, so a large one must not overflow.
-        huge = self.compare(self.record("none"), self.record("both", dropped_mb=10 ** 400))
-        self.assertEqual(huge["dropped_mb"], "worsened")
+        # An integer beyond the float range is still a finite number and must not overflow.
+        for size in (400, 4300):
+            huge = self.compare(self.record("none"), self.record("both", dropped_mb=10 ** size))
+            self.assertEqual(huge["dropped_mb"], "worsened")
 
     def test_damaged_container_is_held(self):
         before, after = self.record("none"), self.record("both")

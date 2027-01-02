@@ -5,6 +5,7 @@ All inputs are synthetic. A virtual change is a forecast, never new evidence.
 """
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from diagnosis import contrast, diagnose
@@ -53,6 +54,15 @@ def _compare(link, receiver):
     return plans, series
 
 
+def _same(value, expected):
+    """Equal in type and value, item by item. == alone takes 2.0 and True for 2 and 1."""
+    if type(value) is not type(expected):
+        return False
+    if isinstance(expected, (list, tuple)):
+        return len(value) == len(expected) and all(map(_same, value, expected))
+    return value == expected
+
+
 def compare_at43(before, after):
     """Compare each AT-43 effect. This is never an acceptance verdict.
 
@@ -62,16 +72,16 @@ def compare_at43(before, after):
     a finite number of zero or more.
     """
     def table(value):
-        return value if isinstance(value, dict) else {}
+        return value if isinstance(value, Mapping) else {}
 
     def observed(record, rates):
         record = table(record)
         given = table(record.get("conditions"))
-        # repr() keeps 2, 2.0 and True apart, which == does not.
-        current = (record.get("acceptance") == "AT-43"
-                   and repr(given.get("demand_mb_per_second")) == repr(DEMAND)
-                   and repr(given.get("buffer_mb_per_queue")) == repr(BUFFER_MB)
-                   and repr((given.get("link_mb_s"), given.get("receiver_mb_s"))) in map(repr, rates))
+        pair = (given.get("link_mb_s"), given.get("receiver_mb_s"))
+        current = (_same(record.get("acceptance"), "AT-43")
+                   and _same(given.get("demand_mb_per_second"), DEMAND)
+                   and _same(given.get("buffer_mb_per_queue"), BUFFER_MB)
+                   and any(_same(pair, rate) for rate in rates))
         values = table(record.get("observed")) if current else {}
         return {key: value for key, value in values.items()
                 if type(value) in (int, float) and 0 <= value < float("inf")}

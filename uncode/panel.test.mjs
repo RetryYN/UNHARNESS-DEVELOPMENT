@@ -8,14 +8,14 @@ const key = {environmentId:"east", threadId:"same", projectId:"demo"};
 const row = {environmentId:"east", id:"same", projectId:"demo", title:"sensitive",
   updatedAt:"2026-01-01T00:00:00Z", latestRun:{runId:"secret", status:"running"}};
 const twin = {...row, environmentId:"west"};
-function fixture(t, options) {
+function fixture(t, options, ownerDocument) {
   const elements = {};
   const root = {querySelector: name => elements[name] ??= {hidden:true, scrollTop:0,
     toggleAttribute(_, flag) { this.open = flag; },
     showModal() { this.open = true; },
     close() { this.open = false; this.onclose?.(); }, focus() { root.activeElement = this; },
     querySelector: name => root.querySelector(name), replaceChildren() { this.innerHTML = ""; }}};
-  const host = {append() {}, attachShadow: () => root, remove() { this.removed = true; }};
+  const host = {ownerDocument, append() {}, attachShadow: () => root, remove() { this.removed = true; }};
   globalThis.document = {createElement: () => host};
   t.after(() => delete globalThis.document);
   const panel = mountPanel(host, key, options);
@@ -169,7 +169,7 @@ test("scope survives reordering and never falls back to another shell", () => {
   assert.equal(project(key, [row,row]), null);
 });
 
-function asking(t, patch) {
+function asking(t, patch, tripFor) {
   t.mock.timers.enable({apis:["Date","setTimeout"], now:Date.parse(row.updatedAt)});
   const grant = {...key, runId:"secret", contract:"local", actor:"owner", owner:"owner", device:"one",
     generation:1, authorized:true, expiresAt:Date.now()+60000, open:true, kind:"user_input",
@@ -181,7 +181,7 @@ function asking(t, patch) {
       const {environmentId, input:{threadId,requestId,commandId}} = command;
       return {environmentId,threadId,requestId,commandId,accepted:true};
     }});
-  const f = fixture(t,{replies});
+  const f = fixture(t,{replies,tripFor});
   f.panel.update([row],true);
   f.elements["#launch"].onclick();
   f.select();
@@ -253,4 +253,198 @@ test("a question that is blank or not text is refused by both sides and leaves t
     // Only the question may carry outer spaces. The names of the work stay strict.
     assert.throws(() => board({title:typeof blank === "string" ? blank+" x" : blank}),/title: expected text/);
   }
+});
+
+test("only a fresh host comparison of this run and revision can attest a return", t => {
+  const now = Date.parse(row.updatedAt);
+  t.mock.timers.enable({apis:["Date","setTimeout"], now});
+  let override = {}, reads = 0;
+  const {panel,elements,content} = fixture(t,{tripFor:b => {
+    reads++;
+    if (override === null) throw Error("private");
+    return {...b,checkedAt:now,expiresAt:now+100,revisionChecked:true,outcome:"same",...override};
+  }});
+  panel.update([row],true);
+  elements["#launch"].onclick();
+  const trip = elements["#trip"];
+  assert.equal(trip.textContent,"選択中の実行と版は離れる前の元画面と同じです");
+  assert.doesNotMatch(content.innerHTML,/secret/);
+  t.mock.timers.tick(100);
+  assert.equal(trip.textContent,"実行と版を確認できません");
+  for (const bad of [null,{runId:"other"},{projectId:"other"},{environmentId:"other"},{threadId:"other"},
+    {updatedAt:"old"},{revisionChecked:1},{checkedAt:now+101},{checkedAt:now-60001},{expiresAt:"later"},{outcome:true}]) {
+    override = bad && {expiresAt:now+200,...bad};
+    panel.update([row],true);
+    assert.equal(trip.textContent,"実行と版を確認できません");
+  }
+  override = {outcome:"changed",expiresAt:now+200};
+  panel.update([row],true);
+  assert.equal(trip.textContent,"離れる前の元画面から実行または版が変わりました");
+  const before = reads;
+  panel.update([],false);
+  assert.equal(trip.textContent,"");
+  panel.update([{...row,projectId:"other"}],true);
+  assert.equal(reads,before);
+  panel.revoke();
+});
+
+test("trip updates and reconnect do not submit or erase the current draft", t => {
+  let outcome = "same";
+  const f = asking(t,{},b => ({...b,outcome,revisionChecked:true,checkedAt:Date.now(),expiresAt:Date.now()+500}));
+  f.elements.textarea.value = "draft";
+  f.panel.update([],false);
+  outcome = "changed";
+  f.panel.update([row],true);
+  f.select();
+  assert.equal(f.elements["#trip"].textContent,"離れる前の元画面から実行または版が変わりました");
+  assert.equal(f.elements.textarea.value,"draft");
+  assert.deepEqual(f.sent,[]);
+  f.panel.revoke();
+});
+
+test("switching runs suspends comparison until explicit selection, even across reconnect", t => {
+  const now = Date.parse(row.updatedAt);
+  t.mock.timers.enable({apis:["Date","setTimeout"],now});
+  const next = {...row,latestRun:{...row.latestRun,runId:"next"}};
+  let nested = false;
+  const {panel,elements,select} = fixture(t,{tripFor:b => {
+    if (nested) panel.update([row],true);
+    return {...b,checkedAt:now,expiresAt:now+200,revisionChecked:true,outcome:"same"};
+  }});
+  panel.update([row],true);
+  elements["#launch"].onclick();
+  select();
+  const trip = elements["#trip"];
+  panel.update([next],true);
+  assert.match(trip.textContent,/保留/);
+  panel.update([],false);
+  panel.update([next],true);
+  assert.match(trip.textContent,/保留/);
+  assert.equal(elements["#notice"].hidden,false);
+  select();
+  assert.equal(elements["#notice"].hidden,true);
+  assert.match(trip.textContent,/元画面と同じ/);
+  nested = true;
+  panel.update([next],true);
+  assert.match(trip.textContent,/保留/);
+  panel.revoke();
+});
+
+test("comparison checks shell time independently from the 60 second limit", t => {
+  const now = Date.parse(row.updatedAt)+100000;
+  t.mock.timers.enable({apis:["Date","setTimeout"],now});
+  let checkedAt = now-60000;
+  const {panel,elements} = fixture(t,{tripFor:b => ({...b,checkedAt,
+    expiresAt:now+100000,revisionChecked:true,outcome:"same"})});
+  panel.update([row],true);
+  elements["#launch"].onclick();
+  const trip = elements["#trip"];
+  assert.equal(trip.hidden,false);
+  assert.match(trip.textContent,/元画面と同じ/);
+  t.mock.timers.tick(1);
+  assert.match(trip.textContent,/確認できません/);
+  checkedAt = now-1;
+  panel.update([{...row,updatedAt:new Date(now).toISOString()}],true);
+  assert.match(trip.textContent,/確認できません/);
+  checkedAt = now-0.5;
+  panel.update([row],true);
+  assert.match(trip.textContent,/確認できません/);
+  panel.revoke();
+  assert.equal(trip.hidden,true);
+  assert.equal(trip.textContent,"");
+});
+
+test("departure comparison and switch notice agree across 140 transitions", t => {
+  const now = Date.parse(row.updatedAt);
+  t.mock.timers.enable({apis:["Date","setTimeout"],now});
+  const next = {...row,latestRun:{...row.latestRun,runId:"B"}};
+  for (const path of ["stay","switch","back","remount","select"])
+  for (const outcome of ["same","changed","unknown","expired","nested","error","promise"])
+  for (const state of ["open","reconnect","resume","lost"]) {
+    const label = [path,outcome,state].join("/");
+    let armed = false, calls = 0, resume, baseline;
+    const page = {addEventListener(name,fn) { resume = fn; },
+      removeEventListener(name,fn) { if (resume === fn) resume = null; }};
+    let current = row;
+    function host(b,origin) {
+      baseline = origin;
+      if (armed) {
+        calls++;
+        if (outcome === "nested") f.panel.update([current === row ? next : row],true);
+        if (outcome === "error") throw Error("private");
+        if (outcome === "promise") return Promise.reject(Error("private"));
+      }
+      return {...b,revisionChecked:true,checkedAt:now,expiresAt:now+(armed && outcome === "expired" ? 0 : 10),
+        outcome:armed && ["same","changed","unknown"].includes(outcome) ? outcome : "same"};
+    }
+    function mount() {
+      const view = fixture(t,{tripFor:host},page);
+      view.panel.update([row],true);
+      view.elements["#launch"].onclick();
+      return view;
+    }
+    let f = mount();
+    if (path === "remount") {
+      f.panel.revoke();
+      assert.equal(resume,null);
+      f = mount();
+    }
+    if (["switch","back","select"].includes(path)) {
+      current = next;
+      f.panel.update([current],true);
+      if (path === "back") { current = row; f.panel.update([row],true); }
+      if (path === "select") f.select();
+    }
+    const trip = f.elements["#trip"], notice = f.elements["#notice"];
+    if (state === "reconnect") f.panel.update([],false);
+    if (state === "resume") {
+      page.hidden = true;
+      resume();
+      assert.doesNotMatch(trip.textContent,/同じ/,label);
+      page.hidden = false;
+    }
+    armed = true;
+    if (state === "lost") f.panel.revoke();
+    else if (state === "resume") resume();
+    else f.panel.update([current],true);
+    assert.equal(baseline,"before_departure",label);
+    if (state === "lost") {
+      assert.equal(f.host.removed,true,label);
+      assert.equal(trip.textContent,"",label);
+      assert.equal(calls,0,label);
+    } else {
+      const pending = path === "switch" || path === "back" || outcome === "nested";
+      assert.equal(!notice.hidden,pending,label);
+      assert.match(trip.textContent,pending ? /保留/ : outcome === "same" ? /元画面と同じ/ :
+        outcome === "changed" ? /変わりました/ : /確認できません/,label);
+      assert.doesNotMatch(trip.textContent,/private|secret/,label);
+    }
+    f.panel.revoke();
+  }
+});
+
+test("a one millisecond record expires without triggering a polling loop", t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.parse(row.updatedAt)});
+  let calls = 0;
+  const f = fixture(t,{tripFor:b => {
+    calls++;
+    return {...b,checkedAt:Date.now(),expiresAt:Date.now()+1,outcome:"same",revisionChecked:true};
+  }});
+  f.panel.update([row],true);
+  f.elements["#launch"].onclick();
+  const initial = calls;
+  t.mock.timers.tick(1);
+  assert.match(f.elements["#trip"].textContent,/確認できません/);
+  assert.equal(calls,initial);
+  f.panel.revoke();
+});
+
+test("without a run there is no host comparison", t => {
+  t.mock.timers.enable({apis:["Date","setTimeout"],now:Date.parse(row.updatedAt)});
+  let calls = 0;
+  const f = fixture(t,{tripFor:() => calls++});
+  f.panel.update([{...row,latestRun:null}],true);
+  assert.equal(calls,0);
+  assert.match(f.elements["#trip"].textContent,/確認できません/);
+  f.panel.revoke();
 });

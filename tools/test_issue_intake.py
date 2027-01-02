@@ -1987,6 +1987,24 @@ class Integration(unittest.TestCase):
         self.report["workflow_drift"] = []
         self.assertNotIn("workflow_drift", self.result())
 
+        # 5. Stale report (report.base != snapshot.base) ignores report workflow_drift (L8).
+        self.setUp()
+        self.report["base"] = "f" * 40
+        self.report["workflow_drift"] = [dict(scope="base", path=".github/workflows/design.yml", reason="blob mismatch")]
+        self.assertNotIn("workflow_drift", self.result())
+
+        # 6. kind="workflow_drift" without matching pr_drift does NOT suppress generic check wait (L8).
+        self.setUp()
+        drift_only_note = dict(who="進行役", do="ワークフロー定義が照合済みの版と不一致", resume="照合版を更新", kind="workflow_drift")
+        self.record.update(
+            ready=False,
+            checks=[dict(name="design", state="failed", ci=dict(state="failed"))],
+            required_checks=["design"],
+            next=[drift_only_note],
+        )
+        row = self.result()["pulls"][0]
+        self.assertIn(dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"), row["next"])
+
 
 if __name__ == "__main__":
     unittest.main()

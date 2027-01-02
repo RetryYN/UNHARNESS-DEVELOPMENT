@@ -137,7 +137,8 @@ class Render(unittest.TestCase):
                 self.assertIn("うち合流可 1件", text)
 
         for malformed_val in ("bad", "", 123, True, ["bad"], [dict(scope="head", pr=None, path="")],
-                              [dict(scope="base", path=None)]):
+                              [dict(scope="base", path=None)],
+                              [dict(scope="unknown", pr=7, path=".github/ci.py")]):
             with self.subTest(malformed=malformed_val):
                 malformed = render(intake(workflow_drift=malformed_val))
                 self.assertIn("- 警告: ワークフロー定義が照合済みの版と不一致（", malformed)

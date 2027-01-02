@@ -292,12 +292,12 @@ def change(tree, found):
         return [found[job["id"]]["state"] for job in slow]
 
     def test_slow_files_and_starts_change_no_other_job(self):
-        """Each of three jobs is slow at another step."""
+        """Each of three jobs is slow at another step. The others are received before that step ends."""
         start, put, received, steps, seen = subprocess.Popen, trial_run.put, trial_run.received, threading.local(), []
         def slow(step, folder):
             if folder == trial_run.name("job", step):
-                seen.append(step)
                 time.sleep(4)
+                seen.append((step, [self.runs.jobs[id].done() for id in ("late", "good", "next")]))
         def slow_put(path, data):
             steps.folder = Path(path).parent.name  # The same thread starts its host.
             slow("request", steps.folder)
@@ -311,7 +311,8 @@ def change(tree, found):
         with mock.patch.multiple(trial_run, put=slow_put, received=slow_received), \
                 mock.patch.object(subprocess, "Popen", slow_start):
             states = self.delayed(*(self.job(step, ["say", "answer"]) for step in ("request", "start", "result")))
-        self.assertEqual((states, sorted(seen)), (["answered"] * 3, ["request", "result", "start"]))
+        self.assertEqual(states, ["answered"] * 3)
+        self.assertEqual(sorted(seen), [(step, [True] * 3) for step in ("request", "result", "start")])
 
     def test_slow_judging_changes_no_other_job(self):
         """A long output and many rules, without any fault."""

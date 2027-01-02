@@ -522,6 +522,35 @@ class Relay(unittest.TestCase):
     def test_request_refusal_start_1000000(self):
         self.check_request_refusal("start", 1000000)
 
+    def check_retry_expiry(self, send, acknowledged):
+        self.offer()
+        worker = self.ui["ag"]
+        seq = worker.listen()[0]["seq"]
+        if acknowledged:
+            worker.ack(seq)
+        retry = (lambda: self.source.send("one", 1)) if send else (lambda: worker.ack(seq))
+        self.now = 600
+        self.assertEqual(retry(), "acknowledged" if acknowledged else "offered")
+        with transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT * FROM gui_start_checks").fetchall())
+        self.now = 610
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            retry()
+        self.now = 599
+        worker = Session(self.reopen(), worker.peer)
+        worker.ack(seq)
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            worker.start("one", 1, "tree1", "q1")
+
+    def test_retry_expiry_send_offered(self):
+        self.check_retry_expiry(True, False)
+
+    def test_retry_expiry_send_acknowledged(self):
+        self.check_retry_expiry(True, True)
+
+    def test_retry_expiry_ack_acknowledged(self):
+        self.check_retry_expiry(False, True)
+
     def test_pre_issue_refusal_is_not_an_expiry(self):
         self.offer(defer=True)
         self.now = 10

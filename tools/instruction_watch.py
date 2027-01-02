@@ -26,6 +26,7 @@ EVENTS = ("noticed", "removed", "received", "dismissed", "conflicted")
 # Covers a patrol or two at the same moment. A change that keeps coming can wait for the next patrol.
 ATTEMPTS = 3
 UNKNOWN = "不明"
+NO_INSTRUCTION = "なし"
 # Date, time with seconds and its fraction, then Z or an offset in hours and minutes.
 EXACT = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})[Tt ](?:[0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{6})"
                    r"(?:[.,]([0-9]+))?(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)")
@@ -369,7 +370,7 @@ class Watch:
             self._log(db, "listed", None, waits)
 
     def _receive(self, item, order, tasks):
-        """Whether the answer was taken. A repeat, or a conflict with another one, is not."""
+        """Return 'received' or 'dismissed' when recorded, or None for a repeat or conflict."""
         ref = item["reference"]
         with transaction(self.path) as db:
             row = db.execute("SELECT * FROM refs WHERE ref=?", (ref,)).fetchone()
@@ -381,14 +382,14 @@ class Watch:
             check_order(order, dict(item, current=row["current"]), tasks, change, known["numbers"], adopted)
             new = answer(order)
             if any(new == old and order["observation"] < until for old, until in known["told"]):
-                return False
+                return None
             # A conflict moves the number but not the text. An answer that nobody has weighed yet still
             # counts, even after a new check, because it can withdraw work that would otherwise go on.
             if row["handled"] == seen or order["observation"] < seen:
                 # A new observation number, so none of the answers can settle it by being sent again.
                 again = self._log(db, "conflicted", ref, dict(answers=[*(known["answers"] or [known["last"]]), new]))
                 db.execute("UPDATE refs SET seen=? WHERE ref=?", (again, ref))
-                return False
+                return None
             if "dismiss" in new:
                 # Dropping a withdrawal or a priority would bring back what it had replaced.
                 require(not change, "already received: state its priorities and decisions again")
@@ -396,10 +397,11 @@ class Watch:
                 # Work that left the list can come back, so it counts too.
                 left = sorted((task, key or "priority") for task, key in named(change or {}) - named(new))
                 require(not left, f"{'、'.join(f'{task} ({key})' for task, key in left)}: state it again")
+            kind = "dismissed" if "dismiss" in new else "received"
             db.execute("UPDATE refs SET handled=? WHERE ref=?", (seen, ref))
-            self._log(db, "dismissed" if "dismiss" in new else "received", ref,
+            self._log(db, kind, ref,
                       dict(new, version=item["version"], observation=seen, issued=item["issued"]))
-        return True
+        return kind
 
     def _events(self, db):
         return [dict(r, data=json.loads(r["data"])) for r in db.execute(
@@ -544,7 +546,7 @@ class Watch:
         and scope that the host checked against that exact reference, version and observation.
         `again` names references with an answer at hand, to compare it with one already recorded."""
         tasks, loaded = validate(board), self._loaded(begun)
-        result, refused = dict(unavailable={}, received=[], waiting={}, unverified=[]), {}
+        result, refused = dict(unavailable={}, received=[], dismissed=[], waiting={}, unverified=[]), {}
         asked = set()  # From an account outside the list, named by `again` with nothing left to handle.
         for url in self.sources:
             try:
@@ -564,8 +566,8 @@ class Watch:
                 try:
                     order = confirm(dict(item))
                     require(order is None or board["tasks"] is not None, "not taken without the work list")
-                    if order is not None and self._receive(item, order, tasks):
-                        result["received"].append(ref)
+                    if order is not None and (kind := self._receive(item, order, tasks)):
+                        result[kind].append(ref)
                 except INVALID as exc:
                     refused[ref] = dict(author=item["author"], issued=item["issued"], reason=f"{type(exc).__name__}: {exc}")
         plan, refs = self._plan(board, free, trigger, running, begun, loaded)
@@ -603,7 +605,8 @@ class Watch:
     def report(self):
         """Times in ms for each received instruction. A step that was not observed stays null.
 
-        One start counts for one receipt. One that cannot be tied to a single receipt is in `unlinked`."""
+        One start counts for one receipt. One that cannot be tied to a single receipt is in `unlinked`
+        (`不明` when ambiguous, `なし` when no instruction was in force)."""
         with transaction(self.path) as db:
             mode = db.execute("SELECT mode FROM settings").fetchone()[0]
             rows = [dict(r, data=json.loads(r["data"])) for r in db.execute("SELECT * FROM log ORDER BY seq")]
@@ -628,9 +631,10 @@ class Watch:
             near = [v[2:] for v in views if v[1] < at][-1:] + [v[2:] for v in views if v[1] == at]
             owners = {owner(task, *view) for view in near}
             seq = owners.pop() if len(owners) == 1 else UNKNOWN
-            if seq == UNKNOWN:
-                unlinked.append(dict(operation=operation, task=task, started=at, instruction=UNKNOWN))
-            elif seq is not None and work[seq][task]["started"] is None:
+            if seq in (None, UNKNOWN):
+                unlinked.append(dict(operation=operation, task=task, started=at,
+                                     instruction=NO_INSTRUCTION if seq is None else UNKNOWN))
+            elif work[seq][task]["started"] is None:
                 work[seq][task].update(started=at, started_display=str(at),
                                        receipt_to_start_ms=at - at_receipt[seq])
         switched = {}

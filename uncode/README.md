@@ -269,6 +269,9 @@ const report = reconcileTrip(display, before, after);
 
 実ホスト側で権限を確認し、元画面の実行と版を現在のものに照合できる場合に限り、
 Uncode に安定した同期関数 tripFor を渡します。標準の組込みでは未指定です。
+比較の起点はホストが元画面で記録した実行と版です。実行切替後は再選択まで照合を保留し、再選択後も元画面の記録と比較します。
+ブラウザの Date.now() と同じ時計を使い、記録の変更・失効・到着時には概要も再通知してください。通知がない場合は次の画面更新、再選択、期限到達まで再照会しません。
+関数内で画面を更新せず、Promise を返さず、短周期の照会を避けるため十分な有効期間を確保します。
 引数の environmentId、projectId、threadId、runId、updatedAt と同じ対象を照合した記録を返します。
 記録はこれらの値と revisionChecked（版も検証した場合だけ true）、outcome（same、changed、unknown）、
 checkedAt と expiresAt（Unix 時刻の整数ミリ秒）を持ちます。概要更新より前、未来、60秒超過、失効時刻以降の結果は使いません。

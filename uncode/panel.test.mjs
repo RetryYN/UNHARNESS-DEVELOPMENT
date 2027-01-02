@@ -267,7 +267,7 @@ test("only a fresh host comparison of this run and revision can attest a return"
   panel.update([row],true);
   elements["#launch"].onclick();
   const trip = elements["#trip"];
-  assert.equal(trip.textContent,"実行と版は同じです");
+  assert.equal(trip.textContent,"選択中の実行と版は元画面と同じです");
   assert.doesNotMatch(content.innerHTML,/secret/);
   t.mock.timers.tick(100);
   assert.equal(trip.textContent,"実行と版を確認できません");
@@ -300,4 +300,56 @@ test("trip updates and reconnect do not submit or erase the current draft", t =>
   assert.equal(f.elements.textarea.value,"draft");
   assert.deepEqual(f.sent,[]);
   f.panel.revoke();
+});
+
+test("switching runs suspends comparison until explicit selection, even across reconnect", t => {
+  const now = Date.parse(row.updatedAt);
+  t.mock.timers.enable({apis:["Date","setTimeout"],now});
+  const next = {...row,latestRun:{...row.latestRun,runId:"next"}};
+  let nested = false;
+  const {panel,elements,select} = fixture(t,{tripFor:b => {
+    if (nested) panel.update([row],true);
+    return {...b,checkedAt:now,expiresAt:now+200,revisionChecked:true,outcome:"same"};
+  }});
+  panel.update([row],true);
+  elements["#launch"].onclick();
+  select();
+  const trip = elements["#trip"];
+  panel.update([next],true);
+  assert.match(trip.textContent,/保留/);
+  panel.update([],false);
+  panel.update([next],true);
+  assert.match(trip.textContent,/保留/);
+  assert.equal(elements["#notice"].hidden,false);
+  select();
+  assert.equal(elements["#notice"].hidden,true);
+  assert.match(trip.textContent,/元画面と同じ/);
+  nested = true;
+  panel.update([next],true);
+  assert.match(trip.textContent,/保留/);
+  panel.revoke();
+});
+
+test("comparison checks shell time independently from the 60 second limit", t => {
+  const now = Date.parse(row.updatedAt)+100000;
+  t.mock.timers.enable({apis:["Date","setTimeout"],now});
+  let checkedAt = now-60000;
+  const {panel,elements} = fixture(t,{tripFor:b => ({...b,checkedAt,
+    expiresAt:now+100000,revisionChecked:true,outcome:"same"})});
+  panel.update([row],true);
+  elements["#launch"].onclick();
+  const trip = elements["#trip"];
+  assert.equal(trip.hidden,false);
+  assert.match(trip.textContent,/元画面と同じ/);
+  t.mock.timers.tick(1);
+  assert.match(trip.textContent,/確認できません/);
+  checkedAt = now-1;
+  panel.update([{...row,updatedAt:new Date(now).toISOString()}],true);
+  assert.match(trip.textContent,/確認できません/);
+  checkedAt = now-0.5;
+  panel.update([row],true);
+  assert.match(trip.textContent,/確認できません/);
+  panel.revoke();
+  assert.equal(trip.hidden,true);
+  assert.equal(trip.textContent,"");
 });

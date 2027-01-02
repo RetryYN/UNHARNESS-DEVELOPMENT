@@ -72,25 +72,40 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
   let detail = false, revoked = false, run, changed = false, last;
   let observed, timer;
   const trip = tripFor === undefined ? null : root.querySelector("#trip");
+  let comparing = false;
   function showTrip() {
     if (!trip) return Infinity;
     trip.hidden = false;
-    trip.textContent = "実行と版を確認できません";
-    if (typeof run !== "string" || !run.trim() || !validStamp()) return Infinity;
+    const snapshot = observed;
+    const display = text => {
+      if (snapshot === observed && trip.textContent !== text) trip.textContent = text;
+    };
+    if (changed) {
+      display("実行が切り替わったため照合を保留しています");
+      return Infinity;
+    }
+    let message = "実行と版を確認できません";
+    if (comparing) { display(message); return Infinity; }
+    comparing = true;
     try {
+      if (typeof run !== "string" || !run.trim() || !validStamp()) return Infinity;
       const binding = Object.freeze({...key,runId:run,updatedAt:observed.updatedAt});
       const result = tripFor(binding);
+      if (result instanceof Promise) { result.catch(() => {}); return Infinity; }
       const {checkedAt,expiresAt,outcome,revisionChecked} = result;
       const now = Date.now();
       if (!Object.keys(binding).every(k => result[k] === binding[k]) || revisionChecked !== true ||
           !Number.isSafeInteger(checkedAt) || !Number.isSafeInteger(expiresAt) ||
           checkedAt < observed.stamp || checkedAt > now || now >= expiresAt ||
           now - checkedAt > staleSeconds * 1000) return Infinity;
-      if (outcome === "same") trip.textContent = "実行と版は同じです";
-      else if (outcome === "changed") trip.textContent = "実行または版が変わりました";
+      if (outcome === "same") message = "選択中の実行と版は元画面と同じです";
+      else if (outcome === "changed") message = "実行または版が変わりました";
       return Math.min(expiresAt - now, checkedAt + staleSeconds * 1000 + 1 - now);
     } catch {
       return Infinity;
+    } finally {
+      comparing = false;
+      display(message);
     }
   }
   const editor = replies && root.querySelector("#reply");
@@ -220,7 +235,16 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
     if (!link) return;
     event.preventDefault();
     const open = link.classList.contains("row");
-    if (open) refresh(true);
+    if (open) {
+      const selection = observed;
+      if (trip && changed) {
+        changed = false;
+        notice.hidden = true;
+        notice.textContent = "";
+      }
+      refresh(true);
+      if (selection !== observed) return;
+    }
     choose(open, true);
   };
   function revoke() {
@@ -239,9 +263,9 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
     if (revoked) return;
     clearTimeout(timer);
     observed = undefined;
-    if (trip) { trip.hidden = true; trip.textContent = ""; }
     launch.hidden = false;
     if (!live || !shells.some(s => matchesTarget(key, s))) {
+      if (trip) { trip.hidden = true; trip.textContent = ""; }
       setReply(null, !live || temporary);
       reason.hidden = true;
       last = undefined;
@@ -293,7 +317,9 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
     const expiry = expiresAt == null ? Infinity : Math.max(0,expiresAt - Date.now());
     const untilValid = editor && observed.stamp > Date.parse(board.now)
       ? observed.stamp - Date.parse(board.now) : Infinity;
+    const snapshot = observed;
     const wake = Math.min(warning,expiry,untilValid,showTrip());
+    if (snapshot !== observed) return;
     if (dialog.open && Number.isFinite(wake))
       timer = setTimeout(() => { if (dialog.open) refresh(true); }, Math.min(wake,2147483647));
     const signature = JSON.stringify(board.rows);

@@ -16,7 +16,7 @@ from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 8 * 1024 * 1024
-TEXT = {".py", ".ts", ".mjs", ".cjs", ".md", ".json", ".yaml", ".yml", ".html",
+TEXT = {".py", ".ts", ".mjs", ".cjs", ".cs", ".md", ".json", ".yaml", ".yml", ".html",
         ".rs", ".toml", ".txt", ".sql", ".feature", ".rego", ".patch"}
 # Additional text formats are confined to the reviewed example entry points.
 EXAMPLES = {

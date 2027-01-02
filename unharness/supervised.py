@@ -184,6 +184,8 @@ class Watch:
 
 
 def receive(owner):
+    if sys.argv[6:7] == ["operations"]:
+        return rt.main()  # Nothing to supervise. Watch would reject a missing ledger before the list can answer.
     path = sys.argv[1]
     watch = Watch(path, owner, os.getpid())
     if len(sys.argv) == 7 and sys.argv[-1] == "stdio-v2":
@@ -197,7 +199,7 @@ def receive(owner):
 
 def supervise(args):
     if sys.platform != "linux" or len(args) < 6:
-        raise SystemExit("Linux: supervised.py DB TENANT CONTRACT PROJECT ACTOR dispatch|status|stdio|stdio-v2 [OP]")
+        raise SystemExit("Linux: supervised.py DB TENANT CONTRACT PROJECT ACTOR dispatch|status|operations|stdio|stdio-v2 [OP]")
     # Only this dedicated launcher is a Linux subreaper. The receiver gets
     # its own session. Never signal a PID or group obtained from a database.
     prctl = ctypes.CDLL(None, use_errno=True).prctl

@@ -604,10 +604,12 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=
     return data
 
 
-def snapshot(host, *, policy_path=None, catalog=None, design_dir=None):
+def snapshot(host, *, policy_path=None, catalog=None, design_dir=None, save=True):
+    """A display must not write: it gets the new observations beside the revision of what is saved."""
     from runtime import transaction
     with transaction(host.path) as db:
         data = current(host, db, **_ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir))
+    saved_revision = None if save else revision(data)
     # Recheck newly linked worktrees and new orders outside the SQLite write lock.
     path = control_path(host.development_path())
     data["_unavailable"] = check_roots(data, path)
@@ -632,6 +634,11 @@ def snapshot(host, *, policy_path=None, catalog=None, design_dir=None):
             extra = set(found).difference(job.get("discovered", ()))
             found = sorted(extra.union(job.get(field, ())))
         if found != job.get(field, [] if stopped else None):
+            if not save:
+                job[field] = found
+                if not stopped or "discovered_authors" not in job:
+                    job["discovered_authors"] = sorted(lineage(data["_jobs"], key))
+                continue
             with transaction(host.path) as db:
                 from gui_relay import _load, _save
                 saved = _load(db, host.scope, job["operation"], job["generation"])
@@ -640,6 +647,8 @@ def snapshot(host, *, policy_path=None, catalog=None, design_dir=None):
                 if not stopped or "discovered_authors" not in job:
                     job["discovered_authors"] = sorted(lineage(data["_jobs"], key))
                 _save(db, host.scope, job)
+    if not save:
+        data["_saved"] = saved_revision
     return data
 
 
@@ -889,10 +898,12 @@ def granted(data):
             for step, grant in live["grants"].items() if isinstance(grant, dict)]
 
 
-def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None, design_dir=None):
+def prepare(host, operation, now, *, starting, offers=None, source=None, policy_path=None, catalog=None,
+            design_dir=None, save=True):
     """Perform slow Git observations before the GUI transaction. Verify the input again inside."""
     ext = _ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)
-    data = snapshot(host, **ext)
+    data = snapshot(host, **ext, **({} if save else {"save": False}))
+    saved_revision = data.pop("_saved", None)
     active = next((j for j in data["_jobs"] if j["operation"] == operation and j["phase"] in ACTIVE), None)
     if not starting and active and "started" in active:
         state, why = verdict(data, active, now, **ext)
@@ -983,7 +994,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
 
     def verify(db, job, clock):
         brief = job["brief"]
-        require(revision(current(host, db, **ext)) == revision(data)
+        require(revision(current(host, db, **ext)) == (saved_revision or revision(data))
                 and now <= clock() < live["expires"],
                 "changed or expired assignment")
         try:

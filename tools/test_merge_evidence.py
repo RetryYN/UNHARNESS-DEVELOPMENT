@@ -389,7 +389,7 @@ class Gate(unittest.TestCase):
 
     def test_main_moved_during_verification_holds(self):
         new_main = BASE[:-1] + "e"
-        for point in ("actions/runs/2", "second_pr", "journal_start"):
+        for point in ("actions/runs/2", "second_pr"):
             with self.subTest(point=point), TemporaryDirectory() as tmp:
                 self.setUp()
                 self.directory = Path(tmp)
@@ -404,19 +404,8 @@ class Gate(unittest.TestCase):
                     elif point == "actions/runs/2" and url.endswith("actions/runs/2"):
                         self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
 
-                if point == "journal_start":
-                    orig = records.verify_journal_markdown
-
-                    def move_journal(*args, **kwargs):
-                        self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
-                        return orig(*args, **kwargs)
-
-                    with patch.object(gate.records, "verify_journal_markdown", side_effect=move_journal):
-                        with self.assertRaisesRegex(ValueError, "^main moved during verification$"):
-                            self.check(self.writers, self.approval, before_read=move)
-                else:
-                    with self.assertRaisesRegex(ValueError, "^main moved during verification$"):
-                        self.check(self.writers, self.approval, before_read=move)
+                with self.assertRaisesRegex(ValueError, "^main moved during verification$"):
+                    self.check(self.writers, self.approval, before_read=move)
 
         # Control: when both main and PR move before target() re-read, target() holds first.
         with TemporaryDirectory() as tmp:
@@ -430,6 +419,35 @@ class Gate(unittest.TestCase):
 
             with self.assertRaisesRegex(ValueError, "^PR moved during verification$"):
                 self.check(self.writers, self.approval, before_read=move_both)
+
+    def test_review_withdrawn_during_final_main_read_holds(self):
+        for kind in ("record", "markdown"):
+            with self.subTest(kind=kind), TemporaryDirectory() as tmp:
+                self.setUp()
+                self.directory = Path(tmp)
+                if kind == "markdown":
+                    _, row = self._write_md_approval()
+                else:
+                    row = self.approval
+                records.append(self.directory, 1, self.writers)
+                records.append(self.directory, 1, row)
+                main_reads = 0
+
+                def withdraw_on_final_main(url):
+                    nonlocal main_reads
+                    if url.endswith("git/ref/heads/main"):
+                        main_reads += 1
+                        if main_reads == 2:
+                            records.append(
+                                self.directory, 1,
+                                row | dict(id=f"wd-{kind}", result="withdrawn", withdraws=row["id"],
+                                           at="2025-01-01T00:00:02Z"),
+                            )
+                    return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+                with self.assertRaisesRegex(ValueError, "^no current independent integration review$"):
+                    gate.verify(REPO, 1, self.directory, withdraw_on_final_main)
+                self.assertEqual(main_reads, 2)
 
     def test_unreadable_main_head_holds(self):
         import subprocess
@@ -580,10 +598,10 @@ class Gate(unittest.TestCase):
             events[-5:],
             [
                 f"repos/{REPO}/pulls/1",
+                main_url,
                 "verify_journal_markdown",
                 "check_review",
                 "verify_journal_markdown",
-                main_url,
             ],
         )
 

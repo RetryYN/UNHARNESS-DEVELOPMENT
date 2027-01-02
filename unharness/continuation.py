@@ -32,10 +32,14 @@ class Route:
 
 
 def _context(db, t):
-    row = db.execute("SELECT contract,snap FROM plans WHERE ns=? AND run=?", (t.namespace, t.run)).fetchone()
+    row = db.execute(
+        "SELECT typeof(contract), CAST(contract AS BLOB), typeof(snap), CAST(snap AS BLOB) "
+        "FROM plans WHERE ns=? AND run=?",
+        (t.namespace, t.run)).fetchone()
     if not row:
         raise ValueError("missing plan")
-    plan, snap = map(json.loads, row)
+    plan = json.loads(rt._decode_json_column(db, row[0], row[1]))
+    snap = json.loads(rt._decode_json_column(db, row[2], row[3]))
     if rt.revision(plan) != t.plan or snap["plan"] != t.plan or snap["run"] != t.run:
         raise ValueError("changed plan")
     return plan, snap

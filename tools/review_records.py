@@ -1,7 +1,7 @@
 """Append per-PR verdicts and prepare pr_check.py --evidence. No network access."""
 import argparse
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -675,9 +675,59 @@ def encode(row):
     return (json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode("ascii")
 
 
+_STRICT_TS_RE = re.compile(
+    r"\A([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(Z|([+-])([0-9]{2}):([0-9]{2}))\Z"
+)
+
+
+def _parse_strict_iso(value, field):
+    if not isinstance(value, str):
+        raise ValueError(f"invalid {field}")
+    m = _STRICT_TS_RE.match(value)
+    if not m:
+        raise ValueError(f"invalid {field}")
+    year, month, day, hour, minute, second = (int(m.group(i)) for i in range(1, 7))
+    if m.group(7) == "Z":
+        tz = timezone.utc
+    else:
+        sign = 1 if m.group(8) == "+" else -1
+        th, tm = int(m.group(9)), int(m.group(10))
+        if th > 23 or tm > 59:
+            raise ValueError(f"invalid {field}")
+        tz = timezone(timedelta(hours=th, minutes=tm) * sign)
+    try:
+        return datetime(year, month, day, hour, minute, second, tzinfo=tz).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError(f"invalid {field}") from None
+
+
+def _validate_started_at(row):
+    if not isinstance(row, dict):
+        raise ValueError("invalid record")
+    started = _parse_strict_iso(row["started_at"], "started_at")
+    if "at" not in row:
+        raise ValueError("missing at")
+    decided = _parse_strict_iso(row["at"], "at")
+    if started > decided:
+        raise ValueError("started_at after at")
+    return (decided - started).total_seconds()
+
+
+def duration_seconds(row):
+    """Elapsed seconds from started_at to at, or None when absent or invalid."""
+    if not isinstance(row, dict) or "started_at" not in row or "at" not in row:
+        return None
+    try:
+        return _validate_started_at(row)
+    except ValueError:
+        return None
+
+
 def append(root, pr, row):
     if not isinstance(row, dict) or type(row.get("pr")) is not int or row["pr"] != pr:
         raise ValueError("wrong PR")
+    if "started_at" in row:
+        _validate_started_at(row)
     if _row_has_markdown(row):
         validate_markdown_row(row, root=None, writing=True)
         validate_markdown_row(row, root=root, writing=True)

@@ -39,17 +39,36 @@ def reason(error):
 
 
 def next_step(repo, number, base, head, directory, get=gate.github):
-    """One next action for this exact version. Anything unconfirmed is a hold with its reason."""
+    """One next action for this exact version. Anything unconfirmed is a hold with its reason.
+
+    When `verify` completes at least one PR read, no external read runs after `verify`;
+    its final PR read is checked against `seen` (early failures before that PR read fall
+    back to re-reading the PR).
+    Known limit: `merge_evidence` is a read-only snapshot (a PR head move during the final
+    main read, a main advance after it, or a journal change after the final bytes read is
+    unobserved), so actual merges still require `--match-head-commit`, a pre-merge base
+    recheck, and GitHub branch protection.
+    """
     version = dict(repository=repo, pr=number, base=base, head=head)
+    verified_pulls = []
 
     def step(action, **details):
         return dict(version, action=action, **details)
 
-    def current():
-        pr = get(f"repos/{repo}/pulls/{number}")
+    def pr_state(pr):
         require(sync.pull_matches(pr, repo, number) and pr["base"]["sha"] == base
                 and pr["head"]["sha"] == head, "PR version differs from the requested one")
-        return pr, (pr["state"], pr["draft"], pr["merged"], pr["merge_commit_sha"])
+        return (pr["state"], pr["draft"], pr["merged"], pr["merge_commit_sha"])
+
+    def current():
+        pr = get(f"repos/{repo}/pulls/{number}")
+        return pr, pr_state(pr)
+
+    def observed(path):
+        data = get(path)
+        if path == f"repos/{repo}/pulls/{number}":
+            verified_pulls.append(data)
+        return data
 
     def before_merge():
         signal = supervisor.ci_route(repo, number, base, head, get)
@@ -66,7 +85,7 @@ def next_step(repo, number, base, head, directory, get=gate.github):
             return step("hold", reason={"draft": "PR is a draft", "refresh": "PR moved or is not open on main",
                                         "unavailable": "cannot confirm required CI"}[action])
         try:
-            result = gate.verify(repo, number, directory, get)
+            result = gate.verify(repo, number, directory, observed)
         except ValueError as error:
             missing = str(error) in ("no review journal", "no current independent integration review")
             return step("independent_review" if missing else "hold", reason=reason(error))
@@ -86,7 +105,8 @@ def next_step(repo, number, base, head, directory, get=gate.github):
         records.version(base, head, head)
         pr, seen = current()
         result = before_merge() if pr["state"] == "open" else after_merge(pr)
-        require(current()[1] == seen, "PR changed during observation")
+        final_state = pr_state(verified_pulls[-1]) if verified_pulls else current()[1]
+        require(final_state == seen, "PR changed during observation")
         return result
     except UNREADABLE as error:
         return step("hold", reason=reason(error))

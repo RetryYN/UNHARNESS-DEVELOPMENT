@@ -664,6 +664,50 @@ class Gate(unittest.TestCase):
                                     lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])
                     self.assertEqual(vjm_calls, 2)
 
+    def test_m3_non_dict_actions_response_keeps_type_error(self):
+        for bad in (None, [], 123, True, "text"):
+            with self.subTest(bad=bad):
+                self.setUp()
+                self.api[f"actions/runs?event=pull_request&head_sha={HEAD}&per_page=100"] = bad
+                with self.assertRaises(TypeError):
+                    gate.observe_actions(lambda url: self.api[url], 1, BASE, HEAD, REPO)
+                err = StringIO()
+                with patch("sys.argv", ["merge_evidence.py", REPO, "1", str(self.directory)]), \
+                        patch.object(gate, "github", side_effect=lambda url: self.api[url.removeprefix(f"repos/{REPO}/")]), \
+                        redirect_stderr(err):
+                    self.assertEqual(gate.main(), 1)
+                self.assertEqual(err.getvalue(), "hold: missing or unreadable evidence\n")
+
+    def test_l3_and_l4_extracted_helper_boundaries(self):
+        from datetime import timezone
+        now = datetime(2025, 1, 2, 0, 0, 0, tzinfo=timezone.utc)
+        # L3: direct check_review accepts truthy non-bool verified identically to base.
+        for truthy in (1, "yes", ["ok"]):
+            row = self.approval | dict(verified=truthy, at="2025-01-01T00:00:00Z", expires="2025-01-02T00:00:01Z")
+            ev = {"writers": {"1": {"families": ["codex"], "complete": True}}, "verdicts": [row]}
+            gate.check_review(ev, REPO, 1, now, directory=self.directory, current=(BASE, HEAD, TREE))
+        # L4: is_valid_approval rejects expires == now, blank refs, and missing revoked.
+        base_ok = self.approval | dict(verified=True, expires="2025-01-02T00:00:01Z")
+        self.assertTrue(gate.is_valid_approval(base_ok, now))
+        self.assertFalse(gate.is_valid_approval(base_ok | dict(expires="2025-01-02T00:00:00Z"), now))
+        self.assertFalse(gate.is_valid_approval(base_ok | dict(component="   "), now))
+        self.assertFalse(gate.is_valid_approval(base_ok | dict(composition="   "), now))
+        no_rev = dict(base_ok)
+        del no_rev["revoked"]
+        self.assertFalse(gate.is_valid_approval(no_rev, now))
+        # L4: verify_journal rejects expected_bytes mismatch and future verdict when now is passed.
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+        raw = (self.directory / "1.jsonl").read_bytes()
+        gate.verify_journal(self.directory, REPO, 1, BASE, HEAD, TREE, now, expected_bytes=raw)
+        with self.assertRaisesRegex(ValueError, "review journal changed during verification"):
+            gate.verify_journal(self.directory, REPO, 1, BASE, HEAD, TREE, now, expected_bytes=raw + b"x")
+        with self.assertRaisesRegex(ValueError, "future journal entry|incomplete writer history"):
+            gate.verify_journal(
+                self.directory, REPO, 1, BASE, HEAD, TREE,
+                datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc), expected_bytes=raw,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

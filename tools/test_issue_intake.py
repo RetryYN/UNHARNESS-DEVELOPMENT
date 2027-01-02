@@ -1801,6 +1801,116 @@ class Integration(unittest.TestCase):
                 self.assertNotIn("作成側", str(row["next"]))
                 self.assertNotIn("未解決の指摘", str(row["next"]))
 
+        # (a2) Passing external record + unavailable GitHub reviews (untyped): only moderator re-fetch wait.
+        for state in ("unavailable", "rejected"):
+            with self.subTest(case=f"valid_pass_untyped_{state}"):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state=state, records=[dict(state="valid", result="pass", head=HEAD)],
+                                writers_complete=True, unresolved=[gh_missing]),
+                    next=[],
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["next"], [dict(who="進行役", resume="GitHubのレビューを再取得")])
+
+        # L1: withdrawn evidence or missing/expired/stale/withdrawn/writers_unknown state keeps reviewer wait.
+        for state in ("missing", "expired", "stale", "withdrawn", "writers_unknown"):
+            with self.subTest(case=f"l1_state_{state}"):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state=state, records=[dict(state="valid", result="pass", head=HEAD)],
+                                writers_complete=True, unresolved=[gh_missing]),
+                    next=[],
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual([w["who"] for w in row["next"]], ["独立査読者", "進行役"])
+
+        self.setUp()
+        self.policy["rules"][0]["evidence"] = dict(base=BASE, result="withdrawn", source="wd/1")
+        self.record.update(
+            ready=False,
+            review=dict(state="unavailable", records=[dict(state="valid", result="pass", head=HEAD)],
+                        writers_complete=True, unresolved=[gh_missing]),
+            next=[],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual([w["who"] for w in row["next"]], ["独立査読者", "進行役"])
+
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="unavailable", records=[dict(state="valid", result="pass", head=HEAD)],
+                        writers_complete=False, unresolved=[gh_missing]),
+            next=[],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual([w["who"] for w in row["next"]], ["独立査読者", "進行役"])
+
+        # M1 / L1: explicit error report never stamps a new ready_since_ms, preserves valid prior timing,
+        # and emits only the moderator re-fetch wait (no redundant reviewer or check waits).
+        self.setUp()
+        err_report = dict(status="error", repository=REPO, reason="cannot read main workflow tree", pulls=[])
+        ordered_err = feed.order(self.snapshot, self.policy, err_report, contains=lambda a, b: False)
+        self.assertFalse(ordered_err["pulls"][0]["ready"])
+        self.assertEqual(ordered_err["pulls"][0]["review"], "未確認")
+        self.assertEqual(ordered_err["pulls"][0]["ci"], "未確認")
+        self.assertEqual(ordered_err["pulls"][0]["next"], [
+            dict(who="進行役", resume="共通の照合報告を再取得（cannot read main workflow tree）"),
+        ])
+        self.assertEqual(feed.timing(REPO, ordered_err, err_report, {}, 2000), {})
+        prior_t = dict(repo=REPO, observed_ms=1000, report_ms=1000,
+                       history=[dict(version=dict(pr=1, base=BASE, head=HEAD, tree=TREE), at=1000)],
+                       current={"1": dict(version=dict(pr=1, base=BASE, head=HEAD, tree=TREE), at=1000)})
+        kept_t = feed.timing(REPO, ordered_err, err_report, prior_t, 2000)
+        self.assertEqual(kept_t, prior_t)
+        self.assertEqual(ordered_err["timing_status"], "未確認")
+        self.assertEqual(ordered_err["pulls"][0]["ready_since_ms"], "不明")
+
+        # L1: blank reason drops parenthetical; policy evidence reject/withdrawn remain visible.
+        self.setUp()
+        err_blank = dict(status="error", repository=REPO, reason="", pulls=[])
+        self.assertEqual(
+            feed.order(self.snapshot, self.policy, err_blank, contains=lambda a, b: False)["pulls"][0]["next"],
+            [dict(who="進行役", resume="共通の照合報告を再取得")],
+        )
+        for ev_result, want_who in (("reject", ["作成側", "進行役"]), ("withdrawn", ["独立査読者", "進行役"])):
+            with self.subTest(err_evidence=ev_result):
+                self.setUp()
+                self.policy["rules"][0]["evidence"] = dict(base=BASE, result=ev_result, source="ev/1")
+                row = feed.order(self.snapshot, self.policy, err_report, contains=lambda a, b: False)["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual([w["who"] for w in row["next"]], want_who)
+
+        # L4: hostile error report containing taken_at, base, and a ready PR row is still rejected as not current.
+        self.setUp()
+        hostile_err = dict(status="error", repository=REPO, reason="boom",
+                           taken_at=TIME, base=BASE, pulls=[dict(self.record)])
+        row_h = feed.order(self.snapshot, self.policy, hostile_err, contains=lambda a, b: False)["pulls"][0]
+        self.assertFalse(row_h["checked"])
+        self.assertFalse(row_h["ready"])
+        self.assertEqual(row_h["review"], "未確認")
+        self.assertEqual(row_h["ci"], "未確認")
+        self.assertEqual(row_h["next"], [dict(who="進行役", resume="共通の照合報告を再取得（boom）")])
+
+        # L4: review.state="pass" with gh_missing flips decision to UNKNOWN and suppresses reviewer wait.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="pass", records=[dict(state="valid", result="pass", head=HEAD)],
+                        writers_complete=True, unresolved=[gh_missing]),
+            next=[],
+        )
+        row_u = self.result()["pulls"][0]
+        self.assertFalse(row_u["ready"])
+        self.assertEqual(row_u["review"], "未確認")
+        self.assertEqual(row_u["next"], [dict(who="進行役", resume="GitHubのレビューを再取得")])
+
         # (d) Real finding + unavailable GitHub reviews -> both writer wait and GitHub re-fetch wait remain.
         self.setUp()
         self.record.update(

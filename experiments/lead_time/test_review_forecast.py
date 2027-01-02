@@ -30,6 +30,27 @@ def observation(frozen, **changes):
 
 
 class ReviewForecast(unittest.TestCase):
+    def test_disjoint_counts_and_missing_observations(self):
+        for size in range(4):
+            sample = terms()
+            sample["work"] = sample["work"][:size]
+            sample["tolerance"] = dict(review_pending=3, merged=3)
+            frozen = predict(sample, at(1))
+            for pending in (None, 0, 1, 2, 3):
+                for merged in (None, 0, 1, 2, 3):
+                    with self.subTest(size=size, pending=pending, merged=merged):
+                        counts = dict(review_pending=pending, merged=merged)
+                        record = observation(frozen, metrics=counts)
+                        if (pending or 0) + (merged or 0) > size:
+                            with self.assertRaises(ValueError):
+                                feedback(frozen, record)
+                            continue
+                        rows = feedback(frozen, record)["metrics"]
+                        for key, count in counts.items():
+                            self.assertEqual(rows[key]["actual"], count)
+                            self.assertEqual(rows[key]["status"], "missing" if count is None else "within")
+
+
     def test_only_independent_slots_and_completions_before_cutoff_count(self):
         sample = terms()
         frozen = predict(sample, at(1))

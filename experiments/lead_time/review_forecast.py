@@ -157,6 +157,10 @@ def feedback(frozen, observed):
         elif comparable and status == "missing":
             followups.append(dict(step="observe", state="pending", target=target, metric=metric,
                                   check="obtain the missing measurement"))
+    # Merged PRs cannot still be waiting for their first review.
+    pending, merged = rows["review_pending"]["actual"], rows["merged"]["actual"]
+    if pending is not None and merged is not None and pending + merged > len(terms["work"]):
+        raise ValueError("review_pending and merged exceed the cohort")
     effects = {}
     expected = terms.get("effects", {})
     measured = observed.get("effects", {})

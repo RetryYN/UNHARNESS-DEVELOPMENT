@@ -25,7 +25,7 @@ from allowance import Ledger, Policy, Window, configure_in, count
 from benchmarks import Evidence, Suite, Trial
 from continuation import Route
 from gui_mail import ref
-from gui_relay import Peer, Session, Supervisor, _current, _encode, _load
+from gui_relay import Peer, Session, Supervisor, _current, _encode, _load, _windows
 from placement import Candidate, Need, ReviewPlan, Task, _identity
 from runtime import now_ms, transaction
 
@@ -649,7 +649,11 @@ class Dispatch:
         args = operation, job["generation"], job["target"], job["brief"]["question"]
         with session.start_attempt(*args):
             self.ready(job)
-            dev.require(session.start_ready(*args), "expired or not ready")
+            if not session.start_ready(*args):
+                with self._tx() as (db, _, _):
+                    rooms = _windows(db, job["booking"], now_ms())
+                dev.require(not any(room["blocked"] for room in rooms), "not ready")
+                raise ValueError("expired or not ready")
             for notice in session.listen():
                 if (notice["operation"], notice["kind"]) == (operation, "request"):
                     session.ack(notice["seq"])
@@ -752,6 +756,21 @@ class Dispatch:
         dev.require(known.setdefault(key, entry) == entry, f"{key} already has another link or a decision")
         return known
 
+    def _status_check(self, host, configured, job, check, preview_start):
+        class NotReady(Exception):
+            """Roll back the whole preview, including any boundary observation."""
+
+        try:
+            with self._tx(host, configured) as (db, _, _):
+                why = self.blocked(db, job, check)
+                if not why and preview_start:
+                    session = self.session(host, job["actor"])
+                    if not session._start_ready(db, job, host.clock()):
+                        raise NotReady
+                return why
+        except NotReady:
+            return "not ready: check allowance and booking deadlines with the supervisor"
+
     def status(self):
         self._check_control()
         bound, has_jobs = self._inspect_ro()
@@ -774,8 +793,8 @@ class Dispatch:
                 why = pre_why
             else:
                 check = self.observe(job, unsent=phase == "started" and not sends["run"])
-                with self._tx(host, configured) as (db, _, _):
-                    why = self.blocked(db, job, check)
+                preview = phase == "acknowledged" or (phase == "offered" and "letter sent" in sends["letter"])
+                why = self._status_check(host, configured, job, check, preview)
             row = dict(operation=operation, generation=job["generation"], phase=phase)
 
             def after(part, step):

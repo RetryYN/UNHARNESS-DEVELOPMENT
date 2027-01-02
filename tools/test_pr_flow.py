@@ -785,22 +785,23 @@ class Flow(unittest.TestCase):
                     flow.record(base_d, {k: v for k, v in row.items() if k != "started_at"})
                     self.assertEqual(held, self.step(directory=base_d))
 
-        for bad_started, pattern in (
-            (None, "invalid started_at"),
-            ("", "invalid started_at"),
-            (True, "invalid started_at"),
-            (123, "invalid started_at"),
-            ("2025-01-01T00:00:02Z", "started_at after at"),
-            ("2100-01-01T00:00:00Z", "started_at after at"),
-        ):
-            with self.subTest(bad_started=bad_started), TemporaryDirectory() as tmp:
-                d = Path(tmp)
-                row = short | dict(result="reject", started_at=bad_started)
-                with self.assertRaises(ValueError) as ctx:
-                    flow.record(d, row)
-                self.assertIs(type(ctx.exception), ValueError)
-                self.assertRegex(str(ctx.exception), pattern)
-                self.assertEqual(list(d.iterdir()), [])
+        for verified_flag in (True, False):
+            for bad_started, pattern in (
+                (None, "invalid started_at"),
+                ("", "invalid started_at"),
+                (True, "invalid started_at"),
+                (123, "invalid started_at"),
+                ("2025-01-01T00:00:02Z", "started_at after at"),
+                ("2100-01-01T00:00:00Z", "started_at after at"),
+            ):
+                with self.subTest(verified=verified_flag, bad_started=bad_started), TemporaryDirectory() as tmp:
+                    d = Path(tmp)
+                    row = short | dict(result="reject", verified=verified_flag, started_at=bad_started)
+                    with self.assertRaises(ValueError) as ctx:
+                        flow.record(d, row)
+                    self.assertIs(type(ctx.exception), ValueError)
+                    self.assertRegex(str(ctx.exception), pattern)
+                    self.assertEqual(list(d.iterdir()), [])
 
     def test_started_at_rejects_malformed_reversed_and_future(self):
         bad_values = (
@@ -840,26 +841,61 @@ class Flow(unittest.TestCase):
                 self.assertRegex(str(ctx.exception), "started_at after at")
                 self.assertEqual(list(d.iterdir()), [])
 
-        now = datetime.now(timezone.utc).replace(microsecond=0)
+        fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now if tz is None else fixed_now.astimezone(tz)
+
         future_cases = (
             ("future_started_past_at", "2100-01-01T00:00:00Z", "2025-01-01T00:00:01Z", "started_at after at"),
             ("future_pair", "2100-01-01T00:00:00Z", "2100-01-01T00:00:05Z", "future journal entry"),
             (
                 "dynamic_future_pair",
-                (now + timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
-                (now + timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+                (fixed_now + timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
+                (fixed_now + timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
                 "future journal entry",
             ),
             ("future_started_earlier_future_at", "2100-01-01T00:00:06Z", "2100-01-01T00:00:05Z", "started_at after at"),
         )
-        for label, started, at, pattern in future_cases:
-            with self.subTest(label=label), TemporaryDirectory() as tmp:
+        with patch.object(flow, "datetime", _FixedDatetime):
+            for label, started, at, pattern in future_cases:
+                with self.subTest(label=label), TemporaryDirectory() as tmp:
+                    d = Path(tmp)
+                    with self.assertRaises(ValueError) as ctx:
+                        flow.record(d, self.verdict(started_at=started, at=at))
+                    self.assertIs(type(ctx.exception), ValueError)
+                    self.assertRegex(str(ctx.exception), pattern)
+                    self.assertEqual(list(d.iterdir()), [])
+            # Control: at == fixed_now with valid started_at <= at succeeds deterministically.
+            with TemporaryDirectory() as tmp:
                 d = Path(tmp)
-                with self.assertRaises(ValueError) as ctx:
-                    flow.record(d, self.verdict(started_at=started, at=at))
-                self.assertIs(type(ctx.exception), ValueError)
-                self.assertRegex(str(ctx.exception), pattern)
-                self.assertEqual(list(d.iterdir()), [])
+                flow.record(d, self.verdict(
+                    started_at=(fixed_now - timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
+                    at=fixed_now.isoformat().replace("+00:00", "Z"),
+                ))
+                self.assertEqual(len((d / "11.jsonl").read_bytes().splitlines()), 2)
+
+    def test_started_at_same_id_resend_conflict(self):
+        self.ci("completed", "success")
+        # Recording without started_at, then resending the same id with started_at fails cleanly.
+        orig = self.verdict(id="review-1", at="2025-01-01T00:00:10Z")
+        flow.record(self.directory, orig)
+        before = self.journal()
+        with self.assertRaisesRegex(ValueError, "conflicting id or unknown channel"):
+            flow.record(self.directory, orig | dict(started_at="2025-01-01T00:00:00Z"))
+        self.assertEqual(self.journal(), before)
+
+        # Resending the same id with another representation of the same started_at instant also fails.
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            with_started = orig | dict(started_at="2025-01-01T00:00:00Z")
+            flow.record(d, with_started)
+            before_tz = (d / "11.jsonl").read_bytes()
+            with self.assertRaisesRegex(ValueError, "conflicting id or unknown channel"):
+                flow.record(d, orig | dict(started_at="2025-01-01T09:00:00+09:00"))
+            self.assertEqual((d / "11.jsonl").read_bytes(), before_tz)
 
     def test_started_at_cli_workflow_duplicates_and_isolation(self):
         v11 = self.verdict(pr=11, started_at="2025-01-01T00:00:00Z", at="2025-01-01T00:00:10Z")

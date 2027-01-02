@@ -712,18 +712,24 @@ def generate(repo, directory, *, numbers=None, read_json=github_json, read_text=
     `main()` validates repository, journal directory, PR numbers, and `--out` before writing
     anything or starting external reads, so invalid arguments leave any existing `--out` intact.
     When `--out` is given and writable, `main()` atomically writes an explicit
-    `{"status": "error", "reason": "report collection interrupted", "pulls": []}` marker before
-    calling `generate()`. Once collection starts, common-read failure (`main` head twice, open
-    PR list, or `main` workflow tree), mid-run kill, error-report rewrite failure, or final write
-    failure leaves `{"status": "error", ...}` on `--out` instead of a stale `ready` report. If
-    `--out` cannot be written before collection starts (read-only, locked, permission denied, or
-    already full), `main()` exits 1 without fetching or modifying the file; callers must only
-    pass output from exit code 0 (or use a fresh `--out` path). Per-PR failures hold only that
-    PR. Phase 2 re-verifies every ready PR's GitHub reviews, Actions identities, and PR snapshot,
-    re-reads `main` as the last external call, then re-runs `merge_evidence.verify_journal()`
-    offline. Changes after a PR's final read, after `main_after`, or after final journal bytes
-    read are outside this snapshot, and timestamps already stored in `timing.history` are not
-    retroactively rewritten.
+    `{"status": "error", "reason": "report collection in progress or interrupted", "pulls": []}`
+    marker before calling `generate()` (this marker is also visible while collection is actively
+    running; callers must judge completion by exit code 0). Once collection starts in a single
+    serialized run, common-read failure (`main` head twice, open PR list, or `main` workflow
+    tree), mid-run kill, error-report rewrite failure, or final write failure leaves
+    `{"status": "error", ...}` on `--out` instead of a stale `ready` report. Sharing the same
+    `--out` path across concurrent `pr_report.py` processes is unsupported (an independent
+    concurrent run completing can overwrite the marker or a newer report; use distinct `--out`
+    paths or serialize runs). Unavoidable exceptions where a prior `--out` file can remain are
+    invalid arguments/directory, any failure before the initial marker save completes (read-only,
+    locked, permission denied, or disk full during temp-file creation, `fsync`, or `os.replace`,
+    all exiting 1 with zero external fetches), and abnormal process termination before the initial
+    `os.replace` completes (which may also leave `.pr-report-*.tmp`); callers must only pass
+    output from exit code 0 (or use a fresh `--out` path). Per-PR failures hold only that PR. Phase 2 re-verifies every ready
+    PR's GitHub reviews, Actions identities, and PR snapshot, re-reads `main` as the last external
+    call, then re-runs `merge_evidence.verify_journal()` offline. Changes after a PR's final read,
+    after `main_after`, or after final journal bytes read are outside this snapshot, and timestamps
+    already stored in `timing.history` are not retroactively rewritten.
     """
     journal_dir, targets = _validate_inputs(repo, directory, numbers=numbers)
     now_fn = clock or (lambda: datetime.now(timezone.utc))
@@ -1028,7 +1034,7 @@ def main():
 
     if out_real is not None:
         try:
-            _write_atomic(out_real, _error_payload("report collection interrupted"))
+            _write_atomic(out_real, _error_payload("report collection in progress or interrupted"))
         except (OSError, UnicodeError) as write_exc:
             print(f"hold: cannot write report ({type(write_exc).__name__})", file=sys.stderr)
             return 1

@@ -708,6 +708,56 @@ class Gate(unittest.TestCase):
                 datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc), expected_bytes=raw,
             )
 
+    def test_pr300_l4_run_identity_approval_and_verify_journal_now(self):
+        from datetime import timezone
+        # _run_identity: wrong workflow path on single-run re-read (list run stays valid) holds.
+        self.api["actions/runs/1"] = self.runs[0] | {"path": ".github/workflows/other.yml"}
+        with self.assertRaisesRegex(ValueError, "wrong workflow or revision"):
+            gate.observe_actions(lambda url: self.api[url], 1, BASE, HEAD, REPO)
+        with self.assertRaisesRegex(ValueError, "wrong workflow or revision"):
+            gate._run_identity(self.runs[0] | {"path": ".github/workflows/other.yml"},
+                               gate.WORKFLOWS["design"], 1, BASE, HEAD, REPO)
+        self.api["actions/runs/1"] = self.runs[0]
+
+        # _run_identity: PR number binding rejects other PR number and boolean True with same SHAs.
+        for bad_num in (2, True):
+            with self.subTest(bad_pr_number=bad_num):
+                bad_run = self.runs[0] | {"pull_requests": [self.pr | {"number": bad_num}]}
+                with self.assertRaises(ValueError):
+                    gate._run_identity(bad_run, gate.WORKFLOWS["design"], 1, BASE, HEAD, REPO)
+
+        # is_valid_approval: verified and result == "pass" checks must hold directly.
+        now = datetime(2025, 1, 2, 0, 0, 0, tzinfo=timezone.utc)
+        base_ok = self.approval | dict(verified=True, expires="2025-01-02T00:00:01Z")
+        self.assertTrue(gate.is_valid_approval(base_ok, now))
+        for bad_verified in (False, 0, None):
+            self.assertFalse(gate.is_valid_approval(base_ok | dict(verified=bad_verified), now))
+        no_verified = dict(base_ok)
+        del no_verified["verified"]
+        self.assertFalse(gate.is_valid_approval(no_verified, now))
+        for bad_result in ("reject", "resolved", "withdrawn", "", None):
+            self.assertFalse(gate.is_valid_approval(base_ok | dict(result=bad_result), now))
+
+        # verify_journal: `now` must be forwarded to check_review (not replaced with wall clock).
+        # Case 1: approval expired relative to wall clock (2025-01-02) must PASS when now is earlier.
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            records.append(d, 1, self.writers)
+            records.append(d, 1, self.approval | dict(expires="2025-01-02T00:00:00Z"))
+            gate.verify_journal(d, REPO, 1, BASE, HEAD, TREE,
+                                datetime(2025, 1, 1, 12, 0, 0, tzinfo=timezone.utc))
+            with self.assertRaisesRegex(ValueError, "no current independent integration review"):
+                gate.verify_journal(d, REPO, 1, BASE, HEAD, TREE,
+                                    datetime(2025, 1, 2, 0, 0, 1, tzinfo=timezone.utc))
+        # Case 2: approval valid at wall clock (expires 2090) must FAIL when now is after expiry.
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            records.append(d, 1, self.writers)
+            records.append(d, 1, self.approval | dict(expires="2090-01-01T00:00:00Z"))
+            with self.assertRaisesRegex(ValueError, "no current independent integration review"):
+                gate.verify_journal(d, REPO, 1, BASE, HEAD, TREE,
+                                    datetime(2095, 1, 1, 0, 0, 0, tzinfo=timezone.utc))
+
 
 if __name__ == "__main__":
     unittest.main()

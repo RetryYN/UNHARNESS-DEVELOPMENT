@@ -1750,7 +1750,7 @@ class ProductionReport(unittest.TestCase):
             self.assertIn("hold: cannot write report (UnicodeEncodeError)", err.getvalue())
             self.assertEqual(json.loads(out_file.read_text(encoding="utf-8")), {
                 "status": "error", "repository": REPO,
-                "reason": "report collection interrupted", "pulls": [],
+                "reason": "report collection in progress or interrupted", "pulls": [],
             })
             self.assertEqual(list(ext_dir.glob(".pr-report-*.tmp")), [])
 
@@ -1858,7 +1858,7 @@ class ProductionReport(unittest.TestCase):
                 marker = json.loads(out_file.read_text(encoding="utf-8"))
                 self.assertEqual(marker, {
                     "status": "error", "repository": REPO,
-                    "reason": "report collection interrupted", "pulls": [],
+                    "reason": "report collection in progress or interrupted", "pulls": [],
                 })
                 ordered = intake.order(snap, policy, marker, contains=lambda a, b: False)
                 self.assertFalse(ordered["pulls"][0]["ready"])
@@ -1895,7 +1895,7 @@ class ProductionReport(unittest.TestCase):
             self.assertNotIn(str(out_file), err.getvalue())
             marker = json.loads(out_file.read_text(encoding="utf-8"))
             self.assertEqual(marker["status"], "error")
-            self.assertEqual(marker["reason"], "report collection interrupted")
+            self.assertEqual(marker["reason"], "report collection in progress or interrupted")
             ordered = intake.order(snap, policy, marker, contains=lambda a, b: False)
             self.assertFalse(ordered["pulls"][0]["ready"])
             self.assertEqual(intake.timing(REPO, ordered, marker, {}, NOW_MS + 1800_000), {})
@@ -1981,6 +1981,93 @@ class ProductionReport(unittest.TestCase):
         self.assertEqual(review["state"], "writers_unknown")
         self.assertFalse(review["writers_complete"])
         self.assertIn("関与した系列を確定", str(nxt))
+
+    def test_pr300_l4_deep_path_fsync_unlink_99prs_and_unreadable_main(self):
+        import os
+        # 1. _path_within: deep multi-level alias path (ancestor > 1 level up) must be detected.
+        deep_alias = Path("/alias-a/nested/deeper/report.json")
+        real_parent = Path("/real-b")
+        with patch.object(reporter.os.path, "samefile",
+                          side_effect=lambda x, y: Path(x) == Path("/alias-a") and Path(y) == real_parent):
+            self.assertTrue(reporter._path_within(deep_alias, real_parent))
+            self.assertFalse(reporter._path_within(real_parent, deep_alias))
+        if os.name == "nt":
+            with TemporaryDirectory() as ext:
+                jdir = Path(ext) / "journals"
+                jdir.mkdir()
+                j_str = str(jdir.resolve())
+                deep_win = Path(rf"\\?\{j_str}\sub1\sub2\new.json")
+                self.assertTrue(reporter._path_within(deep_win, jdir.resolve()))
+
+        # 2. _write_atomic: calls os.fsync before os.replace.
+        with TemporaryDirectory() as ext:
+            out_file = Path(ext) / "out.json"
+            events = []
+            orig_fsync = os.fsync
+            orig_replace = os.replace
+
+            def spy_fsync(fd):
+                events.append("fsync")
+                return orig_fsync(fd)
+
+            def spy_replace(src, dst):
+                events.append("replace")
+                return orig_replace(src, dst)
+
+            with patch.object(reporter.os, "fsync", side_effect=spy_fsync), \
+                    patch.object(reporter.os, "replace", side_effect=spy_replace):
+                reporter._write_atomic(out_file, '{"ok": true}\n')
+            self.assertEqual(events, ["fsync", "replace"])
+            self.assertEqual(out_file.read_text(encoding="utf-8"), '{"ok": true}\n')
+
+        # 3. _write_atomic: unlinks temp file on os.replace / os.fsync OSError.
+        for fail_op in ("replace", "fsync"):
+            with self.subTest(fail_op=fail_op), TemporaryDirectory() as ext:
+                ext_dir = Path(ext)
+                out_file = ext_dir / "out.json"
+                out_file.write_text('{"old": true}\n', encoding="utf-8")
+                with patch.object(reporter.os, fail_op, side_effect=OSError("simulated failure")), \
+                        self.assertRaises(OSError):
+                    reporter._write_atomic(out_file, '{"new": true}\n')
+                self.assertEqual(list(ext_dir.glob(".pr-report-*.tmp")), [])
+                self.assertEqual(out_file.read_text(encoding="utf-8"), '{"old": true}\n')
+
+        # 4. _list_open_pr_numbers: accepts 99 open PRs and rejects 100.
+        rows_99 = [{"number": i} for i in range(1, 100)]
+        self.assertEqual(reporter._list_open_pr_numbers(lambda _: rows_99), list(range(1, 100)))
+        rows_100 = [{"number": i} for i in range(1, 101)]
+        with self.assertRaisesRegex(ValueError, "100 or more open pull requests"):
+            reporter._list_open_pr_numbers(lambda _: rows_100)
+
+        # 5. main(): catches every UNREADABLE exception type from generate() and writes error report.
+        unreadable_cases = (
+            (OSError("network down"), "missing or unreadable evidence"),
+            (KeyError("missing"), "missing or unreadable evidence"),
+            (IndexError("empty"), "missing or unreadable evidence"),
+            (TypeError("bad type"), "missing or unreadable evidence"),
+            (ValueError("bad value"), "bad value"),
+            (AttributeError("no attr"), "missing or unreadable evidence"),
+            (reporter.subprocess.SubprocessError("gh failed"), "missing or unreadable evidence"),
+        )
+        self.assertEqual({type(exc) for exc, _ in unreadable_cases}, set(reporter.UNREADABLE))
+        for exc, expected_reason in unreadable_cases:
+            with self.subTest(exc=type(exc).__name__), TemporaryDirectory() as ext:
+                ext_dir = Path(ext)
+                jdir = ext_dir / "journals"
+                jdir.mkdir()
+                out_file = ext_dir / "report.json"
+                out_file.write_text('{"ready": true}\n', encoding="utf-8")
+                err = StringIO()
+                with patch("sys.argv", ["pr_report.py", REPO, str(jdir), "--out", str(out_file)]), \
+                        patch.object(reporter, "generate", side_effect=exc), \
+                        redirect_stderr(err):
+                    rc = reporter.main()
+                self.assertEqual(rc, 1)
+                self.assertIn(f"hold: {expected_reason}", err.getvalue())
+                self.assertEqual(json.loads(out_file.read_text(encoding="utf-8")), {
+                    "status": "error", "repository": REPO,
+                    "reason": expected_reason, "pulls": [],
+                })
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ function ask(port, {method = "GET", path = "/", headers = {}} = {}) {
   });
 }
 // The clock stands still at the sample's own time unless a test moves it.
-async function start(t, content = SAMPLE) {
+async function start(t, content = SAMPLE, wait) {
   const dir = folder(t), file = join(dir, "private-name.json"), logs = [];
   const at = {dir, file, logs, time: START};
   at.put = value => {
@@ -41,7 +41,7 @@ async function start(t, content = SAMPLE) {
     renameSync(next, file);
   };
   if (content !== null) at.put(content);
-  const {server, listen} = createBoardServer(file, {clock: () => new Date(at.time), log: m => logs.push(m)});
+  const {server, listen} = createBoardServer(file, {clock: () => new Date(at.time), wait, log: m => logs.push(m)});
   listen(0);
   await once(server, "listening");
   t.after(() => server.close());
@@ -231,6 +231,71 @@ test("Repeated views change no file and create none", async t => {
   assert.deepEqual(readdirSync(s.dir), ["private-name.json"]);
 });
 
+test("Only valid snapshots up to 5 ms ahead get one independent recheck", {timeout: 10000}, async t => {
+  for (const ahead of [0, 1, 3, 4, 5, 6, 60_000]) {
+    for (const valid of [true, false]) {
+      for (const requests of [1, 3]) {
+        const waits = [], release = [], input = sample();
+        if (!valid) input.contract = "foreign";
+        const s = await start(t, input, ms => new Promise(resolve => {
+          waits.push(ms);
+          release.push(resolve);
+          if (waits.length === requests) {
+            s.time = START;
+            for (const done of release) done();
+          }
+        }));
+        s.time = START - ahead;
+        const replies = await Promise.all(Array.from({length: requests}, () => s.ask()));
+        const retry = valid && ahead > 0 && ahead <= 5;
+        assert.deepEqual(waits, retry ? Array(requests).fill(16) : []);
+        for (const reply of replies) {
+          assert.equal(reply.status, valid && ahead <= 5 ? 200 : 503);
+          if (valid && ahead > 5) assert.match(reply.body, /時計を確認して再読込み/);
+        }
+      }
+    }
+  }
+});
+
+test("A replacement during the recheck is validated again", async t => {
+  let waits = 0;
+  const s = await start(t, SAMPLE, () => {
+    waits++;
+    s.time = START;
+    s.put("broken");
+  });
+  s.time = START - 3;
+  const result = await s.ask();
+  assert.equal(waits, 1);
+  assert.equal(result.status, 503);
+  assert.ok(!result.body.includes(sample().sessions[0].title));
+});
+
+test("A snapshot one millisecond ahead is refused until the clock catches up", async t => {
+  const now = new Date(START).toISOString(), input = sample({now});
+  input.sessions = [{...input.sessions[0], observed_at: now}];
+  const waits = [];
+  const s = await start(t, SAMPLE, ms => waits.push(ms));
+  assert.match((await s.ask()).body, /4?/);
+  s.put(input);
+  s.time = START - 1;
+  const refused = await s.ask();
+  assert.equal(refused.status, 503);
+  assert.ok(refused.body.includes(FAILED));
+  assert.match(refused.body, /時計を確認して再読込み/);
+  assert.ok(!refused.body.includes(input.sessions[0].title));
+  assert.doesNotMatch(refused.body, /<script|http-equiv=["']?refresh/i);
+  assert.equal(refused.headers.refresh, undefined);
+  assert.equal((await s.ask()).status, 503);
+  assert.deepEqual(waits, [16, 16]);
+  s.time = START;
+  const fresh = await s.ask();
+  assert.equal(fresh.status, 200);
+  assert.ok(fresh.body.includes(input.sessions[0].title));
+  assert.equal(count(fresh.body, OLD), 0);
+});
+
 test("The command serves with the real clock and keeps the path out of its output", async t => {
   const dir = folder(t), file = join(dir, "private-name.json");
   const child = spawn(process.execPath, [SCRIPT, "--port", "0", file], {cwd: dir, stdio: ["ignore", "pipe", "pipe"]});
@@ -242,15 +307,12 @@ test("The command serves with the real clock and keeps the path out of its outpu
     while (!out.includes("\n")) out += (await once(child.stdout, "data"))[0];
     const port = Number(out.match(/^http:\/\/127\.0\.0\.1:(\d+)\/\n$/)[1]);
     assert.ok((await ask(port)).body.includes(FAILED));
-    const now = new Date().toISOString(), s = sample({now});
-    s.sessions = [{...s.sessions[0], observed_at: now}];
-    writeFileSync(file, JSON.stringify(s));
-    const fresh = await ask(port);
-    assert.equal(fresh.status, 200);
-    assert.equal(count(fresh.body, OLD), 0);
+    // The parent and the server can disagree by milliseconds. Only use old input here.
     writeFileSync(file, SAMPLE.replaceAll("2026-", "2020-"));
     // Four rows, their four details and the input itself.
-    assert.equal(count((await ask(port)).body, OLD), 9);
+    const stale = await ask(port);
+    assert.equal(stale.status, 200);
+    assert.equal(count(stale.body, OLD), 9);
     const busy = spawnSync(process.execPath, [SCRIPT, "--port", String(port), file], {encoding: "utf8", timeout: 20_000});
     assert.equal(busy.status, 1);
     assert.match(busy.stderr, /^待受けを開始できませんでした[^\n]*\n$/);

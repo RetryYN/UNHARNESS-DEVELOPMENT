@@ -919,7 +919,62 @@ class WorkerDispatch(unittest.TestCase):
             return observe(job, **kwargs)
 
         with patch.object(dispatch, "observe", advance):
-            self.assertIn("changed assignment during start preparation", dispatch.status()[0]["next"])
+            self.assertEqual(dispatch.status()[0]["next"], "already started: run status again")
+        self.assertEqual(dispatch.status()[0]["next"], "sending, for the start confirmation")
+
+    def test_status_does_not_report_a_different_start(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        session = dispatch.session(self.supervisor(), "dev")
+        session.ack(session.listen()[0]["seq"])
+        with dispatch._tx() as (db, host, _):
+            job = wd._load(db, host.scope, OP)
+
+            def check(db, job):
+                raise ValueError("stale")
+
+            for changed in (dict(generation=2), dict(operation="B-build"), dict(phase="submitted")):
+                latest = dict(job, phase="started") | changed
+                db.execute("UPDATE gui_jobs SET generation=?, data=? WHERE operation=?",
+                           (latest["generation"], json.dumps(latest), OP))
+                self.assertIn("restore it", dispatch.blocked(db, job, check))
+
+    def test_status_missing_assignment_fields_are_local(self):
+        self.send()
+        self.edited(lambda c: c["permits"].update({"B-build": dict(c["permits"][OP])}))
+        dispatch = wd.Dispatch(self.host)
+        with dispatch._tx() as (db, host, _):
+            job = wd._load(db, host.scope, OP)
+        baseline = dispatch.status()
+        for key in ("expires", "phase", "epoch", "booking", "generation", "operation", "text", "bool"):
+            with self.subTest(key=key):
+                damaged = dict(job)
+                if key in ("text", "bool"):
+                    damaged["expires"] = "bad" if key == "text" else True
+                else:
+                    del damaged[key]
+                with dispatch._tx() as (db, _, _):
+                    db.execute("UPDATE gui_jobs SET data=? WHERE operation=?", (json.dumps(damaged), OP))
+                rows = dispatch.status()
+                self.assertEqual(rows[0], baseline[0])
+                self.assertEqual(rows[1]["operation"], OP)
+                self.assertIn("cannot verify", rows[1]["next"])
+
+    def test_status_continues_after_invalid_json(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        expected = dispatch.status()[0]
+        for raw in ('{"phase":', "", "[" * 200000, b"\xff"):
+            with dispatch._tx() as (db, host, _):
+                db.execute("""INSERT OR REPLACE INTO gui_jobs VALUES
+                              (?, '0-broken', 1, 'bad-booking', CAST(? AS TEXT))""", (host.scope, raw))
+            first, second = dispatch.status()
+            self.assertEqual(first["operation"], "0-broken")
+            self.assertIn("supervisor", first["next"])
+            # Development may hold starts while reconciliation is pending.
+            for key in ("operation", "phase", "generation"):
+                self.assertEqual(second[key], expected[key])
+            self.assertTrue(second["next"])
 
     def test_status_bad_boundary_is_local(self):
         self.send()

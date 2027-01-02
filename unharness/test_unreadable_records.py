@@ -202,6 +202,8 @@ class Unreadable(Case):
             self.put(json.dumps(job))
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "incomplete assignment"):
                 self.reopen().status("b")
+            with self.assertRaisesRegex(ValueError, "incomplete assignment"):
+                self.worker.view("b", 1)
             self.check([self.worker], held=True)
             self.assertNotIn("b", [row["operation"] for row in self.worker.active()])
             self.assertEqual(self.host.status("a")["phase"], "offered")

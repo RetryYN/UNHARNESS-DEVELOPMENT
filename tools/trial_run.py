@@ -11,11 +11,10 @@ import math
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import threading
-from time import monotonic, sleep, time
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 WINDOWS = sys.platform == "win32"  # 64-bit Python: sizes and places in its structures are fixed below.
@@ -23,9 +22,8 @@ if WINDOWS:
     import _winapi  # As subprocess does.
     import msvcrt
     KERNEL = ctypes.WinDLL("kernel32", use_last_error=True)
-    KERNEL.CreateJobObjectW.restype = KERNEL.CreateWaitableTimerW.restype = HANDLE = ctypes.c_void_p
+    KERNEL.CreateJobObjectW.restype = HANDLE = ctypes.c_void_p
 CONFIRMED = "answered", "quota", "timeout", "unknown", "stopped", "not_started", "held"  # The other is "unsettled".
-EARLY = 0.05  # A timer of the system may be late by a tick of 16 ms. It must not be, where it proves something.
 STOP, GRACE = 10, 0.2  # Seconds to confirm that all has ended or a file is free, and to wait for an earlier job.
 
 
@@ -36,17 +34,14 @@ def need(done):
 
 class WindowsTree:
     """The CLI is created inside a job object. The kernel ends the whole job when this process ends."""
-    process = thread = job = timer = None
-    sure, proof, fired = True, False, False  # proof: the system has said that the CLI ended before its limit.
+    process = thread = job = ended = proof = None
+    sure = True
 
-    def __init__(self, limit):
+    def __init__(self):
         rule = (ctypes.c_uint64 * 18)(0, 0, 0x2000)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, KILL_ON_JOB_CLOSE
-        self.due = ctypes.c_int64(-int(max(min(limit, 1e9) - EARLY, 0) * 1e7))  # Negative: no clock can change it.
         try:
             self.job = HANDLE(KERNEL.CreateJobObjectW(None, None))
             need(self.job and KERNEL.SetInformationJobObject(self.job, 9, rule, ctypes.sizeof(rule)))
-            self.timer = HANDLE(KERNEL.CreateWaitableTimerW(None, True, None))
-            need(self.timer)
         except BaseException:
             self.close()
             raise
@@ -70,31 +65,21 @@ class WindowsTree:
                 os.set_handle_inheritable(handle, True)
             if not gate():
                 return
-            need(KERNEL.SetWaitableTimer(self.timer, ctypes.byref(self.due), 0, None, None, False))
-            self.wall, self.asked = clocks()
+            self.asked = monotonic()
             # CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
             need(KERNEL.CreateProcessW(None, line, None, None, True, 0x08080400, env, cwd, info, made))
-            self.up = clocks()
+            self.up = monotonic()
         finally:  # Whatever happened: if there is a CLI, it is ours.
             self.process, self.thread = [HANDLE(handle) if handle else None for handle in made[:2]]
             KERNEL.DeleteProcThreadAttributeList(more)
 
-    def stamps(self):
-        """When the kernel created and ended the CLI, as time() counts."""
-        found = (ctypes.c_uint64 * 4)()
-        need(KERNEL.GetProcessTimes(self.process, *[ctypes.byref(found, 8 * i) for i in range(4)]))
-        return [stamp / 1e7 - 11644473600 for stamp in found[:2]]
-
     def over(self, seconds=0):
-        """Of both the system names the timer first. So if it names the CLI, the time was not over when that ended."""
-        if not self.fired:
-            both = (HANDLE * 2)(self.timer.value, self.process.value)
-            found = KERNEL.WaitForMultipleObjects(2, both, False, math.ceil(seconds * 1000))
-            if found in (1, _winapi.WAIT_TIMEOUT):
-                self.proof = found == 1
-                return self.proof
-            self.fired, seconds = True, 0  # Or it failed. Then the clocks have to tell.
-        return _winapi.WaitForSingleObject(self.process.value, math.ceil(seconds * 1000)) == _winapi.WAIT_OBJECT_0
+        """Records the earliest monotonic moment when the CLI was seen ended."""
+        if self.ended is None and _winapi.WaitForSingleObject(
+                self.process.value, max(0, math.ceil(seconds * 1000))) == _winapi.WAIT_OBJECT_0:
+            now = monotonic()
+            self.ended = now if self.ended is None else min(self.ended, now)
+        return self.ended is not None
 
     def code(self):
         return _winapi.GetExitCodeProcess(self.process.value)
@@ -114,7 +99,7 @@ class WindowsTree:
 
     def close(self, *names):
         """To close the job ends what is left in it. False if nobody knows that all is closed. Never raises."""
-        for name in (names or ("job", "timer", "thread", "process")) * 2:
+        for name in (names or ("job", "thread", "process")) * 2:
             handle = getattr(self, name)
             setattr(self, name, None)  # First: to close it twice could close what somebody else got meanwhile.
             try:
@@ -122,29 +107,15 @@ class WindowsTree:
                     setattr(self, name, handle)
             except BaseException:
                 self.sure = False
-        return self.sure and not (self.job or self.timer or self.thread or self.process)
+        return self.sure and not (self.job or self.thread or self.process)
 
 
 Tree = WindowsTree if WINDOWS else None
 
 
-def clocks():
-    """time() and monotonic() of one moment: the closest of three, as this thread may be held up in between."""
-    return min(((monotonic(), time(), monotonic()) for _ in range(3)), key=lambda found: found[2] - found[0])[1:]
-
-
-def span(tree, seconds, seen):
-    """The least and the most seconds if the system's stamps say so many, and seen is what clocks() said afterwards.
-
-    Somebody may set the clock of the stamps. How far it went apart from monotonic() is how wrong they may be."""
-    sure = seen[1] - tree.asked  # Never too short, but too long if this thread was held up.
-    off = abs(seen[0] - tree.wall - sure)
-    return max(0, seconds - off), max(0, min(sure, seconds + off))
-
-
-def reached(span, bound):
-    """None if nobody knows."""
-    return True if span[0] >= bound else False if span[1] < bound else None
+def reached(lo, hi, bound):
+    """True if definitely >= bound, False if definitely < bound, None if the interval straddles bound."""
+    return True if lo >= bound else False if hi < bound else None
 
 
 def patiently(step):
@@ -216,7 +187,6 @@ class Trial:
             raise ValueError("wrong number of slots")
         self.folder, self.trial, self.slots = Path(os.path.abspath(folder)), os.urandom(8).hex(), slots
         self.runs, self.held, self.closed, self.stop = [], set(), False, False
-        self.old, self.signalled = None, False
         self.lost = 0  # Slots of CLIs that may still run although all was tried. They never come back.
         self.lock = threading.RLock()  # Only for changes in memory: nobody waits while he holds it.
         self.family = {family: threading.Lock() for family in rules}  # Held from the last check to the started CLI.
@@ -241,49 +211,36 @@ class Trial:
         run.future.set_running_or_notify_cancel()
         try:
             threading.Thread(target=self._work, args=(run,)).start()  # It may take long. Nobody else waits for it.
-            run.known.wait()
+            while not run.known.wait(0.05):  # Windows needs a timeout so Ctrl+C wakes it during registration.
+                pass
         except BaseException:  # Nobody knows whether the thread has started. If so, it does the rest.
             run.stop = True
+            run.turn.set()
             raise
         if not run.folder:
             raise ValueError("closed, or this id was used")
         return run.future
 
     def __enter__(self):
-        if threading.current_thread() is threading.main_thread() and callable(signal.getsignal(signal.SIGINT)):
-            self.old = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGINT, self._signal)
         return self
 
-    def _signal(self, number, frame):
-        """Ctrl+C. Wherever it comes, the threads of the jobs stop them. It does not cut __exit__() short."""
-        self.stop, caller = True, frame
-        while caller and caller.f_code is not Trial.__exit__.__code__:
-            caller = caller.f_back
-        if caller:
-            self.signalled = True
-        else:
-            self.old(number, frame)
+    def _halt(self):
+        self.stop = self.closed = True
+        for run in [*self.runs]:
+            run.turn.set()
 
     def __exit__(self, kind, *_):
-        """After an exception nothing new starts, and what runs is stopped: by its own thread, even if this fails."""
-        try: self._leave(kind)  # On the same line: then there is no step that an exception could hit before.
-        finally: self.stop = True
-
-    def _leave(self, kind):
+        """After an exception nothing new starts, and what runs is stopped. Signal handlers are left untouched."""
         try:
-            self.stop = self.stop or kind is not None
+            if self.stop or kind is not None:
+                self._halt()
             self.closed = True  # Without the lock: an exception could keep it. _work() looks at it after its entry.
-            while wait([run.future for run in self.runs], 0.5).not_done:  # Windows needs a time to see Ctrl+C.
+            while wait([run.future for run in [*self.runs]], 0.5).not_done:  # Windows needs a time to see Ctrl+C.
                 pass
             with suppress(OSError):
                 put(self.folder / "trial.json", dict(trial=self.trial, jobs=sum(bool(run.folder) for run in self.runs)))
         finally:
-            self.stop = True
-            if self.old and signal.getsignal(signal.SIGINT) == self._signal:
-                signal.signal(signal.SIGINT, self.old)
-        if self.signalled:
-            self.old(signal.SIGINT, None)
+            self._halt()
 
     def _refused(self, run):
         """Why it must not start any more."""
@@ -356,6 +313,8 @@ class Trial:
         run.ready.set()
         while not run.turn.wait(min(max(run.start_by - monotonic(), 0), 3600)):
             self._mark(run)
+        if self.stop or run.stop:
+            self._mark(run)
         if run.row["state"]:
             return
         def gate():
@@ -371,7 +330,7 @@ class Trial:
                         if over is not False and other.slot:  # Its own thread has not noticed yet.
                             self._mark(other, slot=over is None, pending=True)
             return not (self._refused(run) or any(other.pending for other in others))
-        run.tree = tree = Tree(run.limit)  # Before the start, so that no CLI gets lost.
+        run.tree = tree = Tree()  # Before the start, so that no CLI gets lost.
         family, run.locked = self.family[run.family], False
         try:
             with open(run.stdin, "rb") as stdin, open(run.folder / "out", "wb") as out, \
@@ -385,7 +344,7 @@ class Trial:
                 tree.close()
 
     def _watch(self, run):
-        """Waits for no other job: self.lock is held for no call of the system."""
+        """Waits for no other job: self.lock is held for no call of the system. Only monotonic() decides limits."""
         tree, row = run.tree, run.row
         if not tree:
             return
@@ -393,23 +352,26 @@ class Trial:
         if row["error"]:  # It was started, but then something failed.
             raise ChildProcessError
         self._mark(run, pending=False)
-        created = tree.stamps()[0]
-        start = [tree.asked + seconds for seconds in span(tree, created - tree.wall, tree.up)]
-        row["began"], late = sum(start) / 2, reached(start, run.start_by)
+        row["began"], late, alive = tree.asked, reached(tree.asked, tree.up, run.start_by), -math.inf
         while True:
-            seen = clocks()
-            ran = max(span(tree, seen[0] - created, seen)[0], seen[1] - tree.up[1]), math.inf
-            over = tree.over()  # In this order: alive at its limit is late.
-            if over or late is not False or reached(ran, run.limit) or self.stop or run.stop:
+            now, over = monotonic(), tree.over()  # In this order: alive at its limit is late.
+            if over or late is not False or now >= tree.up + run.limit or self.stop or run.stop:
+                alive = alive if over else now
                 break
-            tree.over(min(run.limit - ran[0], 0.5))
+            alive = now
+            if over := tree.over(min(tree.up + run.limit - now, 0.1)):
+                break
         if over:
             self._mark(run, slot=False, pending=True)
-            row["code"], ran = tree.code(), span(tree, tree.stamps()[1] - created, clocks())
-            row["ended"] = row["began"] + sum(ran) / 2
-        found = {late, reached(ran, run.limit) if over and not tree.proof else not over and ran[0] >= run.limit}
+            row["code"] = tree.code()
+            end_lo, end_hi = alive, monotonic() if tree.ended is None else tree.ended
+            if tree.proof is not None:
+                p_lo, p_hi = tree.proof if isinstance(tree.proof, tuple) else (tree.proof, tree.proof)
+                end_lo, end_hi = max(end_lo, p_lo), min(end_hi, p_hi)
+            row["ended"] = end_hi
+        found = {late, reached(end_lo - tree.up, end_hi - tree.asked, run.limit) if over else alive >= tree.up + run.limit}
         if True not in found and None in found:
-            row["error"] = "the clock was set"
+            row["error"] = "deadline could not be confirmed"
         else:
             row["state"] = "timeout" if True in found else "unknown" if over else "stopped"
 
@@ -427,7 +389,8 @@ class Trial:
             with suppress(BaseException):
                 sleep(0 if row["stopped"] else 0.02)
         if row["stopped"]:
-            row["ended"] = row["ended"] or monotonic()
+            if row["ended"] is None:
+                row["ended"] = monotonic()
             if run.slot:
                 self._mark(run, slot=False)
         elif run.tree:

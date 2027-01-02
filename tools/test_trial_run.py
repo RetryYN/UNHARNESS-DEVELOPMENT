@@ -25,37 +25,30 @@ WINDOWS = trial_run.WINDOWS
 
 
 def spawn(*args, **options):
-    created = time.time()
     process = subprocess.Popen(*args, **options)
-    process.created, process.ended = created, 0
-    def wait():
-        process.wait()
-        process.ended = time.time()
-    process.waiter = threading.Thread(target=wait, daemon=True)
+    process.waiter = threading.Thread(target=process.wait, daemon=True)
     process.waiter.start()
     return process
 
 
 class StandIn:
     """Elsewhere trial_run starts nothing. This lets its other parts be tested. It knows nothing of descendants."""
-    process, proof = None, False
-
-    def __init__(self, limit):
-        pass
+    process = ended = proof = None
 
     def start(self, cmd, files, cwd, env, gate):
         if gate():
-            self.wall, self.asked = time.time(), time.monotonic()
+            self.asked = trial_run.monotonic()
             self.process = spawn(cmd, stdin=files[0], stdout=files[1], stderr=files[2], cwd=cwd, env=env,
                                  start_new_session=True)
-            self.up = time.time(), time.monotonic()
-
-    def stamps(self):
-        return self.process.created, self.process.ended
+            self.up = trial_run.monotonic()
 
     def over(self, seconds=0):
-        self.process.waiter.join(seconds)
-        return not self.process.waiter.is_alive()
+        if self.ended is None:
+            self.process.waiter.join(seconds)
+            if not self.process.waiter.is_alive():
+                now = trial_run.monotonic()
+                self.ended = now if self.ended is None else min(self.ended, now)
+        return self.ended is not None
 
     def left(self):
         return self.process.waiter.is_alive()
@@ -141,7 +134,7 @@ def same_as_recorded(test, folder, runs):
     for run, row in zip(runs, rows):
         test.assertEqual(row["state"], found.get(row["id"], dict(state="unsettled"))["state"])
         if run.tree and WINDOWS:
-            test.assertEqual([None] * 4, [run.tree.job, run.tree.timer, run.tree.thread, run.tree.process])
+            test.assertEqual([None] * 3, [run.tree.job, run.tree.thread, run.tree.process])
         elif run.tree:
             until(run.tree.over)
 
@@ -202,9 +195,87 @@ class TrialRun(unittest.TestCase):
                 after=lambda line: wait(step == "after" and "hold" in line)):
             yield
 
+    def test_delay_between_end_observation_and_timestamp(self):
+        """Top-priority boundary: a delay between observing process exit and reading its timestamp.
+
+        1) Delay stays before limit -> answered (pre-deadline completion not missed).
+        2) Delay crosses limit without same-axis OS proof -> unsettled (not falsely timeout or answered).
+        3) Delay crosses limit WITH same-axis monotonic OS proof before limit -> answered.
+        4) Delay right after timestamp capture (even near limit, 0ms fixed margin) + wall-clock jumps -> answered.
+        """
+        for step in (3600, -3600):
+            # (1) Real process: small delay strictly between end wait returning and monotonic() stays < limit.
+            real_mono = trial_run.monotonic
+            paused = [False]
+            def mono_small():
+                if not paused[0] and sys._getframe(1).f_code.co_name == "over":
+                    paused[0] = True
+                    time.sleep(0.15)
+                return real_mono()
+            with self.subTest(case="small_delay", step=step), \
+                    mock.patch.object(trial_run, "monotonic", mono_small), \
+                    mock.patch.object(time, "time", lambda s=step, r=time.time: r() + s):
+                row = self.one(DONE, name=f"small_{step}", limit=3.0)
+                self.assertEqual(("answered", None, True), (row["state"], row["error"], row["stopped"]))
+
+            # (2) Real process: crossing delay strictly between end wait returning and monotonic() -> unsettled.
+            paused = [False]
+            def mono_cross():
+                if not paused[0] and sys._getframe(1).f_code.co_name == "over":
+                    paused[0] = True
+                    time.sleep(1.8)
+                return real_mono()
+            with self.subTest(case="cross_delay_unsettled", step=step), \
+                    mock.patch.object(trial_run, "monotonic", mono_cross), \
+                    mock.patch.object(time, "time", lambda s=step, r=time.time: r() + s):
+                row = self.one(DONE, name=f"cross_{step}", limit=1.5)
+                self.assertEqual(("unsettled", "deadline could not be confirmed", True, "answer"),
+                                 (row["state"], row["error"], row["stopped"], row["evidence"]))
+
+            # (3) Same crossing delay, with same-axis monotonic OS record proving exit before limit -> answered.
+            paused, proof_at = [False], [None]
+            def mono_cross_proof():
+                if not paused[0] and sys._getframe(1).f_code.co_name == "over":
+                    paused[0] = True
+                    proof_at[0] = real_mono()
+                    time.sleep(1.8)
+                return real_mono()
+            def over_with_proof(tree, call):
+                found = call()
+                if found and tree.proof is None and proof_at[0] is not None:
+                    tree.proof = proof_at[0]
+                return found
+            with self.subTest(case="cross_delay_with_os_proof", step=step), \
+                    hooked(over=over_with_proof), \
+                    mock.patch.object(trial_run, "monotonic", mono_cross_proof), \
+                    mock.patch.object(time, "time", lambda s=step, r=time.time: r() + s):
+                row = self.one(DONE, name=f"proof_{step}", limit=1.5)
+                self.assertEqual(("answered", None, True), (row["state"], row["error"], row["stopped"]))
+
+            # (4) Delay right AFTER monotonic() captured pre-deadline exit (near limit, 0ms margin) -> answered.
+            now, wall_shift = [0.0], [0]
+            def synth_over(seconds=0):
+                if tree.ended is not None:
+                    return True
+                now[0] = min(now[0] + seconds, 9.999999)
+                if now[0] >= 9.999999:
+                    tree.ended = 9.999999
+                    now[0] = 50.0  # Long delay after timestamp capture.
+                    wall_shift[0] = step
+                    return True
+                return False
+            tree = SimpleNamespace(asked=0.0, up=0.0, ended=None, proof=None, over=synth_over, code=lambda: 0)
+            run = SimpleNamespace(tree=tree, slot=True, stop=False, limit=10.0, start_by=math.inf,
+                                  row=dict.fromkeys(("error", "ended")))
+            with self.subTest(case="after_timestamp_0ms_margin", step=step), \
+                    mock.patch.object(trial_run, "monotonic", lambda: now[0]), \
+                    mock.patch.object(time, "time", lambda r=time.time: r() + wall_shift[0]):
+                trial_run.Trial._watch(SimpleNamespace(stop=False, _mark=lambda *_, **__: None), run)
+                self.assertEqual(("unknown", None, 9.999999), (run.row["state"], run.row["error"], run.row["ended"]))
+
     def test_others_go_on(self):
         """Whatever one job is held up at: the others start, are stopped in time, and are received meanwhile."""
-        for step in ("record start", "start", "before", "after", "stamps", "over", "code", "kill", "left", "memory",
+        for step in ("record start", "start", "before", "after", "over", "code", "kill", "left", "memory",
                      "judge", "close", "record end"):
             self.go.clear()
             self.held.clear()
@@ -376,87 +447,103 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                         (row["code"], *[Path(row["folder"], name).read_bytes() for name in ("out", "err")]))
 
     def test_bounds_of_time(self):
-        """On clocks of its own. The limit is 10 and start_by is 5. seen: when this thread looks again."""
-        for created, end, seen, step, expected in (
-                (0, 9.988, 0, 0, "unknown"), (0, 9.988, 99, 0, "unknown"), (0, 10, 0, 0, "timeout"),
-                (0, 10, 99, 0, "timeout"), (0, 10.012, 99, 0, "timeout"), (0, math.inf, 0, 0, "timeout"),
-                (3, 12.99, 99, 0, "unknown"), (3, 13, 99, 0, "timeout"), (4.99, 5.5, 99, 0, "unknown"),
-                (5, 5.5, 99, 0, "timeout"), (5, math.inf, 5, 0, "timeout"),
-                # Somebody sets the clock. Then what may have been in time as well as late is neither.
-                (0, 8, 99, 1.1, "unsettled"), (0, 8, 99, .9, "unknown"), (0, 9.5, 99, -.4, "unknown"),
-                (0, 9.5, 99, .25, "unsettled"), (0, 9.8, 99, .5, "unsettled"), (0, 10.2, 99, -.5, "unsettled"),
-                (0, 10.2, 99, .1, "timeout"),
-                (0, 6, 99, 2, "unknown"), (0, 6, 99, 5, "unsettled"), (0, 6, 99, -3, "unknown"),
-                (0, 8, 8, 3600, "unknown"), (0, 8, 8, -3600, "unknown"), (0, 12, 99, -3600, "unsettled"),
-                (0, 12, 99, 3600, "timeout"), (0, math.inf, 0, -3600, "timeout"), (0, math.inf, 0, 3600, "timeout")):
-            now, late = [max(seen, created)], [seen == 0 and end < 10]
-            base = 2 ** 20  # So that the sums are exact.
-            wall = lambda at: at + base + step * (at >= 7 or seen > 7)
-            def over(seconds=0):  # It comes back too early, as a wait may.
-                now[0] = max(now[0], min(now[0] + (seconds / 2 if seconds > .001 else seconds), end))
-                found = now[0] >= end
-                if late[0] and not found and not seconds:  # This thread is held up right after a look.
-                    now[0], late[0] = 99, False
-                return found
-            tree = SimpleNamespace(wall=base, asked=0, stamps=lambda: (created + base, end + base + step * (end >= 7)),
-                                   over=over, code=lambda: 0, up=(created + base, created), proof=False)
-            run = SimpleNamespace(tree=tree, slot=True, stop=False, limit=10, start_by=math.inf if step else 5,
-                                  row=dict.fromkeys(("error", "ended")))
-            trial = SimpleNamespace(stop=False, _mark=lambda *_, **__: None)
-            with self.subTest(created=created, end=end, seen=seen, step=step), \
-                    mock.patch.object(trial_run, "monotonic", lambda: now[0]), \
-                    mock.patch.object(trial_run, "time", lambda: wall(now[0])):
-                trial_run.Trial._watch(trial, run)
-                self.assertEqual((expected, "the clock was set" if expected == "unsettled" else None),
-                                 (run.row["state"], run.row["error"]))
-                if end < 10:  # The system saw it end in time. Nothing that comes later changes that.
-                    tree.proof, now[0], late[0] = True, max(seen, created), False
-                    run.row = dict.fromkeys(("error", "ended"))
+        """Monotonic-only deadline matrix with 0ms fixed margin, delays, OS proof, exact boundary, and wall-clock jumps."""
+        # (asked, up, start_by, end, delay_before_stamp, delay_after_stamp, proof, expected, error)
+        cases = (
+            # 1. Observed before deadline (including 1 us before limit: 0ms fixed margin), with post-delay.
+            (0.0, 0.0, 5.0, 9.999999, 0.0, 50.0, None, "unknown", None),
+            (0.0, 0.002, 5.0, 9.999, 0.0, 50.0, None, "unknown", None),
+            (3.0, 3.0, 5.0, 12.999, 0.0, 50.0, None, "unknown", None),
+            (4.999, 4.9999, 5.0, 5.5, 0.0, 50.0, None, "unknown", None),
+            # 2. Late-obtained same-axis monotonic OS proof (even when observation/timestamp happened long after limit).
+            (0.0, 0.0, 5.0, 9.988, 90.0, 0.0, 9.988, "unknown", None),
+            (0.0, 0.002, 5.0, 9.995, 90.0, 0.0, (9.99, 9.995), "unknown", None),
+            # 3. Ambiguous (interval straddles deadline or start_by) -> unsettled with reason.
+            (0.0, 0.0, 5.0, 9.5, 2.0, 0.0, None, "unsettled", "deadline could not be confirmed"),
+            (0.0, 0.0, 5.0, 9.999, 0.001, 0.0, None, "unsettled", "deadline could not be confirmed"),
+            (0.0, 0.01, 5.0, 10.005, 0.0, 0.0, None, "unsettled", "deadline could not be confirmed"),
+            (4.5, 5.5, 5.0, 6.0, 0.0, 0.0, None, "unsettled", "deadline could not be confirmed"),
+            (4.5, 5.5, 5.0, math.inf, 0.0, 0.0, None, "unsettled", "deadline could not be confirmed"),
+            # 4. Exact deadline (equal to limit or start_by is NOT before deadline) -> timeout.
+            (0.0, 0.0, 5.0, 10.0, 0.0, 0.0, 10.0, "timeout", None),
+            (0.0, 0.0, 5.0, math.inf, 0.0, 0.0, None, "timeout", None),
+            (3.0, 3.0, 5.0, 13.0, 0.0, 0.0, 13.0, "timeout", None),
+            (5.0, 5.0, 5.0, 5.5, 0.0, 0.0, None, "timeout", None),
+            (5.0, 5.0, 5.0, math.inf, 0.0, 0.0, None, "timeout", None),
+            # 5. After deadline -> timeout (and still-running stops at up + limit).
+            (0.0, 0.0, 5.0, 10.012, 0.0, 0.0, 10.012, "timeout", None),
+            (0.0, 0.002, 5.0, math.inf, 0.0, 0.0, None, "timeout", None),
+            (5.5, 5.6, 5.0, 6.0, 0.0, 0.0, None, "timeout", None),
+            # Both start straddling and limit timeout (already past limit when _watch runs) -> timeout wins.
+            (4.5, 5.5, 5.0, 16.0, 0.0, 0.0, 16.0, "timeout", None),
+        )
+        for asked, up, start_by, end, delay_pre, delay_post, proof, expected, err in cases:
+            for wall_step in (0, 3600, -3600):
+                now = [end if (asked < start_by <= up and end != math.inf and end >= up + 10.0) else up]
+                def over(seconds=0):
+                    if tree.ended is not None:
+                        return True
+                    step_to = now[0] + (seconds / 2 if seconds > 0.001 else seconds)
+                    now[0] = max(now[0], min(step_to, end))
+                    if now[0] >= end:
+                        now[0] += delay_pre
+                        tree.ended = now[0]
+                        now[0] += delay_post
+                        return True
+                    return False
+                tree = SimpleNamespace(asked=asked, up=up, ended=None, proof=proof, over=over, code=lambda: 0)
+                run = SimpleNamespace(tree=tree, slot=True, stop=False, limit=10.0, start_by=start_by,
+                                      row=dict.fromkeys(("error", "ended")))
+                trial = SimpleNamespace(stop=False, _mark=lambda *_, **__: None)
+                with self.subTest(asked=asked, up=up, end=end, pre=delay_pre, post=delay_post,
+                                  proof=proof, wall=wall_step), \
+                        mock.patch.object(trial_run, "monotonic", lambda: now[0]), \
+                        mock.patch.object(time, "time", lambda w=wall_step, r=time.time: r() + w):
                     trial_run.Trial._watch(trial, run)
-                    self.assertEqual("timeout" if created >= run.start_by else "unknown", run.row["state"])
-                if end == math.inf:  # It is stopped neither early nor late.
-                    self.assertAlmostEqual(5 if created == 5 else 10, now[0], delta=.001)
-        # The same for start_by: the clock is set by step between the last check at 4 and the first look at 6.
-        for created, step, expected in (
-                (4.5, .4, False), (4.5, .6, None), (5.5, .4, True), (5.5, .6, None), (4.5, 9, None)):
-            with self.subTest(created=created, step=step):
-                least, most = trial_run.span(SimpleNamespace(wall=4, asked=4), created - 4, (6 + step, 6))
-                self.assertEqual(expected, trial_run.reached((4 + least, 4 + most), 5))
-        # One of the two bounds is enough to be late. One that may have started too late is stopped at once.
-        # The last one: the clock was set only after the start.
-        for created, end, up, now, start_by, expected in (
-                (6, 15.8, .5, 99, 5, "timeout"), (5.5, 17, .5, 99, 5.5, "timeout"), (5, 0, .5, 7, 5, "unsettled"),
-                (4.5, 9, 0, 99, 5, "unknown")):
-            tree = SimpleNamespace(wall=4, asked=4, stamps=lambda: (created, end), code=lambda: 0,
-                                   up=(now + up, now), proof=False,
-                                   over=lambda seconds=0: bool(end) or self.assertEqual(0, seconds))
-            run = SimpleNamespace(tree=tree, stop=False, limit=10, start_by=start_by,
-                                  row=dict.fromkeys(("error", "ended")))
-            with self.subTest(end=end, start_by=start_by), mock.patch.object(trial_run, "monotonic", lambda: now), \
-                    mock.patch.object(trial_run, "time", lambda: now + .5):
-                trial_run.Trial._watch(SimpleNamespace(stop=False, _mark=lambda *_, **__: None), run)
-                self.assertEqual(expected, run.row["state"])
+                    self.assertEqual((expected, err), (run.row["state"], run.row["error"]))
+                    if end == math.inf and asked < start_by and up < start_by:
+                        self.assertAlmostEqual(up + 10.0, now[0], delta=0.001)
 
-        for now, expected in (4.999, None), (5, "not_started"):  # The last check before a start.
-            run = SimpleNamespace(family="x", start_by=5, stop=False, row={})
-            with mock.patch.object(trial_run, "monotonic", lambda: now):
+        for now_v, expected in (4.999999, None), (5.0, "not_started"):  # Exact start_by before launch is refused.
+            run = SimpleNamespace(family="x", start_by=5.0, stop=False, row={})
+            with mock.patch.object(trial_run, "monotonic", lambda: now_v):
                 self.assertEqual(expected, trial_run.Trial._refused(
                     SimpleNamespace(stop=False, held=set(), lost=0, slots=1), run))
 
     def test_held_up_around_the_start_and_the_end(self):
-        """The system knows when it was: only a start or an end that was really late is late."""
-        pause = lambda line: time.sleep(1.5)
+        """Pure monotonic bounds around launch and exit: late start never accepted; straddling launch is unsettled."""
+        pause = lambda *_: time.sleep(1.2)
+        # (a) Delay AFTER gate() before asked/CreateProcessW: asked >= start_by -> timeout; fast DONE -> answered.
+        def gate_pause(tree, call):
+            return call()
+        real_start = trial_run.Tree.start
+        def delayed_before_asked(self_tree, cmd, files, cwd, env, gate):
+            def paused_gate():
+                ok = gate()
+                if ok:
+                    time.sleep(1.2)
+                return ok
+            return real_start(self_tree, cmd, files, cwd, env, paused_gate)
+        with mock.patch.object(trial_run.Tree, "start", delayed_before_asked):
+            row_a = self.one(DONE, name="after_gate_start_by", start_by=time.monotonic() + 0.6)
+            self.assertEqual(("timeout", True), (row_a["state"], row_a["stopped"]))
+            row_b = self.one(DONE, name="after_gate_limit", limit=1.0)
+            self.assertEqual(("answered", True), (row_b["state"], row_b["stopped"]))
+
+        # (b) Delay INSIDE CreateProcessW (between asked and up) straddling start_by or limit -> unsettled;
+        #     slow job still running past up + limit -> timeout.
         for name, hooks, code, options, expected in (
-                ("a", dict(before=pause), DONE, dict(start_by=1), "timeout"),
-                ("b", dict(before=pause), DONE, dict(limit=1), "answered"),
-                ("c", dict(after=pause), DONE, dict(start_by=1), "answered"),
-                ("d", dict(after=pause), DONE, dict(limit=1), "answered"),
-                ("e", dict(after=pause), "time.sleep(1.2)\n" + DONE, dict(limit=1), "timeout")):
+                ("straddle_start_by", dict(before=pause), DONE, dict(start_by=0.6), "unsettled"),
+                ("straddle_after_start_by", dict(after=pause), DONE, dict(start_by=0.6), "unsettled"),
+                ("straddle_limit", dict(after=pause), DONE, dict(limit=0.8), "unsettled"),
+                ("still_late", dict(after=pause), "time.sleep(2.5)\n" + DONE, dict(limit=0.8), "timeout")):
             if "start_by" in options:
                 options["start_by"] += time.monotonic()
             with self.subTest(name), creation(**hooks):
                 row = self.one(code, name=name, **options)
                 self.assertEqual((expected, True), (row["state"], row["stopped"]))
+                if expected == "unsettled":
+                    self.assertEqual("deadline could not be confirmed", row["error"])
 
     def test_late_before_the_start(self):
         """While it waits for a slot, and while its start is recorded."""
@@ -482,7 +569,6 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 ("blind", dict(left=broken), "unsettled", "quota", False),
                 ("slow", dict(left=lambda tree, call: looks.append(1) or len(looks) < 4), "quota", "quota", True),
                 ("kill", dict(kill=broken), "quota", "quota", True), ("over", dict(over=broken), "unsettled", 0, True),
-                ("stamps", dict(stamps=broken), "unsettled", 0, True),
                 ("code", dict(code=broken), "unsettled", 0, True),
                 ("memory", dict(memory=lambda tree, call: 1 / 0), "quota", "quota", True),
                 ("judge", {}, "unsettled", None, True), ("record", {}, "unsettled", "quota", True)):
@@ -571,6 +657,23 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         with recording(record), self.trial() as trial:
             self.assertEqual("answered", self.submit(trial, "a").result()["state"])
         same_as_recorded(self, self.folder, trial.runs)
+
+        # Double fault (post-replace OSError + unreadable file for STOP): Future is unsettled, read() later recovers.
+        real_read = Path.read_bytes
+        def fail_read(path):
+            if path.name == "end.json":
+                raise PermissionError
+            return real_read(path)
+        def record_err(id, name, call):
+            call()
+            if id == "a" and name == "end.json":
+                raise OSError
+        with mock.patch.object(trial_run, "STOP", 0.1), recording(record_err), \
+                mock.patch.object(Path, "read_bytes", fail_read), self.trial(name="double") as trial:
+            row = self.submit(trial, "a").result()
+            self.assertEqual(("unsettled", "record: OSError"), (row["state"], row["error"]))
+        found = trial_run.read(self.at / "double")
+        self.assertEqual(("answered", True), (found["received"]["a"]["state"], found["complete"]))
 
     def test_start_that_is_not_recorded(self):
         def record(id, name, call):
@@ -709,85 +812,33 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         self.assertEqual("not_started", trial.runs[1].future.result(0)["state"])
         self.assertFalse((self.at / "mark").exists())
 
-    def test_trouble_at_every_line_of_the_main_thread(self):
-        """Ctrl+C, or any exception. What runs is stopped, and each Future tells what is recorded."""
-        def body():
-            with self.trial(2, name=name) as trial:
-                trials.append(trial)
-                self.submit(trial, "a", "x", BEAT + DONE, self.at / name / "beat", end)
-                self.submit(trial, "b", "y")
-                until((self.at / name / "beat").exists)
-                timer.start()
-        def trace(frame, event, _):
-            if frame.f_code is not body.__code__ and frame.f_code.co_filename != trial_run.__file__:
-                return None
-            if event == "line":
-                seen.append((frame.f_code.co_name, frame.f_lineno))
-                here = *seen[-1], seen.count(seen[-1])  # A line with "with" is run again at its end.
-                if here == line:
-                    timer.cancel()
-                    hit.append(end.exists())
-                    act()
-                elif line is None and (here[2] == 1 or here[2] == 2 and here[0] == "body"):
-                    lines.append(here)
-            return trace
-        # Here Python has not called __exit__() yet, and only _signal() can tell that something has come.
-        outside = "body", body.__code__.co_firstlineno + 1, 2
-        before = signal.getsignal(signal.SIGINT)
-        self.addCleanup(signal.signal, signal.SIGINT, before)
-        for kind, act in ("signal", lambda: signal.raise_signal(signal.SIGINT)), ("error", lambda: [][0]):
-            lines = [None]
-            for number, line in enumerate(lines):
-                if kind == "error" and line == outside:
-                    continue
-                name, trials, hit, seen = f"{kind} {number}", [], [], []
-                end = self.at / f"end {name}"
-                timer = threading.Timer(.8, end.touch)  # So that __exit__() waits more than once.
-                with self.subTest(name, line=line):
-                    old = sys.gettrace()
-                    sys.settrace(trace)
-                    try:
-                        body()
-                    except (KeyboardInterrupt, IndexError):
-                        self.assertTrue(hit)
-                    else:
-                        self.assertIsNone(line)
-                        self.assertEqual(before, signal.getsignal(signal.SIGINT))
-                    finally:
-                        sys.settrace(old)
-                        timer.cancel()
-                        signal.signal(signal.SIGINT, before)
-                    runs = trials[0].runs if trials else []
-                    same_as_recorded(self, self.at / name, runs)
-                    if hit == [False] and runs:
-                        self.assertIn(runs[0].row["state"], ("stopped", "not_started"))
-            self.assertGreater(len(lines), 40)
-
-    def test_handler_of_ctrl_c(self):
-        """It is replaced only in the block, only if there is one, and only in the main thread."""
+    def test_signal_handler_is_not_changed(self):
+        """Trial never touches SIGINT handlers: custom, ignored, nested same instance, or worker thread."""
         before, seen = signal.getsignal(signal.SIGINT), []
         self.addCleanup(signal.signal, signal.SIGINT, before)
-        def mine(*args):
-            seen.append(args[0])
-        for name, handler in ("mine", mine), ("ignored", signal.SIG_IGN):
+        def mine(number, frame):
+            seen.append((number, frame.f_code.co_name))
+        for name, handler in ("mine", mine), ("ignored", signal.SIG_IGN), ("default", signal.default_int_handler):
             signal.signal(signal.SIGINT, handler)
             with self.subTest(name), self.trial(name=name) as trial:
-                self.assertEqual(name == "mine", handler != signal.getsignal(signal.SIGINT))
-                signal.raise_signal(signal.SIGINT)
-                self.assertEqual(name == "mine", trial.stop)
+                self.assertEqual(handler, signal.getsignal(signal.SIGINT))
+                with trial:  # Re-entering same instance never changes or recurses handlers.
+                    self.assertEqual(handler, signal.getsignal(signal.SIGINT))
+                if name == "mine":
+                    signal.raise_signal(signal.SIGINT)
             self.assertEqual(handler, signal.getsignal(signal.SIGINT))
-        self.assertEqual([signal.SIGINT], seen)
+        self.assertEqual(1, len(seen))
+        self.assertEqual(signal.SIGINT, seen[0][0])
+        self.assertTrue(seen[0][1])
+
         def other():
             with self.trial(name="other"):
-                seen.append(signal.getsignal(signal.SIGINT))
+                seen.append((signal.SIGINT, signal.getsignal(signal.SIGINT) is mine))
         signal.signal(signal.SIGINT, mine)
         thread = threading.Thread(target=other)
         thread.start()
         thread.join()
-        self.assertEqual([signal.SIGINT, mine], seen)
-        with self.trial(name="changed"):
-            signal.signal(signal.SIGINT, before)  # By somebody else: this stays.
-        self.assertEqual(before, signal.getsignal(signal.SIGINT))
+        self.assertEqual((signal.SIGINT, True), seen[-1])
 
     def test_threads_that_do_not_start(self):
         """Then there is no job. The others go on."""
@@ -856,24 +907,6 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             self.assertEqual(("unsettled", "OSError", True), (row["state"], row["error"], row["stopped"]))
             self.assertTrue(self.still(self.at / "beat"))
             self.assertEqual("answered", self.submit(trial, "b").result()["state"])
-
-    def test_pause_between_the_clocks(self):
-        """At each first look at a clock this thread is held up, also right before a start and after an end."""
-        for slow in "time", "monotonic":
-            real, last = getattr(time, slow), {}
-            def clock():
-                found, me = real(), threading.current_thread()
-                if last.get(me, 0) < time.perf_counter() - .2:
-                    time.sleep(.4)
-                last[me] = time.perf_counter()
-                return found
-            with self.subTest(slow), mock.patch.object(trial_run, slow, clock):
-                wall, now = trial_run.clocks()
-                self.assertAlmostEqual(time.time() - time.monotonic(), wall - now, delta=.1)
-                last.clear()
-                row = self.one(name=slow, limit=3, start_by=time.monotonic() + 3)
-                self.assertEqual("answered", row["state"])
-                self.assertTrue(0 < row["ended"] - row["began"] < 3)
 
     def test_future_cannot_be_cancelled(self):
         with self.trial(1) as trial:
@@ -1153,10 +1186,10 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
 
         def test_trouble_at_every_call_of_the_system(self):
             """Before it does anything, or right after it has done it. What was started is stopped and never denied."""
-            kernel, handles = trial_run.KERNEL, {"CreateJobObjectW", "CreateWaitableTimerW"}
-            places = [(kernel, name) for name in (*handles, *"""SetInformationJobObject SetWaitableTimer CloseHandle
+            kernel, handles = trial_run.KERNEL, {"CreateJobObjectW"}
+            places = [(kernel, name) for name in (*handles, *"""SetInformationJobObject CloseHandle
                 CreateProcessW InitializeProcThreadAttributeList UpdateProcThreadAttribute DeleteProcThreadAttributeList
-                GetProcessTimes QueryInformationJobObject TerminateJobObject WaitForMultipleObjects""".split())]
+                QueryInformationJobObject TerminateJobObject""".split())]
             places += [(trial_run._winapi, name) for name in ("WaitForSingleObject", "GetExitCodeProcess")]
             places += [(trial_run.msvcrt, "get_osfhandle"), *((os, name) for name in (
                 "set_handle_inheritable", "replace", "rename", "mkdir"))]
@@ -1188,7 +1221,7 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                         if threading.current_thread() is threading.main_thread() or len(calls) != number + 1:
                             return real(*args, **options)
                         if not late and place is kernel:
-                            return -1 if "Wait" in name else 0
+                            return 0
                         if late:
                             found = real(*args, **options)
                             if name in handles:  # Nobody else can know of it.
@@ -1213,7 +1246,7 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
             """This is not reported as released."""
             kernel = trial_run.KERNEL
             close = kernel.CloseHandle
-            for name in "job", "timer", "thread", "process":
+            for name in "job", "thread", "process":
                 def fail(handle):
                     return 0 if handle.value == wrong[0].value else close(handle)
                 wrong = []
@@ -1233,35 +1266,42 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                 self.assertEqual(("unsettled", False), (first["state"], first["stopped"]))
                 self.assertEqual("answered", self.submit(trial, "b").result()["state"])
 
-        def test_timer(self):
-            """It is never later than the limit, and who waits for the CLI looks again when it is over."""
-            self.assertLessEqual(-trial_run.Tree(2).due.value, (2 - .016) * 1e7)
-            tree = trial_run.Tree(.3)
-            self.addCleanup(tree.close)
-            with open(os.devnull, "rb") as stdin, open(os.devnull, "wb") as out, open(os.devnull, "wb") as err:
-                tree.start(python(LONG), (stdin, out, err), None, None, lambda: True)
-            since = time.monotonic()
-            self.assertFalse(tree.over(20))
-            self.assertLess(time.monotonic() - since, 10)
-            self.assertFalse(tree.proof or tree.over())
-            tree.kill()
-            self.assertTrue(tree.over(20))
-            self.assertFalse(tree.proof)
-
         def test_end_that_the_system_saw(self):
-            """This thread is held up after the wait, and somebody sets the clock. With a limit that is over, too."""
-            for name, code, step, expected in (
-                    ("a", DONE, 3, "answered"), ("b", DONE, -3, "answered"), ("c", "time.sleep(1.6)", 3, "timeout")):
-                shift = [0]
+            """Near-deadline real completions (0ms margin, 9 parallel) survive post-observation delay and wall jumps."""
+            # Child exits at a fixed monotonic target (~30ms before limit, inside the old 50ms window) regardless of startup jitter.
+            until_target = "time.sleep(max(0, float(sys.argv[1]) - time.monotonic()))\n" + DONE
+            for name, over_limit, step, expected in (
+                    ("fwd_near", False, 3, "answered"), ("back_near", False, -3, "answered"),
+                    ("over_limit", True, 3, "timeout")):
+                delayed = [False]
                 def over(tree, call):
                     found = call()
-                    if found and not shift[0]:
-                        time.sleep(1.5)
-                        shift[0] = step
+                    if found and not delayed[0]:
+                        delayed[0] = True
+                        time.sleep(0.7)
                     return found
+                limit = 1.2
+                target = time.monotonic() + (limit + 0.4 if over_limit else limit - 0.03)
                 with self.subTest(name), hooked(over=over), \
-                        mock.patch.object(trial_run, "time", lambda: time.time() + shift[0]):
-                    self.assertEqual(expected, self.one(code, name=name, limit=1.2)["state"])
+                        mock.patch.object(time, "time", lambda s=step, r=time.time: r() + s):
+                    self.assertEqual(expected, self.one(until_target, target, name=name, limit=limit)["state"])
+
+            # 9 parallel near-deadline real processes with post-over delay + wall clock shift (r4 #1 regression).
+            seen_trees = set()
+            def over_9(tree, call):
+                found = call()
+                if found and id(tree) not in seen_trees:
+                    seen_trees.add(id(tree))
+                    time.sleep(0.55)
+                return found
+            limit9 = 1.6
+            target9 = time.monotonic() + limit9 - 0.035
+            with self.subTest("parallel9"), hooked(over=over_9), \
+                    mock.patch.object(time, "time", lambda r=time.time: r() + 2), \
+                    self.trial(9, name="parallel9") as trial:
+                jobs = [self.submit(trial, f"j{n}", "xyz"[n % 3], until_target, target9, limit=limit9) for n in range(9)]
+                rows = [job.result(30) for job in jobs]
+            self.assertEqual(["answered"] * 9, [row["state"] for row in rows])
 
         def test_outputs_are_released(self):
             with self.trial(8) as trial:
@@ -1274,27 +1314,77 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                         Path(row["folder"], name).unlink()
 
         def test_ctrl_c(self):
-            """A real one, in a console of its own, while the trial waits as the example does."""
+            """Real Windows Ctrl+C in its own console: stops descendants, spares stranger, keeps received, even during registration."""
+            other, end = self.at / "stranger_beat", self.at / "stranger_end"
+            stranger = subprocess.Popen(python(CHILD + LONG, other, end))
+            self.addCleanup(stranger.wait)
+            self.addCleanup(stranger.kill)
+            self.addCleanup(lambda: (end.touch(), time.sleep(.3)))
+            until(other.exists)
             code = f"""
-import ctypes, threading
+import ctypes, threading, unittest.mock as mock
 sys.path.insert(0, {str(Path(__file__).parent)!r})
+import test_trial_run as t
 import trial_run
 from concurrent.futures import wait
+mode, folder, beat, end_p, wait_mark, stamp_p = sys.argv[1:7]
 kernel = ctypes.windll.kernel32
 kernel.SetConsoleCtrlHandler(None, 0)
-threading.Timer(1, lambda: kernel.GenerateConsoleCtrlEvent(0, 0)).start()
-with trial_run.Trial(sys.argv[1], dict(x=[]), 1) as trial:
-    job = trial.submit("a", "x", [sys.executable, "-c", "import time; time.sleep(60)"], 60)
-    while int(sys.argv[2]) and wait([job], timeout=0.5).not_done:
-        pass
+reg_in = threading.Event()
+def fire():
+    t.until(lambda: os.path.exists(beat) and (mode != "register" or reg_in.is_set()))
+    time.sleep(0.2)
+    open(stamp_p, "w").write(str(time.monotonic()))
+    kernel.GenerateConsoleCtrlEvent(0, 0)
+threading.Thread(target=fire, daemon=True).start()
+with trial_run.Trial(folder, t.RULES, 1 if mode == "block" else 2) as trial:
+    trial.submit("done", "x", t.python(t.DONE), 60).result()
+    job = trial.submit("run", "x", t.python(t.CHILD + t.LONG, beat, end_p), 60)
+    if mode == "block":
+        trial.submit("wait", "y", t.python(t.MARK + t.DONE, wait_mark), 60)
+        while wait([job], timeout=0.5).not_done:
+            pass
+    elif mode == "register":
+        t.until(lambda: os.path.exists(beat))
+        real_work = trial._work
+        def slow_work(run):
+            if run.row["id"] == "reg":
+                reg_in.set()
+                time.sleep(2.5)
+            return real_work(run)
+        with mock.patch.object(trial, "_work", slow_work):
+            trial.submit("reg", "y", t.python(t.MARK + t.DONE, wait_mark), 60)
 """
-            for inside in 0, 1:
+            for mode in ("block", "exit", "register"):
+                folder = self.at / f"ctrl_{mode}"
+                beat = self.at / f"beat_{mode}"
+                wait_mark = self.at / f"wait_{mode}"
+                stamp_p = self.at / f"stamp_{mode}"
                 hidden = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW)
-                command = python(code, self.at / f"trial {inside}", inside)
-                subprocess.run([command[0], "-B", *command[1:]], timeout=30, startupinfo=hidden,
-                               creationflags=subprocess.CREATE_NEW_CONSOLE)
-                found = trial_run.read(self.at / f"trial {inside}")
-                self.assertEqual(("stopped", True), (found["received"]["a"]["state"], found["complete"]))
+                command = python(code, mode, folder, beat, self.at / f"no_{mode}", wait_mark, stamp_p)
+                proc = subprocess.Popen([command[0], "-B", *command[1:]], startupinfo=hidden,
+                                        creationflags=subprocess.CREATE_NEW_CONSOLE)
+                self.addCleanup(proc.kill)
+                until(stamp_p.exists)
+                if mode == "register":
+                    # Already-running job + descendant must stop promptly even while registration waits 2.5s (r4 #4).
+                    time.sleep(0.5)
+                    self.assertTrue(self.still(beat))
+                proc.wait(timeout=30)
+                with self.subTest(mode):
+                    self.assertTrue(beat.exists())
+                    self.assertTrue(self.still(beat))
+                    self.assertFalse(wait_mark.exists())
+                    self.assertIsNone(stranger.poll())
+                    self.assertFalse(self.still(other))
+                    found = trial_run.read(folder)
+                    self.assertEqual("answered", found["received"]["done"]["state"])
+                    self.assertNotEqual("answered", found["received"].get("run", {}).get("state"))
+                    # Existing folder still rejected without modification.
+                    before = {p: p.is_file() and p.read_bytes() for p in folder.rglob("*")}
+                    with self.assertRaises(FileExistsError):
+                        trial_run.Trial(folder, RULES, 1)
+                    self.assertEqual(before, {p: p.is_file() and p.read_bytes() for p in folder.rglob("*")})
 
         def test_output_that_nobody_else_may_read(self):
             """For a while: then the quota is found. For too long: nobody knows, and its family goes on."""

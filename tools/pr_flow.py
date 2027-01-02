@@ -24,7 +24,7 @@ UNREADABLE = (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessErr
 VERDICT = {"repository", "pr", "id", "kind", "source", "at", "verified", "independent", "mission", "result",
            "family", "base", "head", "tree", "writers", "writers_complete", "component", "composition",
            "expires", "findings"}
-OPTIONAL = {"source_sha256"}
+OPTIONAL = {"source_sha256", "started_at"}
 OBJECTION = {"repository", "pr", "id", "kind", "source", "at", "verified", "independent", "result",
              "family", "base", "head", "tree"}  # Enough to record a rejection or a serious finding.
 
@@ -125,6 +125,8 @@ def record(directory, verdict):
     pr, writers = verdict["pr"], verdict.get("writers")
     current = records.version(verdict["base"], verdict["head"], verdict["tree"])
     verdict_row = dict(verdict, family=series(verdict["family"]), revoked=False)
+    if "started_at" in verdict:
+        records.validate_started_at(verdict_row)
     rows = [records.encode(verdict_row)]
 
     def settled(lines):

@@ -599,9 +599,31 @@ class Relay(unittest.TestCase):
         self.assertTrue(ui.start(*args)["start"])
 
     def test_start_guard_does_not_parse_damaged_json(self):
+        import sqlite3
+
         self.check_start_boundary(600)
-        with transaction(self.path) as db:
-            db.execute("UPDATE gui_jobs SET data='{' WHERE operation='one'")
+        update = "UPDATE gui_jobs SET data=? WHERE operation='one'"
+        for data in ('{}', '{"phase":null}', '{"phase":1}', '{"phase":["started"]}', '{"phase":"STARTED"}',
+                     '{"phase":"offered"}', '{"phase":"offered","phase":"started"}', '[]', "{phase:'started'}", '{'):
+            with self.subTest(data=data):
+                for started in ('{"phase":"started"}', '{"phase":"started","phase":"offered"}'):
+                    with self.assertRaisesRegex(sqlite3.IntegrityError, "start requires recheck"):
+                        with transaction(self.path) as db:
+                            db.execute(update, (started,))
+                with transaction(self.path) as db:
+                    db.execute(update, (data,))
+                    self.assertEqual(db.execute("SELECT data FROM gui_jobs WHERE operation='one'").fetchone()[0], data)
+
+    def test_start_guard_ignores_checks_of_other_bookings(self):
+        self.check_start_boundary(600)
+        started = '{"phase":"started"}'
+        for change in ("UPDATE gui_start_checks SET scope='other'",
+                       "UPDATE gui_start_checks SET scope=(SELECT scope FROM gui_jobs), booking='other'",
+                       "DELETE FROM gui_start_checks"):
+            with self.subTest(change), transaction(self.path) as db:
+                self.assertEqual(db.execute(change).rowcount, 1)
+                db.execute("UPDATE gui_jobs SET data=? WHERE operation='one'", (started,))
+                self.assertEqual(db.execute("SELECT data FROM gui_jobs WHERE operation='one'").fetchone()[0], started)
 
     def test_connection_expires_during_start_preparation(self):
         self.offer()

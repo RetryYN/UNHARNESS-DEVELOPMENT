@@ -677,19 +677,36 @@ class RepositoryDependencies(RepositoryCase):
         entries = self.with_deps({"beta": [{"repository": "alpha", "operation": "same-op"}]})
         wire = self.connect(entries)
         locked, release = threading.Event(), threading.Event()
+        real_connect = sqlite3.connect
+
+        def short_connect(path, *args, **kwargs):
+            if os.path.abspath(str(path)) == os.path.abspath(self.entries[1]["db"]):
+                kwargs["timeout"] = 0.05
+            return real_connect(path, *args, **kwargs)
 
         def hold_exclusive_lock():
-            with closing(sqlite3.connect(self.entries[1]["db"], isolation_level=None)) as db:
+            with closing(real_connect(self.entries[1]["db"], isolation_level=None)) as db:
                 db.execute("BEGIN EXCLUSIVE")
                 locked.set()
-                release.wait(4.0)
+                release.wait(10.0)
                 db.execute("ROLLBACK")
+
+        real_read = mcp_project.ProjectReceiver._read
+
+        def read_then_release(receiver_self, operation):
+            out = real_read(receiver_self, operation)
+            if out == {"state": "reconcile"}:
+                release.set()
+                locker.join(10)
+            return out
 
         locker = threading.Thread(target=hold_exclusive_lock)
         locker.start()
         try:
             self.assertTrue(locked.wait(10))
-            with patch.object(rt.subprocess, "Popen") as spawn:
+            with (patch.object(mcp_project.sqlite3, "connect", side_effect=short_connect),
+                  patch.object(mcp_project.ProjectReceiver, "_read", autospec=True, side_effect=read_then_release),
+                  patch.object(rt.subprocess, "Popen") as spawn):
                 res = wire.call("dispatch", repository="beta", operation="same-op")
                 spawn.assert_not_called()
         finally:

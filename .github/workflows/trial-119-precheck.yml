@@ -1,0 +1,49 @@
+name: trial-119 precheck (do not merge)
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/trial-119-precheck.yml'
+      - 'experiments/trial119-precheck/**'
+
+permissions: {}
+
+jobs:
+  precheck:
+    # The commit in the title only prevents an accidental run of another commit. It proves no approval.
+    if: >-
+      github.repository == 'RetryYN/UNHARNESS-DEVELOPMENT' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main' &&
+      github.head_ref == 'trial-119-precheck' &&
+      contains(github.event.pull_request.title, github.event.pull_request.head.sha) &&
+      github.event.pull_request.draft == true &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      PRECHECK_MARK: present
+    steps:
+      # Anonymous fetch of the reviewed commit: no token is used or stored.
+      - name: Fetch and compare the script
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          EXPECTED: a906f2fe830afec80875bcf52ca6e38f1c502f9081fe1147072b9e2e8ff7659f
+        run: |
+          git init -q .
+          git config core.autocrlf false
+          git fetch -q --depth 1 "$SOURCE" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          echo "$EXPECTED *experiments/trial119-precheck/precheck.mjs" | sha256sum --check --status
+      # Not bash: it turns on privileges that open every file whatever its permissions, and its children keep them.
+      - name: Check the judgement
+        shell: cmd
+        run: node experiments/trial119-precheck/precheck.mjs --selftest
+      - name: Check the separation
+        shell: cmd
+        run: node experiments/trial119-precheck/precheck.mjs --github-precheck

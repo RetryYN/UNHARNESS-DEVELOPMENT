@@ -1942,6 +1942,34 @@ class DevelopmentGUI(unittest.TestCase):
         with patch.object(dev, "judge", extend), self.assertRaisesRegex(ValueError, "changed assignment"):
             self.release(held)
 
+    def test_expiry_recheck_keeps_new_hold_after_read_failure(self):
+        self.first_build({"test.1": "test"})
+        self.start_check()
+        self.live["expires"] = self.g.now + 1
+        self.save()
+        judge, read = dev.judge, dev.read
+        failed = False
+
+        def fail_once(path, *args, **kwargs):
+            nonlocal failed
+            if not failed and self.g.now == self.live["expires"]:
+                failed = True
+                raise OSError("control temporarily unavailable")
+            return read(path, *args, **kwargs)
+
+        def delayed(host):
+            result = judge(host)
+            if not failed:
+                self.g.now = self.live["expires"]
+                self.live["enabled"] = False
+                self.save()
+            return result
+
+        with patch.object(dev, "judge", delayed), patch.object(dev, "read", fail_once):
+            reasons = {r["operation"]: r["reason"] for r in self.g.host.holds()}
+        self.assertTrue(failed)
+        self.assertEqual(reasons["observe.1"], "dead: request disabled")
+
     def test_expiry_does_not_replace_a_hold(self):
         self.first_build({"test.1": "test"})
         held = self.start_check()

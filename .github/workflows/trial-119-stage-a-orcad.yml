@@ -1,0 +1,65 @@
+name: trial-119 stage A orcad (do not merge)
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/trial-119-stage-a-orcad.yml'
+      - 'experiments/trial119-stage-a-orcad/**'
+
+permissions: {}
+
+jobs:
+  stage-a:
+    # The commit in the title only prevents an accidental run of another commit. It proves no approval.
+    if: >-
+      github.repository == 'RetryYN/UNHARNESS-DEVELOPMENT' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main' &&
+      github.head_ref == 'trial-119-stage-a-orcad' &&
+      contains(github.event.pull_request.title, github.event.pull_request.head.sha) &&
+      github.event.pull_request.draft == true &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [orcad]
+    env:
+      PRODUCT: ${{ matrix.product }}
+    steps:
+      # Anonymous fetch of the reviewed commit: no token is used or stored.
+      - name: Fetch and compare the scripts
+        id: compare
+        timeout-minutes: 2
+        shell: bash
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          fail() { echo "STAGE-A $PRODUCT all 不合格 $1"; exit 1; }
+          { git init -q . && git config core.autocrlf false && git fetch -q --depth 1 "$SOURCE" "$SHA" && git checkout -q --detach FETCH_HEAD; } 2>/dev/null || fail fetch-failed
+          sha256sum --check --status 2>/dev/null <<'END' || fail hash-mismatch
+          ec6d38287e859ed9339bb92c27459ef88b09be40d4549741c7868e043cb041e5 *experiments/trial119-stage-a-orcad/stage-a.mjs
+          efbe140d733d5287ddd0d0abadff298fb0a4d0a12ee5c7483569443170a61be1 *experiments/trial119-stage-a-orcad/probe.mjs
+          babc39b81485dccdcbd3fd122975009be9ba7cfa4cee2fa85e670716bec7aa16 *experiments/trial119-stage-a-orcad/inside.mjs
+          e61b30a9f8fe45bcef97fecc610ac363ba4f7d59a5f5f537658e13a335424e87 *experiments/trial119-stage-a-orcad/stand-in.mjs
+          33a035ae3da9c037d9f629b19dae99d5b6eb23e789b4b63b923614fc3164b5e2 *experiments/trial119-stage-a-orcad/details.mjs
+          END
+      # Removes two unused tools of the disposable machine. Whatever happens here, the free space is checked next.
+      - name: Make room
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: cmd
+        run: node experiments/trial119-stage-a-orcad/stage-a.mjs --room %PRODUCT%
+      - name: Measure
+        timeout-minutes: 47
+        shell: cmd
+        run: node experiments/trial119-stage-a-orcad/stage-a.mjs --measure %PRODUCT%
+      # Runs in every case, also when the step above ran out of time.
+      - name: Clean up and report
+        if: always() && steps.compare.outcome == 'success'
+        timeout-minutes: 4
+        shell: cmd
+        run: node experiments/trial119-stage-a-orcad/stage-a.mjs --finish %PRODUCT%

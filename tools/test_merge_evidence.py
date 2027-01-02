@@ -608,7 +608,8 @@ class Gate(unittest.TestCase):
 
     def test_journal_changed_during_verification_holds(self):
         for kind in ("record", "markdown"):
-            for point in ("after_evidence", "during_check_review", "deleted_during_check_review"):
+            for point in ("after_evidence", "during_check_review", "deleted_during_check_review",
+                          "after_check_review"):
                 with self.subTest(kind=kind, point=point), TemporaryDirectory() as tmp:
                     self.setUp()
                     self.directory = Path(tmp)
@@ -630,6 +631,7 @@ class Gate(unittest.TestCase):
 
                     orig_ev = gate.records.evidence
                     orig_vjm = gate.records.verify_journal_markdown
+                    orig_cr = gate.check_review
                     vjm_calls = 0
 
                     def wrap_ev(*args, **kwargs):
@@ -648,8 +650,15 @@ class Gate(unittest.TestCase):
                             (self.directory / "1.jsonl").unlink()
                         return res
 
+                    def wrap_cr(*args, **kwargs):
+                        res = orig_cr(*args, **kwargs)
+                        if point == "after_check_review":
+                            append_in_thread()
+                        return res
+
                     with patch.object(gate.records, "evidence", side_effect=wrap_ev), \
                             patch.object(gate.records, "verify_journal_markdown", side_effect=wrap_vjm), \
+                            patch.object(gate, "check_review", side_effect=wrap_cr), \
                             self.assertRaisesRegex(ValueError, "^review journal changed during verification$"):
                         gate.verify(REPO, 1, self.directory,
                                     lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])

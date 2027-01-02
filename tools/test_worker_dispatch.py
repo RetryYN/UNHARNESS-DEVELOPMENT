@@ -514,6 +514,14 @@ class WorkerDispatch(unittest.TestCase):
                 self.assertIsNone(dispatch.blocked(db, started_job, check))
         for label, mut, expected in mutations:
             check_phase(started_job, label, mut, expected)
+        # Missing live/orders/board tasks on a work job must be rejected with a reason, not leak KeyError/TypeError.
+        check_phase(started_job, "work_missing_live", lambda d: d["live"].pop("A"), "invalid live request")
+        check_phase(started_job, "work_missing_order", lambda d: d["orders"].pop("A"),
+                    "restore the request in board, orders and live")
+        check_phase(started_job, "work_missing_task", lambda d: d["board"]["tasks"].clear(),
+                    "restore the request in board, orders and live")
+        check_phase(started_job, "work_null_tasks", lambda d: d["board"].update(tasks=None),
+                    "restore the order")
         # Non-build purposes are rejected with a clear reason and never leak raw exceptions.
         review_job = dict(started_job, purpose="review")
         check_phase(review_job, "review_purpose", lambda d: None, "only work purpose is supported")
@@ -623,6 +631,9 @@ class WorkerDispatch(unittest.TestCase):
             in_mandates = True
             return original_valid(*args, **kwargs)
 
+        ledger_dispatch = wd.Dispatch(self.host)
+        ledger_path, scope = ledger_dispatch._ledger_path, ledger_dispatch._scope
+
         def acquire(db, *args, **kwargs):
             nonlocal hooked
             result = original_lock(db, *args, **kwargs)
@@ -631,20 +642,20 @@ class WorkerDispatch(unittest.TestCase):
                 if mutate_config is not None:
                     current = json.loads(self.host.read_text(encoding="utf-8"))
                     updated = mutate_config(current)
-                    self.host.write_text(json.dumps(updated), encoding="utf-8")
+                    text = updated if isinstance(updated, str) else json.dumps(updated)
+                    self.host.write_text(text, encoding="utf-8")
             return result
 
         with patch.object(wd.ds, "_valid_mandates", side_effect=track_mandates), \
                 patch.object(runtime, "lock_step", acquire):
             result = self.ok("reserve")
         self.assertTrue(hooked, result)
-        dispatch = wd.Dispatch(self.host)
-        with wd.transaction(dispatch._ledger_path) as db:
+        with wd.transaction(ledger_path) as db:
             exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
             ).fetchone()
             rows = [tuple(r) for r in db.execute(
-                "SELECT request FROM gui_mandate_grants WHERE scope=?", (dispatch._scope,)
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (scope,)
             ).fetchall()] if exists else []
         return result, rows
 
@@ -654,6 +665,11 @@ class WorkerDispatch(unittest.TestCase):
             return current
 
         result, rows = self._run_mandate_reserve_with_lock_hook(change_model)
+        self.assertEqual(result["assigned"], {})
+        self.assertEqual(rows, [])
+
+    def test_reserve_revokes_mandate_when_config_unreadable_after_grant_lock(self):
+        result, rows = self._run_mandate_reserve_with_lock_hook(lambda current: "{broken")
         self.assertEqual(result["assigned"], {})
         self.assertEqual(rows, [])
 

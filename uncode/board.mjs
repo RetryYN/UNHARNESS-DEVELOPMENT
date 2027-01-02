@@ -15,7 +15,7 @@ export const t3State = status => ["queued", "running", "completed", "failed"].in
 const FIELDS = ["project", "environment", "session", "run", "title", "worker", "model", "state", "verdict", "connection",
   "observed_at", "question", "stop", "revision", "usage", "origin"];
 // Optional. A host that omits them all gets the same page as before. null means "not observed".
-const EXTRA = ["reply_to", "next", "acceptance"];
+const EXTRA = ["reply_to", "next", "acceptance", "comparison"];
 const UNKNOWN = ["不明", "missing"];
 const REPLY = {mine: ["必要", "wait"], other: ["自分以外が回答", "idle"], none: ["不要", "idle"]};
 
@@ -128,6 +128,16 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   });
   // Old or missing observation says nothing about whether the run itself has stalled.
   const notes = [];
+  if (r.comparison != null) {
+    const lost = Object.hasOwn(r.comparison, "connection");
+    const keys = ["gui", "mcp", "same_revision"];
+    if (lost) keys.push("connection");
+    const c = fields(r.comparison, keys, "comparison");
+    if (lost) requireValue(c.connection === "disconnected", "invalid comparison connection");
+    if (lost && r.connection == null) notes.push("担当の接続を確認できません");
+    requireValue(c.same_revision === null, "version correspondence is not verified");
+    notes.push(`GUI の段階 ${text(c.gui, "gui")} ／ MCP の検査 ${text(c.mcp, "mcp")}。版の一致は未確認です。`);
+  }
   if (observed === null) notes.push("一度も観測できていません");
   else if (age > staleAfter) notes.push("観測が古く、現在の状態は未確認です。実行の停止を示すものではありません");
   const unverified = r.state === "stopped" && r.stop?.confirmed !== true;

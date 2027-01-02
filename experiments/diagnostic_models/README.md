@@ -29,8 +29,8 @@ python3 -B -m unittest discover -s experiments/diagnostic_models -p 'test_*.py'
 このディレクトリで次を実行します。
 
 ~~~sh
-python -B -c "from flow_evidence import rerun, reconcile; rows = rerun(); print(reconcile(rows))"
+python -B -c "from flow_evidence import rerun, reconcile; rows = rerun(); print({k: (v, rows[k]['origin'], rows[k]['unverified']) for k, v in reconcile(rows).items()})"
 ~~~
 
 各記録に対象、合成例の版、入力条件、旧資料の由来、機能ごとの観測を残します。AT-43 は全候補では両方の増強だけが廃棄ゼロ、単独案では未達です。AT-44 は欠測と矛盾を実際に与えた診断の回帰だけです。表の未実施範囲は残ります。
-「reproduced」は現在の合成例との一致だけを示し、実行の真正性や製品の合格を保証しません。保留理由は現行IDなし、対象・版・条件の不足や違い、観測なし、再実行との不一致に区別します。
+「reproduced」は現在の合成例との一致だけを示し、実行の真正性や製品の合格を保証しません。保留理由は現行IDなし、対象・版・条件の不足や違い、由来・未確認範囲の不足や違い、観測なし、再実行との不一致に区別します。

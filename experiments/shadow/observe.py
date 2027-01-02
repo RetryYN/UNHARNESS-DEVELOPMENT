@@ -148,12 +148,12 @@ def first_parents(entries):
 
 def wait_sensitivity(start, entries):
     """Only the fixed-order gate-start scenario. A separate delivery can remain blocked longer."""
-    links = first_parents(entries)
     rows = index(start["rows"], sec(start["as_of"]))
     episode = start["episode"]
     numbers = [entry["n"] for entry in entries]
     if any(type(n) is not int or n <= 0 for n in numbers) or len(set(numbers)) != len(numbers):
         raise ValueError("invalid or duplicate parent PR")
+    links = first_parents(entries)
     if any(type(episode[k]) is not int for k in ("n", "previous")) or links.get(episode["n"]) != episode["previous"]:
         raise ValueError("different episode")
     before, current = rows[episode["previous"]], rows[episode["n"]]

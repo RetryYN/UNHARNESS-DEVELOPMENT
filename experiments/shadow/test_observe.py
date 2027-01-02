@@ -59,6 +59,19 @@ class Observation(unittest.TestCase):
             self.assertIsNone(x["actual_speed_gain"])
         self.assertEqual(self.start, original)
 
+    def test_reject_other_gate_records(self):
+        parents = s.read("parents.json")
+        for bad in (None, "", [], True, 0, {"acceptance": "AT-43"}):
+            for field in ("n", "previous"):
+                trial = deepcopy(self.start)
+                trial["episode"][field] = bad
+                with self.assertRaises(ValueError):
+                    s.wait_sensitivity(trial, parents)
+            changed = deepcopy(parents)
+            changed[-1]["n"] = bad
+            with self.assertRaises(ValueError):
+                s.wait_sensitivity(self.start, changed)
+
     def test_parent_dates_and_episode_must_match(self):
         for pos in (-1, -2):
             for key in ("created", "merged"):

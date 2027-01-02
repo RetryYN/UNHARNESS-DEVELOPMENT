@@ -244,6 +244,32 @@ class At43Comparison(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_replay_scope_and_nested_values(self):
+        from flow_evidence import reconcile, rerun
+        rows = rerun()
+        run = report()
+        self.assertEqual(rows["AT-42"]["observed"], {k: run[k] for k in ("diagnoses", "section_coverage")})
+        for invalid in (None, [], "old", 1):
+            self.assertEqual(reconcile(invalid), dict.fromkeys(rows, "hold:missing current ID"))
+        for key, row in rows.items():
+            for field in ("origin", "unverified"):
+                changed = row.copy()
+                del changed[field]
+                for candidate in (changed, dict(row, **{field: "production run"})):
+                    self.assertEqual(reconcile({key: candidate})[key], "hold:wrong or missing scope")
+        key = "AT-43"
+        for value in (None, {}, [], ""):
+            self.assertEqual(reconcile({key: dict(rows[key], observed=value)})[key], "hold:no observation")
+        for field, value, reason in (("acceptance", "AT-22", "missing current ID"),
+                                     ("revision", True, "wrong or missing conditions")):
+            self.assertEqual(reconcile({key: dict(rows[key], **{field: value})})[key], "hold:" + reason)
+        for field, value in (("dropped_mb", False), ("dropped_mb", 1), ("extra", 0)):
+            altered = rerun()
+            altered[key]["observed"]["plans"]["both"][field] = value
+            self.assertEqual(reconcile(altered)[key], "hold:observation differs from replay")
+        rows[key]["conditions"]["rates"].clear()
+        self.assertTrue(rows["AT-41"]["conditions"]["rates"])
+
     def test_replay_is_specific_to_each_output(self):
         from flow_evidence import reconcile, rerun
         rows = json.loads(json.dumps(rerun()))

@@ -71,19 +71,22 @@ class Continuation:
         return handle(observed.provider, response, self)
 
     def _view(self, db, result):
-        # A historical success remains in the ledger, but may no longer apply to the proposed work.
-        if result.get("state") == "finished":
-            gap = rt.plan_gap(db, self.t)
-            if gap in ("wait", "recorded", "review_question") and self.t.target.startswith("scope-v1:"):
-                from handoff import recorded
-                if recorded(db, self.t, result):
-                    gap = None
-            if gap or self.t.target != rt.current_target(db, self.t, self.local.verify):
-                result = dict(result, state="historical", reason=gap or "target_changed")
-        if result.get("reason") in ("review_question", "wait", "reconcile"):
-            plan, snap = _context(db, self.t)
-            result = dict(result, gap=_gaps(rt.route(plan, snap), self.t.step))
-        return result
+        try:
+            # A historical success remains in the ledger, but may no longer apply to the proposed work.
+            if result.get("state") == "finished":
+                gap = rt.plan_gap(db, self.t)
+                if gap in ("wait", "recorded", "review_question") and self.t.target.startswith("scope-v1:"):
+                    from handoff import recorded
+                    if recorded(db, self.t, result):
+                        gap = None
+                if gap or self.t.target != rt.current_target(db, self.t, self.local.verify):
+                    result = dict(result, state="historical", reason=gap or "target_changed")
+            if result.get("reason") in ("review_question", "wait", "reconcile"):
+                plan, snap = _context(db, self.t)
+                result = dict(result, gap=_gaps(rt.route(plan, snap), self.t.step))
+            return result
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return {"state": "reconcile"}
 
     def status(self, operation):
         if operation != self.t.operation:

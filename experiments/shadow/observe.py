@@ -148,17 +148,32 @@ def first_parents(entries):
 
 def wait_sensitivity(start, entries):
     """Only the fixed-order gate-start scenario. A separate delivery can remain blocked longer."""
-    links = first_parents(entries)
     rows = index(start["rows"], sec(start["as_of"]))
     episode = start["episode"]
-    before, current = rows[links[episode["n"]]], rows[episode["n"]]
+    numbers = [entry["n"] for entry in entries]
+    if any(type(n) is not int or n <= 0 for n in numbers) or len(set(numbers)) != len(numbers):
+        raise ValueError("invalid or duplicate parent PR")
+    links = first_parents(entries)
+    if any(type(episode[k]) is not int for k in ("n", "previous")) or links.get(episode["n"]) != episode["previous"]:
+        raise ValueError("different episode")
+    before, current = rows[episode["previous"]], rows[episode["n"]]
+    for row in (before, current):
+        parent = entries[numbers.index(row["n"])]
+        if any(sec(row[k]) != sec(parent[k]) for k in ("created", "merged")):
+            raise ValueError("parent time differs from PR")
     begin, end = sec(episode["waited_from"]), sec(episode["waited_until"])
     opened, last, merged = sec(current["created"]), sec(before["merged"]), sec(current["merged"])
-    if not opened <= begin < end <= merged or before["n"] != episode["previous"]:
+    if not opened <= begin < end <= merged:
         raise ValueError("different episode")
-    possible = max(last, end) - max(last, begin)
+    # AT-43: release the gate at the beginning of the wait instead of the answer.
+    # In both scenarios the previous merge must already have happened.
+    baseline, shifted = max(last, end), max(last, begin)
+    service = merged - baseline
+    possible = baseline - shifted
     return dict(previous=before["n"], previous_merged=before["merged"], wait_s=end-begin,
                 before_previous_merge_s=end-begin-possible, overlap_adjusted_s=possible,
+                gate_start=iso(baseline), shifted_start=iso(shifted),
+                fixed_service_s=service, shifted_merge=iso(shifted + service),
                 actual_speed_gain=None)
 
 

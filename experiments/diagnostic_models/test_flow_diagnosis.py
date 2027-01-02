@@ -148,6 +148,43 @@ class At43Comparison(unittest.TestCase):
                 with self.subTest(pair=pair):
                     self.assertEqual(self.compare(*pair), HELD)
 
+    def test_condition_of_another_type_is_held(self):
+        before, after = self.record("none"), self.record("both")
+        demand = after["conditions"]["demand_mb_per_second"]
+        cases = [("buffer_mb_per_queue", v) for v in (2.0, "2", [2])]
+        cases += [(k, v) for k in ("link_mb_s", "receiver_mb_s") for v in (2.0, "2", [2], {})]
+        cases += [("demand_mb_per_second", v) for v in
+                  ([float(d) for d in demand], [*demand[:4], False, False], tuple(demand), "222200")]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                changed = {**after, "conditions": {**after["conditions"], key: value}}
+                self.assertEqual(self.compare(before, changed), HELD)
+        for key in ("link_mb_s", "receiver_mb_s"):
+            for value in (1.0, True):
+                with self.subTest(before=key, value=value):
+                    changed = {**before, "conditions": {**before["conditions"], key: value}}
+                    self.assertEqual(self.compare(changed, after), HELD)
+
+    def test_damaged_value_holds_only_its_effect(self):
+        complete = self.compare(self.record("none"), self.record("both"))
+        for field in AT43_EFFECTS:
+            for value in ("0", "", [0], {}, True, False, float("nan"), float("inf"), float("-inf"), -1):
+                for sides in (({field: value}, {}), ({}, {field: value}), ({field: value},) * 2):
+                    with self.subTest(field=field, value=value, sides=sides):
+                        result = self.compare(self.record("none", **sides[0]), self.record("both", **sides[1]))
+                        self.assertEqual(result, {**complete, field: "hold:missing"})
+        # JSON integers have no size limit, so a large one must not overflow.
+        huge = self.compare(self.record("none"), self.record("both", dropped_mb=10 ** 400))
+        self.assertEqual(huge["dropped_mb"], "worsened")
+
+    def test_damaged_container_is_held(self):
+        before, after = self.record("none"), self.record("both")
+        for damaged in ([1], "x", 1, True):
+            for broken in (damaged, {**after, "conditions": damaged}, {**after, "observed": damaged}):
+                for pair in ((before, broken), (broken, after)):
+                    with self.subTest(pair=pair):
+                        self.assertEqual(self.compare(*pair), HELD)
+
     def test_legacy_result_is_held_even_after_its_id_is_converted(self):
         before, after = self.record("none"), self.record("both")
         for label in ("AT-22", "F-017", "AT-41", None):

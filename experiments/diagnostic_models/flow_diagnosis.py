@@ -58,15 +58,23 @@ def compare_at43(before, after):
 
     A record holds its acceptance ID, conditions and observed values. Without the
     current ID, the AT-43 conditions or a measured value, the effect is on hold.
+    So is a damaged record: conditions must match in type, and a measured value is
+    a finite number of zero or more.
     """
+    def table(value):
+        return value if isinstance(value, dict) else {}
+
     def observed(record, rates):
-        record = record or {}
-        given = record.get("conditions") or {}
+        record = table(record)
+        given = table(record.get("conditions"))
+        # repr() keeps 2, 2.0 and True apart, which == does not.
         current = (record.get("acceptance") == "AT-43"
-                   and given.get("demand_mb_per_second") == DEMAND
-                   and given.get("buffer_mb_per_queue") == BUFFER_MB
-                   and (given.get("link_mb_s"), given.get("receiver_mb_s")) in rates)
-        return record.get("observed") or {} if current else {}
+                   and repr(given.get("demand_mb_per_second")) == repr(DEMAND)
+                   and repr(given.get("buffer_mb_per_queue")) == repr(BUFFER_MB)
+                   and repr((given.get("link_mb_s"), given.get("receiver_mb_s"))) in map(repr, rates))
+        values = table(record.get("observed")) if current else {}
+        return {key: value for key, value in values.items()
+                if type(value) in (int, float) and 0 <= value < float("inf")}
 
     old = observed(before, [(1, 1)])
     new = observed(after, RATES.values())
@@ -78,7 +86,7 @@ def compare_at43(before, after):
         elif a == b:
             effects[key] = "unchanged"
         else:
-            effects[key] = "improved" if (b - a) * better > 0 else "worsened"
+            effects[key] = "improved" if (b > a) == (better > 0) else "worsened"
     return effects
 
 

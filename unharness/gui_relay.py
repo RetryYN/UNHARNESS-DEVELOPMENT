@@ -147,7 +147,10 @@ def _load(db, scope, operation, generation=None, *, optional=False):
     if optional and not row:
         return None
     _expect(row, "unknown operation")
-    job = json.loads(row[0])
+    try:
+        job = json.loads(row[0])
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise _Unavailable("unreadable assignment") from exc
     if not (isinstance(job, dict) and job.get("operation") == operation and type(job.get("generation")) is int
             and job["generation"] == row[1] > 0):
         raise _Unavailable("inconsistent assignment")

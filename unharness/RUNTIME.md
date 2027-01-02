@@ -177,5 +177,31 @@ python3 -B unharness/runtime.py /path/to/control.sqlite tenant contract project 
 
 誤登録は同じ引数で `operation_links.revoke` を呼び、履歴を残して無効にします。
 訂正には新しい割当と新しい検査が必要です。登録は閲覧権限を増やさず、検査完了は GUI の受領を意味しません。
-この段階では画面と MCP に照会機能はありません。再開は元の入口で行います。
-利用をやめるときはホストからの呼出しを止めます。既存の処理は対応表を参照しないので、履歴を消す必要はありません。
+事前に同じ案件を mcp_project.bind_repository で固定します。再送時も両記録が有効で、
+同じ世代・担当・対象版・Ticket を確認でき、検査の履歴が閲覧可能である必要があります。
+無効化後は旧割当と旧検査を別の対応にも使えません。元の入口での利用は続けられます。
+
+### 両方を閲覧できる依頼元への照会
+
+ホストは依頼元ごとに専用の Repositories インスタンス repos を作り、次のように一組を指定します。
+
+~~~python
+view = operation_links.View(repos.receivers[project], operation, generation, target, ticket, allowed)
+repos.view = view
+image = uncode_snapshot.snapshot(path, tenant, contract, [project], environment, view=view)
+~~~
+
+allowed(ns, gui_op, generation, gui_target, actor, op, encoded_ticket) はホストの既存の閲覧判定です。
+依頼元が今回も両記録を閲覧できるときだけ True を返します。判定に台帳接続は渡しません。
+権限が不明なら出力を追加しません。画像の配布先も同じ依頼元に限定します。共有画面では使いません。
+単体 CLI は既定で無効です。MCP の status と画面の comparison に GUI 段階と検査結果を別々に示します。
+GUI の received は受領、MCP の pass は検査した入力だけの合格です。
+両対象の版の一致はホストが別途確認します。世代変更・対象変更・破損・未確認は保留です。
+照合は作業を進めません。再開は元の入口で行います。
+未着手で期限に達した場合は expired-unsettled と表示します。受領前に担当の接続が失効した場合や記録がない場合は、段階を残したまま comparison.connection に disconnected を付けます。confirmed は確定済みのままです。
+着手後の切断だけでは、実行の継続や終了は判断できません。
+照合は一度に一組です。MCP の一覧には追加しません。追加照合に失敗した場合は元の表示だけを返します。
+閲覧判定は短時間で行い、台帳の書込みや外部応答を待たないでください。
+古い画面は追加欄を読めないため、画面の更新後に有効化します。
+利用をやめるときは repos.view を None に戻し、snapshot の view 指定を外して出力を作り直します。
+対応表の履歴を消す必要はありません。

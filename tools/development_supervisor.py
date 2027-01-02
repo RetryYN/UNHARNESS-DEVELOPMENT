@@ -510,16 +510,15 @@ def materialize_permits(host, mandates, *, permits=None):
             has_grants_table = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
             ).fetchone()
-            live_jobs = [json.loads(r[0]) for r in db.execute(
-                "SELECT data FROM gui_jobs WHERE scope=?", (host.scope,)
-            )]
+            live_jobs = [job for _, job in dev.assignments(host, db)]
+            damaged = {j["brief"]["request"] for j in live_jobs if not dev.text(j["brief"].get("scope"))}
             live_active_pairs = {
                 (j.get("brief", {}).get("request"), j.get("brief", {}).get("scope"))
-                for j in live_jobs if j.get("phase") in dev.ACTIVE
+                for j in live_jobs if j["phase"] in dev.ACTIVE and j["brief"]["request"] not in damaged
             }
             live_active_steps = {
                 (j.get("brief", {}).get("request"), j.get("brief", {}).get("scope"), j.get("process_step"))
-                for j in live_jobs if j.get("phase") in dev.ACTIVE
+                for j in live_jobs if j["phase"] in dev.ACTIVE and j["brief"]["request"] not in damaged
             }
             existing_done_rows = (
                 db.execute(
@@ -557,7 +556,7 @@ def materialize_permits(host, mandates, *, permits=None):
                         done_to_delete.append((req, run))
                 done_to_write = [
                     (k, r) for k, r in pending_done
-                    if (k, r) not in live_active_pairs
+                    if k not in damaged and (k, r) not in live_active_pairs
                     and isinstance(proj_live_map.get(k), dict)
                     and isinstance(proj_live_map[k].get("snapshot"), dict)
                     and proj_live_map[k]["snapshot"].get("run") == r
@@ -643,7 +642,7 @@ def materialize_permits(host, mandates, *, permits=None):
                         if dev.whole(cand.approved_until) and deadline_at < cand.approved_until
                     )
                     if (
-                        m.id not in valid_ids
+                        key in damaged or m.id not in valid_ids
                         or fresh_deadline is None
                         or not deadline_at < fresh_deadline
                         or not valid_routes

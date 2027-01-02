@@ -106,13 +106,23 @@ class ProjectReceiver(runtime.Receiver):
             return {"state": "reconcile"}
         return report(t, receipt, count)
 
-    def _read(self, operation):
+    def _read(self, operation, *, view=None):
         try:
             with closing(sqlite3.connect(self.path, timeout=3)) as db:
                 db.row_factory = sqlite3.Row
                 db.execute("BEGIN")
                 runtime.check_pair(db)
-                return self._receipt(db, operation)
+                try:
+                    extra = view.read(db, self, operation) if view is not None else None
+                except Exception:  # Optional comparison must not replace a valid receipt.
+                    extra = None
+                try:
+                    receipt = self._receipt(db, operation)
+                except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, RecursionError):
+                    receipt = {"state": "reconcile"}
+                if extra is not None:
+                    return dict(receipt or {"state": "not_found"}, comparison=extra)
+                return receipt
         except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, RecursionError):
             return {"state": "reconcile"}
 
@@ -244,6 +254,7 @@ class Repositories:
     DEPENDENCY_FIELDS = {"repository", "operation"}
 
     def __init__(self, entries):
+        self.view = None
         self.receivers = {}
         self.dependencies = {}
         locations = set()
@@ -333,6 +344,9 @@ class Repositories:
         return dict(receiver.dispatch(operation, before_start=before_start), repository=repository)
 
     def status(self, repository, operation):
+        if self.view is not None and repository in self.receivers:
+            data = self.receivers[repository]._read(operation, view=self.view)
+            return dict(data or {"state": "not_found"}, repository=repository)
         return self._call(repository, "status", operation)
 
     def operations(self, repository):

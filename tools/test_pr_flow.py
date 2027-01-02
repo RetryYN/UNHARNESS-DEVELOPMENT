@@ -1,4 +1,5 @@
 """One PR from waiting CI to receipt, and the refusals. Synthetic responses from the existing fixtures."""
+from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -668,6 +669,245 @@ class Flow(unittest.TestCase):
                     self.assertEqual(vjm_calls, 2)
                     self.assertEqual((held["action"], held["reason"]),
                                      ("hold", "review journal changed during verification"))
+
+    def test_started_at_pass_timezones_markdown_and_resend(self):
+        self.ci("completed", "success")
+        md_name, md_sha = self._write_md(name="pass-started.md")
+        cases = (
+            ("equal_z", "2025-01-01T00:00:01Z", "2025-01-01T00:00:01Z", 0.0, False),
+            ("cross_tz_equal", "2025-01-01T09:00:01+09:00", "2025-01-01T00:00:01Z", 0.0, False),
+            ("cross_tz_elapsed", "2025-01-01T08:50:00+09:00", "2025-01-01T00:00:01Z", 601.0, False),
+            ("minus_zero_tz", "2025-01-01T00:00:00-00:00", "2025-01-01T00:00:05Z", 5.0, False),
+            ("with_md_sha256", "2025-01-01T08:59:45+09:00", "2025-01-01T00:00:00Z", 15.0, True),
+        )
+        for label, started, at, expected_dur, use_md in cases:
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                extra = (
+                    dict(source=md_name, source_sha256=md_sha,
+                         component=f"{md_name}#Component", composition=f"{md_name}#Composition")
+                    if use_md else {}
+                )
+                if use_md:
+                    (d / md_name).write_bytes((self.directory / md_name).read_bytes())
+                v = self.verdict(started_at=started, at=at, **extra)
+                flow.record(d, v)
+                flow.record(d, v)  # Identical resend is idempotent.
+                lines = (d / "11.jsonl").read_bytes().splitlines()
+                self.assertEqual(len(lines), 2)
+                writers_row, verdict_row = (json.loads(line) for line in lines)
+                self.assertEqual(writers_row["kind"], "writers")
+                self.assertNotIn("started_at", writers_row)
+                self.assertEqual(verdict_row["started_at"], started)
+                self.assertEqual(verdict_row["at"], at)
+                self.assertEqual(flow.records.duration_seconds(verdict_row), expected_dur)
+                ready = self.step(directory=d)
+                self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+                before = (d / "11.jsonl").read_bytes()
+                for changed in (
+                    self.verdict(started_at="2025-01-01T00:00:00Z", at=at, **extra)
+                    if started != "2025-01-01T00:00:00Z"
+                    else self.verdict(started_at="2024-12-31T23:59:59Z", at=at, **extra),
+                    self.verdict(at=at, **extra),
+                ):
+                    with self.assertRaisesRegex(ValueError, "conflicting id"):
+                        flow.record(d, changed)
+                    self.assertEqual((d / "11.jsonl").read_bytes(), before)
+
+    def test_started_at_omitted_and_legacy_records_unchanged(self):
+        self.ci("completed", "success")
+        # Omitted started_at keeps legacy fractional `at` compatibility.
+        legacy = self.verdict(id="review-1", at="2025-01-01T00:00:01.500000Z")
+        flow.record(self.directory, legacy)
+        lines = self.journal().splitlines()
+        self.assertEqual(len(lines), 2)
+        first_verdict = json.loads(lines[1])
+        self.assertNotIn("started_at", first_verdict)
+        self.assertIsNone(flow.records.duration_seconds(first_verdict))
+        self.assertEqual(self.step()["action"], "merge_evidence")
+        first_line_bytes = lines[1]
+
+        # Appending a 2nd verdict WITH started_at preserves the legacy line unchanged.
+        second = self.verdict(
+            id="review-2", started_at="2025-01-01T00:00:00Z", at="2025-01-01T00:00:10Z",
+        )
+        flow.record(self.directory, second)
+        lines2 = self.journal().splitlines()
+        self.assertEqual(len(lines2), 4)
+        self.assertEqual(lines2[1], first_line_bytes)
+        second_writers, second_verdict = json.loads(lines2[2]), json.loads(lines2[3])
+        self.assertEqual(second_writers["kind"], "writers")
+        self.assertNotIn("started_at", second_writers)
+        self.assertEqual(second_verdict["started_at"], "2025-01-01T00:00:00Z")
+        self.assertEqual(flow.records.duration_seconds(second_verdict), 10.0)
+        self.assertEqual(self.step()["action"], "merge_evidence")
+
+        # Existing journal line with invalid or reversed started_at does not alter pass/fail.
+        for bad_started in (True, "2025-01-01T00:00:20Z", "bad"):
+            with self.subTest(bad_started=bad_started), TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                writers_row = dict(
+                    pr=11, id="w1", kind="writers", head=HEAD, families=["codex"],
+                    complete=True, verified=True, at="2025-01-01T00:00:00Z", source="writers/1",
+                )
+                row = dict(
+                    self.verdict(at="2025-01-01T00:00:10Z", started_at=bad_started),
+                    family="antigravity", revoked=False,
+                )
+                (d / "11.jsonl").write_bytes(
+                    flow.records.encode(writers_row) + flow.records.encode(row)
+                )
+                self.assertIsNone(flow.records.duration_seconds(row))
+                ready = self.step(directory=d)
+                self.assertEqual((ready["action"], ready["evidence"]["tree"]), ("merge_evidence", TREE))
+
+    def test_started_at_reject_and_objection_records(self):
+        self.ci("completed", "success")
+        short = {k: v for k, v in self.verdict().items() if k in flow.OBJECTION}
+        valid_cases = (
+            ("full_reject", self.verdict(result="reject", started_at="2025-01-01T00:00:00Z")),
+            ("minimal_objection", short | dict(result="reject", started_at="2025-01-01T00:00:00Z")),
+            ("high_finding", self.verdict(
+                findings=[dict(severity="High", title="synthetic")],
+                started_at="2025-01-01T00:00:00Z",
+            )),
+        )
+        for label, row in valid_cases:
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                flow.record(d, row)
+                saved = json.loads((d / "11.jsonl").read_bytes().splitlines()[-1])
+                self.assertEqual(saved["started_at"], "2025-01-01T00:00:00Z")
+                held = self.step(directory=d)
+                self.assertEqual(held["action"], "hold")
+                with TemporaryDirectory() as baseline_tmp:
+                    base_d = Path(baseline_tmp)
+                    flow.record(base_d, {k: v for k, v in row.items() if k != "started_at"})
+                    self.assertEqual(held, self.step(directory=base_d))
+
+        for bad_started, pattern in (
+            (None, "invalid started_at"),
+            ("", "invalid started_at"),
+            (True, "invalid started_at"),
+            (123, "invalid started_at"),
+            ("2025-01-01T00:00:02Z", "started_at after at"),
+            ("2100-01-01T00:00:00Z", "started_at after at"),
+        ):
+            with self.subTest(bad_started=bad_started), TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                row = short | dict(result="reject", started_at=bad_started)
+                with self.assertRaises(ValueError) as ctx:
+                    flow.record(d, row)
+                self.assertIs(type(ctx.exception), ValueError)
+                self.assertRegex(str(ctx.exception), pattern)
+                self.assertEqual(list(d.iterdir()), [])
+
+    def test_started_at_rejects_malformed_reversed_and_future(self):
+        bad_values = (
+            None, True, False, 123, 1.5, float("nan"), [], {}, "",
+            " 2025-01-01T00:00:00Z", "2025-01-01T00:00:00Z\n",
+            "2025-01-01T00:00:00", "2025-01-01 00:00:00Z",
+            "2025-01-01t00:00:00z", "2025-01-01X00:00:00Z",
+            "2025-01-01T24:00:00Z", "2025-01-01T00:00:60Z", "2025-02-30T00:00:00Z",
+            "2025-01-01T00:59:59+00:60", "2025-01-01T00:00:00+24:00",
+            "2025-01-01T00:00:00.500000Z", "2025-01-01T00:00:00+00:00:00.9",
+            "２０２５-01-01T00:00:00Z",
+            "0001-01-01T00:00:00+00:01", "9999-12-31T23:59:59-00:01",
+        )
+        for bad in bad_values:
+            for field, row in (
+                ("started_at", self.verdict(started_at=bad, at="2025-01-02T00:00:00Z")),
+                ("at", self.verdict(started_at="2025-01-01T00:00:00Z", at=bad)),
+            ):
+                with self.subTest(field=field, bad=bad), TemporaryDirectory() as tmp:
+                    d = Path(tmp)
+                    with self.assertRaises(ValueError) as ctx:
+                        flow.record(d, row)
+                    self.assertIs(type(ctx.exception), ValueError)
+                    self.assertRegex(str(ctx.exception), f"invalid {field}")
+                    self.assertEqual(list(d.iterdir()), [])
+
+        for started, at in (
+            ("2025-01-01T00:00:02Z", "2025-01-01T00:00:01Z"),
+            ("2025-01-01T09:00:02+09:00", "2025-01-01T00:00:01Z"),
+            ("2025-01-01T01:00:01+01:00", "2025-01-01T00:00:00-00:00"),
+        ):
+            with self.subTest(reverse=(started, at)), TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                with self.assertRaises(ValueError) as ctx:
+                    flow.record(d, self.verdict(started_at=started, at=at))
+                self.assertIs(type(ctx.exception), ValueError)
+                self.assertRegex(str(ctx.exception), "started_at after at")
+                self.assertEqual(list(d.iterdir()), [])
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        future_cases = (
+            ("future_started_past_at", "2100-01-01T00:00:00Z", "2025-01-01T00:00:01Z", "started_at after at"),
+            ("future_pair", "2100-01-01T00:00:00Z", "2100-01-01T00:00:05Z", "future journal entry"),
+            (
+                "dynamic_future_pair",
+                (now + timedelta(seconds=5)).isoformat().replace("+00:00", "Z"),
+                (now + timedelta(seconds=10)).isoformat().replace("+00:00", "Z"),
+                "future journal entry",
+            ),
+            ("future_started_earlier_future_at", "2100-01-01T00:00:06Z", "2100-01-01T00:00:05Z", "started_at after at"),
+        )
+        for label, started, at, pattern in future_cases:
+            with self.subTest(label=label), TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                with self.assertRaises(ValueError) as ctx:
+                    flow.record(d, self.verdict(started_at=started, at=at))
+                self.assertIs(type(ctx.exception), ValueError)
+                self.assertRegex(str(ctx.exception), pattern)
+                self.assertEqual(list(d.iterdir()), [])
+
+    def test_started_at_cli_workflow_duplicates_and_isolation(self):
+        v11 = self.verdict(pr=11, started_at="2025-01-01T00:00:00Z", at="2025-01-01T00:00:10Z")
+        v12 = self.verdict(pr=12, id="review-12", started_at="2025-01-01T00:00:02Z", at="2025-01-01T00:00:12Z")
+        code, out = self.command(["record", self.directory], v11)
+        self.assertEqual((code, json.loads(out)), (0, {"recorded": "review-1"}))
+        code, out = self.command(["record", self.directory], v11)
+        self.assertEqual((code, json.loads(out)), (0, {"recorded": "review-1"}))
+        self.assertEqual(self.journal().count(b"\n"), 2)
+        code, out = self.command(["record", self.directory], v12)
+        self.assertEqual((code, json.loads(out)), (0, {"recorded": "review-12"}))
+
+        before_11 = self.journal()
+        before_12 = (self.directory / "12.jsonl").read_bytes()
+
+        # Duplicate started_at JSON key fails cleanly.
+        dup_raw = json.dumps(v11 | dict(id="review-dup")).encode().replace(
+            b'"started_at":', b'"started_at": "2025-01-01T00:00:00Z", "started_at":',
+        )
+        code, out = self.command(["record", self.directory], None, dup_raw)
+        self.assertEqual(code, 1)
+        self.assertIn("duplicate", out)
+        self.assertEqual(self.journal(), before_11)
+        self.assertEqual((self.directory / "12.jsonl").read_bytes(), before_12)
+
+        # Compound failures (invalid started_at + conflicting writers / missing md) leave both PRs intact.
+        for bad in (
+            self.verdict(pr=11, id="review-bad-w", writers=["claude"], started_at="2025-01-01T00:00:20Z"),
+            self.verdict(
+                pr=11, id="review-bad-md", source="missing.md", source_sha256="0" * 64,
+                component="missing.md#A", composition="missing.md#B", started_at=123,
+            ),
+        ):
+            code, out = self.command(["record", self.directory], bad)
+            self.assertEqual(code, 1)
+            self.assertIn("hold:", out)
+            self.assertEqual(self.journal(), before_11)
+            self.assertEqual((self.directory / "12.jsonl").read_bytes(), before_12)
+
+        # Simulated fsync OSError on PR 11 does not harm PR 12, and a valid retry on PR 11 succeeds.
+        retry = self.verdict(pr=11, id="review-retry", started_at="2025-01-01T00:00:11Z", at="2025-01-01T00:00:20Z")
+        with patch.object(flow.os, "fsync", side_effect=OSError("disk full")):
+            code, out = self.command(["record", self.directory], retry)
+        self.assertEqual((code, out), (1, "hold: missing or unreadable evidence\n"))
+        self.assertEqual((self.directory / "12.jsonl").read_bytes(), before_12)
+        code, out = self.command(["record", self.directory], retry)
+        self.assertEqual((code, json.loads(out)), (0, {"recorded": "review-retry"}))
+        self.assertEqual((self.directory / "12.jsonl").read_bytes(), before_12)
 
 
 if __name__ == "__main__":

@@ -39,7 +39,11 @@ def reason(error):
 
 
 def next_step(repo, number, base, head, directory, get=gate.github):
-    """One next action for this exact version. Anything unconfirmed is a hold with its reason."""
+    """One next action for this exact version. Anything unconfirmed is a hold with its reason.
+
+    The returned action (including `merge_evidence`) is a read-only observation as of
+    the query; actual merges still require a pre-merge base recheck and GitHub protection.
+    """
     version = dict(repository=repo, pr=number, base=base, head=head)
 
     def step(action, **details):

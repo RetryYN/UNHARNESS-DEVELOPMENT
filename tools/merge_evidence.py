@@ -181,6 +181,11 @@ def check_review(evidence, repo, number, now, directory=None, current=None):
 
 
 def verify(repo, number, directory, read=github):
+    """Confirm PR, required CI, private review journal and main head as of observation.
+
+    Read-only snapshot: main can advance after the final read, so actual merges still
+    require a pre-merge base recheck and GitHub branch protection rules.
+    """
     require(re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*", repo)
             and number > 0, "invalid target")
 
@@ -189,7 +194,9 @@ def verify(repo, number, directory, read=github):
 
     def target():
         pr = get(f"pulls/{number}")
-        require(pr["state"] == "open" and pr["draft"] is False and pr["merged"] is False
+        require(type(pr["number"]) is int and pr["number"] == number
+                and pr["base"]["repo"]["full_name"] == repo
+                and pr["state"] == "open" and pr["draft"] is False and pr["merged"] is False
                 and pr["base"]["ref"] == "main" and pr["mergeable"] is True, "PR is not ready")
         return records.version(pr["base"]["sha"], pr["head"]["sha"], pr["merge_commit_sha"])
 
@@ -219,13 +226,13 @@ def verify(repo, number, directory, read=github):
     records.version(base, head, tree)
     require(get(f"compare/{base}...{head}")["behind_by"] == 0, "branch behind main")
     jobs = check_actions(get, number, base, head, repo)
-    main_after = main_head()
-    require(main_after == main_before, "main moved during verification")
     require(target() == (base, head, merge), "PR moved during verification")
     require((directory / f"{number}.jsonl").is_file(), "no review journal")
     records.verify_journal_markdown(directory, number, current=(base, head, tree))
     data = records.evidence(directory, number, base, head, tree, as_of=datetime.now(timezone.utc))
     check_review(data, repo, number, datetime.now(timezone.utc), directory=directory, current=(base, head, tree))
+    main_after = main_head()
+    require(main_after == main_before, "main moved during verification")
     return dict(repository=repo, pr=number, base=base, head=head, tree=tree, jobs=jobs)
 
 

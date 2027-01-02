@@ -218,6 +218,46 @@ class Flow(unittest.TestCase):
         held = self.step(moving(self.host.main_query, merge_commit_sha=TREE))
         self.assertEqual((held["action"], held["reason"]), ("hold", "PR changed during observation"))
 
+    def test_main_advancing_during_final_pr_or_journal_holds(self):
+        flow.record(self.directory, self.verdict())
+        new_main = BASE[:-1] + "e"
+
+        with self.subTest(point="second_pr"), patch.dict(self.api):
+            runs_list_count = 0
+            armed = False
+            fired = False
+
+            def read(url):
+                nonlocal runs_list_count, armed, fired
+                if "actions/runs?event=pull_request" in url:
+                    runs_list_count += 1
+                    if runs_list_count == 4:
+                        armed = True
+                if armed and url.endswith("pulls/11"):
+                    self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
+                    armed = False
+                    fired = True
+                return self.host.read(url)
+
+            held = self.step(read)
+            self.assertTrue(fired)
+            self.assertEqual((held["action"], held["reason"]), ("hold", "main moved during verification"))
+
+        with self.subTest(point="journal_start"), patch.dict(self.api):
+            orig = flow.records.verify_journal_markdown
+            fired = False
+
+            def move_journal(*args, **kwargs):
+                nonlocal fired
+                self.api["git/ref/heads/main"] = {"object": {"sha": new_main}}
+                fired = True
+                return orig(*args, **kwargs)
+
+            with patch.object(flow.gate.records, "verify_journal_markdown", side_effect=move_journal):
+                held = self.step()
+            self.assertTrue(fired)
+            self.assertEqual((held["action"], held["reason"]), ("hold", "main moved during verification"))
+
     def test_receipt_needs_the_passed_main_ci_and_the_confirmed_receiver(self):
         self.merge()
         done, link = self.step(), self.host.link

@@ -756,7 +756,7 @@ class Receiver:
         try:
             record, args = observed
             return record(self, *args)
-        except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+        except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError, RecursionError):
             return {"state": "reconcile"}
 
     def dispatch(self, operation):
@@ -838,7 +838,7 @@ class Receiver:
             if pending is not None and getattr(error, "sqlite_errorcode", None) in _TRANSIENT_BUSY:
                 self._deferred[(os.getpid(), *key)] = (Receiver._record_unused, (t, pending))
             return {"state": "reconcile"}
-        except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
+        except (sqlite3.Error, OSError, KeyError, ValueError, TypeError, subprocess.SubprocessError, RecursionError):
             return {"state": "reconcile"}
         finally:
             if child is not None and child.poll() is None:

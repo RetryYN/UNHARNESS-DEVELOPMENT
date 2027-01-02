@@ -223,6 +223,81 @@ class At43Comparison(unittest.TestCase):
         self.assertEqual(self.compare(self.record("link"), after), HELD)
 
 
+    def test_empty_weak_mapping_and_string_id(self):
+        from enum import Enum
+        from weakref import WeakKeyDictionary
+
+        class Id(str, Enum):
+            current = "AT-43"
+
+        before, after = self.record("none"), self.record("both")
+        self.assertEqual(self.compare(before, dict(after, acceptance=Id.current)), self.compare(before, after))
+        for broken in (WeakKeyDictionary(), dict(before, conditions=WeakKeyDictionary()),
+                       dict(before, observed=WeakKeyDictionary())):
+            self.assertEqual(self.compare(broken, after), HELD)
+        self.assertEqual(self.compare(self.record("link"), after), HELD)
+        before["observed"].pop("sender_drop_mb")
+        self.assertEqual(self.compare(before, after)["sender_drop_mb"], "hold:missing")
+        before["observed"]["sender_drop_mb"] = 10**400
+        after["observed"]["sender_drop_mb"] = 0.5
+        self.assertEqual(self.compare(before, after)["sender_drop_mb"], "improved")
+
+
+class Evidence(unittest.TestCase):
+    def test_replay_scope_and_nested_values(self):
+        from flow_evidence import reconcile, rerun
+        rows = rerun()
+        run = report()
+        self.assertEqual(rows["AT-42"]["observed"], {k: run[k] for k in ("diagnoses", "section_coverage")})
+        for invalid in (None, [], "old", 1):
+            self.assertEqual(reconcile(invalid), dict.fromkeys(rows, "hold:missing current ID"))
+        for key, row in rows.items():
+            for field in ("origin", "unverified"):
+                changed = row.copy()
+                del changed[field]
+                for candidate in (changed, dict(row, **{field: "production run"})):
+                    self.assertEqual(reconcile({key: candidate})[key], "hold:wrong or missing scope")
+        key = "AT-43"
+        for value in (None, {}, [], ""):
+            self.assertEqual(reconcile({key: dict(rows[key], observed=value)})[key], "hold:no observation")
+        for field, value, reason in (("acceptance", "AT-22", "missing current ID"),
+                                     ("revision", True, "wrong or missing conditions")):
+            self.assertEqual(reconcile({key: dict(rows[key], **{field: value})})[key], "hold:" + reason)
+        for field, value in (("dropped_mb", False), ("dropped_mb", 1), ("extra", 0)):
+            altered = rerun()
+            altered[key]["observed"]["plans"]["both"][field] = value
+            self.assertEqual(reconcile(altered)[key], "hold:observation differs from replay")
+        rows[key]["conditions"]["rates"].clear()
+        self.assertTrue(rows["AT-41"]["conditions"]["rates"])
+
+    def test_replay_is_specific_to_each_output(self):
+        from flow_evidence import reconcile, rerun
+        rows = json.loads(json.dumps(rerun()))
+        ids = {"AT-41", "AT-42", "AT-43", "AT-44"}
+        self.assertEqual(reconcile(rows), dict.fromkeys(ids, "reproduced"))
+        self.assertEqual(rows["AT-43"]["observed"]["all_zero_loss"], ["both"])
+        self.assertEqual(rows["AT-43"]["observed"]["single_zero_loss"], [])
+        self.assertEqual(rows["AT-44"]["observed"]["missing"]["status"], "hold:missing")
+        self.assertEqual(rows["AT-44"]["observed"]["conflict"]["status"], "hold:unmodeled")
+        for key in ids:
+            row = rows[key]
+            self.assertIn("F-017/AT-22", row["origin"])
+            self.assertIn(key, row["unverified"])
+            self.assertTrue(reconcile({})[key].startswith("hold:"))
+            old = dict(row, conditions=dict(row["conditions"], buffer_mb_per_queue=2.0))
+            self.assertTrue(reconcile({key: old})[key].startswith("hold:"))
+            for field, value in (("acceptance", "AT-22"), ("conditions", {}), ("observed", None),
+                                 ("revision", True), ("target", ""), ("observed", {}), ("observed", {"old": 1})):
+                with self.subTest(key=key, field=field):
+                    result = reconcile({**rows, key: dict(row, **{field: value})})
+                    self.assertTrue(result.pop(key).startswith("hold:"))
+                    self.assertEqual(set(result.values()), {"reproduced"})
+            self.assertTrue(reconcile({key: dict(report(), acceptance=key)})[key].startswith("hold:"))
+            if key != "AT-41":
+                copied = dict(rows["AT-41"], acceptance=key)
+                self.assertTrue(reconcile({key: copied})[key].startswith("hold:"))
+
+
 class FlowDiagnosis(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

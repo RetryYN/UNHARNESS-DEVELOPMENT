@@ -16,24 +16,41 @@ python3 -B -m unittest discover -s modules/design_cycle -p 'test_*.py'
 
 - 最初の[記入例](../../docs/design/cartridge.template.json)は、日次集計を題材にした実行可能なひな形です。Standardに05と06を追加し、標準の07につなぎます。締め時刻後の訂正は期待未定のまま03へ返します。計算は69件で、下の3案件とは別集計です。
 - `--pack` で対象を絞れます。指定しない場合は `packs` 内を探索します。新規案件は定義1ファイルで試せます。`--input` は指定ファイルを直接読みます。壊れた定義は `errors` に残し、他の案件は続行します。
-- `--json` は入出力と期待、照会元、未確認の問い、戻り先を含みます。HTMLとJSONは採点側の記録です。[独立観測用](../../docs/design/README.md#コマンドと証拠の扱い)には中立な操作票を使います。
+- `--json` は入出力と期待、照会元、未確認の問い、戻り先を含みます。標準出力が UTF-8 以外（CP932 など）のときは `ensure_ascii=True` に切り替えて文字化けを防ぎます。通常の標準出力（`--observations` の判定表示）・HTML・JSON は採点側の記録です。[独立観測用](../../docs/design/README.md#コマンドと証拠の扱い)には中立な操作票を使います。
 - `--probes` は計画に結合試験を含む場合だけ、登録済みの隔離先を実行します。全件にはLinux、SQLiteが利用できるPython、FFmpeg、ffprobeが必要です。
-- 重点試験案の実施は `--target`（試験する版）と `--key`（鍵のファイル）を指定して追えます。`--assign` は、期待が決まっている案だけを、`expect` の欄を含まない作業票の一覧にします。単独で使い、`--observations`・`--json`・`--html` とは併用できません。結果を渡すときも同じ鍵と同じ `--precedents` の有無を使います。
-- **鍵は、最初の票を発行する前に呼出し側が1回だけ作ります。** 道具は鍵を作らず、ファイルの読取り権限も確かめません。保管する人だけが読めるフォルダで次を実行してください。既にあるファイルは上書きしません。鍵はリポジトリには入れず、観測者にも渡しません。
+- 重点試験案の実施は `--target`（試験する版）と `--key`（鍵のファイル）を指定して追えます。`--target` と `--key` は `--assign` または `--observations` と組でのみ使え、`--json` 単独など他の用途では指定できません。`--assign` は、期待が決まっている案だけを、`expect` の欄を含まない作業票の一覧にします。`--json`・`--html` とは併用できません。再起動後などに `--assign` へ `--observations` を併用すると、既存の結果行を `--observations` 単独時と同じ規則で検証し（`null` を含む非一覧や破損行は票を出さず終了値 2 で拒否）、現在 `pending`（未実施）の案だけを作業票として再発行します（実行中・受領済みの案は二重発行しません）。結果を渡すときも同じ鍵と同じ `--precedents` の有無を使います。
+- **記録前の二重起動と票の取り違えを防ぐ手順**: 観測者を起動する**前**に、選んだ票へ一意の `run`・`state: "running"`・`observed: null`・`match: null`・`expect: null` を付与し、**既存の観測行を残したまま**排他ロックまたは一時ファイルからの原子的置換（`os.replace`）で観測ファイルへ保存してから観測者を起動します。観測が終わったら、`tasks.json` ではなく**観測ファイル内の該当 `run` の `running` 行**から票を特定して `state: "observed"` の行を追記・原子的保存します。これにより、実行中に再起動して `tasks.json` を作り直した後で前の観測結果が遅れて届いても、必ず起動時に記録した票に付き、未実施の票が受領済みになることはありません。別の鍵や別版などで使われなかった行がないか確かめる場合は、`--observations` 単独（または `--json`）の `ignored` を確認します。
+- **前提・保管場所・止まった位置ごとの戻り先**: 鍵と空の観測ファイル（`[]`）は、最初の票を発行する前に呼出し側が1回だけ作ります。道具は鍵を作らず、ファイルの読取り権限も確かめません。鍵・作業票・観測ファイルはリポジトリの外の、再起動後も消えず保管する人だけが読めるフォルダ（下の例では `$WORK`）に置き、場所を控えて再起動後も同じ `$WORK` を使います（OS の一時フォルダは再起動で消えるため避けます）。鍵はリポジトリには入れず、観測者にも渡しません。既存の鍵と観測ファイルは上書きしません。以下の手順例は POSIX シェル（Linux / macOS の `sh`・`bash`、Windows の Git Bash。Windows で `python3` がない環境では `python` に読み替え）で動作確認しています。Windows PowerShell 5.1 ではリダイレクト `>` が UTF-16 で保存するため、PowerShell では UTF-8 で書き出す（Python からファイルへ直接書くなど）必要があります。
 
-~~~bash
-python3 -c "import secrets; open('focus.key', 'x').write(secrets.token_hex(32))"
+~~~sh
+# 0. リポジトリ外の保管フォルダを指定し、初回だけ鍵と空の観測ファイル（[]）を作る（既存ファイルは上書きしない）
+WORK="${WORK:?set WORK to a persistent folder outside this repo}"
+mkdir -p "$WORK"
+python3 -B -c "import pathlib, secrets, sys; w=pathlib.Path(sys.argv[1]); k=w/'focus.key'; o=w/'observations.json'; k.exists() or open(k,'x',encoding='ascii').write(secrets.token_hex(32)); o.exists() or open(o,'x',encoding='utf-8').write('[]')" "$WORK"
+
+# 1. 初回も再起動後も同じコマンドで未着手（pending）の票だけを取得し tasks.json を更新する
+python3 -B modules/design_cycle/cycle.py --input docs/design/cartridge.template.json --target v1 --key "$WORK/focus.key" --assign --observations "$WORK/observations.json" > "$WORK/tasks.json"
+
+# 2. 観測者を起動する前に、先頭票へ一意の run と running を付与し、既存の観測行を残したまま一時ファイルから原子的に保存する
+python3 -B -c "import json, os, pathlib, sys; w=pathlib.Path(sys.argv[1]); obs=w/'observations.json'; rows=json.loads(obs.read_text(encoding='utf-8')); assert not any(r.get('run')==sys.argv[2] for r in rows), 'duplicate run'; t=json.loads((w/'tasks.json').read_text(encoding='utf-8'))[0]; rows.append(dict(t, run=sys.argv[2], state='running', observed=None, match=None, expect=None)); tmp=w/'observations.json.tmp'; tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8'); os.replace(tmp, obs)" "$WORK" run-1
+
+# 3. 観測が終わったら、tasks.json ではなく observations.json 内の該当 run の running 行から票を特定し、observed を追記して原子的に保存する
+python3 -B -c "import json, os, pathlib, sys; w=pathlib.Path(sys.argv[1]); obs=w/'observations.json'; rows=json.loads(obs.read_text(encoding='utf-8')); started=[r for r in rows if r.get('run')==sys.argv[2] and r.get('state')=='running']; assert len(started)==1, 'running row not found'; base={k: started[0][k] for k in ('id','target','definition','tag','action','observe')}; rows.append(dict(base, run=sys.argv[2], state='observed', observed=sys.argv[3], match=None, expect=None)); tmp=w/'observations.json.tmp'; tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8'); os.replace(tmp, obs)" "$WORK" run-1 "observed-1"
 ~~~
 
+- 2件目以降は同じ `$WORK` を使い、`run-2` のように実行識別子を変えて手順 1→2→観測→3 を繰り返します。手順 1 の出力が `[]` になれば、期待が決まった票はすべて着手済みまたは受領済みです。
+- **止まった位置ごとの戻り先**: (a) 手順 0 の途中で止まった場合は同じ `$WORK` で手順 0 を再実行します（作成済みのファイルは上書きしません）。(b) 手順 1 や手順 2 の `os.replace` の前に止まった場合は、同じ `$WORK` で手順 1 から再開します（`observations.json` は `[]` または直前までの行を保つため、未保存の票が再発行されます）。(c) 手順 2 の `os.replace` の後（実行中）に止まって再開するときは、同じ `$WORK` で手順 1 を実行して未着手の次の票を取り出します。裏で動いていた観測が終わったら、その実行の `run`（例: `run-1`）で手順 3 を実行すれば、起動時の票に正しく紐付きます。
+- **中断した実行や再観測のやり直し方**: 担当が落ちて `running` のまま止まった実行や、不一致で `return_to: "observe"` となった案をやり直すときは、元の観測ファイルの原本を別名で保全したうえで、やり直す行だけを渡す一覧から外して `--assign --observations` で再発行します。元の行を残したまま別の `run` の行を足すと `held`（保留）になります。
+
 - **作業票に正解や手がかりを書かないのは、案件の作成者の責任です。** 道具が保証するのは `expect` の欄がないことだけで、文言は検査しません。現象・操作・観測先・ID・対象版のどこにも正解、言い換え、一部の値がないことを、発行した票を観測者へ渡す前に作成者が確かめます。
-- 観測者は票に次の欄をすべて加えます。`run`（実行の識別子。空でない一行。半角空白は途中にだけ使え、タブ・全角空白・改行などの印字できない文字は使えません。`--target` も同じ形式です）、`state`（`running` か `observed`）、`observed`（観測した内容。空白だけでない文字列で、改行も使えます。実行中は `null`）、`match` と `expect`（どちらも `null`）。別の判定者は `match` に真偽を、`expect` に判定に使った期待の原文を入れます。
-- その一覧を `--observations` に渡すと、各案を `undecided`（期待未定）、`pending`（未実施）、`running`（実行中）、`observed`（結果受領・未判定）、`matched`、`mismatch`、`held`（保留）に分けます。同じ内容の再送は1件と数え、同じ案を別々の実行が報告した場合や、観測・判定が食い違う場合は保留します。終わっていない案は `feedback` に残し、一致した案の操作は `feedback` から外します。結果の真正性は確かめません。記録も保存しないため、原本は呼出し側が保管します。
+- 観測者は票に次の欄をすべて加えます。`run`（実行の識別子。空でない一行。半角空白は途中にだけ使え、タブ・全角空白・改行などの印字できない文字は使えません。`--target` も同じ形式です）、`state`（`running` か `observed`）、`observed`（観測した内容。空白だけでない文字列で、改行も使えます。サロゲート文字を含む文字列は拒否します。実行中は `null`）、`match` と `expect`（どちらも `null`）。別の判定者は `match` に真偽を、`expect` に判定に使った期待の原文を入れます。
+- 提案のみ（`--observations` を渡さない場合）でも、各案の `execution` は期待未定を `undecided`、期待が決まっていて未実施の案を `pending` として区別します。結果の一覧を `--observations` に渡すと、各案を `undecided`（期待未定）、`pending`（未実施）、`running`（実行中）、`observed`（結果受領・未判定）、`matched`、`mismatch`、`held`（保留）に分けます。同じ内容の再送は1件と数え、同じ案を別々の実行が報告した場合や、観測・判定が食い違う場合は保留します。終わっていない案は `feedback` に残し、一致した案の操作は `feedback` から外します。結果の真正性は確かめません。記録も保存しないため、原本は呼出し側が保管します。
 - 不一致（`match: false`）に限り、独立判定者は根拠があれば `return_to` を指定できます。実装の修正は `implementation`、設計の見直しは `design`、再観測は `observe` です。省略と `unknown` は不明を表し、文言から推測しません。同一判定に後から具体的な戻し先を補えます。具体的な指定同士が矛盾すれば `held` として照合し直します。古い期待に基づく指定は判定とともに破棄します。
-- 判定用の `--json` の `feedback` で、不一致の `step`（戻し先）、`run`、`expect`（期待）、`observed`（観測内容）を対照します。試験案の `back` は導出時の分類です。例として、旧版の再送で更新されないはずの件数が増えても、原因を特定できるまでは `unknown` とします。
-- **観測者には点検した作業票だけを渡します。** 期待と観測原文を含む判定結果は独立判定者と権限のある設計・結果管理担当に限定します。HTMLにも判定データが埋め込まれます。画面に見えない欄も含め、観測者への転送や公開を避け、入力段階で秘密・個人情報を除きます。
+- 判定用の `--json` の `feedback` で、不一致の `step`（戻し先）、`run`、`expect`（期待）、`observed`（観測内容）を対照します。保留（`held`）の `feedback` には、理由一覧 `hold_reasons`（`conflicting-runs`・`conflicting-observations`・`conflicting-verdicts`・`conflicting-return-to` の該当分）、矛盾した値だけの辞書 `conflicts`、`expect` を残します。試験案の `back` は導出時の分類です。例として、旧版の再送で更新されないはずの件数が増えても、原因を特定できるまでは `unknown` とします。
+- **観測者には点検した作業票だけを渡します。** 期待と観測原文を含む判定結果は独立判定者と権限のある設計・結果管理担当に限定します。通常の標準出力（`--observations` の判定表示）にも観測原文・判定・戻し先が出力され、HTMLにも判定データが埋め込まれます。画面に見えない欄も含め、通常の標準出力・HTML・JSON の観測者への転送や公開を避け、入力段階で秘密・個人情報を除きます。
 - 作業票の `definition` は、問いの期待の文言を除く案件の定義全体と、その票のID・現象・操作・観測先を鍵で要約した、票ごとの識別子です。流量や経路だけを変えたときも、定義版を据え置いたまま旧結果を見分けます。説明文や記載順の変更でも変わり、その場合は票を発行し直します。期待の文言だけを変えたときは変わりません。鍵がなければ、識別子から定義の内容を推測して確かめることはできません。鍵をなくすと、以前の票の結果は `other-test` になります。
 - 行ごと除くのは、`target` が別の版の行（`other-target`）と、`definition` が今の票のどれとも違う行（`other-test`。変更前の案、選んでいない案件、期待未定に戻した案など）だけです。この2欄が欠けた行や形式の違う行、今の票の `definition` を持つのに他の欄が票と違う行や欠けた行が1行でもあれば、行番号を示して入力全体を拒否します。壊れた行が他の結果との食い違いを示している場合があるためです。
-- 使わなかった結果は、理由ごとの件数を `ignored` に示します。全欄が同じ行の再送は1件と数え、どこかの欄が違う行は別に数えます。上の2種類のほかに `changed-expectation`（今と違う期待での判定）があり、判定だけを捨て、観測は未判定として残します。同じ実行を今の期待で判定し直した行を加えれば、その判定を使います。
+- 使わなかった結果は、理由ごとの件数を出力 JSON のトップレベル `ignored` に示します。全欄が同じ行の再送は1件と数え、どこかの欄が違う行は別に数えます。上の2種類のほかに `changed-expectation`（今と違う期待での判定）があり、判定だけを捨て、観測は未判定として残します。同じ実行を今の期待で判定し直した行を加えれば、その判定を使います。
 - 終了値0は選択範囲での一致または工程計画のみ、1は相違、2は入力不備・設計の記入不足・指定した照合の未確認などです。`--observations` を渡さない場合、重点試験の案は未実施のまま残り、終了値には影響しません。渡した場合は、不一致があれば1、期待未定を含めて終わっていない案があれば2です。`--risk release` では3件とも運用指標・期間・切戻し条件が未記入となり2を返します。`--assign` の終了値は別の意味で、0は選んだ案件をすべて読み、票の一覧を出したこと、2は入力不備を示します。0でも、設計の検証や重点試験の一致は示しません。`--risk release` を付けた発行も、運用条件が未記入のまま0を返します。製品受入、運用開始、工程短縮の許可を出す機能はありません。
 
 ## どこを編集するか

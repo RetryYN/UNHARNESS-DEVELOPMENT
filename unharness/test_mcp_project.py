@@ -876,6 +876,332 @@ class RepositoryDependencies(RepositoryCase):
         self.assertEqual(self.launches("beta"), [("rev-op", "finished", 0), ("same-op", "finished", 0)])
 
 
+class TwoRepoConditions(RepositoryCase):
+    """Cross-order and one-sided recovery conditions on two dependent repositories."""
+
+    def with_deps(self, op="same-op", *, overrides=None):
+        entries = []
+        for entry in self.entries:
+            item = dict(entry, **(overrides.get(entry["project"], {}) if overrides else {}))
+            if entry["project"] == "beta":
+                item["depends_on"] = [{"repository": "alpha", "operation": op}]
+            entries.append(item)
+        return entries
+
+    def db_bytes(self, project):
+        return (self.root / (project + ".db")).read_bytes()
+
+    def dep_held(self, op, state):
+        return {"state": "held", "reason": "dependency", "repository": "beta",
+                "dependencies": [{"repository": "alpha", "operation": op, "state": state}]}
+
+    def issue_as(self, project, actor, operation, run="run"):
+        plan = compile_plan(dict(project=project, reason="manifest", profile="Micro", risks=[]), catalog=CATALOG)
+        t = rt.Ticket("client", "harness", project, actor, operation, run, rt.revision(plan),
+                      manifest.target(self.root / project), "test", "v1", "lease-" + operation, "pool")
+        control = self.control(project)
+        control.register(t)
+        control.limit(t, 5)
+        self.grant(t)
+        return t
+
+    def run_while_paused(self, entries, side, operation, during, *, after_wait=None):
+        repos = mcp_project.Repositories(entries)
+        wire = Connection(repos, specs=repos.TOOLS)
+        rx = repos.receivers[side]
+        entered, release, waited, done_after, results = (
+            threading.Event(), threading.Event(), threading.Event(), threading.Event(), [])
+        wait = rx._wait
+
+        def paused(child, ticket):
+            entered.set()
+            release.wait(20)
+            out = wait(child, ticket)
+            if after_wait is not None:
+                waited.set()
+                done_after.wait(20)
+            return out
+
+        with patch.object(rx, "_wait", side_effect=paused):
+            thread = threading.Thread(target=lambda: results.append(
+                wire.call("dispatch", repository=side, operation=operation)))
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(20))
+                during(wire)
+                release.set()
+                if after_wait is not None:
+                    self.assertTrue(waited.wait(20))
+                    after_wait()
+            finally:
+                release.set()
+                done_after.set()
+                thread.join(20)
+        return results[0]
+
+    def test_handover_holds_downstream_until_replacement_passes(self):
+        entries_old, before_beta = self.with_deps(), self.db_bytes("beta")
+
+        def while_old_runs(wire):
+            with patch.object(rt.subprocess, "Popen") as spawn:
+                self.assertEqual(wire.call("dispatch", repository="beta", operation="same-op"),
+                                 self.dep_held("same-op", "running"))
+                spawn.assert_not_called()
+            self.assertEqual(self.db_bytes("beta"), before_beta)
+
+        late = self.run_while_paused(
+            entries_old, "alpha", "same-op", while_old_runs,
+            after_wait=lambda: self.issue_as("alpha", "worker-2", "handover-op"))
+        self.assertEqual((late["state"], late["verdict"]), ("historical", "unverified"))
+        entries_new = self.with_deps("handover-op", overrides={"alpha": {"actor": "worker-2"}})
+        wire_old, wire_new = self.connect(entries_old), self.connect(entries_new)
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire_old.call("dispatch", repository="beta", operation="same-op"),
+                             self.dep_held("same-op", "stale"))
+            self.assertEqual(wire_new.call("dispatch", repository="beta", operation="same-op"),
+                             self.dep_held("handover-op", "unprocessed"))
+            spawn.assert_not_called()
+        self.assertEqual(self.db_bytes("beta"), before_beta)
+        self.assertEqual(wire_new.call("dispatch", repository="alpha", operation="handover-op")["verdict"], "pass")
+        down = wire_new.call("dispatch", repository="beta", operation="same-op")
+        self.assertEqual((down["state"], down["verdict"], down["repository"]), ("finished", "pass", "beta"))
+        self.assertEqual(self.launches("beta"), [("same-op", "finished", 0)])
+
+        # Replacing the live actor while the child is still running stops the child and never passes.
+        slow_t = self.issue("alpha", "slow-handover", run="r-slow-h")
+        slow_entries = self.with_deps("slow-handover")
+        slow_repos = mcp_project.Repositories(slow_entries)
+        slow_rx = slow_repos.receivers["alpha"]
+        entered, before_beta2 = threading.Event(), self.db_bytes("beta")
+        orig_wait = slow_rx._wait
+
+        def wait_and_handover(child, ticket):
+            entered.set()
+            return orig_wait(child, ticket)
+
+        stopped_res = []
+        with (patch.object(slow_rx, "_command", return_value=("-c", "import time; time.sleep(5)")),
+              patch.object(slow_rx, "_wait", side_effect=wait_and_handover)):
+            th = threading.Thread(target=lambda: stopped_res.append(
+                slow_repos.dispatch("alpha", slow_t.operation)))
+            th.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                self.issue_as("alpha", "worker-2", "slow-handover-new", run="r-slow-h")
+            finally:
+                th.join(15)
+        self.assertEqual((stopped_res[0]["state"], stopped_res[0]["verdict"]), ("stopped", "unverified"))
+        self.assertEqual(self.db_bytes("beta"), before_beta2)
+
+    def test_authority_revocation_isolates_running_confirmed_and_unrelated_side(self):
+        entries = self.with_deps()
+        wire, before_beta = self.connect(entries), self.db_bytes("beta")
+        self.control("alpha").revoke(self.alpha)
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op"),
+                             {"state": "held", "reason": "authority", "repository": "alpha"})
+            self.assertEqual(wire.call("dispatch", repository="beta", operation="same-op"),
+                             self.dep_held("same-op", "unprocessed"))
+            spawn.assert_not_called()
+        self.assertEqual(self.db_bytes("beta"), before_beta)
+        self.grant(self.alpha)
+        self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op")["verdict"], "pass")
+
+        finished = self.run_while_paused(
+            entries, "beta", "same-op", lambda _: self.control("alpha").revoke(self.alpha))
+        self.assertEqual((finished["state"], finished["verdict"]), ("finished", "pass"))
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(self.connect(entries).call("dispatch", repository="beta", operation="same-op"), finished)
+            spawn.assert_not_called()
+
+        up2, down2 = self.issue("alpha", "up-2", run="r2"), self.issue("beta", "down-2", run="r2")
+        wire2 = self.connect(self.with_deps("up-2"))
+        up2_res = wire2.call("dispatch", repository="alpha", operation="up-2")
+        self.assertEqual(up2_res["verdict"], "pass")
+        before_alpha = self.db_bytes("alpha")
+        self.control("beta").revoke(down2)
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire2.call("dispatch", repository="beta", operation="down-2"),
+                             {"state": "held", "reason": "authority", "repository": "beta"})
+            spawn.assert_not_called()
+        self.assertEqual(self.db_bytes("alpha"), before_alpha)
+        self.assertEqual(wire2.call("status", repository="alpha", operation=up2.operation), up2_res)
+
+        # Revoking the running side itself stops the child and leaves the other ledger untouched.
+        rev_t = self.issue("alpha", "up-rev-run", run="r-rev-run")
+        rev_repos = mcp_project.Repositories(self.with_deps("up-rev-run"))
+        rev_rx = rev_repos.receivers["alpha"]
+        entered, before_beta3, rev_res = threading.Event(), self.db_bytes("beta"), []
+        orig_wait = rev_rx._wait
+
+        def wait_and_revoke(child, ticket):
+            entered.set()
+            return orig_wait(child, ticket)
+
+        with (patch.object(rev_rx, "_command", return_value=("-c", "import time; time.sleep(5)")),
+              patch.object(rev_rx, "_wait", side_effect=wait_and_revoke)):
+            th = threading.Thread(target=lambda: rev_res.append(rev_repos.dispatch("alpha", rev_t.operation)))
+            th.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                self.control("alpha").revoke(rev_t)
+            finally:
+                th.join(15)
+        self.assertEqual((rev_res[0]["state"], rev_res[0]["verdict"]), ("stopped", "unverified"))
+        self.assertEqual(self.db_bytes("beta"), before_beta3)
+
+    def test_disconnect_replay_and_operations_classification_across_repos(self):
+        """Verify reconnect classification, non-relaunch replay, and recovery after a lost reply."""
+        entries = self.with_deps()
+        for side, other, expected_other in (("alpha", "beta", "unprocessed"), ("beta", "alpha", "confirmed")):
+            def during_run(_):
+                reconnected = self.connect(entries)
+                self.assertEqual(self.groups(reconnected, side)["unresolved"], ["same-op"])
+                self.assertEqual(self.groups(reconnected, other)[expected_other], ["same-op"])
+                with patch.object(rt.subprocess, "Popen") as spawn:
+                    self.assertEqual(reconnected.call("dispatch", repository=side, operation="same-op")["state"],
+                                     "running")
+                    if side == "alpha":
+                        self.assertEqual(reconnected.call("dispatch", repository="beta", operation="same-op"),
+                                         self.dep_held("same-op", "running"))
+                    spawn.assert_not_called()
+
+            res = self.run_while_paused(entries, side, "same-op", during_run)
+            after = self.connect(entries)
+            with patch.object(rt.subprocess, "Popen") as spawn:
+                self.assertEqual(after.call("dispatch", repository=side, operation="same-op"), res)
+                spawn.assert_not_called()
+            self.assertEqual(self.groups(after, side)["confirmed"], ["same-op"])
+        self.assertEqual((len(self.launches("alpha")), len(self.launches("beta"))), (1, 1))
+
+        # Reply lost after completion: reconnecting and replaying fetches the finished result without relaunch.
+        lost_op = self.issue("alpha", "lost-reply", run="r-lost")
+        repos_lost = mcp_project.Repositories(self.with_deps("lost-reply"))
+        orig_dispatch = repos_lost.dispatch
+
+        def drop_reply(*args, **kwargs):
+            orig_dispatch(*args, **kwargs)
+            raise BrokenPipeError("reply lost before reaching caller")
+
+        with patch.object(repos_lost, "dispatch", side_effect=drop_reply):
+            with self.assertRaises(BrokenPipeError):
+                repos_lost.dispatch("alpha", lost_op.operation)
+        reconnected = self.connect(self.with_deps("lost-reply"))
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            replayed = reconnected.call("dispatch", repository="alpha", operation=lost_op.operation)
+            self.assertEqual((replayed["state"], replayed["verdict"]), ("finished", "pass"))
+            spawn.assert_not_called()
+
+    def test_late_result_from_old_actor_never_overwrites_new_actor_on_either_side(self):
+        cases = (("alpha", self.alpha, "same-op", "alpha-new"), ("beta", self.beta, "alpha-new", "beta-new"))
+        for side, original, dep_op, new_op in cases:
+            self.issue(side, side + "-old", publish=False)
+            self.grant(original)
+            entries = self.with_deps(dep_op)
+            repos = mcp_project.Repositories(entries)
+            wire = Connection(repos, specs=repos.TOOLS)
+            rx, newer = repos.receivers[side], []
+            wait = rx._wait
+
+            def replaced(child, ticket):
+                out = wait(child, ticket)
+                self.issue(side, new_op, publish=False)
+                newer.append(self.connect(entries).call("dispatch", repository=side, operation=new_op))
+                return out
+
+            with patch.object(rx, "_wait", side_effect=replaced):
+                late = wire.call("dispatch", repository=side, operation="same-op")
+            self.assertEqual((late["state"], late["verdict"]), ("historical", "unverified"))
+            self.assertEqual((newer[0]["state"], newer[0]["verdict"]), ("finished", "pass"))
+            with patch.object(rt.subprocess, "Popen") as spawn:
+                self.assertEqual(wire.call("status", repository=side, operation=new_op), newer[0])
+                self.assertEqual(wire.call("dispatch", repository=side, operation=side + "-old"),
+                                 {"state": "held", "reason": "binding", "repository": side})
+                if side == "alpha":
+                    self.assertEqual(wire.call("dispatch", repository="beta", operation="same-op"),
+                                     self.dep_held("same-op", "stale"))
+                spawn.assert_not_called()
+
+    def test_directory_swap_refuses_without_modifying_either_ledger(self):
+        other = self.root / "other"
+        other.mkdir()
+        (other / "manifest.json").write_bytes(b"{}")
+        swapped_up = self.connect(self.with_deps(overrides={"alpha": {"directory": str(other)}}))
+        for phase in ("before_pass", "after_pass"):
+            if phase == "after_pass":
+                self.assertEqual(self.connect(self.with_deps()).call(
+                    "dispatch", repository="alpha", operation="same-op")["verdict"], "pass")
+            before = (self.db_bytes("alpha"), self.db_bytes("beta"))
+            with patch.object(rt.subprocess, "Popen") as spawn:
+                self.assertEqual(swapped_up.call("dispatch", repository="beta", operation="same-op"),
+                                 self.dep_held("same-op", "unreadable"))
+                spawn.assert_not_called()
+            self.assertEqual((self.db_bytes("alpha"), self.db_bytes("beta")), before)
+
+        swapped_down = self.connect(self.with_deps(overrides={"beta": {"directory": str(other)}}))
+        before = (self.db_bytes("alpha"), self.db_bytes("beta"))
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            for name, extra in (("dispatch", {"operation": "same-op"}),
+                                ("status", {"operation": "same-op"}), ("operations", {})):
+                self.assertEqual(swapped_down.call(name, repository="beta", **extra),
+                                 dict(ELSEWHERE, repository="beta"))
+            spawn.assert_not_called()
+        self.assertEqual((self.db_bytes("alpha"), self.db_bytes("beta")), before)
+
+    def test_one_sided_failure_recovery_preserves_succeeded_side(self):
+        self.write("alpha", b'{"broken":')
+        self.issue("alpha", "up-fail", run="r-fail")
+        wire_fail = self.connect(self.with_deps("up-fail"))
+        before_beta = self.db_bytes("beta")
+        self.assertEqual(wire_fail.call("dispatch", repository="alpha", operation="up-fail")["verdict"], "fail")
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire_fail.call("dispatch", repository="beta", operation="same-op"),
+                             self.dep_held("up-fail", "failed"))
+            spawn.assert_not_called()
+        self.assertEqual(self.db_bytes("beta"), before_beta)
+
+        # Upstream stopped (no verdict) also holds downstream as unresolved without modifying beta.
+        up_stop = self.issue("alpha", "up-stop", run="r-up-stop")
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'stopped',1,2,-9)",
+                       (up_stop.namespace, "worker", "up-stop", "pool", up_stop.reservation))
+        wire_stop = self.connect(self.with_deps("up-stop"))
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire_stop.call("dispatch", repository="beta", operation="same-op"),
+                             self.dep_held("up-stop", "unresolved"))
+            spawn.assert_not_called()
+        self.assertEqual(self.db_bytes("beta"), before_beta)
+
+        self.write("alpha", b"{}")
+        self.issue("alpha", "up-fix", run="r-fix")
+        wire_fix = self.connect(self.with_deps("up-fix"))
+        self.assertEqual(wire_fix.call("dispatch", repository="alpha", operation="up-fix")["verdict"], "pass")
+        self.assertEqual(wire_fix.call("dispatch", repository="beta", operation="same-op")["verdict"], "pass")
+        before_alpha = self.db_bytes("alpha")
+
+        self.write("beta", b'{"broken":')
+        self.issue("beta", "down-fail", run="r-dfail")
+        failed = wire_fix.call("dispatch", repository="beta", operation="down-fail")
+        self.assertEqual((failed["state"], failed["verdict"]), ("finished", "fail"))
+        stopped = self.issue("beta", "down-stop", run="r-dstop")
+        with closing(sqlite3.connect(self.entries[1]["db"])) as db, db:
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'stopped',1,2,-9)",
+                       (stopped.namespace, "worker", "down-stop", "pool", stopped.reservation))
+        self.write("beta", b"{}")
+        self.issue("beta", "down-ok", run="r-dok")
+        self.assertEqual(wire_fix.call("dispatch", repository="beta", operation="down-ok")["verdict"], "pass")
+        self.assertEqual(self.db_bytes("alpha"), before_alpha)
+        listed = wire_fix.call("operations", repository="beta")
+        confirmed = {row["operation"]: row for row in listed["confirmed"]}
+        self.assertEqual((confirmed["down-fail"]["verdict"], confirmed["down-fail"]["current"]), ("fail", False))
+        self.assertEqual([row["operation"] for row in listed["unresolved"]], ["down-stop"])
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire_fix.call("status", repository="beta", operation="down-fail"), failed)
+            self.assertEqual(wire_fix.call("dispatch", repository="beta", operation="down-fail"), failed)
+            self.assertEqual(wire_fix.call("dispatch", repository="beta", operation="down-stop")["state"], "stopped")
+            spawn.assert_not_called()
+
+
 class DependencyBackwardCompatibility(RepositoryCase):
     """Existing properties fixed for configurations without depends_on."""
 

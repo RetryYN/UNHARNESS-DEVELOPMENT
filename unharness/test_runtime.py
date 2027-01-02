@@ -1350,3 +1350,217 @@ os._exit(0)""", str(path)], check=True)
         with patch.object(r, "check_pair", side_effect=inject_commit):
             snap_mid = self.rec.operations()
         self.assertEqual([x["operation"] for x in snap_mid["unprocessed"]], ["op"])
+
+
+def _find_json_load_recursion_depth():
+    """Find the smallest bracket nesting depth that triggers RecursionError in json.loads here."""
+    lo, hi = 1, 1024
+    while True:
+        try:
+            r.json.loads("[" * hi + "]" * hi)
+        except RecursionError:
+            break
+        lo, hi = hi, hi * 2
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        try:
+            r.json.loads("[" * mid + "]" * mid)
+            lo = mid
+        except RecursionError:
+            hi = mid
+    return hi
+
+
+def _build_nested(depth):
+    node = "leaf"
+    for _ in range(depth):
+        node = [node]
+    return node
+
+
+def _find_safe_plan_depth(load_limit):
+    """Find a deep valid nesting depth near the current runtime's json dump/load limit."""
+    lo, hi = 1, min(load_limit, 4000)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        try:
+            plan = {"plan": "p-probe", "note": _build_nested(mid)}
+            encoded = r.json.dumps(plan, sort_keys=True, separators=(",", ":"))
+            r.json.loads(encoded)
+            lo = mid
+        except RecursionError:
+            hi = mid
+    return max(10, lo - 30)
+
+
+class DeepNestingIsolation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.LOAD_LIMIT = _find_json_load_recursion_depth()
+        fail_depth = cls.LOAD_LIMIT + 64
+        cls.DEEP_LIST = "[" * fail_depth + "]" * fail_depth
+        cls.DEEP_OBJ = '{"x":' + cls.DEEP_LIST + "}"
+        cls.SAFE_DEPTH = _find_safe_plan_depth(cls.LOAD_LIMIT)
+
+    def _setup_ledger(self, tmp):
+        path = Path(tmp) / "ledger.db"
+        ctrl = r.Control(path)
+        plan = {"plan": "p1"}
+        snap = {"run": "r1", "plan": r.revision(plan), "as_of": 1}
+        t = r.Ticket("tenant", "terms", "project", "worker", "bad-op", "r1",
+                     r.revision(plan), "base", "test", "route-1", "res-bad", "pool")
+        ctrl.register(t)
+        ctrl.publish(t, plan, snap)
+        ctrl.grant(t, enabled=True, expires=r.now_ms() + 60000)
+        ctrl.limit(t, 2)
+        ok_plan = {"plan": "p-ok"}
+        ok_snap = {"run": "r-ok", "plan": r.revision(ok_plan), "as_of": 1}
+        ok = replace(t, operation="ok-op", run="r-ok", plan=r.revision(ok_plan), reservation="res-ok")
+        ctrl.register(ok)
+        ctrl.publish(ok, ok_plan, ok_snap)
+        ctrl.grant(ok, enabled=True, expires=r.now_ms() + 60000)
+        rec = r.Receiver(path, "tenant", "terms", "project", "worker",
+                         verify=lambda: "base", commands={"test": ("-c", "pass")})
+        return path, ctrl, t, ok, rec
+
+    def test_deep_plan_or_ticket_before_start_returns_reconcile_without_spending_budget(self):
+        cases = (
+            ("plans.contract", lambda db, t: db.execute(
+                "UPDATE plans SET contract=? WHERE ns=? AND run=?", (self.DEEP_LIST, t.namespace, t.run))),
+            ("plans.snap", lambda db, t: db.execute(
+                "UPDATE plans SET snap=? WHERE ns=? AND run=?", (self.DEEP_OBJ, t.namespace, t.run))),
+            ("tasks.ticket", lambda db, t: db.execute(
+                "UPDATE tasks SET ticket=? WHERE ns=? AND actor=? AND op=?",
+                (self.DEEP_OBJ, t.namespace, t.actor, t.operation))),
+        )
+        for label, corrupt in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                path, _, t, ok, rec = self._setup_ledger(tmp)
+                with r.transaction(path) as db:
+                    corrupt(db, t)
+                with patch.object(r.subprocess, "Popen") as spawn:
+                    self.assertEqual(rec.dispatch(t.operation), {"state": "reconcile"})
+                    spawn.assert_not_called()
+                # No launch claim or budget consumed, lock is free, and sibling operation succeeds.
+                with r.transaction(path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
+                with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                    good = rec.dispatch(ok.operation)
+                self.assertEqual((good["state"], good["code"]), ("finished", 0))
+
+    def test_deep_plan_after_start_and_deferred_resume_never_relaunches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, _, t, _, rec = self._setup_ledger(tmp)
+            orig_wait = rec._wait
+
+            def corrupt_during_run(child, ticket):
+                out = orig_wait(child, ticket)
+                with r.transaction(path) as db:
+                    db.execute("UPDATE plans SET contract=? WHERE ns=? AND run=?",
+                               (self.DEEP_LIST, ticket.namespace, ticket.run))
+                return out
+
+            with (patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}),
+                  patch.object(rec, "_wait", side_effect=corrupt_during_run)):
+                res = rec.dispatch(t.operation)
+            self.assertEqual(res, {"state": "reconcile"})
+            with patch.object(r.subprocess, "Popen") as spawn:
+                replay = rec.dispatch(t.operation)
+                self.assertEqual(replay["state"], "running")
+                # Deferred exit settlement hitting RecursionError also returns reconcile without relaunch
+                # even when _resume_deferred is called directly (as ProjectReceiver.dispatch does).
+                rec._deferred[(r.os.getpid(), *rec.identity, t.operation)] = (
+                    r.Receiver._record_exit, (t, replay["started"], 0, "finished"))
+                self.assertEqual(rec._resume_deferred(t.operation), {"state": "reconcile"})
+                spawn.assert_not_called()
+
+    def test_supervised_recover_skips_only_deeply_nested_record(self):
+        import supervised
+        from types import SimpleNamespace
+
+        for mode in ("ticket", "plan"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                path, _, bad, ok, _ = self._setup_ledger(tmp)
+                watch = supervised.Watch(path, owner="supervisor", receiver=4321)
+                with r.transaction(path) as db:
+                    watch.claim(db, bad)
+                    watch.claim(db, ok)
+                    for t, started in ((bad, 100), (ok, 100)):
+                        db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'running',?,NULL,NULL)",
+                                   (t.namespace, t.actor, t.operation, t.pool, t.reservation, started))
+                        watch.write(db, t, "phase='exited',child=?,started=?,ended=?,code=0,outcome='finished'",
+                                    5555, started, started + 10)
+                    if mode == "ticket":
+                        watch.write(db, bad, "ticket=?", self.DEEP_OBJ)
+                    else:
+                        db.execute("UPDATE plans SET contract=? WHERE ns=? AND run=?",
+                                   (self.DEEP_LIST, bad.namespace, bad.run))
+                proc = SimpleNamespace(pid=4321, wait=lambda: 75)
+                with (patch.object(supervised.signal, "SIGKILL", 9, create=True),
+                      patch.object(r, "baseline", return_value="base"),
+                      patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}})):
+                    watch.recover(proc, set())
+                with r.transaction(path) as db:
+                    states = {row["op"]: row["state"] for row in db.execute("SELECT op, state FROM launches").fetchall()}
+                self.assertEqual(states["bad-op"], "running")
+                self.assertEqual(states["ok-op"], "finished")
+
+    def test_deep_plan_in_mcp_project_isolates_one_op_and_other_repo(self):
+        import mcp_project
+        import project_manifest as manifest
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            entries = []
+            for name in ("alpha", "beta"):
+                folder = root / name
+                folder.mkdir()
+                (folder / "manifest.json").write_bytes(b"{}")
+                db = root / f"{name}.db"
+                ctrl = r.Control(db)
+                mcp_project.bind_repository(db, "tenant", "terms", name, str(folder))
+                target = manifest.target(folder)
+                for op, run in (("bad-op", "r-bad"), ("ok-op", "r-ok")):
+                    if name == "beta" and op == "bad-op":
+                        continue
+                    plan = {"plan": run}
+                    snap = {"run": run, "plan": r.revision(plan), "as_of": 1}
+                    t = r.Ticket("tenant", "terms", name, "worker", op, run,
+                                 r.revision(plan), target, "test", "route", f"res-{op}", "pool")
+                    ctrl.register(t)
+                    ctrl.publish(t, plan, snap)
+                    ctrl.grant(t, enabled=True, expires=r.now_ms() + 60000)
+                    ctrl.limit(t, 2)
+                entries.append(dict(db=str(db), directory=str(folder), tenant="tenant",
+                                    contract="terms", project=name, actor="worker"))
+            with r.transaction(root / "alpha.db") as db:
+                db.execute("UPDATE plans SET contract=? WHERE run='r-bad'", (self.DEEP_LIST,))
+            repos = mcp_project.Repositories(entries)
+            with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                self.assertEqual(repos.dispatch("alpha", "bad-op"),
+                                 {"state": "reconcile", "repository": "alpha"})
+                self.assertEqual(repos.status("alpha", "bad-op"),
+                                 {"state": "not_found", "repository": "alpha"})
+                self.assertEqual(repos.dispatch("alpha", "ok-op")["verdict"], "pass")
+                self.assertEqual(repos.dispatch("beta", "ok-op")["verdict"], "pass")
+            with r.transaction(root / "alpha.db") as db:
+                self.assertEqual([row["op"] for row in db.execute("SELECT op FROM launches").fetchall()], ["ok-op"])
+
+    def test_valid_plan_near_recursion_limit_still_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ledger.db"
+            ctrl = r.Control(path)
+            self.assertGreater(self.SAFE_DEPTH, 300)
+            plan = {"plan": "p-deep-valid", "note": _build_nested(self.SAFE_DEPTH)}
+            snap = {"run": "r-deep", "plan": r.revision(plan), "as_of": 1}
+            t = r.Ticket("tenant", "terms", "project", "worker", "deep-ok", "r-deep",
+                         r.revision(plan), "base", "test", "route-1", "res-deep", "pool")
+            ctrl.register(t)
+            ctrl.publish(t, plan, snap)
+            ctrl.grant(t, enabled=True, expires=r.now_ms() + 60000)
+            ctrl.limit(t, 1)
+            rec = r.Receiver(path, "tenant", "terms", "project", "worker",
+                             verify=lambda: "base", commands={"test": ("-c", "pass")})
+            with patch.object(r, "route", return_value={"steps": {"test": {"state": "unstarted", "action": "candidate"}}}):
+                res = rec.dispatch("deep-ok")
+            self.assertEqual((res["state"], res.get("code")), ("finished", 0), res)

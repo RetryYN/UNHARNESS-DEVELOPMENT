@@ -301,7 +301,10 @@ class Dispatch:
             return None
         if limit not in ("offer", "work"):
             return limit
-        if now_ms() >= (job["expires"] if limit == "offer" else job["brief"]["deadline"]):
+        deadline = job.get("expires") if limit == "offer" else job["brief"].get("deadline")
+        if type(deadline) is not int:
+            return "cannot verify deadline: invalid booking time"
+        if now_ms() >= deadline:
             return "expired: not handled by this command, close the work with the supervisor"
         return None
 
@@ -370,6 +373,14 @@ class Dispatch:
         try:
             check(db, deepcopy(job))
         except ValueError as exc:
+            if job["phase"] == "acknowledged":
+                try:
+                    latest = _load(db, self._scope, job["operation"], job["generation"])
+                except ValueError:
+                    pass  # A replaced or unreadable assignment is not proof of a start.
+                else:
+                    if latest.get("phase") == "started":
+                        return "already started: run status again"
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 
@@ -799,7 +810,8 @@ class Dispatch:
             try:
                 job = host.status(operation)
             except _Unavailable:
-                rows.append(dict(operation=operation, phase="unreadable", next="cannot verify assignment"))
+                rows.append(dict(operation=operation, phase="unreadable",
+                                 next="cannot verify assignment: ask the supervisor to reconcile the saved assignment"))
                 continue
             phase = job["phase"]
             if PHASES[phase][0] == "closed":
@@ -810,9 +822,14 @@ class Dispatch:
             if pre_why:
                 why = pre_why
             else:
-                check = self.observe(job, unsent=phase == "started" and not sends["run"])
-                preview = phase == "acknowledged" or (phase == "offered" and "letter sent" in sends["letter"])
-                why = self._status_check(host, configured, job, check, preview)
+                try:
+                    check = self.observe(job, unsent=phase == "started" and not sends["run"])
+                    preview = phase == "acknowledged" or (phase == "offered" and "letter sent" in sends["letter"])
+                    why = self._status_check(host, configured, job, check, preview)
+                except sqlite3.OperationalError as exc:
+                    if not str(exc).startswith("Could not decode to UTF-8"):
+                        raise
+                    why = "cannot verify development state: ask the supervisor to reconcile the ledger"
             row = dict(operation=operation, generation=job["generation"], phase=phase)
 
             def after(part, step):

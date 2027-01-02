@@ -346,7 +346,7 @@ db_path = fixtures / "gui.db"
 with closing(sqlite3.connect(db_path)) as db:
     db.executescript('''
         CREATE TABLE gui_peers (scope TEXT, actor TEXT, family TEXT, route TEXT, expires INTEGER, channel TEXT, epoch INTEGER);
-        CREATE TABLE gui_jobs (scope TEXT, data TEXT);
+        CREATE TABLE gui_jobs (scope TEXT, operation TEXT, generation INTEGER, data TEXT);
         CREATE TABLE gui_origins (scope TEXT, sha TEXT, writers TEXT);
         CREATE TABLE gui_mandate_done (scope TEXT, request TEXT, run TEXT);
     ''')

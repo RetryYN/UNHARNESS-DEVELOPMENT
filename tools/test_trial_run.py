@@ -211,6 +211,18 @@ class TrialRunTest(Trial):
         self.assertEqual((found["state"], found["code"]), ("unknown", 0))
         self.assertFalse(self.beats("a"))
 
+    def test_child_that_ends_soon_is_not_stopped(self):
+        """So what is left after the CLI is really asked for."""
+        late = "import sys, time; time.sleep(.7); open(sys.argv[1], 'w').close()"
+        code = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', *sys.argv[1:]])"
+        found = self.runs.launch(id="a", family="x", limit=60, cmd=[sys.executable, "-c", code, late, self.path("end")])
+        self.assertEqual((found["code"], (self.at / "end").exists()), (0, True))
+
+    def test_long_limits_are_accepted(self):
+        for limit in (999999.5, 1000000, 1000001, 10**9, 1e300):
+            found = self.runs.launch(**self.job(str(limit), ["say", "answer"], limit=limit))
+            self.assertEqual(found["state"], "answered")
+
     def test_answer_is_kept_when_children_stay(self):
         self.reopen(dict(x=[("answer", "out", '"answer"', {0})], y=RULES["y"]))
         found = self.runs.launch(**self.job("a", ["child", self.path("a")], ["say", "answer"]))
@@ -235,6 +247,39 @@ class TrialRunTest(Trial):
                 self.assertFalse((self.at / "up").exists())
         found = self.runs.launch(**self.job("good", ["say", "answer"]), start_by=time.monotonic() + 60)
         self.assertEqual(found["state"], "answered")
+
+    def test_cli_that_starts_too_late_is_stopped_and_never_answers(self):
+        """Its start takes long after the last look at the clock. Nothing can rule that out. Its answer is no success."""
+        late = """
+real = t.time.monotonic
+skew = []
+t.time = type("Clock", (), dict(sleep=time.sleep, time=time.time, monotonic=lambda: real() + sum(skew)))
+def after(tree):
+    while not os.path.exists(%r): time.sleep(.01)
+    skew.append(%r)"""
+        for id, more, skew in (("limit", dict(limit=500), 500), ("start_by", dict(start_by=time.monotonic() + 500), 500)):
+            with self.subTest(id), self.faulty(late % (self.path(id), skew)):
+                found = self.runs.launch(**self.job(id, ["child", self.path(id)], ["say", "answer"]) | more)
+                self.assertEqual((found["state"], found["evidence"]), ("timeout", None))
+                self.assertFalse(self.beats(id))
+        with self.faulty(late % (self.path("ended"), 500) + "; time.sleep(1)"):  # It has ended by itself.
+            found = self.runs.launch(**self.job("done", ["say", "answer"], ["touch", self.path("ended")], limit=500))
+        self.assertEqual([found[name] for name in ("state", "evidence", "error")], ["timeout", None, "started too late"])
+
+    def test_clock_is_looked_at_last_before_a_cli_starts(self):
+        """Whatever takes long before that, also in the gate itself, keeps the CLI from running."""
+        with self.faulty("""
+start = Tree.start
+def slow(tree, cmd, gate, *more, **options):
+    def passed(pid):
+        file = gate(pid)
+        time.sleep(1.2)
+        return file
+    start(tree, cmd, passed, *more, **options)
+Tree.start = slow"""):
+            found = self.runs.launch(**self.job("a", ["touch", self.path("up")], limit=1))
+        self.assertEqual((found["state"], found["error"]), ("not_started", "too late"))
+        self.assertFalse((self.at / "up").exists())
 
     def test_slow_request_and_slow_start_count_for_start_by(self):
         start = subprocess.Popen
@@ -543,6 +588,10 @@ t.os.replace = damage"""):
         row, _ = self.settled(0.5, step=0.42, end=0.22)
         self.assertEqual((row["state"], row["code"]), ("answered", 0))
 
+    def test_end_seen_shortly_after_the_limit_is_late(self):
+        row, _ = self.settled(1, step=0.33, end=1)  # Looks at 0.33, 0.68 and 1.03 s.
+        self.assertEqual((row["state"], row["ended"]), ("timeout", 1.03))
+
     def test_first_look_does_not_wait(self):
         row, _ = self.settled(0.01, step=0, end=0)
         self.assertEqual((row["state"], row["ended"]), ("answered", 0))
@@ -553,7 +602,7 @@ t.os.replace = damage"""):
         self.assertTrue(1.005 <= tree.stopped <= 1.025, tree.stopped)
 
     def test_no_stop_waits_for_the_lock_of_the_family(self):
-        row, tree = self.settled(1, step=0, free=iter([False] * 30))
+        row, tree = self.settled(1, step=0, free=iter([False] * 30000))
         self.assertEqual(row["state"], "timeout")
         self.assertLess(tree.stopped, 1.05)
         self.assertGreater(tree.now, 1.5)  # Judging does.

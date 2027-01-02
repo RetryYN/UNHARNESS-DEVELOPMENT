@@ -1,4 +1,6 @@
 """Families and folders of tools/trial_run.py. Apart from test_trial_run.py only to run beside it."""
+import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -58,7 +60,7 @@ start = Tree.start
 def caught(tree, cmd, *gate, **options):
     if {up!r} == cmd[-1]:
         if {step!r} == "cli": wait()
-        if {step!r} == "gate": gate = [lambda pid, passed=gate[0]: (wait(), passed(pid))[1]]
+        if {step!r} == "gate": gate = [lambda pid, passed=gate[0]: (wait(), passed(pid))[1], *gate[1:]]
     start(tree, cmd, *gate, **options)
 Tree.start = caught""")
         put, start, same = trial_run.put, subprocess.Popen, set()
@@ -90,6 +92,33 @@ Tree.start = caught""")
         self.assertEqual((ends[0]["state"], found[0]["state"], found[0]["error"]), ("quota", "held", "quota"))
         self.assertFalse(os.path.exists(up))
         self.assertEqual((rows[0]["state"], other["state"]), ("answered", "answered"))
+
+    def test_job_that_waits_for_a_judgement_takes_no_slot(self):
+        judging = self.path("judging")
+        with self.faulty(f"""
+judge = t.judge
+def slow(rules, code, files):
+    open({judging!r}, "w").close()
+    while not os.path.exists({self.path("go")!r}): time.sleep(.01)
+    return judge(rules, code, files)
+t.judge = slow"""):
+            first, rows = self.in_background(**self.job("first", ["say", "answer"]))
+            self.wait_for(Path(judging).exists)
+        found, jobs = [], [*(self.job(id, ["say", "answer"]) for id in "ab"),
+                           self.job("other", ["say", "answer"], family="y") | dict(start_by=time.monotonic() + 15),
+                           self.job("last", ["say", "answer"], family="y"),
+                           self.job("late", ["touch", self.path("up")]) | dict(start_by=time.monotonic() + 1)]
+        batch = threading.Thread(target=lambda: found.append(self.runs.run(jobs, 2)))
+        batch.start()
+        self.addCleanup(batch.join)
+        self.addCleanup(Path(self.path("go")).touch)
+        self.wait_for(lambda: all(id in self.runs.jobs and self.runs.jobs[id].done() for id in ("other", "last")))
+        self.assertEqual((rows, {"a", "b", "late"} & self.runs.jobs.keys()), ([], set()))
+        time.sleep(1)
+        Path(self.path("go")).touch()
+        batch.join()
+        self.assertEqual({id: row["state"] for id, row in found[0].items()},
+                         dict.fromkeys(("a", "b", "other", "last"), "answered") | dict(late="not_started"))
 
     def test_slow_end_does_not_delay_the_end_of_another_cli_of_its_family(self):
         with self.faulty("""
@@ -199,6 +228,76 @@ trial_run.received = received""", job)
         place = self.folder / trial_run.name("job", "b")
         shutil.copytree(self.folder / row["folder"], place)
         self.assertEqual(self.runs.launch(**self.job("b", ["say", "answer"]))["state"], "unsettled")
+
+    def test_result_of_another_trial_is_not_received(self):
+        """Even if the same job was asked for there."""
+        job = self.job("same", ["say", "answer"])
+        mine = self.runs.launch(**job)
+        self.folder = self.at / "other"
+        self.folder.mkdir()
+        other = self.reopen().launch(**job)
+        self.assertEqual((mine["state"], other["state"]), ("answered", "answered"))
+        shutil.copy(self.at / "trial" / mine["folder"] / "result.json", self.folder / mine["folder"])
+        self.assertEqual(self.reopen().launch(**job)["state"], "unsettled")
+        self.assertEqual(trial_run.unsettled(self.folder), ["same"])
+
+    def test_every_combination_of_files(self):
+        """Each file is right, missing, broken or from another trial. Each job has its own ID and family.
+
+        A request and a result that belong together are received, whatever the other files are. Without any trace the
+        job starts, unless its family has its mark. All others are unsettled, are listed and never start. The family is
+        closed by its mark or by a quota that is received."""
+        kinds, files = ("right", "missing", "broken", "other"), ("request.json", "result.json", "processes.json", "out", "err")
+        rules, jobs, before = {}, {}, {}
+        def texts(id, state):
+            job = trial_run.checked_job({id: []}, id=id, family=id, cmd=["never"], limit=60)
+            row = trial_run.BLANK | job.order["row"] | dict(state=state)
+            return {name: json.dumps(dict(data=data, sha256=hashlib.sha256(json.dumps(data).encode()).hexdigest())).encode()
+                    for name, data in (("request.json", job.request), ("result.json", row), ("processes.json", {}))} | {
+                        "out": b"LIMIT", "err": b""}
+        def look(place):
+            return {path.name: (path.stat().st_size, path.stat().st_mtime_ns) for path in place.iterdir()}
+        for case in itertools.product(kinds, repeat=6):
+            id, place = " ".join(case), None
+            sources = dict(right=texts(id, "quota"), other=texts(id, "answered"))
+            for name, kind in zip(files, case):
+                if kind != "missing":
+                    place = self.folder / trial_run.name("job", id)
+                    place.mkdir(exist_ok=True)
+                    (place / name).write_bytes(sources[kind][name] if kind in sources else b'{"data": {')
+            if case[5] != "missing":
+                (self.folder / (trial_run.name("family", id) + ".closed")).write_bytes(b"x" if case[5] == "broken" else b"")
+            rules[id], jobs[id] = base.RULES["x"], case
+            before[id] = place and look(place)
+        expected, names = {}, set()
+        for id, case in jobs.items():
+            pair = case[0] == case[1] and case[0] in ("right", "other")
+            if case[:5] == ("missing",) * 5:  # Nothing was ever started.
+                expected[id] = "answered" if case[5] == "missing" else "held"
+            else:
+                expected[id] = dict(right="quota", other="answered")[case[0]] if pair else "unsettled"
+            if expected[id] == "unsettled":
+                names.add(id if case[0] in ("right", "other") else trial_run.name("job", id))
+        self.assertEqual(len(jobs), 4096)
+        self.assertEqual(set(trial_run.unsettled(self.folder)), names)
+        self.reopen(rules)
+        self.assertEqual(set(trial_run.unsettled(self.folder)), names)
+        for id, case in jobs.items():
+            closed = self.folder / (trial_run.name("family", id) + ".closed")
+            self.assertEqual(closed.exists(), case[5] != "missing" or expected[id] == "quota", id)
+            row = self.runs.launch(**self.job(id, ["say", "answer"], family=id))
+            self.assertEqual((row["state"], row["id"]), (expected[id], id))
+            if before[id]:
+                place = self.folder / trial_run.name("job", id)
+                self.assertEqual(look(place), before[id])
+
+    def test_quota_holds_its_family_without_the_mark(self):
+        self.assertEqual(self.runs.launch(**self.job("full", ["say", "quota"]))["state"], "quota")
+        self.runs.close()
+        for mark in self.folder.glob("*.closed"):
+            mark.unlink()
+        found = self.reopen().run([self.job("same", ["say", "answer"]), self.job("other", ["say", "answer"], family="y")], 1)
+        self.assertEqual([row["state"] for row in found.values()], ["held", "answered"])
 
     def test_known_id_is_not_started_again_whatever_the_folder_says_now(self):
         job = self.job("a", ["child", self.path("a")], ["say", "answer"])

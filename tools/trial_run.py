@@ -1,9 +1,8 @@
 """Run the CLIs of a trial side by side. One that reaches its time limit ends alone.
 
 Each CLI has a host: a process that starts it, keeps its time, stops it, judges its output and writes its result.
-Each job has a folder: request.json comes before its host, and result.json comes from its host. No job waits for the
-files of another one. Hosts of one family meet only at its lock: who starts a CLI takes it alone, for a moment, and
-who has seen the end of a CLI shares it until the output is judged.
+Each job has a folder: request.json comes before its host, and result.json from its host. Hosts of one family meet
+only at its lock: who starts a CLI takes it alone for a moment, who has seen one end shares it until it is judged.
 Example, states and fields: docs/governance/supervisor-trial.md. `trial_run.py FOLDER` lists unconfirmed IDs.
 """
 from concurrent.futures import Future, ThreadPoolExecutor, wait
@@ -34,16 +33,19 @@ STOP = 10  # Seconds to confirm that everything has ended.
 MARGIN = 30  # More seconds for a host to judge and write before it is stopped.
 # Not the launcher of a virtual environment: the host must be the process that is started here.
 HOST = [getattr(sys, "_base_executable", None) or sys.executable, "-I", "-S", "-B", os.path.abspath(__file__), "--host"]
-BLANK = dict.fromkeys(("id", "family", "folder", "code", "evidence", "error", "began", "ended", "memory", "state"))
+BLANK = dict.fromkeys("id family folder request code evidence error began ended memory state".split())
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
 
 def put(path, data):
     """The whole file or none, also after a crash."""
-    seal = hashlib.sha256(json.dumps(data).encode()).hexdigest()
     for _ in range(500):
         with suppress(PermissionError):  # Windows: a virus scanner may have it open.
             with open(f"{path}.tmp", "w") as file:
-                json.dump(dict(data=data, sha256=seal), file)
+                json.dump(dict(data=data, sha256=digest(data)), file)
                 file.flush()
                 os.fsync(file.fileno())
             return os.replace(f"{path}.tmp", path)
@@ -53,7 +55,7 @@ def put(path, data):
 
 def get(path):
     found = json.loads(Path(path).read_bytes())
-    if hashlib.sha256(json.dumps(found["data"]).encode()).hexdigest() != found["sha256"]:
+    if digest(found["data"]) != found["sha256"]:
         raise ValueError("damaged")
     return found["data"]
 
@@ -83,13 +85,13 @@ class WindowsTree:
             raise ctypes.WinError(ctypes.get_last_error())
         return job
 
-    def start(self, cmd, gate, **options):
+    def start(self, cmd, gate, in_time, **options):
         """It is made suspended, and runs only if gate() lets it. Otherwise it ends with the host."""
         self.cli = subprocess.Popen(cmd, creationflags=0x08000004, **options)  # CREATE_NO_WINDOW | CREATE_SUSPENDED
-        process = int(self.cli._handle)
+        process, resume = int(self.cli._handle), ctypes.WinDLL("ntdll").NtResumeProcess
         self.job = self._job(process)
         with gate(self.cli.pid):
-            if ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(process)) < 0:
+            if not in_time() or resume(ctypes.c_void_p(process)) < 0:
                 raise OSError("not resumed")
 
     def _ask(self, kind, data):
@@ -103,7 +105,7 @@ class WindowsTree:
         return code, code is None or self._ask(1, (ctypes.c_uint32 * 12)())[10] > 0  # ActiveProcesses
 
     def gone(self):
-        """True if the recorder has closed the input of this host, or has died."""
+        """The recorder has closed the input of this host, or has died."""
         return not KERNEL.PeekNamedPipe(ctypes.c_void_p(msvcrt.get_osfhandle(0)), None, 0, None, None, None)
 
     def kill(self):
@@ -121,13 +123,15 @@ class LinuxTree:
         if self.libc.prctl(36, 1):  # PR_SET_CHILD_SUBREAPER
             raise OSError(ctypes.get_errno(), "no subreaper")
 
-    def start(self, cmd, gate, **options):
+    def start(self, cmd, gate, in_time, **options):
         """gate() runs in the new process, just before it becomes the CLI. That closes the lock."""
         host = os.getpid()
         def enter():
             if self.libc.prctl(1, signal.SIGKILL) or os.getppid() != host:  # PR_SET_PDEATHSIG
                 raise OSError("the host has gone")
             self.passed = gate(os.getpid())
+            if not in_time():
+                raise OSError("too late")
         self.cli = subprocess.Popen(cmd, start_new_session=True, preexec_fn=enter, **options)
 
     def look(self):
@@ -151,9 +155,8 @@ class LinuxTree:
 
 def settle(tree, order, row, files, family):
     """From the started CLI to its final row. If anything could not be seen once, its output is no evidence."""
-    limit, until, stopping, code, alive, shared = order["deadline"], None, None, None, True, False
+    limit, until, stopping, code, alive, shared, gone = order["deadline"], *[None] * 3, True, False, False
     while alive and not (stopping and time.monotonic() >= stopping + STOP):
-        gone = False
         try:
             if stopping:
                 tree.kill()
@@ -167,7 +170,8 @@ def settle(tree, order, row, files, family):
             if code is None and now < limit and not row["error"]:
                 row.update(state="unsettled", error="the recorder has gone")
             until = min(now + GRACE, limit)
-        shared = shared or until is not None and lock(family, shared=True)  # No stop waits for it.
+        # Before a CLI that waits for it: who only asks for it, as the recorder does, has it for a moment.
+        shared = shared or until is not None and any(lock(family, shared=True) for _ in range(1000))
         if not stopping and (row["error"] or gone or until is not None and now >= until):
             stopping = now
         elif alive:
@@ -204,34 +208,34 @@ def host():
         os.environ.clear()
         os.environ.update(order["ambient"])
     place, closed, row = order["place"], order["lock"] + ".closed", BLANK | order["row"] | dict(state="not_started")
+    last = min(order["deadline"], order["start_by"])
+    in_time = lambda: time.monotonic() < last
     tree = WindowsTree() if WINDOWS else LinuxTree()
-
     def refusal():
         """Why the CLI must not run. What was true once stays true."""
         if tree.gone():
             return "the recorder has gone"
         if os.path.exists(closed):
             return "quota"
-        if time.monotonic() >= min(order["deadline"], order["start_by"]):
+        if not in_time():
             return "too late"
-
     def gate(pid):
         """The file with the lock: until it is closed, nothing of the family is judged, and nothing else starts."""
         put(f"{place}/processes.json", dict(host=me, host_began=began, cli=pid, cli_began=time.time()))
         file = open(order["lock"], "ab")
-        while True:
-            passed = lock(file)
-            if reason := refusal():
-                raise OSError(reason)
-            if passed:
-                return file
+        while not lock(file) and not refusal():
             time.sleep(TICK)
+        if reason := refusal():
+            raise OSError(reason)
+        return file
 
     with open(order["lock"], "ab") as family:  # Until the result is written.
         try:
             with open(order["stdin"], "rb") as i, open(f"{place}/out", "x+b") as o, open(f"{place}/err", "x+b") as e:
-                tree.start(order["cmd"], gate, stdin=i, stdout=o, stderr=e, cwd=order["cwd"], env=order["env"])
+                tree.start(order["cmd"], gate, in_time, stdin=i, stdout=o, stderr=e, cwd=order["cwd"], env=order["env"])
                 row.update(began=time.monotonic(), state="unknown")
+                if row["began"] >= last:  # It was held up after the last look at the clock. It is stopped at once.
+                    row["error"], order["deadline"] = "started too late", row["began"]
                 settle(tree, order, row, dict(out=o, err=e), family)
         except Exception as exc:  # Once the CLI runs, only reading its output can fail here.
             row["error"] = type(exc).__name__
@@ -247,23 +251,27 @@ def name(kind, text):
     return f"{kind}-{hashlib.sha256(text.encode()).hexdigest()[:40]}"
 
 
+def traces(place):
+    """What the folder of a job holds. A request that was never whole has started nothing."""
+    return {*os.listdir(place)} - {"request.json.tmp"}
+
+
 def received(place, **row):
-    """What the folder of a job tells."""
+    """What the folder of a job tells. A result counts only with the very request that it was made for."""
     with suppress(OSError, ValueError, KeyError, TypeError):
-        if (found := get(f"{place}/result.json"))["folder"] == os.path.basename(place):
+        request = get(f"{place}/request.json")
+        row = dict(id=request["id"]) | row
+        found = get(f"{place}/result.json")
+        if found["request"] == digest(request) and name("job", request["id"]) == os.path.basename(place):
             return found
-    return BLANK | row | dict(folder=os.path.basename(place), state="unsettled", error="no result of its host")
+    folder = os.path.basename(place)
+    return BLANK | dict(id=folder) | row | dict(folder=folder, state="unsettled", error="no result for its request")
 
 
 def unsettled(folder):
-    """IDs that were requested and whose end is not confirmed. Without a readable request: names of their folders."""
-    found = []
-    for request in sorted(Path(folder).glob("job-*/request.json")):
-        if received(request.parent)["state"] == "unsettled":
-            found.append(request.parent.name)
-            with suppress(OSError, ValueError, KeyError, TypeError):
-                found[-1] = get(request)["id"]
-    return found
+    """IDs that left any trace and whose end is not confirmed. Without a readable request: names of their folders."""
+    found = [received(place) for place in sorted(Path(folder).glob("job-*")) if traces(place)]
+    return [row["id"] for row in found if row["state"] == "unsettled"]
 
 
 def checked_rule(evidence, source, text, codes):
@@ -275,17 +283,18 @@ def checked_rule(evidence, source, text, codes):
     return evidence, source, text, codes
 
 
-def checked_job(rules, id, family, cmd, limit, start_by=None, stdin=os.devnull, cwd=None, env=None):
+def checked_job(rules, id, family, cmd, limit, start_by=1e99, stdin=os.devnull, cwd=None, env=None):
     """A copy for the host. Nothing of the caller is used later."""
     cmd = [] if isinstance(cmd, (str, bytes)) else [os.fsdecode(part) for part in cmd]
-    start_by = 1e99 if start_by is None else start_by
     if not (isinstance(id, str) and id.isprintable() and isinstance(family, str) and family in rules and cmd
-            and {type(limit), type(start_by)} <= {int, float} and 0 < limit <= 1e6 and start_by == start_by):
+            and {type(limit), type(start_by)} <= {int, float} and 0 < limit < float("inf") and start_by == start_by):
         raise ValueError("wrong job")
-    request = dict(id=id, family=family, cmd=cmd, limit=limit, start_by=start_by, rules=rules[family],
-                   stdin=os.path.abspath(os.fsdecode(stdin)), cwd=None if cwd is None else os.fsdecode(cwd))
-    order = request | dict(row=dict(id=id, family=family, folder=name("job", id)), ambient=dict(os.environ),
-                           env=None if env is None else {os.fsdecode(key): os.fsdecode(env[key]) for key in env})
+    request = dict(id=id, trial=os.urandom(16).hex(), family=family, cmd=cmd, limit=float(limit), start_by=start_by,
+                   rules=rules[family], stdin=os.path.abspath(os.fsdecode(stdin)),
+                   cwd=None if cwd is None else os.fsdecode(cwd))
+    row = dict(id=id, family=family, folder=name("job", id), request=digest(request))
+    env = None if env is None else {os.fsdecode(key): os.fsdecode(env[key]) for key in env}
+    order = request | dict(row=row, ambient=dict(os.environ), env=env)
     return SimpleNamespace(id=id, request=request, order=order, here=os.getcwd())
 
 
@@ -299,6 +308,12 @@ class Runs:
         if not lock(self.lock):
             self.lock.close()
             raise BlockingIOError("another recorder uses this folder")
+        for place in Path(self.folder).glob("job-*"):  # The mark of a family may be lost.
+            if (row := received(place))["state"] == "quota":
+                Path(self._family(row["family"]) + ".closed").touch()
+
+    def _family(self, family):
+        return f"{self.folder}/{name('family', family)}"
 
     def close(self):
         """What still runs is ended and stays unsettled."""
@@ -315,15 +330,30 @@ class Runs:
         return self._launch(checked_job(self.rules, **job))
 
     def run(self, jobs, slots):
-        """Give each free slot the next job. Whatever happens to one job, the others go on."""
+        """Give each free slot the next job whose family is not being judged. Each job ends apart from the others."""
         jobs = [checked_job(self.rules, **job) for job in jobs]
         if not (type(slots) is int and slots > 0 and len({job.id for job in jobs}) == len(jobs)):
             raise ValueError("wrong number of slots or duplicate id")
-        with ThreadPoolExecutor(slots) as lanes:
+        waiting, found, turn = list(jobs), {}, threading.Lock()
+        def lane():
+            while waiting:
+                with turn:
+                    ready = [job for job in waiting if not self._judging(job.request["family"])][:1]
+                    waiting[:] = [job for job in waiting if job not in ready]
+                for job in ready:
+                    found[job.id] = self._launch(job)
+                time.sleep(0 if ready else TICK)
+        with ThreadPoolExecutor(min(slots, len(jobs)) or 1) as lanes:
             try:
-                return dict(zip([job.id for job in jobs], lanes.map(self._launch, jobs)))
+                list(lanes.map(lambda _: lane(), jobs[:slots]))
             finally:
-                lanes.shutdown(wait=False, cancel_futures=True)  # After an interruption nothing new starts.
+                waiting.clear()  # After an interruption nothing new starts.
+        return {job.id: found[job.id] for job in jobs}
+
+    def _judging(self, family):
+        """True if a host has the lock of this family: a CLI has ended, or is just starting."""
+        with suppress(OSError), open(self._family(family), "ab") as file:
+            return not lock(file)
 
     def _launch(self, job):
         with self.guard:
@@ -343,7 +373,7 @@ class Runs:
         place = f"{self.folder}/{row['folder']}"
         try:
             os.makedirs(place, exist_ok=True)
-            known = "request.json" in os.listdir(place)
+            known = traces(place)
             if not known:
                 put(f"{place}/request.json", job.request)
         except OSError as exc:  # Nothing was started now.
@@ -356,14 +386,14 @@ class Runs:
     def _host(self, job, place):
         """Start the host and wait for its end. A host that hangs is stopped by a timer, which does nothing else."""
         deadline = time.monotonic() + job.request["limit"]
-        family = f"{self.folder}/{name('family', job.request['family'])}"
-        order = job.order | dict(place=place, deadline=deadline, lock=family)
+        order = job.order | dict(place=place, deadline=deadline, lock=self._family(job.request["family"]))
         host = subprocess.Popen(
             HOST, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=job.here,
             start_new_session=True, creationflags=8 if WINDOWS else 0)  # DETACHED_PROCESS
         timer = threading.Timer(max(0, deadline + STOP + MARGIN - time.monotonic()), host.kill)
         timer.daemon = True
-        timer.start()
+        if timer.interval < threading.TIMEOUT_MAX:
+            timer.start()
         self.hosts.add(host)
         try:
             with suppress(OSError):  # It may have ended.

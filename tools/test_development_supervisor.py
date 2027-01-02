@@ -1,5 +1,7 @@
 """Isolated GUI peers, disposable clones, real SQLite bookings and receipts."""
 from dataclasses import replace
+from contextlib import closing
+import sqlite3
 import hashlib
 import json
 import os
@@ -327,6 +329,19 @@ class HostLoop(unittest.TestCase):
             live["snapshot"]["run"] = fixture.dev.identity(task, order)["run"]
             live["grants"] = {}
         self.case.save()
+
+    def test_bad_scope_does_not_block_another_mandate(self):
+        self._setup_roadmap_five_tasks()
+        mandate = self.make_mandate(id="core01", features=("F-009", "F-019", "F-038"),
+                                    steps=("scope",), max_operations=3)
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            db.execute("INSERT INTO gui_jobs VALUES (?, 'bad', 1, 'bad-booking', ?)",
+                       (self.g.host.scope, json.dumps(dict(operation="bad", phase="offered", actor="ag",
+                                                          purpose="work", brief=dict(request="A", scope=[])))))
+        result = next(self.loop(mandates=(mandate,)))
+        self.assertEqual({op.split(":")[2] for op in self.new(result)}, {"C"}, result)
+        self.assertIn("bad generation 1: invalid brief.scope",
+                      fixture.dev.snapshot(self.g.host)["live"]["A"]["invalid_reason"])
 
     def test_mandate_e2e_parallel_receipt_advances_and_restart_idempotent(self):
         self._setup_roadmap_five_tasks()

@@ -333,12 +333,30 @@ def executable_step(rec, step):
              and rec["questions"] == ["scope_check"]))
 
 
+_SQLITE_ENCODINGS = {"UTF-8": "utf-8", "UTF-16le": "utf-16-le", "UTF-16be": "utf-16-be"}
+
+
+def _decode_json_column(db, typ, raw):
+    """Decode a TEXT or BLOB JSON column using the ledger's encoding without sqlite3 UTF-8 coercion."""
+    if typ == "blob":
+        return raw
+    if typ != "text":
+        raise ValueError("damaged record")
+    encoding = _SQLITE_ENCODINGS.get(db.execute("PRAGMA encoding").fetchone()[0])
+    if encoding is None:
+        raise ValueError("unsupported ledger encoding")
+    return raw.decode(encoding, "strict")
+
+
 def plan_gap(db, t, *, catalog=None):
-    ctx = db.execute("SELECT contract,snap FROM plans WHERE ns=? AND run=?",
-                     (t.namespace, t.run)).fetchone()
+    ctx = db.execute(
+        "SELECT typeof(contract), CAST(contract AS BLOB), typeof(snap), CAST(snap AS BLOB) "
+        "FROM plans WHERE ns=? AND run=?",
+        (t.namespace, t.run)).fetchone()
     if not ctx:
         return "missing_plan"
-    plan, snap = map(json.loads, ctx)
+    plan = json.loads(_decode_json_column(db, ctx[0], ctx[1]))
+    snap = json.loads(_decode_json_column(db, ctx[2], ctx[3]))
     if revision(plan) != t.plan or snap["run"] != t.run or snap["plan"] != t.plan:
         return "plan_changed"
     if t.target.startswith("scope-v1:") and type(snap.get("origin_ms")) is not int:
@@ -780,6 +798,10 @@ class Receiver:
                 gap = reason(db, t) if self._catalog is None else reason(db, t, catalog=self._catalog)
                 if gap:
                     return {"state": "held", "reason": gap}
+                if t.target.startswith("scope-v1:"):
+                    # Validate readable observation syntax before claiming budget/operation ID; keep verify() in phase 2.
+                    from handoff import binding
+                    binding(db, t, "probe")
                 # A durable claim is mandatory before the OS boundary. Never relaunch
                 # an ambiguous receipt, even after process/connection loss.
                 if not db.execute("INSERT OR IGNORE INTO launches VALUES(?,?,?,?,?,'claimed',NULL,NULL,NULL)",

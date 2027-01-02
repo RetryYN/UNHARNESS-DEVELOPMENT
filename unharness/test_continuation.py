@@ -21,10 +21,16 @@ def unwrap(name, reply):
 
 
 class Operations(unittest.TestCase):
-    def prepare(self, name="openai"):
+    def prepare(self, name="openai", *, encoding=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db = Path(tmp.name) / "ledger"
+        if encoding is not None:
+            conn = rt.sqlite3.connect(self.db)
+            conn.execute(f"PRAGMA encoding='{encoding}'")
+            conn.execute("CREATE TABLE seed(id INTEGER)")
+            conn.commit()
+            conn.close()
         self.ctrl = rt.Control(self.db)
         self.plan = compile_plan(read(SAMPLE))
         self.snap = demo(self.plan)
@@ -256,14 +262,16 @@ class Operations(unittest.TestCase):
             screen("yes", 0, True)
 
     def test_deeply_nested_plan_returns_reconcile_across_dispatch_and_status(self):
-        # Dynamically exceed this interpreter's json.loads recursion limit.
-        depth = 1024
+        # Dynamically exceed this interpreter's json.loads recursion limit with an explicit upper bound.
+        depth, max_depth = 1024, 1_000_000
         while True:
             try:
                 json.loads("[" * depth + "]" * depth)
             except RecursionError:
                 break
-            depth *= 2
+            if depth >= max_depth:
+                self.fail(f"json.loads did not raise RecursionError up to depth {max_depth}")
+            depth = min(depth * 2, max_depth)
         deep = "[" * (depth + 64) + "]" * (depth + 64)
         # Before launch: dispatch/wake returns reconcile without claiming or consuming budget.
         work = self.prepare()
@@ -276,12 +284,15 @@ class Operations(unittest.TestCase):
         with rt.transaction(self.db) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
 
-        # After finish: status and dispatch/wake agree on reconcile for RecursionError, ValueError, TypeError, KeyError.
-        for label, bad_snap in (
-            ("deep_nesting", deep),
-            ("invalid_json", "{"),
-            ("null_snap", None),
-            ("missing_keys", "{}"),
+        # After finish: status and dispatch/wake agree on reconcile for RecursionError, ValueError, TypeError,
+        # KeyError, and invalid UTF-8 in either contract or snap.
+        for label, col, sql_expr, param in (
+            ("deep_nesting", "snap", "?", deep),
+            ("invalid_json", "snap", "?", "{"),
+            ("null_snap", "snap", "?", None),
+            ("missing_keys", "snap", "?", "{}"),
+            ("invalid_utf8_snap", "snap", "CAST(X'7bff' AS TEXT)", None),
+            ("invalid_utf8_contract", "contract", "CAST(X'7bff' AS TEXT)", None),
         ):
             with self.subTest(case=label):
                 done_work = self.prepare()
@@ -289,10 +300,127 @@ class Operations(unittest.TestCase):
                     finished = done_work.observe(expected_time=60, at=61, question="cap", record=self.evidence)
                 self.assertEqual(finished["state"], "finished")
                 with rt.transaction(self.db) as db:
-                    db.execute("UPDATE plans SET snap=? WHERE ns=? AND run=?",
-                               (bad_snap, done_work.t.namespace, done_work.t.run))
+                    if sql_expr == "?":
+                        db.execute(f"UPDATE plans SET {col}=? WHERE ns=? AND run=?",
+                                   (param, done_work.t.namespace, done_work.t.run))
+                    else:
+                        db.execute(f"UPDATE plans SET {col}={sql_expr} WHERE ns=? AND run=?",
+                                   (done_work.t.namespace, done_work.t.run))
                 with patch.object(rt.subprocess, "Popen") as spawn:
                     self.assertEqual(done_work.status("local-op"), {"state": "reconcile"})
                     self.assertEqual(done_work.dispatch("local-op"), {"state": "reconcile"})
                     self.assertEqual(done_work.wake(), {"state": "reconcile"})
                     spawn.assert_not_called()
+
+        # Lock timeout, I/O error, and ledger corruption must stay distinguishable (never collapsed into reconcile).
+        err_work = self.prepare()
+        with patch.dict(rt.COMMANDS, integrate=("-c", "pass")):
+            self.assertEqual(err_work.observe(expected_time=60, at=61, question="cap", record=self.evidence)["state"], "finished")
+        for label, exc_cls, code in (
+            ("busy", rt.sqlite3.OperationalError, rt.sqlite3.SQLITE_BUSY),
+            ("ioerr", rt.sqlite3.OperationalError, rt.sqlite3.SQLITE_IOERR),
+            ("corrupt", rt.sqlite3.DatabaseError, rt.sqlite3.SQLITE_CORRUPT),
+        ):
+            with self.subTest(db_error=label):
+                err = exc_cls(label)
+                err.sqlite_errorcode = code
+                with patch.object(rt, "plan_gap", side_effect=err):
+                    with self.assertRaises(exc_cls) as caught:
+                        err_work.status("local-op")
+                self.assertEqual(caught.exception.sqlite_errorcode, code)
+
+    def test_utf16_blob_context_and_observed_decoding(self):
+        import handoff
+        import platform
+
+        # (a) UTF-16le and UTF-16be ledgers keep Continuation execution and status working.
+        for enc in ("UTF-16le", "UTF-16be"):
+            with self.subTest(encoding=enc):
+                work = self.prepare(encoding=enc)
+                with patch.dict(rt.COMMANDS, integrate=("-c", "pass")):
+                    finished = work.observe(expected_time=60, at=61, question="cap", record=self.evidence)
+                self.assertEqual(finished["state"], "finished")
+                self.assertEqual(work.status("local-op")["state"], "finished")
+
+        # (b) BLOB plans (UTF-8, UTF-8 with BOM, UTF-16) keep finished status compatible.
+        for col in ("contract", "snap"):
+            for codec in ("utf-8", "utf-8-sig", "utf-16"):
+                with self.subTest(blob_col=col, codec=codec):
+                    work = self.prepare()
+                    with patch.dict(rt.COMMANDS, integrate=("-c", "pass")):
+                        self.assertEqual(
+                            work.observe(expected_time=60, at=61, question="cap", record=self.evidence)["state"],
+                            "finished",
+                        )
+                    with rt.transaction(self.db) as db:
+                        text = db.execute(f"SELECT {col} FROM plans WHERE ns=? AND run=?",
+                                          (work.t.namespace, work.t.run)).fetchone()[0]
+                        db.execute(f"UPDATE plans SET {col}=? WHERE ns=? AND run=?",
+                                   (text.encode(codec), work.t.namespace, work.t.run))
+                    self.assertEqual(work.status("local-op")["state"], "finished")
+
+        # (c) Direct _context path in _view catches invalid UTF-8 (strict) and non-text/blob types.
+        for label, col, sql, params in (
+            ("invalid_utf8_in_snap_string", "snap", "UPDATE plans SET snap=CAST(? AS TEXT) WHERE ns=? AND run=?", None),
+            ("invalid_utf8_in_contract_string", "contract", "UPDATE plans SET contract=CAST(X'7b2270223a22ff227d' AS TEXT) WHERE ns=? AND run=?", ()),
+            ("contract_null", "contract", "UPDATE plans SET contract=NULL WHERE ns=? AND run=?", ()),
+            ("snap_null", "snap", "UPDATE plans SET snap=NULL WHERE ns=? AND run=?", ()),
+        ):
+            with self.subTest(context_case=label):
+                work = self.prepare()
+                with rt.transaction(self.db) as db:
+                    if params is None:
+                        raw_snap = db.execute("SELECT snap FROM plans WHERE ns=? AND run=?",
+                                              (work.t.namespace, work.t.run)).fetchone()[0]
+                        obj = json.loads(raw_snap)
+                        obj["note"] = "PLACEHOLDER"
+                        raw_bytes = json.dumps(obj).encode("utf-8").replace(b"PLACEHOLDER", b"\xff")
+                        db.execute(sql, (raw_bytes, work.t.namespace, work.t.run))
+                    else:
+                        db.execute(sql, (*params, work.t.namespace, work.t.run))
+                    # Exercises Continuation._view -> _context directly (skipping plan_gap).
+                    self.assertEqual(work._view(db, {"state": "held", "reason": "review_question"}),
+                                     {"state": "reconcile"})
+
+        # (d) Real sqlite3.OperationalError through plan_gap (no mocking) propagates out of status().
+        work = self.prepare()
+        with patch.dict(rt.COMMANDS, integrate=("-c", "pass")):
+            self.assertEqual(
+                work.observe(expected_time=60, at=61, question="cap", record=self.evidence)["state"],
+                "finished",
+            )
+        with rt.transaction(self.db) as db:
+            db.execute("DROP TABLE plans")
+        with self.assertRaises(rt.sqlite3.OperationalError):
+            work.status("local-op")
+
+        # (e) After a scope-v1 finish, invalid UTF-8 in observed.data returns reconcile (distinct from DB errors).
+        work = self.prepare()
+        with patch.dict(rt.COMMANDS, integrate=("-c", "pass")):
+            scope = handoff.Scope("prod", "repo", "src", "dep",
+                                  platform.python_version(), rt.COMMANDS["integrate"], ("worker",))
+            scoped_target = handoff.pin(scope, 1, "base")
+            scoped_ticket = replace(work.t, operation="scoped-op", reservation="scoped-res", target=scoped_target)
+            self.ctrl.register(scoped_ticket)
+            self.ctrl.grant(scoped_ticket, enabled=True, expires=self.expires)
+            self.ctrl.limit(scoped_ticket, 2)
+            handoff.observe(self.db, scoped_ticket, scope, 1)
+            with rt.transaction(self.db) as db:
+                snap = json.loads(db.execute("SELECT snap FROM plans WHERE ns=? AND run=?",
+                                             (scoped_ticket.namespace, scoped_ticket.run)).fetchone()[0])
+                snap["origin_ms"] = rt.now_ms() - 5000
+                db.execute("UPDATE plans SET snap=? WHERE ns=? AND run=?",
+                           (json.dumps(snap), scoped_ticket.namespace, scoped_ticket.run))
+            scoped_work = Continuation(self.db, scoped_ticket, work.route, verify=lambda: "base")
+            done = scoped_work.observe(expected_time=60, at=61, question="cap", record=self.evidence)
+            self.assertEqual(done["state"], "finished")
+            with rt.transaction(self.db) as db:
+                db.execute("UPDATE observed SET data=CAST(X'7b2273223a22ff227d' AS TEXT) WHERE ns=? AND run=? AND step=?",
+                           (scoped_ticket.namespace, scoped_ticket.run, scoped_ticket.step))
+            self.assertEqual(scoped_work.status("scoped-op"), {"state": "reconcile"})
+            self.assertEqual(scoped_work.dispatch("scoped-op"), {"state": "reconcile"})
+            self.assertEqual(scoped_work.wake(), {"state": "reconcile"})
+            with rt.transaction(self.db) as db:
+                db.execute("DROP TABLE observed")
+            with self.assertRaises(rt.sqlite3.OperationalError):
+                scoped_work.status("scoped-op")

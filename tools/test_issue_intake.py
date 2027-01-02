@@ -1611,9 +1611,9 @@ class Integration(unittest.TestCase):
 
         # (d) Unreadable verdict record handling vs real rejections/findings.
         unreadable = dict(state="unreadable")
-        # d1: pr_check shape (record + review next) emits no writer rejection wait.
+        # d1: pr_check shape (unreadable_record + review next) emits no writer rejection wait.
         self.setUp()
-        rec_wait = dict(who="進行役", do="読めない判定の記録 1件を発行元で確認", resume="記録を修正", kind="record")
+        rec_wait = dict(who="進行役", do="読めない判定の記録 1件を発行元で確認", resume="記録を修正", kind="unreadable_record")
         rev_wait = dict(who="claude", do="現行版を独立に判定", resume="合格", kind="review")
         self.record.update(
             ready=False,
@@ -1623,7 +1623,7 @@ class Integration(unittest.TestCase):
         )
         self.assertEqual(self.result()["pulls"][0]["next"], [rec_wait, rev_wait])
 
-        # d2: Legacy shape (no kind) adds facilitator record wait + reviewer wait, not writer wait.
+        # d2: Legacy shape (no kind) adds reviewer wait + facilitator record wait, not writer wait.
         self.setUp()
         self.record.update(
             ready=False,
@@ -1632,8 +1632,35 @@ class Integration(unittest.TestCase):
             next=[],
         )
         self.assertEqual(self.result()["pulls"][0]["next"], [
-            dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
             dict(who="独立査読者", resume="現行版の独立査読を完了"),
+            dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
+        ])
+
+        # d2b: Order check (kind="record") must NOT suppress unreadable verdict check (Low 2).
+        self.setUp()
+        order_wait = dict(who="進行役", do="食い違う記録の順番を発行元で確認", resume="at", kind="record")
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[unreadable], writers_complete=True,
+                        unresolved=[dict(severity="High", text="判定の記録を読めない")]),
+            next=[order_wait, rev_wait],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
+            order_wait,
+            rev_wait,
+        ])
+
+        # d2c: Unreadable record with empty unresolved list and rejected state stays a rejection wait.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[unreadable], writers_complete=True, unresolved=[]),
+            next=[],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+            dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
         ])
 
         # d3: Missing review with 0 unreadable and 0 unresolved is not treated as unreadable_only.
@@ -1646,7 +1673,7 @@ class Integration(unittest.TestCase):
             dict(who="独立査読者", resume="現行版の独立査読を完了"),
         ])
 
-        # d4: Unreadable + real finding -> writer rejection wait.
+        # d4: Unreadable + real finding -> writer rejection wait + facilitator record wait.
         self.setUp()
         self.record.update(
             ready=False,
@@ -1656,9 +1683,10 @@ class Integration(unittest.TestCase):
         )
         self.assertEqual(self.result()["pulls"][0]["next"], [
             dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+            dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
         ])
 
-        # d5: Unreadable + valid reject record -> writer rejection wait.
+        # d5: Unreadable + valid reject record -> writer rejection wait + facilitator record wait.
         self.setUp()
         self.record.update(
             ready=False,
@@ -1668,9 +1696,10 @@ class Integration(unittest.TestCase):
         )
         self.assertEqual(self.result()["pulls"][0]["next"], [
             dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+            dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
         ])
 
-        # d6: Unreadable + matching-base evidence reject -> writer wait; stale-base evidence -> unreadable_only.
+        # d6: Unreadable + matching-base evidence reject -> writer wait; stale-base evidence -> non-finding only.
         for ev_base, expects_writer in ((BASE, True), ("e" * 40, False)):
             with self.subTest(ev_base=ev_base):
                 self.setUp()
@@ -1683,11 +1712,14 @@ class Integration(unittest.TestCase):
                 )
                 waits = self.result()["pulls"][0]["next"]
                 if expects_writer:
-                    self.assertEqual(waits, [dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格")])
+                    self.assertEqual(waits, [
+                        dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+                        dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
+                    ])
                 else:
                     self.assertEqual(waits, [
-                        dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
                         dict(who="独立査読者", resume="現行版の独立査読を完了"),
+                        dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
                     ])
 
         # d7: Non-list unresolved with 0 unreadable records still holds cleanly without crashing.
@@ -1741,6 +1773,165 @@ class Integration(unittest.TestCase):
         self.record.update(checks=[dict(name="other", state="passed", ci=dict(state="passed"))],
                            checks_complete=True, missing_checks=[])
         self.assertTrue(self.result()["pulls"][0]["ready"])
+
+    def test_unavailable_github_reviews_and_partial_checks_with_same_kind(self):
+        gh_missing = dict(severity="High", text=feed.GITHUB_REVIEWS_UNAVAILABLE)
+        gh_wait = dict(who="進行役", do="GitHubのレビューを再取得", resume="一覧と未解決会話数", kind="github_reviews")
+        rev_wait = dict(who="claude", do="現行版を独立に判定", resume="合格", kind="review")
+        unr_wait = dict(who="進行役", do="読めない判定の記録 1件を発行元で確認", resume="記録を修正", kind="unreadable_record")
+
+        # (a) No external verdict, (b) valid external pass, (c) unreadable external record -> no writer wait.
+        for label, records, next_rows, expect_who in (
+            ("no_verdict_typed", [], [gh_wait, rev_wait], ["進行役", "claude"]),
+            ("no_verdict_untyped", [], [], ["独立査読者", "進行役"]),
+            ("valid_pass_typed", [dict(state="valid", result="pass", head=HEAD)], [gh_wait, rev_wait], ["進行役", "claude"]),
+            ("unreadable_typed", [dict(state="unreadable")], [unr_wait, gh_wait, rev_wait], ["進行役", "進行役", "claude"]),
+        ):
+            with self.subTest(case=label):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state="rejected", records=records, writers_complete=True,
+                                unresolved=([dict(severity="High", text="unreadable")] if records and records[0]["state"] == "unreadable" else []) + [gh_missing]),
+                    next=next_rows,
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual([w["who"] for w in row["next"]], expect_who)
+                self.assertNotIn("作成側", str(row["next"]))
+                self.assertNotIn("未解決の指摘", str(row["next"]))
+
+        # (d) Real finding + unavailable GitHub reviews -> both writer wait and GitHub re-fetch wait remain.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[], writers_complete=True,
+                        unresolved=[gh_missing, dict(severity="High", text="bug")]),
+            next=[],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual(row["next"], [
+            dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+            dict(who="進行役", resume="GitHubのレビューを再取得"),
+        ])
+
+        # (e) Partial required checks keep generic check wait even when next contains kind="checks".
+        self.setUp()
+        fix_design = dict(who="codex", do="失敗した design を修正", resume="成功", kind="checks")
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            checks=[dict(name="design", state="failed", ci=dict(state="failed"))],
+            required_checks=["design", "regression"],
+            next=[fix_design, rev_wait],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertIn(dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"), row["next"])
+        self.assertIn(fix_design, row["next"])
+        self.assertIn(rev_wait, row["next"])
+
+        # Control: full required checks with one failed row and kind="checks" suppresses generic check wait.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            checks=[dict(name="design", state="passed", ci=dict(state="passed")),
+                    dict(name="regression", state="failed", ci=dict(state="failed"))],
+            required_checks=["design", "regression"],
+            next=[dict(who="codex", do="失敗した試験を修正", resume="成功", kind="checks"), rev_wait],
+        )
+        row = self.result()["pulls"][0]
+        self.assertNotIn("検査担当", str(row["next"]))
+
+    def test_end_to_end_pr_check_to_intake_and_current_state(self):
+        import sys
+        import current_state
+        indep = Path(__file__).resolve().parents[1] / "experiments" / "independent"
+        sys.path.insert(0, str(indep))
+        try:
+            import pr_check
+            import test_pr_check
+        finally:
+            sys.path.remove(str(indep))
+
+        def run_pipe(setup_fn):
+            fx = test_pr_check.Synthetic()
+            fx.setUp()
+            try:
+                base, head, snap_extra, draft = setup_fn(fx)
+                report = pr_check.inspect(fx.repo, fx.snapshot(**snap_extra))
+                snap = dict(
+                    repo=REPO, base=base,
+                    pulls=[dict(number=1, head=head, draft=draft, branch="feat/x", target="main",
+                                owner=REPO, updated=TIME)],
+                )
+                pol = dict(repo=REPO, rules=[dict(number=1, kind="candidate", head=head)])
+                rep = dict(taken_at=TIME, base=base, pulls=report["pulls"])
+                ordered = feed.order(snap, pol, rep, contains=lambda a, b: False)
+                row = ordered["pulls"][0]
+                page = current_state.render(dict(status="ok", integration=ordered, timing=dict(report_ms=1798862460000)))
+                return report["pulls"][0], row, page
+            finally:
+                fx.doCleanups()
+
+        # 1. Review only (checks passed, no verdict yet).
+        pc1, row1, page1 = run_pipe(lambda fx: (fx.base, fx.one, dict(verdicts=[]), False))
+        self.assertFalse(row1["ready"])
+        self.assertEqual([w["kind"] for w in row1["next"]], ["review"])
+        self.assertNotIn("独立査読者", page1)
+        self.assertNotIn("検査担当", page1)
+
+        # 2. Reject + failed CI.
+        pc2, row2, page2 = run_pipe(lambda fx: (
+            fx.base, fx.one,
+            dict(runs=[fx.run_row(exit=1, events=[[i, "fail" if n == 0 else "pass"]
+                                                  for n, i in enumerate(test_pr_check.IDS)])],
+                 verdicts=[fx.verdict(result="reject", findings=[dict(severity="High", text="bug")])]),
+            False,
+        ))
+        self.assertFalse(row2["ready"])
+        self.assertEqual([w["kind"] for w in row2["next"]], ["reject", "checks", "review"])
+        self.assertIn("失敗した試験を修正", page2)
+        self.assertNotIn("差戻し・未解決の指摘を解消", page2)
+        self.assertNotIn("独立査読者", page2)
+
+        # 3. Unavailable GitHub reviews (no verdict, valid pass, unreadable record).
+        for label, verdicts_fn, expect_kinds in (
+            ("none", lambda fx: [], ["github_reviews", "review"]),
+            ("pass", lambda fx: [fx.verdict()], ["github_reviews", "review"]),
+            ("unreadable", lambda fx: [None], ["unreadable_record", "github_reviews", "review"]),
+        ):
+            with self.subTest(github_missing=label):
+                _, row3, page3 = run_pipe(lambda fx, vf=verdicts_fn: (
+                    fx.base, fx.one,
+                    dict(pulls=[fx.pull(reviews=None)], verdicts=vf(fx)),
+                    False,
+                ))
+                self.assertFalse(row3["ready"])
+                self.assertEqual([w["kind"] for w in row3["next"]], expect_kinds)
+                self.assertIn("GitHubのレビューを再取得", page3)
+                self.assertNotIn("未解決の指摘", page3)
+                self.assertNotIn("作成側", page3)
+
+        # 4. Real Git conflict + failed CI.
+        def setup_conflict(fx):
+            new_base = fx.branch(fx.base, {"app/core.py": "def value():\n    return 99\n"})
+            return new_base, fx.one, dict(
+                base=new_base,
+                runs=[fx.run_row(exit=1, events=[[i, "fail" if n == 0 else "pass"]
+                                                 for n, i in enumerate(test_pr_check.IDS)])],
+                verdicts=[],
+            ), False
+
+        _, row4, page4 = run_pipe(setup_conflict)
+        self.assertFalse(row4["ready"])
+        self.assertIn("conflict", [w.get("kind") for w in row4["next"]])
+        self.assertIn("checks", [w.get("kind") for w in row4["next"]])
+        self.assertIn("review", [w.get("kind") for w in row4["next"]])
+        table_line = next(line for line in page4.splitlines() if line.startswith("| #1 |"))
+        self.assertEqual(len(table_line.split(" | ")), 5)
 
 
 if __name__ == "__main__":

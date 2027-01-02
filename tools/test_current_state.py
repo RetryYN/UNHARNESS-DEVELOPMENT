@@ -26,7 +26,7 @@ class Render(unittest.TestCase):
     def test_each_pull_request_shows_who_is_next(self):
         text = render(intake())
         self.assertIn("Open PR 2件、うち合流可 1件", text)
-        self.assertIn("| #7 | 個別候補 | 不明 | 不明 | 独立査読者: a\\|b &lt;!-- x --> &#64;y |", text)
+        self.assertIn("| #7 | 個別候補 | 不明 | 不明 | 独立査読者: a\\|b &lt;!-- x --> &#64;y<br>独立査読者: a\\|b &lt;!-- x --> &#64;y |", text)
         self.assertIn("| #8 | 個別候補（合流可、1970-01-01 09:00 JST から） | 合格 | passed 2 | 統合担当: c |", text)
         self.assertIn("取得 不明", text)
 
@@ -157,8 +157,8 @@ class Render(unittest.TestCase):
         text = render(intake(pulls=[row]))
         self.assertIn(
             "| #7 | 個別候補 | 合格なし | passed 2 | claude: 対象SHA付きの合格と未解決0件"
-            "<br>claude: independent\\_review（対象SHA付きの合格と未解決0件）"
-            "<br>進行役: 確認する<br>検査担当: a\\|b &lt;x> &#64;y（再確認） |",
+            "<br>claude: independent\\_review / 対象SHA付きの合格と未解決0件"
+            "<br>進行役: 確認する<br>検査担当: a\\|b &lt;x> &#64;y / 再確認 |",
             text,
         )
 
@@ -183,8 +183,8 @@ class Render(unittest.TestCase):
         self.assertEqual(len(ordered["pulls"][0]["next"]), 2)
         combined = render(dict(status="ok", integration=ordered, timing=dict(report_ms=1798862460000)))
         self.assertIn(
-            "| #262 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review（対象SHA付きの合格と未解決0件）"
-            "<br>検査担当: Linux で検査を再実行（検査に成功） |",
+            "| #262 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review / 対象SHA付きの合格と未解決0件"
+            "<br>検査担当: Linux で検査を再実行 / 検査に成功 |",
             combined,
         )
         self.assertNotIn("独立査読者", combined)
@@ -209,12 +209,12 @@ class Render(unittest.TestCase):
         )
         text = render(intake(pulls=[row]))
         self.assertIn(
-            "検査担当: Linux で検査を再実行（検査に 成功）<br>検査担当: Windows で検査を再実行（検査に 成功）",
+            "検査担当: Linux で検査を再実行 / 検査に 成功<br>検査担当: Windows で検査を再実行 / 検査に 成功",
             text,
         )
         self.assertIn(
             "統合担当: 基準との競合を解消 app/\\_\\_core\\_\\_.py \\*em\\* \\`code\\` \\~tilde\\~ \\| a b "
-            "\\[link\\](https://example.com/a_b)（https://example.com/app/__core__.py）",
+            "\\[link\\](https://example.com/a_b) / https://example.com/app/__core__.py",
             text,
         )
         table_line = next(line for line in text.splitlines() if line.startswith("| #9 |"))
@@ -236,10 +236,40 @@ class Render(unittest.TestCase):
         )
         text = render(intake(pulls=[row]))
         self.assertIn(
-            "A: http://example.com/a_b<br>B: https://example.com/a~b*c<br>C: 確認（https://example.com/a\\|b）",
+            "A: http://example.com/a_b<br>B: https://example.com/a~b*c<br>C: 確認 / https://example.com/a\\|b",
             text,
         )
         table_line = next(line for line in text.splitlines() if line.startswith("| #10 |"))
+        self.assertEqual(len(table_line.split(" | ")), 5)
+
+    def test_no_render_dedup_and_extended_url_preservation(self):
+        row = dict(
+            number=11,
+            kind="candidate",
+            ready=False,
+            review="missing",
+            ci={"passed": 2},
+            next=[
+                dict(who="進行役", do="確認", resume="未確認"),
+                dict(who="進行役", do="確認", resume="不明"),
+                dict(who="担当", do="https://example.com/artifact", resume="確認完了"),
+                dict(who="担当", resume="https://example.com/f_(x)__r__.py"),
+                dict(who="担当", resume="HTTPS://example.com/app/__core__.py"),
+                dict(who="担当", resume="https://example.com/a[0]_b.py"),
+                dict(who="担当", resume="www.example.com/a_b"),
+                dict(who="担当", resume="my_www.foo_bar"),
+            ],
+        )
+        text = render(intake(pulls=[row]))
+        self.assertIn("進行役: 確認 / 不明<br>進行役: 確認 / 不明", text)
+        self.assertIn("担当: https://example.com/artifact / 確認完了", text)
+        self.assertIn("担当: https://example.com/f_(x)__r__.py", text)
+        self.assertIn("担当: HTTPS://example.com/app/__core__.py", text)
+        self.assertIn("担当: https://example.com/a[0]_b.py", text)
+        self.assertIn("担当: www.example.com/a_b", text)
+        self.assertIn("担当: my\\_www.foo\\_bar", text)
+        self.assertNotIn("（", next(line for line in text.splitlines() if line.startswith("| #11 |")).split(" | ")[4])
+        table_line = next(line for line in text.splitlines() if line.startswith("| #11 |"))
         self.assertEqual(len(table_line.split(" | ")), 5)
 
 

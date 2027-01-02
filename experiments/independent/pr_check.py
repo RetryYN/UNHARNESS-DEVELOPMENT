@@ -29,6 +29,7 @@ DOCS = "tools/check_vmodel_docs.py"
 WORKFLOW = ".github/workflows/design.yml"
 FULL = "full"  # The impact is unknown, so the check goes back to every test.
 OUTSIDE = ("not_in_workflow", "not_triggered", "wrong_environment")
+GITHUB_REVIEWS_UNAVAILABLE = "GitHubのレビューを取得できない"
 STEPS = {"python3 -B tools/check_vmodel_docs.py": "design",
          "python3 -B -m unittest discover -s tools -p 'test_*.py'": "tools",
          "node --test unharness/*.test.ts": "unharness"}
@@ -878,7 +879,7 @@ def _review(pull, verdicts, writers):
         findings += serious
     github = pull.row.get("reviews")
     if not _github_reviews(github):
-        findings.append({"severity": "High", "text": "GitHubのレビューを取得できない"})
+        findings.append({"severity": "High", "text": GITHUB_REVIEWS_UNAVAILABLE})
     else:
         # As above: only a later approval of the current version closes a request. GitHub marks a dismissed one itself.
         # The original commit can be unknown, but the author must be identifiable.
@@ -1069,8 +1070,13 @@ def inspect(repo, snapshot):
                 "同じ内容、または現在の統合順の内容で、同じOSの全IDが成功。読めない記録は、発行元で直すか除く", "together")
         unread = sum(r["state"] == "unreadable" for r in review["records"])
         if unread:
-            ask("進行役", f"読めない判定の記録 {unread}件を発行元で確認", "対応するPRと必要な項目のそろった記録", "record")
-        if open_findings := len(review["unresolved"]) - unread:
+            ask("進行役", f"読めない判定の記録 {unread}件を発行元で確認", "対応するPRと必要な項目のそろった記録", "unreadable_record")
+        github_missing = sum(
+            isinstance(f, dict) and f.get("text") == GITHUB_REVIEWS_UNAVAILABLE for f in review["unresolved"]
+        )
+        if github_missing:
+            ask("進行役", "GitHubのレビューを再取得", "取得できたGitHubのレビュー一覧と未解決会話数", "github_reviews")
+        if open_findings := len(review["unresolved"]) - unread - github_missing:
             ask(writer, f"未解決の指摘 {open_findings}件を修正または反証", "指摘した側が現行版を再判定。修正に参加した側は指摘の解消だけを確認", "reject")
         if any(c["state"] == "failed" for c in gaps):
             ask(writer, "失敗した試験を修正", "現行版で全IDが成功", "checks")

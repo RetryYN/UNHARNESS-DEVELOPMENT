@@ -29,7 +29,7 @@ REVIEWS = {"pass": "合格", "reject": "差戻し", "rejected": "差戻し", "wi
 PASSING = {"passed", "not_in_workflow", "not_triggered", "wrong_environment"}
 
 
-URL = re.compile(r"https?://[^\s<>|)\]`]+")
+URL = re.compile(r"(?<![A-Za-z0-9_])(?:https?://|www\.)\S+", re.IGNORECASE)
 
 
 def _escape_md(text):
@@ -42,7 +42,7 @@ def cell(value):
     parts, pos = [], 0
     for match in URL.finditer(text):
         parts.append(_escape_md(text[pos:match.start()]))
-        parts.append(match.group(0))
+        parts.append(match.group(0).replace("|", "\\|"))
         pos = match.end()
     parts.append(_escape_md(text[pos:]))
     return "".join(parts)
@@ -67,7 +67,7 @@ def format_wait(w):
     who, resume = cell(w.get("who")), cell(w.get("resume"))
     do = w.get("do")
     action = cell(do) if isinstance(do, str) and do.strip() else None
-    return f"{who}: {action}（{resume}）" if action and action != resume else f"{who}: {resume}"
+    return f"{who}: {action} / {resume}" if action and action != resume else f"{who}: {resume}"
 
 
 def line(row, complete):
@@ -84,7 +84,7 @@ def line(row, complete):
         kind += f"（合流可、{moment(row.get('ready_since_ms'))} から）"
     elif row.get("ready") is True:
         kind += f"（合流可否は{UNKNOWN}）"
-    waits = dict.fromkeys(format_wait(w) for w in row.get("next") or () if isinstance(w, dict))
+    waits = [format_wait(w) for w in row.get("next") or () if isinstance(w, dict)]
     return f"| #{cell(row.get('number'))} | {kind} | {review} | {ci} | {'<br>'.join(waits) or UNKNOWN} |"
 
 

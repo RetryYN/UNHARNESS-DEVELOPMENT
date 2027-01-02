@@ -15,6 +15,7 @@ from design_views import read, require
 from instruction_watch import INVALID, SOURCE, exact_instant, floor_instant, instant
 
 UNKNOWN = "未確認"
+GITHUB_REVIEWS_UNAVAILABLE = "GitHubのレビューを取得できない"
 MAIN = "main"
 SHA = re.compile("[0-9a-f]{40}")
 CHANGED = "repository changed during scan"
@@ -472,25 +473,31 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
     next_kinds = {x.get("kind") for x in report_next if isinstance(x.get("kind"), str)}
     unread = sum(verdict["state"] == "unreadable" for verdict in review.get("records", []))
     unresolved_list = review.get("unresolved") if isinstance(review.get("unresolved"), list) else []
-    open_findings = len(unresolved_list) > unread
-    unreadable_only = (
-        unread > 0 and len(unresolved_list) == unread and not rejected_record
+    github_missing = sum(
+        isinstance(item, dict) and item.get("text") == GITHUB_REVIEWS_UNAVAILABLE for item in unresolved_list
+    )
+    non_finding_unresolved = unread + github_missing
+    open_findings = len(unresolved_list) > non_finding_unresolved
+    only_non_finding = (
+        non_finding_unresolved > 0
+        and len(unresolved_list) >= non_finding_unresolved
+        and not rejected_record
         and not (evidence.get("base") == base and evidence.get("result") in ("reject", "rejected"))
     )
     if (decision != "pass" or not independent or review.get("writers_complete") is not True
             or review.get("unresolved") != []):
         if decision == "pass":
             decision = UNKNOWN
-        if (decision in ("reject", "rejected") and not unreadable_only) or open_findings:
+        has_rejection = (decision in ("reject", "rejected") and not only_non_finding) or open_findings
+        if has_rejection:
             if "reject" not in next_kinds:
                 wait("作成側", "差戻し・未解決の指摘を解消し現行版で再査読に合格")
-        elif unreadable_only:
-            if "record" not in next_kinds:
-                wait("進行役", "読めない判定の記録を発行元で確認")
-            if "review" not in next_kinds:
-                wait("独立査読者", "現行版の独立査読を完了")
         elif "review" not in next_kinds:
             wait("独立査読者", "現行版の独立査読を完了")
+        if unread and "unreadable_record" not in next_kinds:
+            wait("進行役", "読めない判定の記録を発行元で確認")
+        if github_missing and "github_reviews" not in next_kinds:
+            wait("進行役", "GitHubのレビューを再取得")
 
     def check_name(item):
         for field in ("name", "suite"):
@@ -515,7 +522,7 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
     if (not current or not SHA.fullmatch(record.get("tree") or "")
             or not checks or partial_checks or any(item.get("state") != "passed" or item["ci"]["state"] not in
                 ("passed", "not_in_workflow", "not_triggered", "wrong_environment") for item in checks)):
-        if "checks" not in next_kinds:
+        if partial_checks or "checks" not in next_kinds:
             wait("検査担当", "現行の基準・対象・予定ツリーで独立検査の判定を確認")
     if bad_required_checks:
         wait("進行役", "検査の記録の形を確認")

@@ -24,6 +24,19 @@ test("GUI receipt and MCP check stay separate", () => {
   assert.throws(() => page(s));
 });
 
+test("comparison alone keeps a disconnected completed neighbour visible", () => {
+  const s = sample();
+  delete s.viewer;
+  for (const r of s.sessions) for (const key of ["reply_to","acceptance","next"]) delete r[key];
+  const a = s.sessions[0];
+  a.state = "completed";
+  a.connection = "disconnected";
+  const before = readBoard(s).rows.find(r => r.session === a.session).notes;
+  assert.ok(before.some(n => n.includes("切断")));
+  s.sessions[1].comparison = {gui:"received",mcp:"pass",same_revision:null};
+  assert.deepEqual(readBoard(s).rows.find(r => r.session === a.session).notes,before);
+});
+
 test("comparison information does not promote a healthy session", () => {
   const s = sample();
   const row = readBoard(s).rows.find(r => !r.notes.length && !r.question?.open);

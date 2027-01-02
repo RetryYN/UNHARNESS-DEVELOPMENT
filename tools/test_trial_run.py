@@ -329,6 +329,13 @@ class TrialRun(unittest.TestCase):
             self.assertEqual(row, {name: found["received"][id][name] for name in row if name != "folder"} | {
                 "folder": str(self.folder / found["received"][id]["job"])})
 
+    def test_slot_of_one_that_cannot_start(self):
+        with self.trial(1) as trial:
+            for n in range(2):
+                row = trial.submit(f"no {n}", "x", [str(self.at / "no")], 9).result()
+                self.assertEqual("not_started", row["state"])
+                self.assertEqual("answered", self.submit(trial, f"{n}").result()["state"])
+
     def test_same_as_popen(self):
         code = """
 print(ascii((sys.argv[2:], sorted(os.environ.items()), os.getcwd(), sys.stdin.buffer.read())))
@@ -361,7 +368,8 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 (5, 5.5, 99, 0, "timeout"), (5, math.inf, 5, 0, "timeout"),
                 # Somebody sets the clock. Then what may have been in time as well as late is neither.
                 (0, 8, 99, 1.1, "unsettled"), (0, 8, 99, .9, "unknown"), (0, 9.5, 99, -.4, "unknown"),
-                (0, 9.8, 99, .5, "unsettled"), (0, 10.2, 99, -.5, "unsettled"), (0, 10.2, 99, .1, "timeout"),
+                (0, 9.5, 99, .25, "unsettled"), (0, 9.8, 99, .5, "unsettled"), (0, 10.2, 99, -.5, "unsettled"),
+                (0, 10.2, 99, .1, "timeout"),
                 (0, 6, 99, 2, "unknown"), (0, 6, 99, 5, "unsettled"), (0, 6, 99, -3, "unknown"),
                 (0, 8, 8, 3600, "unknown"), (0, 8, 8, -3600, "unknown"), (0, 12, 99, -3600, "unsettled"),
                 (0, 12, 99, 3600, "timeout"), (0, math.inf, 0, -3600, "timeout"), (0, math.inf, 0, 3600, "timeout")):
@@ -395,6 +403,17 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                     mock.patch.object(trial_run, "time", lambda: 6 + step):
                 least, most = trial_run.spans(tree)[0]
                 self.assertEqual(expected, trial_run.reached((4 + least, 4 + most), 5))
+        # One of the two bounds is enough to be late. One that may have started too late is stopped at once.
+        for created, end, now, start_by, expected in (
+                (6, 15.8, 99, 5, "timeout"), (5.5, 17, 99, 5.5, "timeout"), (5, 0, 7, 5, "unsettled")):
+            tree = SimpleNamespace(wall=4, asked=4, stamps=lambda: (created, end), code=lambda: 0,
+                                   over=lambda seconds=0: bool(end) or self.assertEqual(0, seconds))
+            run = SimpleNamespace(tree=tree, stop=False, limit=10, start_by=start_by,
+                                  row=dict.fromkeys(("error", "ended")))
+            with self.subTest(end=end, start_by=start_by), mock.patch.object(trial_run, "monotonic", lambda: now), \
+                    mock.patch.object(trial_run, "time", lambda: now + .5):
+                trial_run.Trial._watch(SimpleNamespace(stop=False, _mark=lambda *_, **__: None), run)
+                self.assertEqual(expected, run.row["state"])
 
         for now, expected in (4.999, None), (5, "not_started"):  # The last check before a start.
             run = SimpleNamespace(family="x", start_by=5, stop=False, row={})
@@ -527,8 +546,8 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             if id == "a":
                 raise OSError
             call()
-        with recording(record), self.trial() as trial:
-            rows = [self.submit(trial, id, "x", MARK + DONE, self.at / id).result() for id in "ab"]
+        with recording(record), mock.patch.object(trial_run, "GRACE", 60), self.trial() as trial:
+            rows = [self.submit(trial, id, "x", MARK + DONE, self.at / id).result(20) for id in "ab"]
         self.assertEqual([("unsettled", "record: OSError"), ("answered", None)],
                          [(row["state"], row["error"]) for row in rows])
         self.assertFalse((self.at / "a").exists())
@@ -646,7 +665,9 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 raise RuntimeError
             with self.subTest(name), mock.patch.object(trial_run, "put", put), \
                     self.assertRaises(error) if error else suppress(), self.trial(name=name) as trial:
-                first = self.submit(trial, "a", "x", "time.sleep(1)\n" + DONE if not error else LONG)
+                first = self.submit(trial, "a", "x", LONG if error else "time.sleep(1)\n" + DONE)
+                callers, mark = set(), trial._mark
+                trial._mark = lambda *args, **marks: (callers.add(threading.current_thread()), mark(*args, **marks))
                 until(lambda: trial.runs[0].tree)
                 patch = mock.patch.object(threading.Thread, "start", start)
                 patch.start()
@@ -655,6 +676,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                     with self.assertRaises(RuntimeError):
                         self.submit(trial, id)
             patch.stop()
+            self.assertNotIn(threading.current_thread(), callers)  # There Ctrl+C could cost another job its turn.
             self.assertEqual("stopped" if error else "answered", first.result(0)["state"])
             self.assertEqual(["unsettled" if error else "not_started", "not_started"],
                              [run.future.result(0)["state"] for run in trial.runs[1:]])
@@ -836,6 +858,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 ("all of a job of B", lambda: shutil.copytree(b2, self.at / "A" / b2.name), set(),
                  sorted([*every, b2.name]), False),
                 ("folder of B", (self.at / "A" / b2.name).mkdir, set(), sorted([*every, b2.name]), False),
+                ("one more job", lambda: (self.at / "A" / f"{a1.name}9").mkdir(), both, [f"{a1.name}9"], False),
                 ("top and a job of B", lambda: (shutil.copytree(b1, self.at / "A" / b1.name), shutil.copy(
                     self.at / "B" / "trial.json", top)), set(), sorted([*every, b1.name]), False),
                 ("top as a start", lambda: shutil.copy(top, start), one, ["same"], False),
@@ -998,7 +1021,7 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
             before = handles()
             with self.trial(8, name="many") as trial:
                 for n in range(40):
-                    trial.submit(str(n), "xyz"[n % 3], python(DONE) if n % 4 else ["no such"], 60)
+                    trial.submit(str(n), "xyz"[n % 3], python(DONE) if n % 2 else ["no such"], 60)
             self.assertLess(handles() - before, 20)
 
         def test_handles_after_a_failure(self):

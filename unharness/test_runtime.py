@@ -1352,9 +1352,55 @@ os._exit(0)""", str(path)], check=True)
         self.assertEqual([x["operation"] for x in snap_mid["unprocessed"]], ["op"])
 
 
+def _find_json_load_recursion_depth():
+    """Find the smallest bracket nesting depth that triggers RecursionError in json.loads here."""
+    lo, hi = 1, 1024
+    while True:
+        try:
+            r.json.loads("[" * hi + "]" * hi)
+        except RecursionError:
+            break
+        lo, hi = hi, hi * 2
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        try:
+            r.json.loads("[" * mid + "]" * mid)
+            lo = mid
+        except RecursionError:
+            hi = mid
+    return hi
+
+
+def _build_nested(depth):
+    node = "leaf"
+    for _ in range(depth):
+        node = [node]
+    return node
+
+
+def _find_safe_plan_depth(load_limit):
+    """Find a deep valid nesting depth near the current runtime's json dump/load limit."""
+    lo, hi = 1, min(load_limit, 4000)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        try:
+            plan = {"plan": "p-probe", "note": _build_nested(mid)}
+            encoded = r.json.dumps(plan, sort_keys=True, separators=(",", ":"))
+            r.json.loads(encoded)
+            lo = mid
+        except RecursionError:
+            hi = mid
+    return max(10, lo - 30)
+
+
 class DeepNestingIsolation(unittest.TestCase):
-    DEEP_LIST = "[" * 5000 + "]" * 5000
-    DEEP_OBJ = '{"x":' + "[" * 5000 + "]" * 5000 + "}"
+    @classmethod
+    def setUpClass(cls):
+        cls.LOAD_LIMIT = _find_json_load_recursion_depth()
+        fail_depth = cls.LOAD_LIMIT + 64
+        cls.DEEP_LIST = "[" * fail_depth + "]" * fail_depth
+        cls.DEEP_OBJ = '{"x":' + cls.DEEP_LIST + "}"
+        cls.SAFE_DEPTH = _find_safe_plan_depth(cls.LOAD_LIMIT)
 
     def _setup_ledger(self, tmp):
         path = Path(tmp) / "ledger.db"
@@ -1504,11 +1550,8 @@ class DeepNestingIsolation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "ledger.db"
             ctrl = r.Control(path)
-            depth = min(200, max(50, sys.getrecursionlimit() // 5))
-            nested = "leaf"
-            for _ in range(depth):
-                nested = [nested]
-            plan = {"plan": "p-deep-valid", "note": nested}
+            self.assertGreater(self.SAFE_DEPTH, 300)
+            plan = {"plan": "p-deep-valid", "note": _build_nested(self.SAFE_DEPTH)}
             snap = {"run": "r-deep", "plan": r.revision(plan), "as_of": 1}
             t = r.Ticket("tenant", "terms", "project", "worker", "deep-ok", "r-deep",
                          r.revision(plan), "base", "test", "route-1", "res-deep", "pool")

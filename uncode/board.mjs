@@ -128,6 +128,7 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   });
   // Old or missing observation says nothing about whether the run itself has stalled.
   const notes = [];
+  const added = {};
   if (r.comparison != null) {
     const lost = Object.hasOwn(r.comparison, "connection");
     const keys = ["gui", "mcp", "same_revision"];
@@ -136,7 +137,10 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
     if (lost) requireValue(c.connection === "disconnected", "invalid comparison connection");
     if (lost && r.connection == null) notes.push("担当の接続を確認できません");
     requireValue(c.same_revision === null, "version correspondence is not verified");
-    notes.push(`GUI の段階 ${text(c.gui, "gui")} ／ MCP の検査 ${text(c.mcp, "mcp")}。版の一致は未確認です。`);
+    const description = `GUI の段階 ${text(c.gui, "gui")} ／ MCP の検査 ${text(c.mcp, "mcp")}。版の一致は未確認です。`;
+    if (!lost && ["prepared","offered","acknowledged","started","submitted","confirmed","received"].includes(c.gui)
+        && ["unprocessed","running","claimed","pass"].includes(c.mcp)) added.comparisonInfo = description;
+    else notes.push(description);
   }
   if (observed === null) notes.push("一度も観測できていません");
   else if (age > staleAfter) notes.push("観測が古く、現在の状態は未確認です。実行の停止を示すものではありません");
@@ -147,7 +151,6 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
     notes.push(r.question === null ? "回答待ちですが、質問を取得できていません" : "回答待ちなのに質問がありません。照合が必要です");
   if (r.question?.open && r.state !== "waiting_reply") notes.push("質問が残っていますが、状態は回答待ちではありません");
   if (unverified) notes.push("停止を確認できていません");
-  const added = {};
   if (extra.length) added.fresh = observed !== null && age <= staleAfter && (ended || r.connection === "connected");
   if (extra.includes("reply_to")) added.reply = replyStatus(r, viewer);
   if (extra.includes("acceptance")) {
@@ -241,7 +244,8 @@ export function render(board, {timeZone, locale = "ja-JP", embedded = false, rep
   // The verdict carries no version. Do not colour it as a pass beside an outdated acceptance.
   const verdict = r => r.accepted === "changed" && r.verdict !== null
     ? badge([`${named(VERDICT, r.verdict)[0]}（対象の版は未確認）`, "missing"]) : badge(named(VERDICT, r.verdict));
-  const added = (r, show) => [r.reply !== undefined && show("自分の回答", reply(r)),
+  const added = (r, show) => [r.comparisonInfo && show("照合", escape(r.comparisonInfo)),
+    r.reply !== undefined && show("自分の回答", reply(r)),
     r.next !== undefined && show("次の担当", next(r)),
     r.accepted !== undefined && show("検収", accepted(r))].filter(Boolean).join("");
   const addedRow = r => {

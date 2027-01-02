@@ -24,6 +24,26 @@ test("GUI receipt and MCP check stay separate", () => {
   assert.throws(() => page(s));
 });
 
+test("comparison information does not promote a healthy session", () => {
+  const s = sample();
+  const row = readBoard(s).rows.find(r => !r.notes.length && !r.question?.open);
+  const a = s.sessions.find(r => r.session === row.session);
+  s.sessions = [{...a, session:"A"}, {...a, session:"B"}];
+  for (const gui of ["prepared","offered","acknowledged","started","submitted","confirmed","received",
+    "expired","stopped","transferred","invalid_assignment","generation_changed","assignment_changed","expired-unsettled","other"])
+    for (const mcp of ["unprocessed","running","claimed","pass","fail","stopped","unused","invalid_ticket","target_changed","unverified","other"])
+      for (const lost of [false,true]) {
+        s.sessions[1].comparison = {gui,mcp,same_revision:null,...(lost ? {connection:"disconnected"} : {})};
+        const warning = lost || !/^(prepared|offered|acknowledged|started|submitted|confirmed|received)$/.test(gui)
+          || !/^(unprocessed|running|claimed|pass)$/.test(mcp);
+        const rows = readBoard(s).rows;
+        assert.deepEqual(rows.map(r => r.session), warning ? ["B","A"] : ["A","B"]);
+        assert.equal(rows.filter(r => r.notes.length).length, Number(warning));
+      }
+  s.sessions[1].comparison = {gui:"confirmed",mcp:"pass",same_revision:null};
+  assert.equal(page(s).split("GUI の段階 confirmed").length, 3);
+});
+
 const runs = (snapshot) => readBoard(snapshot).rows.map(r => r.run);
 const change = (run, patch) => {
   const s = sample();

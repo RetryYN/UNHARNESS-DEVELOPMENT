@@ -115,7 +115,13 @@ def next_step(repo, number, base, head, directory, get=gate.github):
 
 
 def record(directory, verdict):
-    """Append one reviewer verdict, and its writers once confirmed. Everything given is copied unchanged."""
+    """Append one reviewer verdict, and its writers once confirmed. Everything given is copied unchanged.
+
+    Re-sending the same `id` with a newly added or changed `started_at` fails with
+    `conflicting id or unknown channel` and leaves the existing row untouched; `started_at` is
+    optional and does not affect pass/fail, or it can be recorded under a new `id` with a later
+    `at` (same `at` with a new `id` causes `ambiguous reviews` at merge verification).
+    """
     allowed = VERDICT | OPTIONAL
     require(isinstance(verdict, dict) and OBJECTION <= set(verdict) <= allowed,
             "missing or unknown fields: " + ", ".join(sorted(OBJECTION - set(verdict) | set(verdict) - allowed)))

@@ -446,7 +446,7 @@ class Adapter(RepositoryCase):
                          {"dispatch": ["operation"], "status": ["operation"]})
         self.assertEqual(wire.call("status", operation="same-op"), {"state": "not_found"})
         result = wire.call("dispatch", operation="same-op")
-        self.assertEqual(set(result), {"state", "started", "finished", "code", "target", "verdict", "evidence",
+        self.assertEqual(set(result), {"state", "started", "finished", "code", "run", "target", "verdict", "evidence",
                                        "unverified", "usage"})
         self.assertEqual(wire.call("status", operation="same-op"), result)
         for name, arguments in (("operations", {}), ("dispatch", {"operation": ""}),
@@ -1223,7 +1223,7 @@ class DependencyBackwardCompatibility(RepositoryCase):
               patch.object(beta, "_read", wraps=beta._read) as beta_read):
             result = wire.call("dispatch", repository="beta", operation="same-op")
         self.assertEqual((result["state"], result["verdict"], result["repository"]), ("finished", "pass", "beta"))
-        self.assertEqual(set(result), {"state", "started", "finished", "code", "target", "verdict",
+        self.assertEqual(set(result), {"state", "started", "finished", "code", "run", "target", "verdict",
                                        "evidence", "unverified", "usage", "repository"})
         alpha_read.assert_not_called()
         self.assertFalse(any("alpha.db" in path for path in opened), opened)
@@ -1232,6 +1232,163 @@ class DependencyBackwardCompatibility(RepositoryCase):
         self.assertEqual((self.root / "alpha.db").read_bytes(), before_alpha)
         self.assertEqual(self.launches("alpha"), [])
         self.assertEqual(self.launches("beta"), [("same-op", "finished", 0)])
+
+
+class SingleRepoLifecycle(RepositoryCase):
+    """Issue #10 item 1: track target version and run across check, rejection, re-check, settlement, and recovery.
+
+    Host-owned steps (baseline pinning, placement reservation, file edit, Control register/grant,
+    settlement) are marked explicitly; MCP alone only exposes dispatch, status, and operations.
+    """
+
+    def test_end_to_end_tracking_rejection_recheck_late_old_and_recovery(self):
+        import allowance
+        import placement
+        from test_placement import TASK, WEEK, option
+
+        db_path = Path(self.entries[0]["db"])
+        alpha_dir = Path(self.entries[0]["directory"])
+        ctrl = rt.Control(db_path)
+        ctrl.limit(self.alpha, 10)
+        wire = self.connect()
+
+        # [Host] 0. Baseline pinned; 1. Reserve slot in allowance/placement.
+        base_target = manifest.target(alpha_dir)
+        ledger = allowance.Ledger(db_path)
+        week = replace(WEEK, tenant="client", contract="harness")
+        ledger.configure(week, allowance.Policy(cap=10))
+        task = replace(TASK, tenant="client", contract="harness", project="alpha",
+                       target=base_target, operation="op-v1")
+        placed = placement.place(ledger, task, [option(week, task=task)], lambda: 10, reserve=True)
+        self.assertEqual(placed["state"], "reserved")
+
+        # Skipped-step check: dispatching an unregistered operation returns not_found without leaking run.
+        skipped = wire.call("dispatch", repository="alpha", operation="never-registered")
+        self.assertEqual(skipped, {"state": "not_found", "repository": "alpha"})
+        self.assertNotIn("run", skipped)
+
+        # [Host] 2. Edit manifest to v1 (invalid JSON) and register op-v1 under run "run-change-1".
+        self.write("alpha", b'{"version": "v1", "broken":')
+        v1_target = manifest.target(alpha_dir)
+        t_v1 = self.issue("alpha", "op-v1", run="run-change-1", publish=True)
+        ctrl.limit(t_v1, 10)
+
+        # [MCP] 3. Check v1 -> finished/fail with run="run-change-1".
+        chk_v1 = wire.call("dispatch", repository="alpha", operation="op-v1")
+        self.assertEqual((chk_v1["state"], chk_v1["verdict"], chk_v1["run"], chk_v1["target"]),
+                         ("finished", "fail", "run-change-1", v1_target))
+        # Skipping fix and replaying op-v1 returns the cached fail without relaunching.
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            self.assertEqual(wire.call("dispatch", repository="alpha", operation="op-v1"), chk_v1)
+            spawn.assert_not_called()
+
+        # [Host] 4-5. After rejection, fix manifest to v2 and register op-v2 under the SAME run "run-change-1".
+        self.write("alpha", b'{"version": "v2", "ok": true}')
+        v2_target = manifest.target(alpha_dir)
+        t_v2 = self.issue("alpha", "op-v2", run="run-change-1", publish=False)
+        ctrl.limit(t_v2, 10)
+
+        # [MCP] Re-check v2 -> finished/pass with the SAME run; operations() links op-v1 (current=False) & op-v2 (current=True).
+        chk_v2 = wire.call("dispatch", repository="alpha", operation="op-v2")
+        self.assertEqual((chk_v2["state"], chk_v2["verdict"], chk_v2["run"], chk_v2["target"]),
+                         ("finished", "pass", "run-change-1", v2_target))
+        listed = wire.call("operations", repository="alpha")
+        by_op = {row["operation"]: row for row in listed["confirmed"]}
+        self.assertEqual((by_op["op-v1"]["run"], by_op["op-v1"]["current"], by_op["op-v1"]["verdict"]),
+                         ("run-change-1", False, "fail"))
+        self.assertEqual((by_op["op-v2"]["run"], by_op["op-v2"]["current"], by_op["op-v2"]["verdict"]),
+                         ("run-change-1", True, "pass"))
+
+        # Plan change requires a new run (Control.publish refuses mutating plan on the same run).
+        changed_plan = compile_plan(dict(project="alpha", reason="revised", profile="Micro", risks=[]), catalog=CATALOG)
+        with self.assertRaises(ValueError):
+            ctrl.publish(replace(t_v2, plan=rt.revision(changed_plan)), changed_plan,
+                         dict(run="run-change-1", plan=rt.revision(changed_plan), target="test", as_of=99,
+                              covered=list(changed_plan["steps"]), attempts=[]))
+
+        # [Host] 6. Settle reservation in allowance.
+        ledger.settle(task.key(), {week: 1}, 11)
+
+        # [MCP] 7. Out-of-order / late pass from old version (v1) after v2 already passed never overwrites v2.
+        self.write("alpha", b'{"version": "v1-late-ok"}')
+        t_late_v1 = self.issue("alpha", "op-late-v1", run="run-late", publish=True)
+        ctrl.limit(t_late_v1, 10)
+        repos_late = mcp_project.Repositories(self.entries)
+        rx_late = repos_late.receivers["alpha"]
+        orig_wait = rx_late._wait
+        newer = []
+
+        def finish_v2_while_v1_runs(child, ticket):
+            out = orig_wait(child, ticket)
+            self.write("alpha", b'{"version": "v2-late-ok"}')
+            t_late_v2 = self.issue("alpha", "op-late-v2", run="run-late", publish=False)
+            ctrl.limit(t_late_v2, 10)
+            newer.append(self.connect().call("dispatch", repository="alpha", operation="op-late-v2"))
+            return out
+
+        with patch.object(rx_late, "_wait", side_effect=finish_v2_while_v1_runs):
+            late_res = Connection(repos_late, specs=repos_late.TOOLS).call(
+                "dispatch", repository="alpha", operation="op-late-v1")
+        self.assertEqual((late_res["state"], late_res["verdict"], late_res["run"]),
+                         ("historical", "unverified", "run-late"))
+        self.assertEqual((newer[0]["state"], newer[0]["verdict"], newer[0]["run"]),
+                         ("finished", "pass", "run-late"))
+        self.assertEqual(wire.call("status", repository="alpha", operation="op-late-v2"), newer[0])
+
+        # [MCP] 8. Mid-run disconnect & actor handover recovery on the same run.
+        cur_target = manifest.target(alpha_dir)
+        t_rec1 = self.issue("alpha", "op-rec-1", run="run-rec", publish=True)
+        ctrl.limit(t_rec1, 10)
+        repos_rec = mcp_project.Repositories(self.entries)
+        rx_rec = repos_rec.receivers["alpha"]
+        entered, orig_wait2, rec1_out = threading.Event(), rx_rec._wait, []
+
+        def pause_and_handover(child, ticket):
+            entered.set()
+            return orig_wait2(child, ticket)
+
+        with (patch.object(rx_rec, "_command", return_value=("-c", "import time; time.sleep(5)")),
+              patch.object(rx_rec, "_wait", side_effect=pause_and_handover)):
+            th = threading.Thread(target=lambda: rec1_out.append(repos_rec.dispatch("alpha", "op-rec-1")))
+            th.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                # Reconnected client sees running operation with its run id.
+                st_mid = self.connect().call("status", repository="alpha", operation="op-rec-1")
+                self.assertEqual((st_mid["state"], st_mid["run"]), ("running", "run-rec"))
+                # [Host] Handover to worker-2 under the same run.
+                t_rec2 = replace(t_rec1, actor="worker-2", operation="op-rec-2", reservation="res-rec-2")
+                ctrl.register(t_rec2)
+                self.grant(t_rec2)
+            finally:
+                th.join(15)
+        self.assertEqual((rec1_out[0]["state"], rec1_out[0]["verdict"], rec1_out[0]["run"]),
+                         ("stopped", "unverified", "run-rec"))
+        entries_w2 = [dict(self.entries[0], actor="worker-2"), self.entries[1]]
+        w2_wire = self.connect(entries_w2)
+        rec2_out = w2_wire.call("dispatch", repository="alpha", operation="op-rec-2")
+        self.assertEqual((rec2_out["state"], rec2_out["verdict"], rec2_out["run"]),
+                         ("finished", "pass", "run-rec"))
+
+        # Unauthorized actor / hidden history / other repository never reveal run or existence.
+        ctrl.set_history(t_v2, readable=False)
+        for hidden_res in (
+            wire.call("status", repository="alpha", operation="op-v2"),
+            w2_wire.call("status", repository="alpha", operation="op-v1"),
+            wire.call("status", repository="beta", operation="op-v1"),
+        ):
+            self.assertEqual(hidden_res["state"], "not_found")
+            self.assertNotIn("run", hidden_res)
+        self.assertNotIn("op-v2", [r["operation"] for g in ("unprocessed", "confirmed", "unresolved")
+                                   for r in wire.call("operations", repository="alpha")[g]])
+
+        # Damaged record whose run cannot be read is isolated as reconcile with run=None.
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("INSERT INTO tasks VALUES(?,?,?,?)",
+                       (t_v1.namespace, "worker", "op-damaged-run", '{"target": "' + cur_target + '"}'))
+        listed_after = wire.call("operations", repository="alpha")
+        bad_row, = [r for r in listed_after["unresolved"] if r["operation"] == "op-damaged-run"]
+        self.assertEqual((bad_row["state"], bad_row["run"]), ("reconcile", None))
 
 
 if __name__ == "__main__":

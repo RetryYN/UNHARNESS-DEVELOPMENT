@@ -312,6 +312,19 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         self.assertEqual([("start", "a"), ("end", "a"), ("start", "b"), ("end", "b")],
                          [(row["event"], row["id"]) for row in rows[1:-1]])
 
+    def test_one_that_cannot_be_looked_at(self):
+        def over(tree, call):
+            if "broken" in tree.cmd:
+                raise OSError
+            return call()
+        with hooked(over=over, began=lambda tree, call: (time.sleep("broken" in tree.cmd), call())[1]), \
+                self.trial() as trial:
+            jobs = [self.submit(trial, "a", "x", "print('broken')"), self.submit(trial, "b"),
+                    self.submit(trial, "c", "y")]
+            a, b, c = [job.result() for job in jobs]
+        self.assertEqual(["unknown", "answered", "answered"], [row["state"] for row in (a, b, c)])
+        self.assertTrue(c["began"] < a["ended"] < b["began"])
+
     def test_one_slot_keeps_the_order(self):
         with self.trial(1) as trial:
             rows = [job.result() for job in [self.submit(trial, str(n), "xy"[n % 2]) for n in range(5)]]

@@ -675,38 +675,60 @@ def encode(row):
     return (json.dumps(row, sort_keys=True, allow_nan=False) + "\n").encode("ascii")
 
 
-def _parse_iso_aware(value, field):
+_STARTED_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
+
+
+def _parse_started_at(value):
+    if not isinstance(value, str) or not _STARTED_AT_RE.fullmatch(value):
+        raise ValueError("invalid started_at")
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise ValueError("invalid started_at") from None
+
+
+def _parse_at(value):
     if not isinstance(value, str) or not value or value != value.strip():
-        raise ValueError(f"invalid {field}")
+        raise ValueError("invalid at")
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError:
-        raise ValueError(f"invalid {field}") from None
+        raise ValueError("invalid at") from None
     if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"missing time zone in {field}")
-    return parsed.astimezone(timezone.utc)
+        raise ValueError("missing time zone in at")
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError("invalid at") from None
 
 
-def duration_seconds(row):
-    """Elapsed seconds from started_at to at, or None when started_at is absent."""
+def _validate_started_at(row):
     if not isinstance(row, dict):
         raise ValueError("invalid record")
-    if "started_at" not in row:
-        return None
-    started = _parse_iso_aware(row["started_at"], "started_at")
+    started = _parse_started_at(row["started_at"])
     if "at" not in row:
         raise ValueError("missing at")
-    decided = _parse_iso_aware(row["at"], "at")
+    decided = _parse_at(row["at"])
     if started > decided:
         raise ValueError("started_at after at")
     return (decided - started).total_seconds()
+
+
+def duration_seconds(row):
+    """Elapsed seconds from started_at to at, or None when absent or invalid."""
+    if not isinstance(row, dict) or "started_at" not in row:
+        return None
+    try:
+        return _validate_started_at(row)
+    except ValueError:
+        return None
 
 
 def append(root, pr, row):
     if not isinstance(row, dict) or type(row.get("pr")) is not int or row["pr"] != pr:
         raise ValueError("wrong PR")
     if "started_at" in row:
-        duration_seconds(row)
+        _validate_started_at(row)
     if _row_has_markdown(row):
         validate_markdown_row(row, root=None, writing=True)
         validate_markdown_row(row, root=root, writing=True)
@@ -795,8 +817,6 @@ def reconcile(lines, pr, current, given, *, as_of=None, root=None):
         when = when.astimezone(timezone.utc)
         if as_of is not None and when > as_of:
             raise ValueError("future journal entry")
-        if "started_at" in r:
-            duration_seconds(r)
         if r["kind"] == "writers":
             version(r["head"], r["head"], r["head"])
             if "withdraws" not in r:

@@ -872,12 +872,13 @@ class StartedAt(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def assertPlainValueError(self, fn):
+    def assertPlainValueError(self, pattern, fn):
         with self.assertRaises(ValueError) as ctx:
             fn()
         self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), pattern)
 
-    def test_duration_seconds_valid_and_absent(self):
+    def test_duration_seconds_valid_absent_and_invalid(self):
         self.assertIsNone(review_records.duration_seconds(decision()))
         same_tz = decision(started_at="2020-01-01T00:00:00Z", at="2020-01-01T00:05:30Z")
         dur = review_records.duration_seconds(same_tz)
@@ -896,33 +897,41 @@ class StartedAt(unittest.TestCase):
         zero_diff = decision(started_at="2020-01-01T09:00:01+09:00", at="2020-01-01T00:00:01Z")
         self.assertEqual(review_records.duration_seconds(zero_diff), 0.0)
 
-    def test_duration_seconds_rejects_invalid_inputs(self):
+        frac_at = decision(started_at="2020-01-01T00:00:01Z", at="2020-01-01T00:00:01.500000Z")
+        self.assertEqual(review_records.duration_seconds(frac_at), 0.5)
+
         for bad_row in (None, "str", [], 123):
             with self.subTest(bad_row=bad_row):
-                self.assertPlainValueError(lambda: review_records.duration_seconds(bad_row))
+                self.assertIsNone(review_records.duration_seconds(bad_row))
 
-        bad_started = (
-            None, 0, 123, 1.5, True, False, [], {}, "", "   ",
-            " 2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z ",
-            "not-a-date", "2020-01-01", "2020-01-01T00:00:00",
-            "2020-01-01T00:00:02Z", "2020-01-01T09:00:02+09:00",
+        bad_cases = (
+            dict(started_at=None),
+            dict(started_at=True),
+            dict(started_at=123),
+            dict(started_at=""),
+            dict(started_at=" 2020-01-01T00:00:00Z"),
+            dict(started_at="2020-01-01T00:00:00"),
+            dict(started_at="2020-01-01T00:00:00.123Z"),
+            dict(started_at="2020-01-01T00:00:00+00:00:00.9"),
+            dict(started_at="2020-01-01T00:59:59+00:60"),
+            dict(started_at="2020-01-01X00:00:00Z"),
+            dict(started_at="0001-01-01T00:00:00+00:01", at="0001-01-01T00:00:00Z"),
+            dict(started_at="9999-12-31T23:59:59-00:01", at="9999-12-31T23:59:59Z"),
+            dict(started_at="2020-01-01T00:00:02Z", at="2020-01-01T00:00:01Z"),
+            dict(started_at="2020-01-01T00:00:02Z", at="2020-01-01T00:00:01.500000Z"),
+            dict(started_at="2020-01-01T00:00:00Z", at="2020-01-01T00:00:01"),
+            dict(started_at="2020-01-01T00:00:00Z", at="not-a-date"),
         )
-        for val in bad_started:
-            with self.subTest(started_at=val):
-                row = decision(started_at=val, at="2020-01-01T00:00:01Z")
-                self.assertPlainValueError(lambda: review_records.duration_seconds(row))
+        for changes in bad_cases:
+            with self.subTest(changes=changes):
+                self.assertIsNone(review_records.duration_seconds(decision(**changes)))
 
         no_at = decision(started_at="2020-01-01T00:00:00Z")
         del no_at["at"]
-        self.assertPlainValueError(lambda: review_records.duration_seconds(no_at))
-
-        for bad_at in (None, 123, "", " 2020-01-01T00:00:01Z", "not-a-date", "2020-01-01T00:00:01"):
-            with self.subTest(at=bad_at):
-                row = decision(started_at="2020-01-01T00:00:00Z", at=bad_at)
-                self.assertPlainValueError(lambda: review_records.duration_seconds(row))
+        self.assertIsNone(review_records.duration_seconds(no_at))
 
     def test_append_refuses_invalid_started_at_without_creating_journal(self):
-        bad_cases = [
+        bad_started_cases = [
             dict(started_at=None),
             dict(started_at=123),
             dict(started_at=1.5),
@@ -934,20 +943,46 @@ class StartedAt(unittest.TestCase):
             dict(started_at="2020-01-01T00:00:00Z "),
             dict(started_at="not-a-date"),
             dict(started_at="2020-01-01T00:00:00"),
-            dict(started_at="2020-01-01T00:00:02Z", at="2020-01-01T00:00:01Z"),
-            dict(started_at="2020-01-01T09:00:02+09:00", at="2020-01-01T00:00:01Z"),
-            dict(started_at="2020-01-01T00:00:00Z", at="2020-01-01T00:00:01"),
-            dict(started_at="2020-01-01T00:00:00Z", at="not-a-date"),
+            dict(started_at="2020-01-01T00:00:00.123Z"),
+            dict(started_at="2020-01-01T00:00:00.500000+00:00:00.9"),
+            dict(started_at="2020-01-01T00:00:00+00:00:00.9"),
+            dict(started_at="2020-01-01T00:59:59+00:60", at="2020-01-01T00:00:02Z"),
+            dict(started_at="2020-01-01X00:00:01Z", at="2020-01-01T00:00:02Z"),
+            dict(started_at="2020-02-30T00:00:00Z"),
+            dict(started_at="0001-01-01T00:00:00+00:01", at="0001-01-01T00:00:00Z"),
+            dict(started_at="9999-12-31T23:59:59-00:01", at="9999-12-31T23:59:59Z"),
         ]
-        for changes in bad_cases:
+        for changes in bad_started_cases:
             with self.subTest(changes=changes):
                 row = decision(**changes)
-                self.assertPlainValueError(lambda: append(self.root, 86, row))
+                self.assertPlainValueError("invalid started_at", lambda: append(self.root, 86, row))
+                self.assertFalse((self.root / "86.jsonl").exists())
+
+        after_cases = [
+            dict(started_at="2020-01-01T00:00:02Z", at="2020-01-01T00:00:01Z"),
+            dict(started_at="2020-01-01T09:00:02+09:00", at="2020-01-01T00:00:01Z"),
+            dict(started_at="2020-01-01T00:00:02Z", at="2020-01-01T00:00:01.500000Z"),
+        ]
+        for changes in after_cases:
+            with self.subTest(changes=changes):
+                row = decision(**changes)
+                self.assertPlainValueError("started_at after at", lambda: append(self.root, 86, row))
+                self.assertFalse((self.root / "86.jsonl").exists())
+
+        bad_at_cases = [
+            (dict(started_at="2020-01-01T00:00:00Z", at="2020-01-01T00:00:01"), "missing time zone in at"),
+            (dict(started_at="2020-01-01T00:00:00Z", at="not-a-date"), "invalid at"),
+            (dict(started_at="0001-01-01T00:00:00Z", at="0001-01-01T00:00:00+00:01"), "invalid at"),
+        ]
+        for changes, pattern in bad_at_cases:
+            with self.subTest(changes=changes):
+                row = decision(**changes)
+                self.assertPlainValueError(pattern, lambda: append(self.root, 86, row))
                 self.assertFalse((self.root / "86.jsonl").exists())
 
         no_at = decision(started_at="2020-01-01T00:00:00Z")
         del no_at["at"]
-        self.assertPlainValueError(lambda: append(self.root, 86, no_at))
+        self.assertPlainValueError("missing at", lambda: append(self.root, 86, no_at))
         self.assertFalse((self.root / "86.jsonl").exists())
 
         writers_bad = dict(
@@ -955,57 +990,70 @@ class StartedAt(unittest.TestCase):
             complete=True, verified=True, at="2020-01-01T00:00:10Z",
             started_at="2020-01-01T00:00:20Z", source="fixture/w1",
         )
-        self.assertPlainValueError(lambda: append(self.root, 86, writers_bad))
+        self.assertPlainValueError("started_at after at", lambda: append(self.root, 86, writers_bad))
         self.assertFalse((self.root / "86.jsonl").exists())
 
         withdrawn_bad = decision(
             2, result="withdrawn", withdraws="1",
             at="2020-01-01T00:00:10Z", started_at="2020-01-01T00:00:11Z",
         )
-        self.assertPlainValueError(lambda: append(self.root, 86, withdrawn_bad))
+        self.assertPlainValueError("started_at after at", lambda: append(self.root, 86, withdrawn_bad))
         self.assertFalse((self.root / "86.jsonl").exists())
 
-    def test_reconcile_refuses_invalid_started_at_written_to_journal(self):
-        bad_rows = [
-            decision(started_at=None),
-            decision(started_at=123),
-            decision(started_at=True),
-            decision(started_at=""),
-            decision(started_at=" 2020-01-01T00:00:00Z"),
-            decision(started_at="not-a-date"),
-            decision(started_at="2020-01-01T00:00:00"),
-            decision(started_at="2020-01-01T00:00:02Z", at="2020-01-01T00:00:01Z"),
-            decision(started_at="2020-01-01T09:00:02+09:00", at="2020-01-01T00:00:01Z"),
-            dict(
-                pr=86, id="w1", kind="writers", head=V86[1], families=["Codex"],
-                complete=True, verified=True, at="2020-01-01T00:00:10Z",
-                started_at="2020-01-01T00:00:20Z", source="fixture/w1",
-            ),
-            decision(
-                2, result="withdrawn", withdraws="1",
-                at="2020-01-01T00:00:10Z", started_at="2020-01-01T00:00:10",
-            ),
+    def test_reconcile_and_merge_evidence_tolerate_invalid_started_at(self):
+        from datetime import datetime, timezone
+        import merge_evidence
+
+        now = datetime(2020, 1, 2, 0, 0, 0, tzinfo=timezone.utc)
+        writers_row = dict(
+            pr=86, id="w1", kind="writers", head=V86[1], families=["Codex"],
+            complete=True, verified=True, at="2020-01-01T00:00:00Z", source="fixture/w1",
+        )
+        valid_pass = decision(
+            1, at="2020-01-01T00:00:10Z",
+            repository="owner/repo", mission="red-team", revoked=False,
+            component="notes/comp-1", composition="notes/compo-1",
+            expires="2020-01-10T00:00:00Z",
+        )
+        legacy_rows = [
+            decision(2, kind="check", at="2020-01-01T00:00:12Z", started_at=True),
+            decision(3, version=OLD86, at="2020-01-01T00:00:01Z", repository="owner/repo",
+                     started_at="2020-01-01T00:00:01.500000+00:00:00.9"),
+            decision(4, version=OLD86, at="2020-01-01T00:00:02Z", repository="owner/repo",
+                     started_at="2020-01-01T00:00:05Z"),
         ]
-        for idx, bad_row in enumerate(bad_rows):
-            with self.subTest(idx=idx, bad_row=bad_row):
-                (self.root / "86.jsonl").write_bytes(review_records.encode(bad_row))
-                data = evidence(self.root, 86, *V86, ["Codex"])
-                self.assertEqual(data["verdicts"], [{"pr": 86}])
-                self.assertFalse(data["writers"]["86"]["complete"])
+        lines = [review_records.encode(r) for r in (writers_row, valid_pass, *legacy_rows)]
+        (self.root / "86.jsonl").write_bytes(b"".join(lines))
+
+        verdicts, authors, complete = review_records.reconcile(lines, 86, V86, set(), root=self.root)
+        self.assertTrue(complete)
+        self.assertEqual(authors, {"codex"})
+        by_id = {v["id"]: v for v in verdicts}
+        self.assertTrue(by_id["1"]["verified"])
+        for bad in legacy_rows:
+            self.assertIsNone(review_records.duration_seconds(bad))
+
+        ev = evidence(self.root, 86, *V86)
+        self.assertTrue(ev["writers"]["86"]["complete"])
+        self.assertTrue(any(v["id"] == "1" and v["verified"] for v in ev["verdicts"]))
+        merge_evidence.check_review(ev, "owner/repo", 86, now, directory=self.root, current=V86)
 
     def test_valid_started_at_accepted_and_preserved(self):
         r1 = decision(1, started_at="2020-01-01T08:50:00+09:00", at="2020-01-01T00:00:01Z")
         r2 = decision(2, family="AG", started_at="2020-01-01T00:00:02Z", at="2020-01-01T00:00:02Z")
+        r3 = decision(3, family="AG", started_at="2020-01-01T00:00:03Z", at="2020-01-01T00:00:03.500000Z")
         self.assertTrue(append(self.root, 86, r1))
         self.assertTrue(append(self.root, 86, r2))
+        self.assertTrue(append(self.root, 86, r3))
         data = evidence(self.root, 86, *V86, ["Codex"])
         by_id = {v["id"]: v for v in data["verdicts"]}
         self.assertEqual(by_id["1"]["started_at"], "2020-01-01T08:50:00+09:00")
         self.assertEqual(review_records.duration_seconds(by_id["1"]), 601.0)
         self.assertEqual(by_id["2"]["started_at"], "2020-01-01T00:00:02Z")
         self.assertEqual(review_records.duration_seconds(by_id["2"]), 0.0)
+        self.assertEqual(review_records.duration_seconds(by_id["3"]), 0.5)
         self.assertTrue(by_id["1"]["verified"])
-        self.assertTrue(by_id["2"]["verified"])
+        self.assertTrue(by_id["3"]["verified"])
 
     def test_legacy_record_without_started_at_unchanged(self):
         row = decision()
@@ -1045,7 +1093,6 @@ class StartedAt(unittest.TestCase):
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[0], results[2])
 
-        # Also verify reject holds regardless of started_at presence.
         for extra in ({}, {"started_at": "2020-01-01T00:00:00Z"}):
             with TemporaryDirectory() as folder:
                 d = Path(folder)

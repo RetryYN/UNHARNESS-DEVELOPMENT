@@ -208,7 +208,6 @@ class Trial:
                     run.thread.join(0.5)  # Without a time, Windows would not let Ctrl+C through.
                 except BaseException as exc:
                     self.stop, interrupt = True, exc
-                    self._mark(run)  # Those that wait look again.
         with suppress(OSError):
             put(self.folder / "trial.json", dict(trial=self.trial, jobs=len(self.runs)))
         if interrupt:
@@ -241,10 +240,10 @@ class Trial:
             vars(run).update(marks)
             self._dispatch()
 
-    def _over(self, run):
+    def _over(self, run, seconds=0):
         """None if nobody knows: then its family waits until its thread is done."""
         with suppress(BaseException):
-            return run.tree.over()
+            return run.tree.over(seconds)
 
     def _work(self, run):
         row = run.row
@@ -327,7 +326,7 @@ class Trial:
         while not row["stopped"] and monotonic() < until:
             with suppress(BaseException):
                 tree.kill()
-            self._mark(run, slot=run.slot and not self._over(run), pending=True)
+            self._mark(run, slot=run.slot and not self._over(run, 0.5), pending=True)
             with suppress(BaseException):
                 row["stopped"] = not tree.left()
             sleep(0 if row["stopped"] else 0.02)

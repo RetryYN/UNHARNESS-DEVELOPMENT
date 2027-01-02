@@ -1,5 +1,6 @@
 """Real processes of short Python scripts. No AI, network or quota is used."""
 from contextlib import contextmanager, suppress
+import ctypes
 import hashlib
 import itertools
 import json
@@ -219,6 +220,15 @@ class TrialRun(unittest.TestCase):
                 self.go.set()
                 self.assertEqual("answered", same.result(30)["state"])
 
+    def test_a_stopped_cli_has_no_slot(self):
+        """Although nobody knows yet whether its descendants are gone."""
+        with self.held_at("left"), self.trial(1) as trial:
+            hold = self.submit(trial, "hold", "x", "'hold'\n" + LONG, limit=.3)
+            self.assertEqual("answered", self.submit(trial, "other", "y").result(30)["state"])
+            self.assertFalse(hold.done())
+            self.go.set()
+            self.assertEqual("timeout", hold.result()["state"])
+
     def test_quota_and_a_start_of_its_family(self):
         """The quota is found before the last check, or after the start: never in between."""
         for step, expected in ("start", "held"), ("before", "answered"), ("after", "answered"):
@@ -244,22 +254,29 @@ class TrialRun(unittest.TestCase):
                 self.assertEqual("answered", self.submit(trial, "last", "y").result(30)["state"])
 
     def test_an_end_that_its_thread_has_not_noticed(self):
-        """Seen at the last check of the next one, which gives its slot to another family."""
-        def over(tree, call):
-            if "first" in tree.cmd and threading.current_thread() is trial.runs[0].thread:
-                self.hold("over")
-            return call()
-        base = trial_run.Tree
-        with hooked(over=over), self.trial(2) as trial:
-            first = self.submit(trial, "first", "x", "'first'\n" + LIMIT)
-            until(lambda: self.held and base.over(trial.runs[0].tree))
-            new = self.submit(trial, "new", "x", MARK, self.at / "new")
-            rows = [self.submit(trial, str(n), "y").result(30) for n in range(2)]
-            self.assertEqual(["answered"] * 2, [row["state"] for row in rows])
-            self.assertFalse(new.done() or first.done())
-            self.go.set()
-            self.assertEqual(["quota", "held"], [first.result()["state"], new.result()["state"]])
-        self.assertFalse((self.at / "new").exists())
+        """The last check of the next one sees it, or fails to see anything. The next one waits without a slot."""
+        for name in "seen", "blind":
+            self.go.clear()
+            self.held.clear()
+            def over(tree, call):
+                if "first" in tree.cmd:
+                    if threading.current_thread() is trial.runs[0].thread:
+                        self.hold("over")
+                    elif name == "blind":
+                        raise OSError
+                return call()
+            base = trial_run.Tree
+            with self.subTest(name), hooked(over=over), self.trial(2, name=name) as trial:
+                first = self.submit(trial, "first", "x", "'first'\n" + LIMIT)
+                until(lambda: self.held and base.over(trial.runs[0].tree))
+                new = self.submit(trial, "new", "x", MARK, self.at / "new")
+                until(lambda: trial.runs[0].pending and trial.waiting)
+                self.assertEqual((name == "blind", False), (trial.runs[0].slot, trial.runs[1].slot))
+                self.assertEqual("answered", self.submit(trial, "other", "y").result(30)["state"])
+                self.assertFalse(new.done() or first.done())
+                self.go.set()
+                self.assertEqual(["quota", "held"], [first.result()["state"], new.result()["state"]])
+            self.assertFalse((self.at / "new").exists())
 
     def test_one_that_runs_goes_on_after_a_quota(self):
         """Also if all files of the trial that could tell of the quota are gone."""
@@ -338,17 +355,20 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 # Somebody sets the clock. Then only what was seen in time was in time.
                 (0, 8, 8, 3600, "unknown"), (0, 8, 8, -3600, "unknown"), (0, 12, 99, -3600, "timeout"),
                 (0, 12, 99, 3600, "timeout"), (0, math.inf, 0, -3600, "timeout"), (0, math.inf, 0, 3600, "timeout")):
-            now, kills = [max(seen, created)], []
+            now, kills, late = [max(seen, created)], [], [seen == 0 and end < 10]
             wall = lambda at: at + 1e9 + step * (at >= 7 or seen > 7)
             def over(seconds=0):  # It comes back too early, as a wait may.
                 now[0] = max(now[0], min(now[0] + (seconds / 2 if seconds > .001 else seconds), end))
-                return now[0] >= end
+                found = now[0] >= end
+                if late[0] and not found and not seconds:  # This thread is held up right after a look.
+                    now[0], late[0] = 99, False
+                return found
             tree = SimpleNamespace(wall=1e9, asked=0, stamps=lambda: (created + 1e9, end + 1e9 + step * (end >= 7)),
                                    over=over, code=lambda: 0, left=lambda: False, kill=lambda: kills.append(now[0]))
             run = SimpleNamespace(tree=tree, slot=True, limit=10, start_by=5, row=dict.fromkeys(("error", "ended")))
             if step:
                 run.start_by = math.inf
-            trial = SimpleNamespace(stop=False, _mark=lambda *_, **__: None, _over=lambda _: True)
+            trial = SimpleNamespace(stop=False, _mark=lambda *_, **__: None, _over=lambda *_: True)
             with self.subTest(created=created, end=end, seen=seen, step=step), \
                     mock.patch.object(trial_run, "monotonic", lambda: now[0]), \
                     mock.patch.object(trial_run, "time", lambda: wall(now[0])):
@@ -427,11 +447,18 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 first = self.submit(trial, "a", "x", LONG, limit=.5)
                 until(lambda: trial.runs[0].tree)
             until(lambda: trial.runs[0].pending)
+            self.assertTrue(trial.runs[0].slot)
             second = self.submit(trial, "b")
             self.assertEqual("answered", self.submit(trial, "c", "y").result()["state"])
             self.assertFalse(first.done() or second.done())
             self.assertEqual(["unsettled", "answered"], [first.result()["state"], second.result()["state"]])
             self.assertTrue(trial.runs[0].tree.process)
+
+    def test_record_is_whole_or_missing(self):
+        (self.at / "a.tmp").mkdir()
+        with self.assertRaises(OSError):
+            trial_run.put(self.at / "a.json", {})
+        self.assertFalse((self.at / "a.json").exists())
 
     def test_start_that_is_not_recorded(self):
         def record(id, name, call):
@@ -466,7 +493,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
 
     def test_future_cannot_be_cancelled(self):
         with self.trial(1) as trial:
-            jobs = [self.submit(trial, str(n), "xy"[n % 2]) for n in range(5)]
+            jobs = [self.submit(trial, str(n), "xyzxy"[n]) for n in range(5)]
             self.assertFalse(any(job.cancel() for job in jobs))
             rows = [job.result() for job in jobs]
         self.assertEqual(["answered"] * 5, [row["state"] for row in rows])
@@ -556,6 +583,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 ("odd job", lambda: edit(end, job=["a"]), one, ["same"], False),
                 ("odd id", lambda: edit(end, id=["a"]), one, ["same"], False),
                 ("odd ids", lambda: (edit(end, id=[]), edit(start, id={})), one, [a1.name], False),
+                ("other id", lambda: edit(end, id="one"), one, ["same"], False),
                 ("odd state", lambda: edit(end, state=None), one, ["same"], False),
                 ("odd outputs", lambda: edit(end, outputs=5), one, ["same"], False),
                 ("end of the same id of B", lambda: copy(b1, a1, "end.json"), one, ["same"], False),
@@ -700,6 +728,18 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
             row = self.one(f"{half}; subprocess.run([sys.executable, '-c', {half!r}])\n" + DONE)
             self.assertGreater(row["memory"], 240 << 20)
             self.assertLess(self.one(name="small")["memory"], 120 << 20)
+
+        def test_handles_are_closed(self):
+            def handles():
+                count = ctypes.c_uint32()
+                trial_run.KERNEL.GetProcessHandleCount(ctypes.c_void_p(-1), ctypes.byref(count))
+                return count.value
+            self.one()
+            before = handles()
+            with self.trial(8, name="many") as trial:
+                for n in range(40):
+                    trial.submit(str(n), "xyz"[n % 3], python(DONE) if n % 4 else ["no such"], 60)
+            self.assertLess(handles() - before, 20)
 
         def test_outputs_are_released(self):
             with self.trial(8) as trial:

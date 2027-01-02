@@ -374,7 +374,7 @@ def receipt_floor(data, job):
     """A receipt is causally no earlier than anything this run has already started, submitted or received."""
     brief, snap = job["brief"], data["live"][job["brief"]["request"]]["snapshot"]
     known = [elapsed(j, k, snap["origin_ms"]) for j in data["_jobs"] for k in ("started", "submitted") if k in j
-             and (j["brief"]["request"], j["brief"]["scope"]) == (brief["request"], brief["scope"])]
+             and (j["brief"]["request"], j["brief"].get("scope")) == (brief["request"], brief["scope"])]
     return max(known + [r[k] for r in snap["attempts"] for k in ("start", "delivered", "received")
                         if r.get(k) is not None])
 
@@ -462,6 +462,25 @@ def mandate_done_overlay(host, db, control, *, policy_path=None, catalog=None, d
     return dict(board, tasks=new_tasks) if changed else board
 
 
+def assignments(host, db):
+    rows = db.execute("SELECT operation,generation,data FROM gui_jobs WHERE scope=? ORDER BY rowid", (host.scope,))
+    for operation, generation, raw in rows:
+        # A missing phase can hide an occupied worker. Identify the row without trusting its payload.
+        label = f"assignment {operation} generation {generation}"
+        try:
+            job = json.loads(raw)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ValueError(f"{label}: invalid JSON") from exc
+        require(isinstance(job, dict), f"{label}: invalid assignment")
+        brief = job.get("brief")
+        require(isinstance(brief, dict), f"{label}: invalid brief")
+        require(text(brief.get("request")), f"{label}: invalid brief.request")
+        phase = job.get("phase")
+        require(text(phase) and phase in ACTIVE | {"received", "stopped", "expired", "transferred"},
+                f"{label}: invalid phase")
+        yield label, job
+
+
 def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=None, project_done=True):
     """Project host-confirmed GUI receipts without letting workers advance their own steps."""
     path = host.development_path()
@@ -508,27 +527,21 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=
             data["live"][key] = dict(live if isinstance(live, dict) else {}, invalid_reason=str(exc))
     for key in data["_faults"].keys() & data["live"].keys():
         data["live"][key].setdefault("invalid_reason", data["_faults"][key])
-    rows = db.execute("SELECT operation,generation,data FROM gui_jobs WHERE scope=? ORDER BY rowid", (host.scope,))
     data["_origins"] = [(sha, json.loads(writers)) for sha, writers in db.execute(
         "SELECT sha,writers FROM gui_origins WHERE scope=? ORDER BY rowid", (host.scope,))]
     # A returned build can be received again under a different operation with the same Git head.
     data["_accepted_builds"] = {}
     data["_jobs"] = []
-    for operation, generation, raw in rows:
-        # A missing phase can hide an occupied worker. Identify the row without trusting its payload.
-        label = f"assignment {operation} generation {generation}"
-        try:
-            job = json.loads(raw)
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise ValueError(f"{label}: invalid JSON") from exc
-        require(isinstance(job, dict), f"{label}: invalid assignment")
-        brief = job.get("brief")
-        require(isinstance(brief, dict), f"{label}: invalid brief")
-        for field in ("request", "scope"):
-            require(text(brief.get(field)), f"{label}: invalid brief.{field}")
-        require(text(job.get("phase")), f"{label}: invalid phase")
+    for label, job in assignments(host, db):
+        brief = job["brief"]
         data["_jobs"].append(job)
         live = data["live"].get(brief["request"])
+        if not text(brief.get("scope")):
+            # Keep the seat occupied, but never attach this record to a guessed run.
+            if live is not None:
+                live.setdefault("invalid_reason", f"{label}: invalid brief.scope")
+                malformed.add(brief["request"])
+            continue
         if live is None or brief["request"] in malformed:
             continue
         snap = live["snapshot"]
@@ -662,21 +675,17 @@ def snapshot(host, *, policy_path=None, catalog=None, design_dir=None, save=True
     return data
 
 
-def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
-    """What may happen to a started operation. Progress and release both rely on this alone.
-
-    usable  it can go on, so its worker cannot be released
-    held    the input is wrong or unknown: neither until it is put right, then it goes on
-    dead    the result provably cannot count: record_stop releases the worker
-    """
-    key, step, operation = job["brief"]["request"], job.get("process_step"), job["operation"]
+def request_problem(data, job, now):
+    """Request-wide verdict, also valid before a worker has started."""
+    key = job["brief"]["request"]
     live, tasks = data["live"].get(key), data["board"]["tasks"]
     found = [tasks is None or any(t["id"] == key for t in tasks), key in data["orders"], key in data["live"]]
     if not any(found):
         return "dead", "request removed"
     # A newer version closes the old one, whatever else is wrong. No other input may come before this.
     snap = live.get("snapshot") if live else None
-    if isinstance(snap, dict) and text(snap.get("run")) and snap["run"] != job["brief"]["scope"]:
+    if (isinstance(snap, dict) and text(snap.get("run")) and text(job["brief"].get("scope"))
+            and snap["run"] != job["brief"]["scope"]):
         return "dead", "superseded by a newer order"
     if not all(found):
         return "held", "restore the request in board, orders and live, or remove it from all of them"
@@ -686,6 +695,22 @@ def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
         return "dead", "request disabled"
     if now >= live["expires"]:
         return "dead", "request expired"
+    return None
+
+
+def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
+    """What may happen to a started operation. Progress and release both rely on this alone.
+
+    usable  it can go on, so its worker cannot be released
+    held    the input is wrong or unknown: neither until it is put right, then it goes on
+    dead    the result provably cannot count: record_stop releases the worker
+    """
+    problem = request_problem(data, job, now)
+    if problem:
+        return problem
+    key, step, operation = job["brief"]["request"], job.get("process_step"), job["operation"]
+    live = data["live"][key]
+    snap = live.get("snapshot")
     try:
         order = data["orders"][key]
         plan = _compile(order["config"], catalog, design_dir)
@@ -1033,7 +1058,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
             running = [row["operation"] for row in data["_jobs"] if step in INDEPENDENT
                        and row["operation"] != operation and row.get("process_step") == step
                        and row["phase"] in ACTIVE and "started" in row and row["target"] == job["target"]
-                       and (row["brief"]["request"], row["brief"]["scope"]) == (key, brief["scope"])]
+                       and (row["brief"]["request"], row["brief"].get("scope")) == (key, brief["scope"])]
             require(not running, f"check already started by {', '.join(running)}")
         if task["state"] == "reserved" or "reserved" in live:
             claim = live["reserved"]
@@ -1068,7 +1093,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
                                         if r.get("received") is not None), default=0)
             job["process_returns"] = {j["operation"]: live.get("returns", {}).get(j["operation"])
                                       for j in data["_jobs"] if j["phase"] == "received"
-                                      and (j["brief"]["request"], j["brief"]["scope"]) == (key, brief["scope"])}
+                                      and (j["brief"]["request"], j["brief"].get("scope")) == (key, brief["scope"])}
         if not starting and job["phase"] == "confirmed":
             job.update(observed)
             if "origin_ms" in live["snapshot"]:

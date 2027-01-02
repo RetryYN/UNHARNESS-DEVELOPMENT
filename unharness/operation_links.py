@@ -51,3 +51,76 @@ def revoke(path, operation, generation, target, ticket):
             raise ValueError("link mismatch")
         if row["revoked"] == 0:
             db.execute("UPDATE operation_links SET revoked=1 WHERE ns=? AND gui_op=? AND generation=?", values[:3])
+
+
+def observation(db, receiver, operation, generation, target, ticket, allowed):
+    """A host-supplied policy must authorize this exact pair for this viewer on every read."""
+    import sqlite3
+    values = _identity(operation, generation, target, ticket)
+    if receiver.identity != (ticket.namespace, ticket.actor):
+        return None
+    try:
+        if allowed(db, *values) is not True:
+            return None
+    except Exception:  # No positive decision, no additional output.
+        return None
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operation_links'").fetchone():
+        return None
+    row = db.execute("SELECT * FROM operation_links WHERE ns=? AND gui_op=? AND generation=?", values[:3]).fetchone()
+    if not row or tuple(row) != (*values, 0) or receiver._elsewhere(db):
+        return None
+    key = (*receiver.identity, ticket.operation)
+    if db.execute("SELECT 1 FROM hidden_history WHERE ns=? AND actor=? AND op=?", key).fetchone():
+        return None
+    scope = gui._encode([ticket.tenant, ticket.contract, ticket.project])
+    invalid = (ValueError, TypeError, KeyError, RecursionError, sqlite3.Error, OSError, AttributeError)
+    try:
+        job = gui._load(db, scope, operation)
+        if not gui._complete(job):
+            phase = "invalid_assignment"
+        elif job["generation"] != generation:
+            phase = "generation_changed"
+        elif job["actor"] != ticket.actor or job["target"] != target:
+            phase = "assignment_changed"
+        else:
+            phase = job["phase"]
+    except invalid:
+        phase = "invalid_assignment"
+    try:
+        if not runtime.available_task(db, key, expected=ticket):
+            check = "invalid_ticket"
+        elif manifest.target(receiver.directory) != ticket.target:
+            check = "target_changed"
+        else:
+            receipt = receiver._receipt(db, ticket.operation)
+            if receipt is None:
+                check = "unprocessed"
+            elif receipt.get("verdict") in ("pass", "fail"):
+                check = receipt["verdict"]
+            elif receipt.get("state") in ("running", "claimed", "stopped", "unused"):
+                check = receipt["state"]
+            else:
+                check = "unverified"
+    except invalid:
+        check = "unverified"
+    return dict(gui=phase, mcp=check, same_revision=None)
+
+
+class View:
+    """Trusted host adapter for one correspondence. Never constructed from tool input."""
+    def __init__(self, receiver, operation, generation, target, ticket, allowed):
+        self.receiver = receiver
+        self.args = operation, generation, target, ticket, allowed
+
+    def read(self, db, receiver, operation):
+        if receiver is self.receiver and operation == self.args[3].operation:
+            return observation(db, receiver, *self.args)
+        return None
+
+    def for_gui(self, db, path, tenant, contract, project, operation):
+        from pathlib import Path
+        t = self.args[3]
+        if (path == Path(self.receiver.path).resolve() and operation == self.args[0]
+                and (tenant, contract, project) == (t.tenant, t.contract, t.project)):
+            return observation(db, self.receiver, *self.args)
+        return None

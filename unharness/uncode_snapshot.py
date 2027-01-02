@@ -180,7 +180,7 @@ def _publish(path, text):
                 os.unlink(stream.name)
 
 
-def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=now_ms):
+def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=now_ms, view=None):
     """Only the named projects of one contract are queried, so nothing else can reach the output or an error."""
     path = Path(path).resolve()
     _expect(isinstance(projects, (list, tuple)) and projects and len(set(projects)) == len(projects),
@@ -199,6 +199,11 @@ def snapshot(path, tenant, contract, projects, environment, *, stale=900, clock=
                 "paired ledger is not supported")
         sessions = [row for project in projects for row in
                     _read(db, _encode([ref(v) for v in (tenant, contract, project)]), project, environment, now)]
+        if view is not None:
+            for row in sessions:
+                result = view.for_gui(db, path, tenant, contract, row["project"], row["title"])
+                if result is not None:
+                    row["comparison"] = result
     return dict(contract=contract, scope=dict(contract=contract, projects=list(projects)), now=_iso(now, now),
                 stale_after_seconds=stale, viewer=None, sessions=sessions)
 

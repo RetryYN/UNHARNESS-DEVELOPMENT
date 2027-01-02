@@ -10,6 +10,14 @@ import { readBoard, render } from "./view.mjs";
 
 const sample = () => JSON.parse(readFileSync(new URL("./sample.json", import.meta.url), "utf8"));
 const page = (snapshot) => render(readBoard(snapshot), {timeZone: "Asia/Tokyo"});
+test("GUI receipt and MCP check stay separate", () => {
+  const s = sample();
+  s.sessions[0].comparison = {gui:"started", mcp:"pass", same_revision:null};
+  assert.match(page(s), /GUI の段階 started ／ MCP の検査 pass。版の一致は未確認/);
+  s.sessions[0].comparison.same_revision = true;
+  assert.throws(() => page(s));
+});
+
 const runs = (snapshot) => readBoard(snapshot).rows.map(r => r.run);
 const change = (run, patch) => {
   const s = sample();

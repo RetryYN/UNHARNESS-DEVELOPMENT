@@ -114,3 +114,172 @@ class Links(unittest.TestCase):
             calls = [pool.submit(links.register, self.path, "one", 1, "tree1", t) for t in (self.a, b)]
         self.assertCountEqual([type(c.exception()) for c in calls], [type(None), ValueError])
         self.assertEqual(len(self.rows()), 1)
+
+    def test_registration_requires_intact_inputs_in_one_transaction(self):
+        import json
+        from unittest.mock import patch
+        args = self.path, "one", 1, "tree1", self.a
+        other = replace(self.a, operation="other", step="integrate")
+        self.control.register(other)
+        with self.assertRaises(ValueError):
+            links.register(*args[:-1], other)
+        for target in ("old", self.a.target + "x"):
+            t = replace(self.a, operation=target, target=target)
+            self.control.register(t)
+            with self.assertRaises(ValueError):
+                links.register(*args[:-1], t)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DELETE FROM repository_bindings")
+        with self.assertRaises(ValueError):
+            links.register(*args)
+        mcp_project.bind_repository(self.path, self.a.tenant, self.a.contract, self.a.project, str(self.path.parent))
+        original = runtime.available_task
+
+        def verify(db, *a, **kw):
+            self.assertTrue(db.in_transaction)
+            self.assertIs(db, load.call_args.args[0])
+            return original(db, *a, **kw)
+
+        with patch.object(links.gui, "_load", wraps=links.gui._load) as load, \
+                patch.object(runtime, "available_task", side_effect=verify):
+            links.register(*args)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            raw, = db.execute("SELECT data FROM gui_jobs").fetchone()
+            job = json.loads(raw)
+            job["generation"] = 2
+            db.execute("UPDATE gui_jobs SET generation=2,data=?", (json.dumps(job),))
+        b = replace(self.a, operation="next")
+        self.control.register(b)
+        links.register(self.path, "one", 2, "tree1", b)
+        self.assertEqual(len(self.rows()), 2)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            del job["family"]
+            db.execute("UPDATE gui_jobs SET data=?", (json.dumps(job),))
+        with self.assertRaises(ValueError):
+            links.register(self.path, "one", 2, "tree1", b)
+
+    def test_both_views_and_withdrawal(self):
+        import uncode_snapshot
+        from unittest.mock import patch
+
+        t = self.a
+        g = self.g
+        ids = t.tenant, t.contract, t.project
+        repos = mcp_project.Repositories([dict(db=str(g.path), directory=str(g.path.parent),
+                                              tenant=t.tenant, contract=t.contract, project=t.project, actor=t.actor)])
+        receiver = repos.receivers[t.project]
+        args = "one", 1, "tree1", t
+        visible = True
+        view = links.View(receiver, *args, lambda db, *key: visible)
+
+        def read(access):
+            repos.view = access
+            status = repos.status(t.project, t.operation)
+            snap = uncode_snapshot.snapshot(g.path, *ids[:2], [t.project], "pc", clock=lambda: g.now, view=access)
+            return status, snap["sessions"][0]
+
+        def compare(phase, check):
+            with patch.object(project_manifest, "target", return_value=t.target):
+                before = read(None)
+                after = read(view)
+                for row in after:
+                    self.assertEqual(row.pop("comparison"), dict(gui=phase, mcp=check, same_revision=None))
+                self.assertEqual(before, after)
+
+        self.assertEqual(read(view), read(None))
+        links.register(g.path, *args)
+        compare("offered", "unprocessed")
+        run = g.take("ag", g.job)
+        compare("started", "unprocessed")
+        g.host.revoke(g.ui["ag"].peer)
+        compare("started", "unprocessed")
+        visible = False
+        self.assertEqual(read(view), read(None))
+        visible = True
+        self.control.set_history(t, readable=False)
+        self.assertEqual(read(view), read(None))
+        self.control.set_history(t, readable=True)
+        g.host.record_stop("one", 1, target="tree1", run=run, observed=("ag", "gemini"), reason="limit",
+                           evidence="sealed", checkpoint="tree1", remaining="rest", contributors=(),
+                           actuals={replace(gui.WEEK, source="ag"): 1}, terminated=True,
+                           children_terminated=True, edits_saved=True)
+        compare("stopped", "unprocessed")
+        with closing(sqlite3.connect(g.path)) as db, db:
+            db.execute("UPDATE gui_jobs SET generation=2")
+        compare("invalid_assignment", "unprocessed")
+        links.revoke(g.path, *args)
+        self.assertEqual(read(view), read(None))
+
+    def test_check_during_handover(self):
+        import threading
+        import uncode_snapshot
+        from unittest.mock import patch
+
+        g, control = self.g, self.control
+        root = g.path.parent
+        manifest = root / "manifest.json"
+        manifest.write_bytes(b"{}")
+        plan = {"plan": "sample"}
+        a = replace(self.a, operation="first", plan=runtime.revision(plan), target=project_manifest.target(root))
+        b = replace(a, actor="claude", operation="second", assignment="new", reservation="new")
+        control.register(a)
+        control.limit(a, 5)
+        control.publish(a, plan, dict(run=a.run, plan=a.plan, as_of=1))
+
+        def connect(t, op):
+            control.grant(t, enabled=True, expires=runtime.now_ms()+60000)
+            links.register(g.path, op, 1, "tree1", t)
+            repos = mcp_project.Repositories([dict(db=str(g.path), directory=str(root), tenant=t.tenant,
+                                                  contract=t.contract, project=t.project, actor=t.actor)])
+            repos.view = links.View(repos.receivers[t.project], op, 1, "tree1", t, lambda db, *key: True)
+            return repos
+
+        def check(repos, t, op, phase, result):
+            row = repos.status(t.project, t.operation)
+            snap = uncode_snapshot.snapshot(g.path, t.tenant, t.contract, [t.project], "pc",
+                                            clock=lambda: g.now, view=repos.view)
+            shown = next(item for item in snap["sessions"] if item["title"] == op)
+            self.assertEqual(row["comparison"], dict(gui=phase, mcp=result, same_revision=None))
+            self.assertEqual(row["comparison"], shown["comparison"])
+
+        first = connect(a, "one")
+        original = g.take("ag", g.job)
+        rx = first.receivers[a.project]
+        entered = threading.Event()
+        wait = rx._wait
+
+        def started(child, ticket):
+            entered.set()
+            return wait(child, ticket)
+
+        route = {"steps": {"test": {"state": "unstarted", "action": "candidate"}}}
+        with patch.object(runtime, "route", return_value=route):
+            with patch.object(rx, "_command", return_value=("-c", "import time; time.sleep(15)")), \
+                    patch.object(rx, "_wait", side_effect=started), ThreadPoolExecutor(1) as pool:
+                future = pool.submit(first.dispatch, a.project, a.operation)
+                self.assertTrue(entered.wait(10))
+                check(first, a, "one", "started", "running")
+                control.register(b)
+                control.grant(b, enabled=True, expires=runtime.now_ms()+60000)
+                self.assertEqual(future.result(timeout=20)["state"], "stopped")
+            check(first, a, "one", "started", "stopped")
+            g.host.revoke(g.ui["ag"].peer)
+            g.host.record_stop("one", 1, target="tree1", run=original, observed=("ag", "gemini"), reason="limit",
+                               evidence="sealed", checkpoint="tree1", remaining="rest", contributors=(),
+                               actuals={replace(gui.WEEK, source="ag"): 1}, terminated=True,
+                               children_terminated=True, edits_saved=True)
+            check(first, a, "one", "stopped", "stopped")
+            g.offer(gui.task_for("two"), "claude", replace(gui.BRIEF, previous="one", remaining="rest"))
+            second = connect(b, "two")
+            task = gui.task_for("two")
+            run = g.take("claude", task)
+            check(second, b, "two", "started", "unprocessed")
+            second.dispatch(b.project, b.operation)
+            check(second, b, "two", "started", "pass")
+            g.ui["claude"].report("two", 1, run, "done", "proof")
+            g.host.confirm("two", 1, target="tree1", run=run, evidence="proof", observed=("claude", "claude"),
+                           decision="done", actuals={replace(gui.WEEK, source="claude"): 2})
+            g.source.receive("two", 1, run, "proof")
+            check(second, b, "two", "received", "pass")
+            manifest.write_bytes(b'{"changed":true}')
+            check(second, b, "two", "received", "target_changed")

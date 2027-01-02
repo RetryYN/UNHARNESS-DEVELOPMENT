@@ -58,6 +58,8 @@ def _same(value, expected):
     """Equal in type and value, item by item. == alone takes 2.0 and True for 2 and 1."""
     if type(value) is not type(expected):
         return False
+    if isinstance(expected, dict):
+        return value.keys() == expected.keys() and all(_same(value[k], v) for k, v in expected.items())
     if isinstance(expected, (list, tuple)):
         return len(value) == len(expected) and all(map(_same, value, expected))
     return value == expected
@@ -72,13 +74,13 @@ def compare_at43(before, after):
     a finite number of zero or more.
     """
     def table(value):
-        return value if isinstance(value, Mapping) else {}
+        return dict(value.items()) if isinstance(value, Mapping) else {}
 
     def observed(record, rates):
         record = table(record)
         given = table(record.get("conditions"))
         pair = (given.get("link_mb_s"), given.get("receiver_mb_s"))
-        current = (_same(record.get("acceptance"), "AT-43")
+        current = (isinstance(record.get("acceptance"), str) and record["acceptance"] == "AT-43"
                    and _same(given.get("demand_mb_per_second"), DEMAND)
                    and _same(given.get("buffer_mb_per_queue"), BUFFER_MB)
                    and any(_same(pair, rate) for rate in rates))

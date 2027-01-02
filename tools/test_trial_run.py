@@ -1268,8 +1268,14 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
 
         def test_end_that_the_system_saw(self):
             """Near-deadline real completions (0ms margin, 9 parallel) survive post-observation delay and wall jumps."""
-            # Child exits at a fixed monotonic target (~30ms before limit, inside the old 50ms window) regardless of startup jitter.
-            until_target = "time.sleep(max(0, float(sys.argv[1]) - time.monotonic()))\n" + DONE
+            # Exit cleanly at a fixed monotonic target (~30-45ms before limit, inside old 50ms window) via os._exit(0)
+            # so Windows timer granularity and CPython finalization jitter never push the process past limit.
+            until_target = (
+                "t = float(sys.argv[1])\n"
+                "if (d := t - time.monotonic()) > 0.04: time.sleep(d - 0.04)\n"
+                "while time.monotonic() < t: pass\n"
+                "print('DONE', flush=True); os._exit(0)"
+            )
             for name, over_limit, step, expected in (
                     ("fwd_near", False, 3, "answered"), ("back_near", False, -3, "answered"),
                     ("over_limit", True, 3, "timeout")):
@@ -1295,7 +1301,7 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                     time.sleep(0.55)
                 return found
             limit9 = 1.6
-            target9 = time.monotonic() + limit9 - 0.035
+            target9 = time.monotonic() + limit9 - 0.04
             with self.subTest("parallel9"), hooked(over=over_9), \
                     mock.patch.object(time, "time", lambda r=time.time: r() + 2), \
                     self.trial(9, name="parallel9") as trial:

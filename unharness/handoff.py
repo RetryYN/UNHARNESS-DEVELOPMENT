@@ -60,9 +60,11 @@ def observe(path, ticket, scope, generation):
 
 
 def binding(db, t, base):
-    row = db.execute("SELECT seq,data FROM observed WHERE ns=? AND run=? AND step=?",
+    row = db.execute("SELECT seq, typeof(data), CAST(data AS BLOB) FROM observed WHERE ns=? AND run=? AND step=?",
                      (t.namespace, t.run, t.step)).fetchone()
-    return bound(row, t, base)
+    if not row:
+        return None, None
+    return bound({"seq": row[0], "data": rt._decode_json_column(db, row[1], row[2])}, t, base)
 
 
 def bound(row, t, base):

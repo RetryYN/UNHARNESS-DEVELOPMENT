@@ -40,6 +40,11 @@ python -B experiments/independent/pr_check.py --snapshot OUT/snapshot.json --evi
 - 撤回は別ID、後の時刻、`"withdraws":"writers-1"` の行を追記する（`families` と `complete` は不要）。撤回時刻までのその `head` の宣言はすべて使わないので、訂正は後の時刻で宣言し直す。
 
 - id はPR内の固定識別子。at は発行者の判定時刻。kind は github（GitHub Review）、external（外部査読の転記）、check（機械検査）。source は個別の原判定を確認できる参照先。最新コメントへのリンクだけでは verified を true にしない。
+- `started_at` は任意の査読開始時刻（時差付きの ISO 8601 形式）で、省略しても有効（省略時の所要時間は不明）。合否判定や独立判定には使わず、不正な形式・時差欠落・判定時刻 `at` より後の開始時刻は拒否する。
+
+```json
+{"pr":123,"id":"review-2","base":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","head":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","tree":"cccccccccccccccccccccccccccccccccccccccc","family":"Claude","independent":true,"kind":"external","started_at":"2020-01-01T09:45:00+09:00","at":"2020-01-01T10:00:00+09:00","source":"example/original/2","verified":true,"result":"pass"}
+```
 - result は pass（合格）、reject（差戻し）、resolved（指摘の解消確認）、withdrawn（撤回）。指摘は findings に記録する。撤回は別ID、後の判定時刻、撤回根拠、`"withdraws":"review-1"` を持つ行を追記する。同一PR・版・系列・経路の合格か解消確認を撤回できる。差戻しは指摘した系列が現行版を再査読して合格とするか、下記の手順で解消を確認する。
 - Claude（Claude Code、Anthropic Claude）、Codex（OpenAI Codex、Codex CLI）、Antigravity（AG、Google Antigravity）を系列ごとにまとめる。大文字小文字と前後の空白を無視する。未知の作成系列があれば一覧は未確定とし、未知の査読系列の合格は使わず差戻しは残す。
 - Windows のロック待ちは約10秒で例外になる。追記に失敗したら未保存として同じ行を再送する。

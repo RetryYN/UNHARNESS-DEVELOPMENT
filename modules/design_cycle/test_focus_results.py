@@ -903,6 +903,117 @@ class Command(unittest.TestCase):
             self.assertEqual((ascii_obs.returncode, ascii_obs.stderr), (0, b""))
             self.assertEqual(json.loads(ascii_obs.stdout.decode("ascii")), json.loads(utf8_res.stdout))
 
+    def test_multi_ticket_append_procedure_survives_restart_at_every_stage(self):
+        """Follow the CYCLE.md append+os.replace procedure across all 4 template tickets with restarts."""
+        doc = (HERE / "CYCLE.md").read_text(encoding="utf-8")
+        snippets = []
+        for line in doc.splitlines():
+            if line.startswith('python3 -B -c "') and '" "$WORK"' in line:
+                snippets.append(line.split('python3 -B -c "', 1)[1].rsplit('" "$WORK"', 1)[0])
+        self.assertEqual(len(snippets), 3, "Expected key, running-append, and observed-append commands in CYCLE.md")
+        key_code, running_code, observed_code = snippets
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            key = work / "focus.key"
+            tasks_file = work / "tasks.json"
+            obs_file = work / "observations.json"
+
+            # Step 0: create key once before issuing tasks.
+            done = subprocess.run([sys.executable, "-B", "-c", key_code, str(work)], capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            self.assertTrue(key.is_file())
+
+            # Step 1: initial --assign produces 4 decided template tasks.
+            bound = ["--input", TEMPLATE, "--target", "v1", "--key", key]
+            first = command(*bound, "--assign")
+            self.assertEqual((first.returncode, first.stderr), (0, ""))
+            all_tasks = json.loads(first.stdout)
+            self.assertEqual(len(all_tasks), 4)
+            tasks_file.write_text(first.stdout, encoding="utf-8")
+
+            all_ids = [t["id"] for t in all_tasks]
+            for idx, task in enumerate(all_tasks):
+                run_id = f"run-{idx + 1}"
+                # Step 2: append running atomically before launch.
+                r2 = subprocess.run([sys.executable, "-B", "-c", running_code, str(work), run_id],
+                                    capture_output=True, text=True)
+                self.assertEqual((r2.returncode, r2.stderr), (0, ""))
+                rows = json.loads(obs_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(rows), idx * 2 + 1)
+                self.assertEqual(rows[-1]["id"], task["id"])
+                self.assertEqual(rows[-1]["state"], "running")
+
+                # Simulated stop & restart right after running is saved: already-started tickets are never reissued.
+                mid_reissue = command(*bound, "--assign", "--observations", obs_file)
+                self.assertEqual((mid_reissue.returncode, mid_reissue.stderr), (0, ""))
+                self.assertEqual([t["id"] for t in json.loads(mid_reissue.stdout)], all_ids[idx + 1:])
+
+                # Step 3: append observed atomically while keeping all prior rows.
+                r3 = subprocess.run([sys.executable, "-B", "-c", observed_code, str(work), run_id, f"observed-{idx + 1}"],
+                                    capture_output=True, text=True)
+                self.assertEqual((r3.returncode, r3.stderr), (0, ""))
+                rows = json.loads(obs_file.read_text(encoding="utf-8"))
+                self.assertEqual(len(rows), idx * 2 + 2)
+                self.assertEqual(rows[-1]["id"], task["id"])
+                self.assertEqual(rows[-1]["state"], "observed")
+
+                # Step 4: reissue remaining pending tasks and update tasks.json.
+                next_assign = command(*bound, "--assign", "--observations", obs_file)
+                self.assertEqual((next_assign.returncode, next_assign.stderr), (0, ""))
+                self.assertEqual([t["id"] for t in json.loads(next_assign.stdout)], all_ids[idx + 1:])
+                tasks_file.write_text(next_assign.stdout, encoding="utf-8")
+
+            # After all 4 tickets complete, reissue is empty and all 4 are observed with no ignored rows.
+            self.assertEqual(json.loads(tasks_file.read_text(encoding="utf-8")), [])
+            final = command(*bound, "--observations", obs_file, "--json")
+            self.assertEqual((final.returncode, final.stderr), (2, ""))
+            report = json.loads(final.stdout)
+            self.assertEqual(report["ignored"], {})
+            by_id = {f["id"]: f["execution"] for f in report["items"][0]["focus"]}
+            for tid in all_ids:
+                self.assertEqual(by_id[tid], "observed")
+
+    def test_held_summary_with_non_cp932_chars_succeeds_across_encodings(self):
+        """Summary output for held conflicts must keep exit code 2 and full output under cp932, ascii, and utf-8."""
+        samples = [
+            ("accent", "caf\u00e9"),
+            ("check", "ok \u2713"),
+            ("emdash", "a \u2014 b"),
+            ("emoji", "rocket \U0001f680"),
+            ("all", "caf\u00e9 \u2713 \u2014 \U0001f680"),
+        ]
+        with TemporaryDirectory() as tmp:
+            bound = ["--input", str(TEMPLATE), "--target", TARGET, "--key", str(key_file(tmp))]
+            tasks = json.loads(command(*bound, "--assign").stdout)
+            obs = Path(tmp) / "held_non_cp932.json"
+            for label, text in samples:
+                row_a = dict(tasks[0], run="r-enc", state="observed", observed="plain", match=None, expect=None)
+                row_b = dict(tasks[0], run="r-enc", state="observed", observed=text, match=None, expect=None)
+                obs.write_text(json.dumps([row_a, row_b], ensure_ascii=False), encoding="utf-8")
+                for enc in ("cp932", "ascii", "utf-8"):
+                    with self.subTest(sample=label, encoding=enc):
+                        env = dict(os.environ, PYTHONIOENCODING=enc)
+                        res = subprocess.run(
+                            [sys.executable, "-B", str(HERE / "cycle.py"), *bound, "--observations", str(obs)],
+                            capture_output=True, env=env,
+                        )
+                        self.assertEqual((res.returncode, res.stderr), (2, b""))
+                        out = res.stdout.decode(enc)
+                        self.assertIn("conflicting-observations", out)
+                        self.assertIn("held", out)
+                        if enc == "utf-8":
+                            self.assertIn(text, out)
+                            self.assertIn("重点試験", out)
+                            self.assertIn("製品の受入と配備は未実施です。", out)
+                        elif enc == "cp932":
+                            self.assertIn("重点試験", out)
+                            self.assertIn("製品の受入と配備は未実施です。", out)
+                        else:
+                            # ascii escapes non-ASCII text via backslashreplace while preserving the full summary.
+                            self.assertIn("\\u", out)
+                            self.assertGreaterEqual(len(out.splitlines()), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

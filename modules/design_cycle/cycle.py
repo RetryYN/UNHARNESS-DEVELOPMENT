@@ -291,37 +291,45 @@ def report_errors(rows):
         print(key + "  " + err, file=sys.stderr)
 
 
+def _emit(line):
+    enc = getattr(sys.stdout, "encoding", None)
+    if enc and enc.lower().replace("-", "") != "utf8":
+        line = line.encode(enc, errors="backslashreplace").decode(enc)
+    print(line)
+
+
 def summary(rows):
+    non_utf8 = getattr(sys.stdout, "encoding", None) not in (None, "utf-8", "utf8")
     for item in rows["items"]:
         tests, look = item["derived"], item["incident"]
-        print(f"{item['title']} v{item['revision']}  {item['state']}  " +
+        _emit(f"{item['title']} v{item['revision']}  {item['state']}  " +
               (" → ".join(item["executed"]) or "計画のみ"))
         if look:
-            print(f"  照会 {len(look['forward'])}観点、逆照会で未検証 {len(look['reverse'])}観点")
+            _emit(f"  照会 {len(look['forward'])}観点、逆照会で未検証 {len(look['reverse'])}観点")
             for lead in look.get("precedents", []):
-                print(f"  企業事例（未確認） {lead['id']}  {'・'.join(lead['cases'])}  {lead['boundary']}")
+                _emit(f"  企業事例（未確認） {lead['id']}  {'・'.join(lead['cases'])}  {lead['boundary']}")
         if tests:
-            print(f"  モデル一致 {tests['passed']}/{tests['total']}　欠陥検出 {tests['red']['witness']}　"
+            _emit(f"  モデル一致 {tests['passed']}/{tests['total']}　欠陥検出 {tests['red']['witness']}　"
                   f"代表例で検出 {tests['red']['examplesDetected']}　重点試験案 {len(item['focus'])}件")
         for row in item["feedback"]:
             detail = ""
             if row.get("hold_reasons"):
                 detail += "　理由: " + ", ".join(row["hold_reasons"])
             if row.get("conflicts"):
-                detail += "　矛盾: " + json.dumps(row["conflicts"], ensure_ascii=False, sort_keys=True)
-            print("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"] + detail)
+                detail += "　矛盾: " + json.dumps(row["conflicts"], ensure_ascii=non_utf8, sort_keys=True)
+            _emit("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"] + detail)
         done = [t["execution"] for t in item["focus"]]
         if "ignored" in rows and done:
-            print("  重点試験 " + "　".join(f"{k} {done.count(k)}件" for k in sorted(set(done))))
+            _emit("  重点試験 " + "　".join(f"{k} {done.count(k)}件" for k in sorted(set(done))))
         if item["requestedProbe"]:
-            print("  隔離照合 " + item["probe"]["status"])
+            _emit("  隔離照合 " + item["probe"]["status"])
     report_errors(rows)
     if "ignored" in rows:
         for reason, count in sorted(rows["ignored"].items()):
-            print(f"使わなかった結果 {reason} {count}件")
-        print("この判定は選択したモデルと、渡された重点試験の結果の範囲です。製品の受入と配備は未実施です。")
+            _emit(f"使わなかった結果 {reason} {count}件")
+        _emit("この判定は選択したモデルと、渡された重点試験の結果の範囲です。製品の受入と配備は未実施です。")
     else:
-        print("この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
+        _emit("この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
 
 
 def main():

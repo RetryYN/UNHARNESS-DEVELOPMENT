@@ -268,7 +268,8 @@ class Trial:
 
     def _free(self, family):
         """No CLI of the family has ended, or is being stopped, without being judged."""
-        return not any(run.row["family"] == family and (run.closing or run.tree.over()) for run in self.busy)
+        with suppress(Exception):  # One that cannot be looked at holds up its own family, until its thread is done.
+            return not any(run.row["family"] == family and (run.closing or run.tree.over()) for run in self.busy)
 
     def _start(self, run):
         """With self.cond. False if it has to wait."""

@@ -244,6 +244,19 @@ class At43Comparison(unittest.TestCase):
 
 
 class Evidence(unittest.TestCase):
+    def test_readme_replay_on_narrow_output(self):
+        from flow_evidence import rerun
+        command = ("import json; from flow_evidence import rerun, reconcile; rows = rerun(); "
+                   "print(json.dumps({k: (v, rows[k]['origin'], rows[k]['unverified']) "
+                   "for k, v in reconcile(rows).items()}))")
+        self.assertIn(f'python -B -c "{command}"', (HERE / "README.md").read_text(encoding="utf-8"))
+        expected = {k: ["reproduced", v["origin"], v["unverified"]] for k, v in rerun().items()}
+        for encoding in ("ascii", "cp1252", "utf-8", "cp932"):
+            with self.subTest(encoding=encoding):
+                output = subprocess.check_output([sys.executable, "-B", "-c", command], cwd=HERE,
+                                                 env=dict(os.environ, PYTHONIOENCODING=encoding))
+                self.assertEqual(json.loads(output.decode(encoding)), expected)
+
     def test_replay_scope_and_nested_values(self):
         from flow_evidence import reconcile, rerun
         rows = rerun()

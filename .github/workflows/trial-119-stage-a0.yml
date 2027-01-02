@@ -1,0 +1,50 @@
+name: trial-119 stage A0 (do not merge)
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/trial-119-stage-a0.yml'
+      - 'experiments/trial119-stage-a0/**'
+
+permissions: {}
+
+jobs:
+  stage-a0:
+    # The commit in the title only prevents an accidental run of another commit. It proves no approval.
+    if: >-
+      github.repository == 'RetryYN/UNHARNESS-DEVELOPMENT' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main' &&
+      github.head_ref == 'trial-119-stage-a0' &&
+      contains(github.event.pull_request.title, github.event.pull_request.head.sha) &&
+      github.event.pull_request.draft == true &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      # Anonymous fetch of the reviewed commit: no token is used or stored.
+      - name: Fetch and compare the scripts
+        id: compare
+        timeout-minutes: 2
+        shell: bash
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          fail() { echo "STAGE-A0 all 不合格 $1"; exit 1; }
+          { git init -q . && git config core.autocrlf false && git fetch -q --depth 1 "$SOURCE" "$SHA" && git checkout -q --detach FETCH_HEAD; } 2>/dev/null || fail fetch-failed
+          sha256sum --check --status 2>/dev/null <<'END' || fail hash-mismatch
+          c3fe26fc20e24594402afddec0969264c28176bbb6c1ebfa4ce92f78af85d8fe *experiments/trial119-stage-a0/stage-a0.mjs
+          15523cf1ab0577c83e6a9a1d0872d8a11eb69abc42fb71c5f255452512cd8b28 *experiments/trial119-stage-a0/probe.mjs
+          END
+      - name: Measure
+        timeout-minutes: 32
+        shell: cmd
+        run: node experiments/trial119-stage-a0/stage-a0.mjs --measure
+      # Runs in every case, also when the step above ran out of time.
+      - name: Clean up and report
+        if: always() && steps.compare.outcome == 'success'
+        timeout-minutes: 4
+        shell: cmd
+        run: node experiments/trial119-stage-a0/stage-a0.mjs --finish

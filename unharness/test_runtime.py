@@ -430,7 +430,7 @@ class RunCase(unittest.TestCase):
                        (ops["claimed"].namespace, ops["claimed"].actor, "claimed", self.t.pool))
             db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-running','running',1,NULL,NULL)",
                        (ops["running"].namespace, ops["running"].actor, "running", self.t.pool))
-            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-timeout','timeout',1,2,NULL)",
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,'lease-timeout','timeout',1,2,-9)",
                        (ops["timeout"].namespace, ops["timeout"].actor, "timeout", self.t.pool))
             db.execute("INSERT INTO launches VALUES(?,?,?,NULL,'lease-unused','unused',NULL,NULL,NULL)",
                        (ops["unused"].namespace, ops["unused"].actor, "unused"))
@@ -457,9 +457,6 @@ class RunCase(unittest.TestCase):
         self.ctrl.register(hidden_bad)
         self.ctrl.set_history(hidden, readable=False)
         self.ctrl.set_history(hidden_bad, readable=False)
-        with r.transaction(self.path) as db:
-            db.execute("UPDATE tasks SET ticket='not-json' WHERE ns=? AND actor=? AND op='secret-damaged'",
-                       (hidden_bad.namespace, hidden_bad.actor))
         for i, label in enumerate(("other-t", "other-c", "other-p", "other-a")):
             who = list(self.ids)
             who[i] = label
@@ -478,6 +475,10 @@ class RunCase(unittest.TestCase):
         for forbidden in ("secret-hidden", "secret-damaged", "secret-other-t",
                           "secret-other-c", "secret-other-p", "secret-other-a"):
             self.assertNotIn(forbidden, raw)
+        with r.transaction(self.path) as db:
+            db.execute("UPDATE tasks SET ticket='not-json' WHERE ns=? AND actor=? AND op='secret-damaged'",
+                       (hidden_bad.namespace, hidden_bad.actor))
+        self.assertEqual(self.rec.operations(), {"state": "reconcile"})
 
     def test_operations_is_read_only_and_dispatch_still_rechecks(self):
         self.ctrl.revoke(self.t)
@@ -502,36 +503,16 @@ class RunCase(unittest.TestCase):
             self.assertEqual(self.rec.dispatch("op"), {"state": "held", "reason": "authority"})
             spawn.assert_not_called()
 
-    def test_operations_tolerates_damaged_row_and_reconciles_bad_ledger(self):
-        for name, payload in (
-            ("bad-json", "{broken"),
-            ("bad-fields", json.dumps({"target": self.t.target})),
-            ("bad-actor", replace(self.t, operation="bad-actor", actor="intruder").encode()),
-            ("bad-canonical", replace(self.t, operation="bad-canonical", reservation="lease-bad-canonical").encode() + " "),
-        ):
-            self.allow(replace(self.t, operation=name, reservation=f"lease-{name}"))
+    def test_operations_reconciles_bad_registrations_and_ledgers(self):
+        good = self.path.read_bytes()
+        bad = replace(self.t, operation="bad", reservation="lease-bad")
+        for payload in ("{broken", json.dumps({"target": self.t.target}), replace(bad, actor="intruder").encode(),
+                        bad.encode() + " ", bad.encode().encode("utf-8")):
+            self.ctrl.register(bad)
             with r.transaction(self.path) as db:
-                db.execute("UPDATE tasks SET ticket=? WHERE ns=? AND actor=? AND op=?",
-                           (payload, self.t.namespace, self.t.actor, name))
-        listed = self.rec.operations()
-        self.assertEqual(listed["state"], "listed")
-        self.assertEqual([x["operation"] for x in listed["unprocessed"]], ["op"])
-        damaged = {x["operation"]: x for x in listed["unresolved"]}
-        self.assertEqual(set(damaged), {"bad-json", "bad-fields", "bad-actor", "bad-canonical"})
-        for entry in damaged.values():
-            self.assertEqual(entry["state"], "reconcile")
-            self.assertIsNone(entry["target"])
-            self.assertFalse(entry["current"])
-
-        # A valid ticket encoded as BLOB (not TEXT) must still be isolated as reconcile.
-        blob_t = replace(self.t, operation="blob-ticket", reservation="lease-bt")
-        self.ctrl.register(blob_t)
-        with r.transaction(self.path) as db:
-            db.execute("UPDATE tasks SET ticket=? WHERE ns=? AND actor=? AND op='blob-ticket'",
-                       (blob_t.encode().encode("utf-8"), blob_t.namespace, blob_t.actor))
-        bt_entries = [x for x in self.rec.operations()["unresolved"] if x["operation"] == "blob-ticket"]
-        self.assertEqual(bt_entries, [{"state": "reconcile", "operation": "blob-ticket",
-                                       "target": None, "current": False}])
+                db.execute("UPDATE tasks SET ticket=? WHERE op='bad'", (payload,))
+            self.assertEqual(self.rec.operations(), {"state": "reconcile"}, payload)
+            self.path.write_bytes(good)
 
         # Missing required tables with zero rows for this actor must reconcile.
         for table in ("hidden_history", "launches", "tasks"):
@@ -588,7 +569,7 @@ class RunCase(unittest.TestCase):
         r.Control(utf16_path).register(self.t)
         self.assertEqual(r.Receiver(utf16_path, *self.ids).operations(), {"state": "reconcile"})
 
-    def test_operations_matrix_of_corrupt_columns_keeps_healthy_rows(self):
+    def test_operations_matrix_of_corrupt_columns(self):
         import handoff as ho
         scope = ho.Scope("p", "r", "sub", "dep", ho.platform.python_version(), r.COMMANDS["test"], ("alice",))
         base = r.baseline()
@@ -659,6 +640,9 @@ class RunCase(unittest.TestCase):
                 self.assertEqual(cli_proc.returncode, 0, (table, column, label, cli_proc.stderr))
                 cli_res = json.loads(cli_proc.stdout)
                 self.assertEqual(api_res, cli_res, (table, column, label))
+                if table == "tasks":
+                    self.assertEqual(api_res, {"state": "reconcile"}, (column, label))
+                    continue
                 self.assertEqual(api_res["state"], "listed")
                 self.assertEqual([x["operation"] for x in api_res["unprocessed"]], ["op"])
                 if table == "observed":
@@ -668,13 +652,8 @@ class RunCase(unittest.TestCase):
                     self.assertEqual(conf[0]["target"], pinned)
                     self.assertEqual(conf[0]["code"], 0)
                     self.assertFalse(conf[0]["current"])
-                elif table == "tasks" and column == "op" and label in ("blob", "bad-utf8", "null"):
-                    bad_entries = [x for x in api_res["unresolved"] if x["operation"] is None]
-                    self.assertEqual(bad_entries, [{"state": "reconcile", "operation": None,
-                                                    "target": None, "current": False}])
                 else:
-                    expected_op = str(val) if table == "tasks" and column == "op" else "badrow"
-                    bad_entries = [x for x in api_res["unresolved"] if x["operation"] == expected_op]
+                    bad_entries = [x for x in api_res["unresolved"] if x["operation"] == "badrow"]
                     self.assertEqual(len(bad_entries), 1, (table, column, label, api_res))
                     self.assertEqual(bad_entries[0]["state"], "reconcile")
 
@@ -740,13 +719,571 @@ class RunCase(unittest.TestCase):
                     db.execute(stmt)
                 db.commit()
             listed = r.Receiver(copy_path, *self.ids).operations()
-            self.assertEqual(listed, {
+            # A damaged identity stops the whole list. A damaged receipt stays as hidden as its operation.
+            self.assertEqual(listed, {"state": "reconcile"} if not label.startswith("state-") else {
                 "state": "listed",
                 "unprocessed": [{"state": "unprocessed", "operation": "op",
                                  "target": self.t.target, "current": True}],
                 "confirmed": [],
                 "unresolved": [],
             }, label)
+
+    def damaged(self, *statements, launch=("finished", 1, 2, 7)):
+        """List a ledger with a receipt for done, none for wait and a hidden receipt, after the damage."""
+        self.copies = getattr(self, "copies", 0) + 1
+        path = self.path.with_name(f"damaged-{self.copies}.sqlite")
+        ctrl = r.Control(path)
+        for name in ("done", "wait", "secret"):
+            ctrl.register(replace(self.t, operation=name, reservation=f"lease-{name}"))
+        ctrl.set_history(replace(self.t, operation="secret", reservation="lease-secret"), readable=False)
+        with r.closing(r.sqlite3.connect(path)) as db:
+            for name, row in (("done", launch), ("secret", ("finished", 1, 2, 86))):
+                db.execute("INSERT INTO launches VALUES(?,?,?,?,?,?,?,?,?)",
+                           (self.t.namespace, self.t.actor, name, None if row[0] == "unused" else self.t.pool,
+                            f"lease-{name}", *row))
+            for statement in statements:
+                db.execute(statement)
+            db.commit()
+        return r.Receiver(path, *self.ids, verify=lambda: self.t.target).operations()
+
+    def summary(self, listed):
+        return {group: [(x["operation"], x["state"]) for x in listed[group]]
+                for group in ("unprocessed", "confirmed", "unresolved")}
+
+    def test_operations_never_guesses_which_operation_a_damaged_identity_meant(self):
+        self.assertEqual(self.summary(self.damaged()), {"unprocessed": [("wait", "unprocessed")],
+                                                        "confirmed": [("done", "finished")], "unresolved": []})
+        cases = [("UPDATE hidden_history SET ns=NULL,actor=NULL,op=NULL",),
+                 ("UPDATE launches SET op='wait' WHERE op='done'",),
+                 ("UPDATE launches SET reservation='x' WHERE op='done'",),
+                 ("UPDATE launches SET reservation=NULL WHERE op='done'",),
+                 ("UPDATE launches SET op=NULL",),
+                 ("UPDATE launches SET ns=NULL,actor=NULL WHERE op='done'",),
+                 ("UPDATE launches SET ns='x',op='y' WHERE op='done'",),
+                 ("UPDATE launches SET op=CAST('secret' AS BLOB) WHERE op='done'",),
+                 ("UPDATE tasks SET op=CAST('secret' AS BLOB) WHERE op='wait'",),
+                 ("UPDATE tasks SET ticket=(SELECT ticket FROM tasks WHERE op='secret') WHERE op='wait'",),
+                 ("UPDATE hidden_history SET op=NULL",
+                  "UPDATE launches SET op=NULL,reservation=NULL WHERE op='secret'"),
+                 ("UPDATE hidden_history SET op='zz'", "UPDATE launches SET op='zz' WHERE op='secret'",
+                  "UPDATE tasks SET op=CAST('secret' AS BLOB) WHERE op='wait'"),
+                 ("INSERT INTO tasks VALUES('elsewhere','peer','broken','{')",),
+                 *((f"DELETE FROM tasks WHERE op='{name}'",) for name in ("done", "secret")),
+                 ("DELETE FROM tasks WHERE op='secret'", "DELETE FROM launches WHERE op='secret'")]
+        for table in ("tasks", "launches", "hidden_history"):
+            for column in ("ns", "actor", "op"):
+                for value in ("'other'", "x'00ff'", "NULL", "CAST(x'ff' AS TEXT)", f"CAST({column} AS BLOB)"):
+                    for name in {"tasks": ("done", "wait", "secret"), "launches": ("done", "secret")}.get(table, ("secret",)):
+                        cases.append((f"UPDATE {table} SET {column}={value} WHERE op='{name}'",))
+        for case in cases:
+            self.assertEqual(self.damaged(*case), {"state": "reconcile"}, case)
+
+    def shared(self, *statements):
+        """Lists of the worker and its peer in one ledger after the damage. Each has a finished and an idle operation."""
+        self.copies = getattr(self, "copies", 0) + 1
+        path = self.path.with_name(f"shared-{self.copies}.sqlite")
+        ctrl, mine, theirs = r.Control(path), self.t, replace(self.t, actor="peer")
+        for t, names in ((mine, ("done", "wait", "secret")), (theirs, ("ended", "idle", "hushed"))):
+            for name in names:
+                t = replace(t, operation=name, reservation=f"lease-{name}")
+                ctrl.register(t)
+                if name in ("secret", "hushed"):
+                    ctrl.set_history(t, readable=False)
+                if name not in ("wait", "idle"):
+                    with r.transaction(path) as db:
+                        db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'finished',1,2,0)",
+                                   (t.namespace, t.actor, name, t.pool, t.reservation))
+        with r.closing(r.sqlite3.connect(path)) as db:
+            for statement in statements:
+                db.execute(statement)
+            db.commit()
+        return [r.Receiver(path, *self.ids[:3], actor, verify=lambda: "base").operations() for actor in ("worker", "peer")]
+
+    def test_operations_confines_damage_only_when_both_copies_name_the_same_other_actor(self):
+        mine, theirs = self.shared()
+        self.assertEqual(self.summary(mine), {"unprocessed": [("wait", "unprocessed")], "confirmed": [("done", "finished")],
+                                              "unresolved": []})
+        stop = {"state": "reconcile"}
+        for statement in ("UPDATE tasks SET ticket=ticket||' ' WHERE op='ended'",
+                          "UPDATE tasks SET ticket=replace(ticket,'\"ended\"','\"idle\"') WHERE op='ended'",
+                          "UPDATE tasks SET ticket=replace(ticket,'\"launch\"','\"other\"') WHERE op='ended'",
+                          "UPDATE tasks SET ticket=CAST(ticket AS BLOB) WHERE op='hushed'",
+                          "UPDATE tasks SET op='x' WHERE op='ended'", "UPDATE tasks SET op=NULL WHERE op='ended'",
+                          "UPDATE tasks SET op=CAST(op AS BLOB) WHERE op='idle'",
+                          "UPDATE launches SET op='x' WHERE op='ended'", "UPDATE launches SET op=NULL WHERE op='hushed'",
+                          "UPDATE launches SET op=CAST(op AS BLOB) WHERE op='ended'",
+                          "UPDATE launches SET op='idle' WHERE op='ended'",
+                          "UPDATE launches SET reservation='lease-idle' WHERE op='ended'",
+                          "DELETE FROM tasks WHERE op='idle'"):
+            expected = [mine, stop if "DELETE" not in statement else dict(theirs, unprocessed=[])]
+            self.assertEqual(self.shared(statement), expected, statement)
+        for statements in (
+                # One copy is lost, so the row might be anybody's.
+                *((f"UPDATE tasks SET {change} WHERE op='idle'",) for change in (
+                    "ticket='{'", "ticket='{}'", "ticket='[]'", "ticket=CAST(x'ff' AS TEXT)", "actor='x'", "actor=NULL",
+                    "actor=CAST(actor AS BLOB)", "ns='x'", "ns=replace(ns,' ','')", "ns=CAST(ns AS BLOB)")),
+                *((f"UPDATE launches SET {change} WHERE op='ended'",) for change in (
+                    "reservation='x'", "reservation=NULL", "reservation=CAST(reservation AS BLOB)", "actor='x'",
+                    "actor=NULL", "ns='x'", "op=NULL,reservation=NULL")),
+                ("UPDATE hidden_history SET op='x' WHERE op='hushed'",), ("DELETE FROM tasks WHERE op='hushed'",),
+                ("DELETE FROM tasks WHERE op='ended'",),
+                ("INSERT INTO pending_starts SELECT ns,'lease-idle',x'00' FROM launches WHERE op='ended'",),
+                # SQLite may quote these bytes like the text that they encode.
+                ("UPDATE tasks SET actor=CAST('gworker' AS BLOB) WHERE op='wait'",),
+                ("UPDATE launches SET reservation=x'b7'||CAST(reservation AS BLOB) WHERE op='ended'",
+                 "UPDATE launches SET reservation=CAST(reservation AS BLOB) WHERE op='ended'"),
+                *((f"UPDATE tasks SET ns=replace(ns,'\"{name}\"','\"x\"') WHERE op='wait'",)
+                  for name in ("tenant", "contract", "project")),
+                # The copies name two actors. A started operation must not look unprocessed to either.
+                ("UPDATE tasks SET actor='peer' WHERE op='wait'",), ("UPDATE tasks SET actor='worker' WHERE op='idle'",),
+                ("UPDATE tasks SET ticket=replace(ticket,'\"peer\"','\"worker\"') WHERE op='idle'",),
+                ("UPDATE launches SET actor='peer' WHERE op='done'",), ("UPDATE launches SET actor='peer',op='idle' WHERE op='done'",),
+                ("UPDATE launches SET actor='worker' WHERE op='ended'",),
+                ("UPDATE launches SET reservation='lease-wait' WHERE op='ended'",),
+                # Both actors registered this reservation.
+                ("UPDATE tasks SET ticket=replace(ticket,'lease-wait','lease-ended') WHERE op='wait'",
+                 "UPDATE launches SET op='x' WHERE op='ended'")):
+            self.assertEqual(self.shared(*statements), [stop, stop], statements)
+        # The owner is stopped by any change to a visible registration and by the identity of a hidden one.
+        for change in ("replace(ticket,'\"plan\": ','\"plan\":  ')", "replace(ticket,'\"plan\": ','\"more\": \"\", \"plan\": ')",
+                       "replace(ticket,'\"step\": \"test\"','\"step\": \"x\"')"):
+            self.assertEqual(self.shared(f"UPDATE tasks SET ticket={change} WHERE op='wait'"), [stop, theirs], change)
+        self.assertEqual(self.shared("UPDATE tasks SET ticket='x'||ticket WHERE op='secret'"), [stop, stop])
+        self.assertEqual(self.shared("UPDATE tasks SET ticket=ticket||' ' WHERE op='secret'"), [stop, theirs])
+        self.assertEqual(self.shared("UPDATE launches SET op=NULL WHERE op='secret'"), [stop, theirs])
+        self.assertEqual(self.shared("UPDATE tasks SET ticket=replace(ticket,'\"secret\"','\"wait\"') WHERE op='secret'"),
+                         [stop, theirs])
+        # A hidden operation that never started has no receipt to compare. Its reservation must still be a text.
+        for op, expected in (("secret", [stop, theirs]), ("hushed", [mine, stop])):
+            idle = f"DELETE FROM launches WHERE op='{op}'"
+            self.assertEqual(self.shared(idle), [mine, theirs])
+            for value in ("null", "5", "true", '["lease"]', '{"a": "lease"}'):
+                change = f"""UPDATE tasks SET ticket=replace(ticket,'"lease-{op}"','{value}') WHERE op='{op}'"""
+                self.assertEqual(self.shared(idle, change), expected, change)
+            lost = f"""UPDATE tasks SET ticket=replace(ticket,'"reservation": "lease-{op}", ','') WHERE op='{op}'"""
+            self.assertEqual(self.shared(idle, lost), [stop, stop])
+
+    def test_operations_parses_only_what_it_shows_or_cannot_prove(self):
+        """Time must depend neither on the contents of other rows nor on how many of them are hidden."""
+        def parsed(actor="worker"):
+            loads, dumps = r.json.loads, r.json.dumps
+            receiver = r.Receiver(self.path, *self.ids[:3], actor, verify=lambda: "base")
+            with (patch.object(r.json, "loads", side_effect=loads) as calls,
+                  patch.object(r.json, "dumps", side_effect=dumps) as quotes):
+                listed = receiver.operations()
+            self.assertEqual(listed["state"], "listed")
+            self.quotes = quotes.call_count
+            return calls.call_count, sum(len(listed[x]) for x in ("unprocessed", "confirmed", "unresolved"))
+
+        before = parsed()
+        self.assertEqual(before[1], 1)
+        quotes = self.quotes
+        for i in range(20):
+            t = replace(self.t, actor=("worker", "peer")[i % 2], operation=f"plain-{i}", reservation=f"lease-{i}")
+            self.ctrl.register(t)
+            self.ctrl.set_history(t, readable=t.actor == "peer")
+            with r.transaction(self.path) as db:
+                db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'finished',1,2,0)",
+                           (t.namespace, t.actor, t.operation, t.pool, t.reservation))
+        self.assertEqual(parsed(), before)
+        self.assertEqual(self.quotes, quotes)  # Nor is any function called back for plain names.
+        names = ["a\0b", "日本", "😀", 'q"x', "b\\s", "d\x7f", "n\nl", '", "plan": "', "*?[a]", "é'", "x\u2028y", "{0}"]
+        for name in names:
+            for t in (replace(self.t, actor=name, operation=name), replace(self.t, operation=name)):
+                t = replace(t, reservation=f"{name}-{t.actor}")
+                self.ctrl.register(t)
+                self.ctrl.set_history(t, readable=t.actor == name)
+                with r.transaction(self.path) as db:
+                    db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'finished',1,2,0)",
+                               (t.namespace, t.actor, name, t.pool, t.reservation))
+        self.assertEqual(parsed(), before)
+        for name in names:
+            self.assertEqual(parsed(name), before, name)
+        elsewhere = replace(self.t, project="計画", operation="日本")
+        self.ctrl.register(elsewhere)
+        listed = r.Receiver(self.path, *self.ids[:2], "計画", "worker", verify=lambda: "base").operations()
+        self.assertEqual(self.summary(listed)["unprocessed"], [("日本", "unprocessed")])
+
+    def test_operations_does_the_same_work_whoever_owns_the_hidden_operations(self):
+        """Count SQLite instructions instead of time, which also depends on other programs."""
+        connect, work = r.sqlite3.connect, {}
+        for owner in ("worker", "friend"):
+            path = self.path.with_name(f"{owner}.sqlite")
+            with r.transaction(r.Control(path).path) as db:
+                for i in range(400):
+                    t = replace(self.t, actor=owner, operation=f"op-{i}", reservation=f"lease-{i}")
+                    if i == 0:
+                        t = replace(t, actor="worker")
+                    key = t.namespace, t.actor, t.operation
+                    db.execute("INSERT INTO tasks VALUES(?,?,?,?)", (*key, t.encode()))
+                    db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'finished',1,2,0)", (*key, t.pool, t.reservation))
+                    if i:
+                        db.execute("INSERT INTO hidden_history VALUES(?,?,?)", key)
+            steps = []
+
+            def counted(*args, **options):
+                db = connect(*args, **options)
+                db.set_progress_handler(lambda: steps.append(1) and None, 10)
+                return db
+
+            with patch.object(r.sqlite3, "connect", counted):
+                listed = r.Receiver(path, *self.ids, verify=lambda: "base").operations()
+            self.assertEqual(self.summary(listed)["confirmed"], [("op-0", "finished")])
+            work[owner] = 10 * len(steps)
+        self.assertLess(abs(work["worker"] - work["friend"]), 200, work)  # Less than one instruction per hidden operation.
+
+    def test_operations_lists_a_ledger_whose_lost_key_constraint_let_nothing_repeat(self):
+        for table in ("tasks", "hidden_history", "launches", "pending_starts"):
+            loose = (f"CREATE TABLE loose AS SELECT * FROM {table}", f"DROP TABLE {table}", f"ALTER TABLE loose RENAME TO {table}")
+            self.assertEqual(self.shared(*loose), self.shared(), table)
+            # An index that leaves rows out does not replace the constraint.
+            key = "ns,reservation" if table == "pending_starts" else "ns,actor,op"
+            copy = (f"INSERT INTO {table} SELECT * FROM {table}" if table != "pending_starts" else
+                    "INSERT INTO pending_starts SELECT ns,reservation,x'00' FROM launches")
+            index = f"CREATE UNIQUE INDEX some ON {table}({key}) WHERE 0"
+            for some in (index, index.replace("UNIQUE ", "").replace(" WHERE 0", "")):
+                self.assertEqual(self.shared(*loose, some, copy, copy), [{"state": "reconcile"}] * 2, (table, some))
+            if table == "tasks":  # Nor does one that also covers an expression.
+                index = "CREATE UNIQUE INDEX some ON tasks(ns,actor,op,ticket||'')"
+                copy = """INSERT INTO tasks SELECT ns,actor,op,replace(ticket,'"assignment": "','"assignment": "x')
+                    FROM tasks WHERE op='wait'"""
+                self.assertEqual(self.shared(*loose, index, copy), [{"state": "reconcile"}] * 2)
+
+    def test_operations_reconciles_only_the_operation_whose_receipt_is_impossible(self):
+        now = r.now_ms()
+        ended = ("finished", "historical", "stopped", "timeout")
+        good = [("claimed", None, None, None), ("unused", None, None, None), ("running", 0, None, None),
+                ("running", now, None, None), *((state, *v) for state in ended for v in ((0, now, 0), (5, 5, -9), (1, 2, -64), (1, 2, 2**32 - 1)))]
+        bad = [(state, *v) for state in ended for v in (
+                   (None, 2, 0), (1, None, 0), (1, 2, None), (None, None, None), (2, 1, 0), (-5, -1, 0), (-1, 2, 0),
+                   (1, now + 1, 0), (now + 1, now + 2, 0), ("x", 2, 0), (1, 2, b"0"), (1.5, 2, 0),
+                   (1, 2, -65), (1, 2, 2**32), (1, 2, 2**62))]
+        bad += [(state, *v) for state in ("claimed", "unused") for v in ((1, None, None), (None, 2, None), (None, None, 0))]
+        bad += [("running", *v) for v in ((None, None, None), (1, 2, None), (1, None, 0), (None, 2, 0),
+                                          (-1, None, None), (now + 1, None, None))]
+        bad += [(state, 1, 2, 0) for state in (None, "other", b"finished")]
+        with patch.object(r, "now_ms", return_value=now):
+            for launch in good + bad:
+                listed = self.damaged(launch=launch)
+                entry, = listed["confirmed"] + listed["unresolved"]
+                self.assertEqual(listed["unprocessed"][0]["operation"], "wait")
+                self.assertEqual(entry["operation"], "done")
+                self.assertEqual(entry in listed["confirmed"], launch in good and launch[0] == "finished", launch)
+                self.assertEqual(entry["state"], launch[0] if launch in good else "reconcile", launch)
+                self.assertEqual("code" in entry, launch in good, launch)
+            for state, pool in (("finished", "'x'"), ("finished", "NULL"), ("finished", "CAST(pool AS BLOB)"),
+                                ("finished", "CAST(x'ff' AS TEXT)"), ("unused", "'weekly'")):
+                listed = self.damaged(f"UPDATE launches SET pool={pool} WHERE op='done'",
+                                      launch=(state, *((1, 2, 0) if state == "finished" else (None,) * 3)))
+                self.assertEqual(self.summary(listed), {"unprocessed": [("wait", "unprocessed")], "confirmed": [],
+                                                        "unresolved": [("done", "reconcile")]}, (state, pool))
+
+    def test_operations_rejects_repeated_or_detached_records_in_any_row_order(self):
+        def unkeyed(table, *more):
+            return (f"CREATE TABLE loose AS SELECT * FROM {table}", f"DROP TABLE {table}",
+                    f"ALTER TABLE loose RENAME TO {table}", *more)
+
+        copy = "INSERT INTO launches SELECT ns,actor,op,pool,reservation,{} FROM launches WHERE op='done'"
+        start = "INSERT INTO pending_starts SELECT ns,reservation,x'00' FROM launches WHERE op='done'"
+        running, finished = "'running',1,NULL,NULL", "'finished',1,2,0"
+        cases = [(unkeyed("launches", copy.format(finished)), ("running", 1, None, None)),
+                 (unkeyed("launches", copy.format(running)), ("finished", 1, 2, 0)),
+                 (unkeyed("launches", copy.format(finished)), ("finished", 1, 2, 0)),
+                 # Two operations may be registered for one reservation, but only one can have used it.
+                 (unkeyed("launches", "UPDATE tasks SET ticket=replace(ticket,'lease-wait','lease-done') WHERE op='wait'",
+                          copy.replace("actor,op", "actor,'wait'").format(finished)), ("finished", 1, 2, 0)),
+                 (unkeyed("tasks", "INSERT INTO tasks SELECT * FROM tasks WHERE op='done'"), ("finished", 1, 2, 0)),
+                 (unkeyed("hidden_history", "INSERT INTO hidden_history SELECT * FROM hidden_history"), ("finished", 1, 2, 0)),
+                 (unkeyed("pending_starts", start, start), ("claimed", None, None, None)),
+                 *(((start, f"UPDATE pending_starts SET {change}"), ("claimed", None, None, None))
+                   for change in ("reservation='x'", "reservation=NULL", "ns='x'", "ns=NULL", "reservation='lease-wait'",
+                                  "reservation=CAST(reservation AS BLOB)", "reservation=CAST(x'ff' AS TEXT)")),
+                 ((start, "DELETE FROM launches WHERE op='done'"), ("claimed", None, None, None)),
+                 (("CREATE TABLE watch_record(ns)",), ("finished", 1, 2, 0))]
+        for statements, launch in cases:
+            self.assertEqual(self.damaged(*statements, launch=launch), {"state": "reconcile"}, (statements, launch))
+
+        # A pending start belongs to an unsettled claim and to nothing else.
+        for launch in (("claimed", None, None, None), ("running", 1, None, None), ("unused", None, None, None),
+                       *((state, 1, 2, 0) for state in ("finished", "historical", "stopped", "timeout"))):
+            self.assertEqual(self.summary(self.damaged(start, launch=launch)), {
+                "unprocessed": [("wait", "unprocessed")], "confirmed": [],
+                "unresolved": [("done", "claimed" if launch[0] == "claimed" else "reconcile")]}, launch)
+        self.assertEqual(self.summary(self.damaged("DROP TABLE pending_starts"))["confirmed"], [("done", "finished")])
+
+    def supervised_stages(self):
+        """Run one supervised check and keep a copy of both ledgers after every step."""
+        from supervised import Watch
+        watch = Watch(self.path, "owner", r.os.getpid())
+        receiver = r.Receiver(self.path, *self.ids, witness=watch)
+        stages = {}
+
+        def keep(name):
+            stages[name] = self.path.read_bytes(), watch.side.read_bytes()
+
+        def around(call, before=None, after=None):
+            def run(*args):
+                if before:
+                    keep(before)
+                result = call(*args)
+                if after:
+                    keep(after)
+                return result
+            return run
+
+        self.ctrl.register(replace(self.t, operation="idle", reservation="lease-idle"))
+        with (patch.object(watch, "permit", around(watch.permit, "waiting", "permitted")),
+              patch.object(receiver, "_wait", around(receiver._wait, "started")),
+              patch.object(receiver, "_record_exit", around(receiver._record_exit, "exited", "settled")),
+              patch.dict(r.COMMANDS, test=("-c", "pass"))):
+            self.assertEqual(receiver.dispatch("op")["state"], "finished")
+        return stages
+
+    def paired_list(self, stage, *statements):
+        """List a copied pair after the same damage to both sides, or to the named side only."""
+        self.copies = getattr(self, "copies", 0) + 1
+        path = self.path.with_name(f"paired-{self.copies}.sqlite")
+        files = {"main": path, "observer": path.with_name(path.name + ".watch")}
+        for file, data in zip(files.values(), stage):
+            file.write_bytes(data)
+        with r.closing(r.sqlite3.connect(path)) as db:
+            db.execute("ATTACH DATABASE ? AS observer", (str(files["observer"]),))
+            for statement in statements:
+                for side in files if "{side}" in statement else (None,):
+                    db.execute(statement.format(side=side))
+            db.commit()
+        return r.Receiver(path, *self.ids)
+
+    def test_operations_confirms_only_an_exit_that_both_supervision_records_describe(self):
+        stages = self.supervised_stages()
+        normal = {"waiting": "claimed", "permitted": "claimed", "started": "running", "exited": "running",
+                  "settled": "finished"}
+        self.assertEqual(list(stages), list(normal))
+
+        def listed(stage, *statements):
+            result = self.summary(self.paired_list(stages[stage], *statements).operations())
+            self.assertEqual(result.pop("unprocessed"), [("idle", "unprocessed")])
+            return result
+
+        def unresolved(state):
+            return {"confirmed": [], "unresolved": [("op", state)]}
+
+        for stage, state in normal.items():
+            self.assertEqual(listed(stage), {"confirmed": [("op", state)], "unresolved": []} if stage == "settled"
+                             else unresolved(state), stage)
+            # Only the receipt claims another outcome.
+            for change in ("state='finished',started=1,finished=2,code=0", "state='stopped',started=1,finished=2,code=0",
+                           "state='running',started=1,finished=NULL,code=NULL",
+                           "state='unused',pool=NULL,started=NULL,finished=NULL,code=NULL",
+                           *(("state='claimed',started=NULL,finished=NULL,code=NULL",) if state != "claimed" else ())):
+                self.assertEqual(listed(stage, "UPDATE launches SET " + change), unresolved("reconcile"), (stage, change))
+
+        both, one = "UPDATE {side}.watch_record SET ", "UPDATE observer.watch_record SET "
+        # Outcomes that the host and its recovery really record.
+        reaped = both + "reaped=-9"
+        # Recovery copies the observed end into the receipt, before the grant expires.
+        recovered = "UPDATE launches SET finished=(SELECT ended FROM main.watch_record)"
+        unused = "UPDATE launches SET state='unused',pool=NULL"
+        for stage, state, statements in (
+                ("waiting", "unused", (unused, reaped)),
+                ("settled", "historical", ("UPDATE launches SET state='historical'",)),
+                ("settled", "stopped", ("UPDATE launches SET state='stopped',code=-9", both + "outcome='stopped',code=-9", reaped, recovered)),
+                ("settled", "timeout", ("UPDATE launches SET state='timeout'", both + "outcome='timeout',reaped=75", recovered))):
+            self.assertEqual(listed(stage, *statements), unresolved(state), statements)
+        for statements in ((recovered, both + "reaped=75,expires=ended+1"), (recovered, reaped),
+                           ("UPDATE launches SET code=255", both + "code=255"), (both + "expires=started",)):
+            self.assertEqual(listed("settled", *statements), {"confirmed": [("op", "finished")], "unresolved": []}, statements)
+
+        for stage, statements in (
+                *(("settled", (one + change,)) for change in (
+                    "phase='started'", "child=child+1", "started=started-1", "ended=ended-1", "code=1", "outcome='stopped'",
+                    "reaped=-9", "owner='other'", "receiver=receiver+1", "expires=expires+1")),
+                *(("settled", (both + change,)) for change in (
+                    "phase='started'", "phase=NULL", "phase=CAST(x'ff' AS TEXT)", "child=NULL", "child=0", "child='x'",
+                    "started=NULL", "started=started-1", "ended=NULL", "ended='x'", "ended=started-1", "ended=ended+60000",
+                    "code=1", "code=NULL", "outcome='stopped'", "outcome=NULL", "reaped=0")),
+                # The receiver is alive when it starts the check, so they never share a number.
+                *((stage, (both + "child=receiver",)) for stage in ("started", "exited", "settled")),
+                *((stage, (both + change,)) for stage in normal for change in (
+                    "receiver=NULL", "receiver=0", "receiver=-1", "receiver='x'", "receiver=receiver+0.5", "owner=NULL",
+                    "owner=''", "owner=CAST(owner AS BLOB)", "expires=NULL", "expires='x'", "expires=expires+0.5")),
+                # Supervision runs on Linux only, where no exit code exceeds 255.
+                ("settled", ("UPDATE launches SET code=256", both + "code=256")),
+                ("exited", (both + "code=256",)), ("exited", (both + "code=-65",)),
+                ("settled", (reaped, "UPDATE launches SET finished=(SELECT ended+1 FROM main.watch_record)")),
+                ("settled", (recovered, both + "reaped=75,expires=ended")),
+                ("settled", (recovered, reaped, "UPDATE launches SET state='historical'")),
+                ("settled", ("UPDATE launches SET code=1",)), ("settled", ("UPDATE launches SET started=started-1",)),
+                ("settled", ("UPDATE launches SET state='historical'", both + "outcome='stopped'")),
+                *(("exited", (both + change,)) for change in (
+                    "ended=ended+60000", "ended=started-1", "outcome='other'", "code=NULL", "reaped=-9")),
+                *(("started", (both + change,)) for change in (
+                    "ended=started", "code=0", "outcome='finished'", "child=-1", "reaped=-9", "started=started+1")),
+                *(("permitted", (both + change,)) for change in ("child=1", "started=1", "outcome='finished'", "reaped=-9")),
+                ("waiting", (unused,)), ("permitted", (unused, reaped)),
+                ("waiting", ("INSERT INTO pending_starts SELECT ns,reservation,x'00' FROM launches",))):
+            self.assertEqual(listed(stage, *statements), unresolved("reconcile"), (stage, statements))
+
+        repeated = ("CREATE TABLE {side}.loose AS SELECT * FROM {side}.watch_record", "DROP TABLE {side}.watch_record",
+                    "ALTER TABLE {side}.loose RENAME TO watch_record",
+                    "INSERT INTO {side}.watch_record SELECT * FROM {side}.watch_record")
+        self.assertEqual(self.paired_list(stages["settled"], *repeated).operations(), {"state": "reconcile"})
+        second = ("INSERT INTO launches SELECT ns,actor,'idle',pool,'lease-idle',state,started,finished,code FROM launches",
+                  """INSERT INTO {side}.watch_record SELECT t.ns,t.actor,t.op,'lease-idle',w.owner,w.receiver,t.ticket,w.expires,
+                     w.phase,w.child,w.started,w.ended,w.code,w.outcome,w.reaped
+                     FROM tasks t, {side}.watch_record w WHERE t.op='idle' AND w.op='op'""")
+        host = self.paired_list(stages["settled"], *second)
+        self.assertEqual(self.summary(host.operations())["confirmed"], [("idle", "finished"), ("op", "finished")])
+        for side in ("main", "observer"):
+            host = self.paired_list(stages["settled"], *second, f"DELETE FROM {side}.watch_record WHERE op='idle'")
+            for actor in ("worker", "peer"):
+                self.assertEqual(r.Receiver(host.path, *self.ids[:3], actor).operations(), {"state": "reconcile"}, side)
+        for statement in (*(target + change for target in (both, one, "UPDATE main.watch_record SET ") for change in (
+                              "reservation='x'", "reservation=NULL", "ticket=ticket||' '", "ticket=NULL", "op='x'",
+                              "op='idle'", "op=NULL", "actor='x'", "ns=CAST(ns AS BLOB)")),
+                          "DELETE FROM observer.watch_record", "DELETE FROM main.watch_record", "DELETE FROM launches",
+                          "DROP TABLE observer.watch_record"):
+            host = self.paired_list(stages["settled"], statement)
+            for actor in ("worker", "peer"):  # Nobody sees a list, not even without operations.
+                self.assertEqual(r.Receiver(host.path, *self.ids[:3], actor).operations(), {"state": "reconcile"}, statement)
+
+    def test_operations_leaves_no_file_when_the_supervision_ledger_disappears(self):
+        from supervised import Watch
+        host = self.paired_list(self.supervised_stages()["settled"])
+        side = Watch(host.path, "owner", 1).side
+
+        def vanish(*_):
+            side.unlink()
+            return False
+
+        with patch.object(r.os.path, "samefile", side_effect=vanish):
+            self.assertEqual(host.operations(), {"state": "reconcile"})
+        self.assertFalse(side.exists())
+
+    def test_operations_recovers_both_ledgers_from_an_interrupted_write(self):
+        host = self.paired_list(self.supervised_stages()["settled"])
+        expected = host.operations()
+        subprocess.run([sys.executable, "-c", """import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("ATTACH DATABASE ? AS observer", (sys.argv[1] + ".watch",))
+db.execute("PRAGMA main.cache_size=1")
+db.execute("PRAGMA observer.cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("DELETE FROM tasks")
+for i in range(300):
+    db.execute("INSERT INTO plans VALUES(?,'r',?,'')", (str(i), "x" * 2000))
+    db.execute("INSERT INTO observer.watch_pair VALUES(?)", (str(i) + "x" * 2000,))
+os._exit(0)""", str(host.path)], check=True)
+        for name in (host.path.name, host.path.name + ".watch"):
+            self.assertTrue(host.path.with_name(name + "-journal").exists())
+        self.assertEqual(host.operations(), expected)
+
+    def test_operations_lets_writers_commit_while_it_compares_records(self):
+        self.ctrl.register(replace(self.t, operation="late", reservation="lease-late"))
+        ticket, commits = r.Ticket, []
+
+        def compare(**fields):
+            with r.closing(r.sqlite3.connect(self.path, timeout=0)) as db:
+                db.execute("UPDATE budgets SET capacity=capacity+1")
+                db.commit()
+            commits.append(fields["operation"])
+            return ticket(**fields)
+
+        with patch.object(r, "Ticket", compare):
+            listed = self.rec.operations()
+        self.assertEqual(self.summary(listed)["unprocessed"], [("late", "unprocessed"), ("op", "unprocessed")])
+        self.assertEqual(sorted(commits), ["late", "op"])
+
+    def test_supervised_entry_lists_or_reconciles_like_the_direct_entry(self):
+        folder = Path(r.__file__).resolve().parent
+        missing = self.path.with_name("missing.sqlite")
+        for path, state in ((self.path, "listed"), (missing, "reconcile")):
+            direct, supervised = [subprocess.run(
+                [sys.executable, "-B", str(folder / name), *host, str(path), *self.ids, "operations"],
+                capture_output=True, text=True) for name, host in (("runtime.py", ()), ("supervised.py", ("--receiver", "owner")))]
+            self.assertEqual((supervised.returncode, supervised.stdout), (0, direct.stdout), supervised.stderr)
+            self.assertEqual(json.loads(direct.stdout)["state"], state)
+        self.assertEqual(sorted(p.name for p in self.path.parent.iterdir()), [self.path.name])
+
+    def test_operations_lists_ledgers_that_normal_use_leaves_behind(self):
+        """Shared and released reservations, other scopes and withdrawn history are no damage."""
+        self.ctrl.limit(self.t, 10)
+        peer = replace(self.t, actor="peer")  # A handoff keeps the operation and its reservation.
+        other = replace(self.t, project="elsewhere")
+        sharing = replace(self.t, operation="sharing")
+        for t in (peer, other, sharing, replace(self.t, operation="idle", reservation="lease-idle")):
+            self.ctrl.register(t)
+        self.ctrl.register(self.t)
+        self.ctrl.set_history(peer, readable=False)
+        self.ctrl.set_history(other, readable=False)
+        self.ctrl.set_history(other, readable=True)
+        with patch.dict(r.COMMANDS, test=("-c", "pass")):
+            self.assertEqual(self.rec.dispatch("op")["state"], "finished")
+            self.allow(sharing)
+            self.assertEqual(self.rec.dispatch("sharing"), {"state": "held", "reason": "reservation"})
+            held = replace(self.t, operation="withdrawn", reservation="lease-withdrawn")
+            self.allow(held)
+            changed = r.Receiver(self.path, *self.ids, verify=lambda: "changed")
+            self.assertEqual(changed.dispatch("withdrawn"), {"state": "held", "reason": "target_changed"})
+        self.assertEqual(self.summary(self.rec.operations()), {
+            "unprocessed": [(name, "unprocessed") for name in ("idle", "sharing", "withdrawn")],
+            "confirmed": [("op", "finished")], "unresolved": []})
+        empty = {"state": "listed", "unprocessed": [], "confirmed": [], "unresolved": []}
+        self.assertEqual(r.Receiver(self.path, *self.ids[:3], "peer").operations(), empty)
+        elsewhere = r.Receiver(self.path, *self.ids[:2], "elsewhere", "worker").operations()
+        self.assertEqual([x["operation"] for x in elsewhere["unprocessed"]], ["op"])
+
+    def test_operations_pins_scope_to_the_supplied_verifier(self):
+        import handoff as ho
+        scope = ho.Scope("p", "r", "sub", "dep", ho.platform.python_version(), r.COMMANDS["test"], ("alice",))
+        scoped = replace(self.t, operation="scoped", reservation="lease-scoped", target=ho.pin(scope, 1, "host-base"))
+        self.ctrl.register(scoped)
+        ho.observe(self.path, scoped, scope, 1)
+        for base, current in (("host-base", True), ("other-base", False)):
+            listed = r.Receiver(self.path, *self.ids, verify=lambda: base).operations()
+            self.assertEqual({x["operation"]: x["current"] for x in listed["unprocessed"]},
+                             {"op": False, "scoped": current})
+        with r.closing(r.sqlite3.connect(self.path)) as db:  # Which of two observations is current depends on row order.
+            for statement in ("CREATE TABLE loose AS SELECT * FROM observed", "INSERT INTO loose SELECT * FROM observed",
+                              "DROP TABLE observed", "ALTER TABLE loose RENAME TO observed"):
+                db.execute(statement)
+            db.commit()
+        self.assertEqual(r.Receiver(self.path, *self.ids, verify=lambda: "host-base").operations(), {"state": "reconcile"})
+
+    def test_operations_reconciles_any_verifier_failure_or_unusable_ledger(self):
+        for error in (IndexError, LookupError, ZeroDivisionError, OverflowError, AssertionError, ImportError, MemoryError):
+            with self.subTest(error=error.__name__):
+                def verify():
+                    raise error("unavailable")
+                self.assertEqual(r.Receiver(self.path, *self.ids, verify=verify).operations(), {"state": "reconcile"})
+        nobody = r.Receiver(self.path, *self.ids[:3], "nobody")
+        self.assertEqual(nobody.operations(), {"state": "listed", "unprocessed": [], "confirmed": [], "unresolved": []})
+        with r.closing(r.sqlite3.connect(self.path)) as db:
+            db.execute("ALTER TABLE launches DROP COLUMN code")
+        self.assertEqual(nobody.operations(), {"state": "reconcile"})
+        # The ledger disappears between the check and the connection.
+        gone = self.path.with_name("gone.sqlite")
+        with patch.object(Path, "is_file", return_value=True):
+            self.assertEqual(r.Receiver(gone, *self.ids).operations(), {"state": "reconcile"})
+        self.assertFalse(gone.exists())
+
+    def test_operations_opens_any_file_name_and_recovers_an_interrupted_write(self):
+        path = self.path.with_name("a b%20#é.sqlite")
+        path.write_bytes(self.path.read_bytes())
+        expected = self.rec.operations()
+        self.assertEqual([x["operation"] for x in expected["unprocessed"]], ["op"])
+        self.assertEqual(r.Receiver(path, *self.ids).operations(), expected)
+        # A killed writer leaves changed pages and a journal. Listing must still roll them back.
+        subprocess.run([sys.executable, "-c", """import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA cache_size=1")
+db.execute("BEGIN IMMEDIATE")
+db.execute("DELETE FROM tasks")
+for i in range(300):
+    db.execute("INSERT INTO plans VALUES(?,'r',?,'')", (str(i), "x" * 2000))
+os._exit(0)""", str(path)], check=True)
+        self.assertTrue(path.with_name(path.name + "-journal").exists())
+        self.assertEqual(r.Receiver(path, *self.ids).operations(), expected)
 
     def test_operations_rejects_incomplete_or_inconsistent_launches_and_reads_snapshot(self):
         self.ctrl.limit(self.t, 10)
@@ -775,6 +1312,7 @@ class RunCase(unittest.TestCase):
         # another actor's finished receipt with the same operation ID must not leak in.
         same_ts = replace(self.t, operation="same-ts", reservation="lease-same-ts")
         self.ctrl.register(same_ts)
+        self.ctrl.register(replace(self.t, actor="other-actor", reservation="lease-other"))
         with r.transaction(self.path) as db:
             db.execute("INSERT INTO launches VALUES(?,?,?,?,?,?,?,?,?)",
                        (same_ts.namespace, same_ts.actor, "same-ts", same_ts.pool,
@@ -800,8 +1338,10 @@ class RunCase(unittest.TestCase):
         with r.closing(r.sqlite3.connect(self.path)) as db:
             db.execute("PRAGMA journal_mode=WAL")
         orig_check_pair = r.check_pair
-        def inject_commit(db):
-            res = orig_check_pair(db)
+        def inject_commit(db, **options):
+            res = orig_check_pair(db, **options)
+            with self.assertRaises(r.OperationalError):
+                db.execute("DELETE FROM tasks")  # The list cannot write, even by mistake.
             late = replace(self.t, operation="late-commit", reservation="lease-late")
             with r.closing(r.sqlite3.connect(self.path, isolation_level=None, timeout=3)) as other:
                 other.execute("INSERT INTO tasks VALUES(?,?,?,?)",

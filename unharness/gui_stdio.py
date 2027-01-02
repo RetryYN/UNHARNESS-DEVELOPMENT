@@ -9,7 +9,8 @@ def server(session: Session):
     import anyio
     from mcp.server.fastmcp import FastMCP
 
-    calls = {name: getattr(session, name) for name in ("active", "send", "view", "ack", "start", "report", "receive")}
+    calls = {name: getattr(session, name) for name in ("active", "send", "view", "ack", "start", "report", "receive",
+                                                     "received")}
     calls["listen"] = session.listen
 
     class BoundServer(FastMCP):
@@ -79,6 +80,11 @@ def server(session: Session):
     def receive(operation: str, generation: int, run: str, evidence: str) -> dict[str, object]:
         """Collect a result only after it has been independently confirmed by the host."""
         return {"decision": session.receive(operation, generation, run, evidence)}
+
+    @app.tool()
+    def received() -> dict[str, object]:
+        """Find received results after a reconnect. Starts nothing. A missing one is no evidence of non-receipt."""
+        return {"results": session.received()}
 
     return app
 

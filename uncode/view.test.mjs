@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { t3State } from "./board.mjs";
 import { readBoard, render } from "./view.mjs";
 
 const sample = () => JSON.parse(readFileSync(new URL("./sample.json", import.meta.url), "utf8"));
@@ -90,6 +91,25 @@ test("Execution and verdict are separate, and an unknown code is not a pass", ()
   for (const code of ["approved", "constructor", "__proto__"]) {
     const s = change("run-201", {verdict: code});
     assert.ok(section(page(s), "run-201", s).detail.includes(`badge missing">未対応の値（${code}）`), code);
+  }
+});
+
+test("Work that expired before its start is neither done nor an unknown value", () => {
+  const s = {...change("run-101", {state: "expired"}), viewer: null}, {row, detail} = section(page(s), "run-101", s);
+  for (const shown of [row, detail]) {
+    assert.match(shown, /badge wait">期限切れ・未着手</);
+    assert.doesNotMatch(shown, /未対応の値|badge \w+">(完了|停止済み|実行失敗)/);
+  }
+  // It is ordered and counted like other work that needs no reply, and T3 has no such state.
+  const queued = {...change("run-101", {state: "queued"}), viewer: null};
+  assert.deepEqual(runs(s), runs(queued));
+  assert.equal(summary(page(s)), summary(page(queued)));
+  assert.equal(t3State("expired"), null);
+  // Input without the optional fields keeps its former display.
+  const former = change("run-101", {state: "expired"}), before = section(page(former), "run-101", former);
+  for (const shown of [before.row, before.detail]) {
+    assert.match(shown, /badge missing">未対応の値（expired）</);
+    assert.doesNotMatch(shown, /期限切れ/);
   }
 });
 
@@ -254,6 +274,37 @@ test("A value from an old or cut-off observation is not shown as current", () =>
   }
 });
 
+test("The connection of the worker says nothing about work that has ended", () => {
+  const values = {next: {assigned: true, name: "bob"}, acceptance: {recorded: false}};
+  for (const connection of ["disconnected", null, "offline"]) {
+    for (const ended of [{state: "completed"}, {state: "failed"}, {state: "expired"},
+      {state: "stopped", stop: {reason: "x", resume: null, confirmed: true}}]) {
+      const s = one("run-101", {...values, ...ended, connection});
+      assert.equal(label(s, "次の担当"), "idle:bob");
+      assert.match(summary(page(s)), /要確認 0件/);
+      // The fact itself stays visible, and an old observation is still an old one.
+      if (connection === "disconnected") assert.match(section(page(s), "run-101", s).detail, /<dt>接続<\/dt><dd>[^/]*切断/);
+      s.sessions[0].observed_at = "2026-12-27T22:00:00Z";
+      assert.match(label(s, "次の担当"), /^missing:不明/);
+      assert.match(summary(page(s)), /要確認 1件/);
+    }
+    for (const open of [{state: "running"}, {state: "reconciling"}, {state: null},
+      {state: "stopped", stop: {reason: "x", resume: null, confirmed: false}}])
+      assert.match(label(one("run-101", {...values, ...open, connection}), "次の担当"), /^missing:不明/);
+  }
+});
+
+test("Input without the optional fields still reports a lost connection in every state", () => {
+  for (const state of ["completed","failed","stopped","running"]) {
+    const s = one("run-101", {state, connection: "disconnected",
+      stop: state === "stopped" ? {reason: "x", resume: null, confirmed: true} : null});
+    for (const session of s.sessions) for (const key of ["reply_to","next","acceptance"]) delete session[key];
+    delete s.viewer;
+    assert.match(section(page(s), "run-101", s).detail, /切断中です/);
+    assert.match(summary(page(s)), /要確認 1件/);
+  }
+});
+
 test("The acceptance section tells what was accepted apart from what it means now", () => {
   const section3 = patch => {
     const s = one("run-101", patch);
@@ -373,4 +424,46 @@ test("The command reads a snapshot with or without a leading byte order mark", t
   assert.equal(marked.status, 0);
   assert.equal(marked.html(), plain.html());
   assert.notEqual(run("twice", "\uFEFF\uFEFF" + text).status, 0);
+});
+
+test("The command publishes a whole page under a new name and never changes an existing file", t => {
+  const dir = mkdtempSync(join(tmpdir(), "uncode-view-"));
+  t.after(() => rmSync(dir, {recursive: true, force: true}));
+  const view = new URL("./view.mjs", import.meta.url), input = fileURLToPath(new URL("./sample.json", import.meta.url));
+  const run = (output, ...options) => spawnSync(process.execPath, [...options, fileURLToPath(view), input, output], {encoding: "utf8"});
+  const cut = (moment, code) => {
+    const hook = join(dir, `${moment}.hook.mjs`);
+    writeFileSync(hook, `import fs from "node:fs"; import {syncBuiltinESMExports} from "node:module";
+const write = fs.writeFileSync, link = fs.linkSync;\n${code}\nsyncBuiltinESMExports();`);
+    return ["--import", pathToFileURL(hook).href];
+  };
+  const page = join(dir, "page.html"), old = join(dir, "old.html"), alias = join(dir, "alias.html");
+  assert.equal(run(page).status, 0);
+  assert.match(readFileSync(page, "utf8"), /^<!doctype html>[^]*<\/html>\n$/);
+  writeFileSync(old, "earlier page");
+  linkSync(old, alias);
+  for (const output of [old, alias]) {
+    const done = run(output);
+    assert.equal(done.status, 1);
+    assert.equal(done.stderr.trim(), "page not written: output exists");
+  }
+  const files = () => readdirSync(dir).filter(n => !n.endsWith(".hook.mjs")).sort();
+  assert.deepEqual(files(), ["alias.html", "old.html", "page.html"]);
+  // The process ends after part of the text, or just before the name appears.
+  const part = cut("write", `fs.writeFileSync = (to, text, ...rest) => { write(to, text.slice(0, 32), ...rest); process.exit(17); };`);
+  const last = cut("link", `fs.linkSync = () => process.exit(17);`);
+  for (const options of [part, last]) for (const name of ["new.html", "old.html"]) {
+    assert.equal(run(join(dir, name), ...options).status, 17);
+    assert.equal(files().includes("new.html"), false);
+    assert.equal(readFileSync(old, "utf8"), "earlier page");
+  }
+  for (const name of files().filter(n => n.startsWith(".uncode-"))) rmSync(join(dir, name));
+  // Another program takes the name while the page is written, or the disk is full.
+  const late = cut("late", `fs.linkSync = (from, to) => { write(to, "theirs"); link(from, to); };`);
+  assert.equal(run(join(dir, "late.html"), ...late).status, 1);
+  assert.equal(readFileSync(join(dir, "late.html"), "utf8"), "theirs");
+  const full = cut("full", `fs.fsyncSync = () => { throw Object.assign(new Error("full"), {code: "ENOSPC"}); };`);
+  assert.notEqual(run(join(dir, "new.html"), ...full).status, 0);
+  assert.deepEqual(files(), ["alias.html", "late.html", "old.html", "page.html"]);
+  assert.equal(run(join(dir, "new.html")).status, 0);
 });

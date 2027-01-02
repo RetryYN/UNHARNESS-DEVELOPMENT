@@ -100,7 +100,7 @@ async def client(stack, actor, folder):
     connection = await stack.enter_async_context(ClientSession(*streams))
     await connection.initialize()
     assert {t.name for t in (await connection.list_tools()).tools} == {
-        "listen", "send", "view", "active", "ack", "start", "report", "receive"}
+        "listen", "send", "view", "active", "ack", "start", "report", "receive", "received"}
     return connection
 
 

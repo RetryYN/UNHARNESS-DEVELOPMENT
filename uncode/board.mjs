@@ -3,7 +3,11 @@
 const RUN = {queued: ["待機中", "idle"], assigned: ["割当済み", "active"], running: ["実行中", "active"],
   waiting_reply: ["回答待ち", "wait"], stopping: ["停止要求済み・停止確認中", "wait"], reconciling: ["照合中", "wait"],
   completed: ["完了", "idle"], failed: ["実行失敗", "bad"], stopped: ["停止済み", "idle"]};
+const EXPIRED = ["期限切れ・未着手", "wait"];
 const VERDICT = {pass: ["合格", "good"], fail: ["不合格", "bad"], pending: ["判定保留", "wait"]};
+// Nothing more comes from the worker in these states, so its connection says nothing about the row.
+// Input without any of the optional fields keeps its former display.
+const ENDED = ["completed", "failed", "stopped", "expired"];
 const CONNECTION = {connected: ["接続中", "idle"], disconnected: ["切断", "wait"]};
 const SOURCE = {official: "公式値", estimate: "推計"};
 const MISSING = ["未取得", "missing"];
@@ -126,14 +130,15 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   const notes = [];
   if (observed === null) notes.push("一度も観測できていません");
   else if (age > staleAfter) notes.push("観測が古く、現在の状態は未確認です。実行の停止を示すものではありません");
-  if (r.connection === "disconnected") notes.push("切断中です。実行の停止を示すものではありません");
+  const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
+  const ended = ENDED.includes(r.state) && !unverified;
+  if (r.connection === "disconnected" && !(ended && extra.length)) notes.push("切断中です。実行の停止を示すものではありません");
   if (r.state === "waiting_reply" && r.question?.open !== true)
     notes.push(r.question === null ? "回答待ちですが、質問を取得できていません" : "回答待ちなのに質問がありません。照合が必要です");
   if (r.question?.open && r.state !== "waiting_reply") notes.push("質問が残っていますが、状態は回答待ちではありません");
-  const unverified = r.state === "stopped" && r.stop?.confirmed !== true;
   if (unverified) notes.push("停止を確認できていません");
   const added = {};
-  if (extra.length) added.fresh = observed !== null && age <= staleAfter && r.connection === "connected";
+  if (extra.length) added.fresh = observed !== null && age <= staleAfter && (ended || r.connection === "connected");
   if (extra.includes("reply_to")) added.reply = replyStatus(r, viewer);
   if (extra.includes("acceptance")) {
     added.accepted = acceptanceStatus(r, observed);
@@ -240,8 +245,10 @@ export function render(board, {timeZone, locale = "ja-JP", embedded = false, rep
     : `<dl>${pair("現在の版に対して", accepted(r))}${pair("検収時の結果", escape(named(VERDICT, r.acceptance.verdict)[0]))}
 ${pair("検収した基準版", `<code>${escape(r.acceptance.base)}</code>`)}${pair("検収した対象版", `<code>${escape(r.acceptance.head)}</code>`)}${pair("検収時刻", time(r.acceptance.at))}</dl>`}`;
 
+  // Only input with any of the optional fields, where "fresh" is set, gives this state its meaning.
+  const run = r => badge(r.state === "expired" && r.fresh !== undefined ? EXPIRED : named(RUN, r.state));
   const row = r => `<li><a class="row" id="row-${r.key}" href="#run-${r.key}"><strong>${escape(r.title)}</strong>
-<span class="meta"><span>実行 ${badge(named(RUN, r.state))}</span><span>判定 ${verdict(r)}</span>
+<span class="meta"><span>実行 ${run(r)}</span><span>判定 ${verdict(r)}</span>
 <span>残枠 ${remaining(r.usage)}</span></span>${addedRow(r)}
 <span class="meta dim"><span>${escape(r.project)}</span><span>${escape(r.environment)}</span><span>担当 ${shown(r.worker)}</span><span>最終観測 ${time(r.observed_at)}</span></span>
 ${r.notes.length ? `<span class="meta wait">${r.notes.map(escape).join("。")}</span>` : ""}</a></li>`;
@@ -259,7 +266,7 @@ ${interactive ? "" : '<p class="dim">この画面からは返信できません�
 
   const detail = r => `<article class="detail" id="run-${r.key}" tabindex="-1" aria-labelledby="title-${r.key}">
 <p><a href="#row-${r.key}">一覧へ戻る</a></p><h2 id="title-${r.key}">${escape(r.title)}</h2>${notes(r)}
-<dl>${pair("実行状態", badge(named(RUN, r.state)))}${pair("検査判定", verdict(r))}
+<dl>${pair("実行状態", run(r))}${pair("検査判定", verdict(r))}
 ${pair("接続", badge(named(CONNECTION, r.connection)))}${pair("最終観測", time(r.observed_at))}
 ${pair("案件", escape(r.project))}${pair("担当", shown(r.worker))}${pair("実モデル", shown(r.model))}
 ${pair("環境", `<code>${escape(r.environment)}</code>`)}${pair("セッション", `<code>${escape(r.session)}</code>`)}

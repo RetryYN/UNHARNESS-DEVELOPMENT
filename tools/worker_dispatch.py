@@ -764,6 +764,10 @@ class Dispatch:
             with self._tx(host, configured) as (db, _, _):
                 why = self.blocked(db, job, check)
                 if not why and preview_start:
+                    previous = db.execute("SELECT observed FROM gui_start_checks WHERE scope=? AND booking=?",
+                                          (host.scope, job["booking"])).fetchone()
+                    if type(job.get("issued")) is not int or (previous and type(previous[0]) is not int):
+                        return "cannot verify start: invalid booking time"
                     session = self.session(host, job["actor"])
                     if not session._start_ready(db, job, host.clock()):
                         raise NotReady

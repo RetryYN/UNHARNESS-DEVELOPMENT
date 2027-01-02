@@ -387,6 +387,77 @@ class RuntimeLocks(unittest.TestCase):
             self.assertEqual(self.attempts, [5, 5])
             self.assertFalse(case.launches())
 
+    def test_revocation_and_elapsed_expiry_while_waiting_for_dispatch_entries(self):
+        for entry, change, expected in (
+                (1, "revoke", "authority"),
+                (1, "elapsed", "expired"),
+                (2, "revoke", "authority"),
+                (2, "elapsed", "expired")):
+            with self.subTest(entry=entry, change=change):
+                case = self.ledger_case()
+                case.ctrl.limit(case.t, 1)
+                start_ms = 1_000_000
+                expires_ms = start_ms + 50
+                clock = [start_ms]
+                case.ctrl.grant(case.t, enabled=True, expires=expires_ms)
+                writer = self.open(case.path, isolation_level=None)
+                self.addCleanup(writer.close)
+                state = {"entries": 0, "blocked": 0, "armed": False}
+                if entry == 1:
+                    writer.execute("BEGIN IMMEDIATE")
+                    if change == "revoke":
+                        writer.execute("UPDATE live SET enabled=0")
+                    state["armed"] = True
+
+                open_db = self.open
+
+                class ContendEntry(sqlite3.Connection):
+                    def __exit__(self, *exc):
+                        result = super().__exit__(*exc)
+                        if entry == 2 and state["entries"] == 1 and not state["armed"]:
+                            writer.execute("BEGIN IMMEDIATE")
+                            if change == "revoke":
+                                writer.execute("UPDATE live SET enabled=0")
+                            state["armed"] = True
+                        return result
+
+                    def execute(self, sql, *params):
+                        if sql == "BEGIN IMMEDIATE":
+                            state["entries"] += 1
+                            if state["entries"] == entry and state["armed"]:
+                                try:
+                                    return super().execute(sql, *params)
+                                except sqlite3.OperationalError as error:
+                                    if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                                        state["blocked"] += 1
+                                        if change == "elapsed":
+                                            clock[0] = expires_ms
+                                        writer.commit()
+                                        state["armed"] = False
+                                    raise
+                        return super().execute(sql, *params)
+
+                with (patch.object(rt, "now_ms", side_effect=lambda: clock[0]),
+                      patch.object(rt.sqlite3, "connect", partial(open_db, factory=ContendEntry)),
+                      patch.object(rt, "lock_step", partial(rt.lock_step, short=True)),
+                      patch.object(rt.subprocess, "Popen") as spawn):
+                    self.assertEqual(case.rec.dispatch("op"), {"state": "held", "reason": expected})
+                    spawn.assert_not_called()
+                self.assertEqual((state["blocked"], state["entries"]), (1, entry + 1))
+                self.assertFalse(case.launches())
+                with rt.transaction(case.path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM pending_starts").fetchone()[0], 0)
+                # The unspent budget unit remains available for a new authorized grant.
+                fresh = replace(case.t, operation="next", reservation="lease-2", assignment="worker-2")
+                case.ctrl.register(fresh)
+                case.ctrl.grant(fresh, enabled=True, expires=clock[0] + 60_000)
+                with (patch.object(rt, "now_ms", side_effect=lambda: clock[0]),
+                      patch.dict(rt.COMMANDS, test=("-c", "pass")),
+                      patch.object(rt.subprocess, "Popen", wraps=rt.subprocess.Popen) as spawn):
+                    self.assertEqual(case.rec.dispatch("next")["state"], "finished")
+                    spawn.assert_called_once()
+                self.assertEqual(case.launches(), [("next", "finished", 0)])
+
     def test_unconfirmed_exit_cannot_settle_or_relaunch_during_busy_read(self):
         for alive, code, second in ((True, 0, busy(sqlite3.SQLITE_IOERR)), (False, None, None)):
             case = self.ledger_case()
@@ -875,3 +946,133 @@ class RuntimeLocks(unittest.TestCase):
             self.assertIn(final, results)
             self.assertTrue(all(r == final or r["state"] == "running" for r in results))
             spawn.assert_not_called()
+
+    def test_dispatch_commit_failure_after_launch_keeps_claimed_without_relaunch(self):
+        case = self.ledger_case()
+        open_ = self.open
+        real_popen = rt.subprocess.Popen
+        reader = open_(case.path, isolation_level=None)
+        self.addCleanup(reader.close)
+
+        def connect(path, **kwargs):
+            return open_(path, **{**kwargs, "timeout": 0.025})
+
+        def popen_then_hold_reader(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM live").fetchall()
+            return child
+
+        with (patch.dict(rt.COMMANDS, test=("-c", "pass")),
+              patch.object(rt.sqlite3, "connect", connect),
+              patch.object(rt.subprocess, "Popen", side_effect=popen_then_hold_reader) as spawn):
+            self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
+            reader.rollback()
+            self.assertEqual(case.launches(), [("op", "claimed", None)])
+            self.assertEqual(case.rec._deferred, {})
+            with rt.transaction(case.path) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM pending_starts").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT count(pool) FROM launches").fetchone()[0], 1)
+            self.assertEqual(case.rec.dispatch("op")["state"], "claimed")
+            self.assertEqual(rt.Receiver(case.path, *case.ids).dispatch("op")["state"], "claimed")
+            spawn.assert_called_once()
+
+    def test_record_unused_commit_busy_is_not_deferred(self):
+        case = self.ledger_case()
+        self.block_start_entry(case)
+        open_ = self.open
+        reader = open_(case.path, isolation_level=None)
+        self.addCleanup(reader.close)
+
+        class HoldOnCommit(sqlite3.Connection):
+            def execute(self, sql, *params):
+                result = super().execute(sql, *params)
+                if sql.startswith("UPDATE launches SET state='unused'"):
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT * FROM launches").fetchall()
+                return result
+
+        def connect(path, **kwargs):
+            return open_(path, **{**kwargs, "timeout": 0.025, "factory": HoldOnCommit})
+
+        with (patch.object(rt.sqlite3, "connect", connect),
+              patch.object(rt.subprocess, "Popen") as spawn):
+            self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
+            reader.rollback()
+            self.assertEqual(case.rec._deferred, {})
+            self.assertEqual(case.launches(), [("op", "claimed", None)])
+            self.assertEqual(case.rec.dispatch("op")["state"], "claimed")
+            spawn.assert_not_called()
+
+    def test_record_exit_witness_busy_is_not_deferred(self):
+        from supervised import Watch
+
+        case = self.ledger_case()
+        watch = Watch(case.path, "owner", rt.os.getpid())
+        receiver = rt.Receiver(case.path, *case.ids, witness=watch)
+        with (patch.object(rt.sqlite3, "connect", partial(self.probe, before=Mock(side_effect=busy()))),
+              self.assertRaises(sqlite3.OperationalError)):
+            receiver._record_exit(case.t, 1, 0, "finished")
+        self.assertEqual(receiver._deferred, {})
+
+    def test_record_exit_commit_busy_rolls_back_and_is_not_deferred(self):
+        case = self.ledger_case()
+        self.block_final_entry(case, code=7)
+        open_ = self.open
+        reader = open_(case.path, isolation_level=None)
+        self.addCleanup(reader.close)
+
+        class HoldOnCommit(sqlite3.Connection):
+            def execute(self, sql, *params):
+                result = super().execute(sql, *params)
+                if sql.startswith("UPDATE launches SET state=?,finished=?,code=?"):
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT * FROM launches").fetchall()
+                return result
+
+        def connect(path, **kwargs):
+            return open_(path, **{**kwargs, "timeout": 0.025, "factory": HoldOnCommit})
+
+        with (patch.object(rt.sqlite3, "connect", connect),
+              patch.object(rt.subprocess, "Popen") as spawn):
+            self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
+            reader.rollback()
+            self.assertEqual(case.rec._deferred, {})
+            self.assertEqual(case.launches(), [("op", "running", None)])
+            self.assertEqual(case.rec.dispatch("op")["state"], "running")
+            spawn.assert_not_called()
+
+    def test_watch_permit_commit_busy_rolls_back_waiting_phase(self):
+        import supervised
+
+        case = self.ledger_case()
+        watch = supervised.Watch(case.path, "owner", rt.os.getpid())
+        with rt.transaction(case.path) as db:
+            db.execute("INSERT INTO launches VALUES(?,?,?,?,?,'claimed',NULL,NULL,NULL)",
+                       (*supervised.key(case.t), case.t.pool, case.t.reservation))
+            watch.claim(db, case.t)
+
+        open_ = self.open
+        reader = open_(case.path, isolation_level=None)
+        self.addCleanup(reader.close)
+        real_write = watch.write
+
+        def write_then_hold(db, t, update, *values):
+            real_write(db, t, update, *values)
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM watch_record").fetchall()
+
+        def connect(path, **kwargs):
+            return open_(path, **{**kwargs, "timeout": 0.025})
+
+        with (patch.object(watch, "write", side_effect=write_then_hold),
+              patch.object(rt.sqlite3, "connect", connect)):
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                watch.permit(case.t)
+        self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+        reader.rollback()
+        with rt.transaction(case.path) as db:
+            self.assertEqual(db.execute("SELECT phase FROM watch_record").fetchone()[0], "waiting")
+        watch.permit(case.t)
+        with rt.transaction(case.path) as db:
+            self.assertEqual(db.execute("SELECT phase FROM watch_record").fetchone()[0], "permitted")

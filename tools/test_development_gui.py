@@ -1665,6 +1665,33 @@ class DevelopmentGUI(unittest.TestCase):
     def test_crossing_live_and_request(self):
         self.crossing_live(500)
 
+    def test_live_deadline_deferred_send(self):
+        self.live["expires"] = 500
+        self.save()
+        self.g.host.use_development(self.path)
+        self.g.offer(self.task, brief=self.brief, defer=True)
+        self.g.now = 500
+        with self.assertRaisesRegex(ValueError, "development"):
+            self.g.source.send("A-scope", 1)
+        self.g.now = 499
+        self.g.source.send("A-scope", 1)
+        self.worker.ack(self.worker.listen()[0]["seq"])
+        with self.assertRaises(ValueError):
+            self.worker.start("A-scope", 1, self.task.target, self.brief.question)
+
+    def test_live_deadline_ack_after_connection_expiry(self):
+        self.live["expires"] = 500
+        self.save()
+        self.reserve()
+        seq = self.worker.listen()[0]["seq"]
+        self.g.now = 1000000
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            self.worker.ack(seq)
+        self.g.now = 499
+        self.worker.ack(seq)
+        with self.assertRaises(ValueError):
+            self.worker.start("A-scope", 1, self.task.target, self.brief.question)
+
     def test_live_deadline_survives_reconnect_after_rollback(self):
         self.live["expires"] = 500
         self.save()

@@ -159,7 +159,7 @@ class ProjectReceiver(runtime.Receiver):
                 db.execute("BEGIN")
                 runtime.check_pair(db)
                 receipt = self._receipt(db, operation)
-        except (sqlite3.Error, OSError, TypeError, ValueError, KeyError):
+        except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, RecursionError):
             return "unreadable"
         if receipt is None:
             return "unprocessed"
@@ -184,7 +184,7 @@ class ProjectReceiver(runtime.Receiver):
             return None if receipt.get("target") == current else "stale"
         return "unresolved"
 
-    def dispatch(self, operation):
+    def dispatch(self, operation, *, before_start=None):
         # Screen out tickets for unrelated checks. The common receiver still
         # owns the actual check of permissions, reservations and replay.
         prior = self._read(operation)
@@ -194,10 +194,26 @@ class ProjectReceiver(runtime.Receiver):
                 if resumed is not None:
                     return self.status(operation) if "code" in resumed else resumed
             return prior
+        if before_start is not None:
+            held = before_start()
+            if held is not None:
+                return held
         result = super().dispatch(operation)
         if "code" not in result:
             return result
         return self.status(operation)
+
+
+def _load_json_unique(text):
+    def pairs_hook(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    return json.loads(text, object_pairs_hook=pairs_hook)
 
 
 def _valid_text(value):
@@ -303,13 +319,14 @@ class Repositories:
         receiver = self.receivers.get(repository)
         if receiver is None:
             return dict(ELSEWHERE, repository=repository)
+        before_start = None
         if repository in self.dependencies:
-            if receiver._read(operation) is None:
+            def before_start():
                 unmet = self._unmet_dependencies(repository)
                 if unmet:
-                    return {"state": "held", "reason": "dependency", "repository": repository,
-                            "dependencies": unmet}
-        return dict(receiver.dispatch(operation), repository=repository)
+                    return {"state": "held", "reason": "dependency", "dependencies": unmet}
+                return None
+        return dict(receiver.dispatch(operation, before_start=before_start), repository=repository)
 
     def status(self, repository, operation):
         return self._call(repository, "status", operation)
@@ -322,7 +339,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--repositories"]:
         parser = argparse.ArgumentParser(description=Repositories.__doc__)
         parser.add_argument("--repositories", type=Path, required=True, help="host-owned JSON list")
-        repositories = Repositories(json.loads(parser.parse_args().repositories.read_text(encoding="utf-8")))
+        repositories = Repositories(_load_json_unique(parser.parse_args().repositories.read_text(encoding="utf-8")))
         import mcp_stdio
         mcp_stdio.serve(repositories, specs=Repositories.TOOLS)
         sys.exit()

@@ -673,6 +673,153 @@ class RepositoryDependencies(RepositoryCase):
         res = wire.call("dispatch", repository="gamma", operation="same-op")
         self.assertEqual((res["state"], res["verdict"], res["repository"]), ("finished", "pass", "gamma"))
 
+    def test_transient_downstream_lock_never_bypasses_dependency_check(self):
+        entries = self.with_deps({"beta": [{"repository": "alpha", "operation": "same-op"}]})
+        wire = self.connect(entries)
+        locked, release = threading.Event(), threading.Event()
+
+        def hold_exclusive_lock():
+            with closing(sqlite3.connect(self.entries[1]["db"], isolation_level=None)) as db:
+                db.execute("BEGIN EXCLUSIVE")
+                locked.set()
+                release.wait(4.0)
+                db.execute("ROLLBACK")
+
+        locker = threading.Thread(target=hold_exclusive_lock)
+        locker.start()
+        try:
+            self.assertTrue(locked.wait(10))
+            with patch.object(rt.subprocess, "Popen") as spawn:
+                res = wire.call("dispatch", repository="beta", operation="same-op")
+                spawn.assert_not_called()
+        finally:
+            release.set()
+            locker.join(10)
+        self.assertEqual(res, {"state": "reconcile", "repository": "beta"})
+        self.assertEqual(self.launches("beta"), [])
+        self.assertEqual(self.launches("alpha"), [])
+        # After the lock clears, retrying still holds on unmet dependency without consuming the ID.
+        self.assertEqual(wire.call("dispatch", repository="beta", operation="same-op"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unprocessed"}],
+        })
+        self.assertEqual(self.launches("beta"), [])
+        # Once upstream passes, the same downstream operation ID succeeds.
+        self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op")["verdict"], "pass")
+        down = wire.call("dispatch", repository="beta", operation="same-op")
+        self.assertEqual((down["state"], down["verdict"], down["repository"]), ("finished", "pass", "beta"))
+
+    def test_duplicate_json_key_in_repositories_config_is_rejected(self):
+        (self.root / "bin").mkdir()
+        (self.root / "bin/mcp_stdio.py").write_text("def serve(receiver, specs): pass\n", encoding="utf-8")
+        a, b = self.entries
+        raw_beta = json.dumps(b)[:-1] + (
+            ', "depends_on": [{"repository": "alpha", "operation": "same-op"}], "depends_on": []}'
+        )
+        config = self.root / "dup.json"
+        config.write_text(f"[{json.dumps(a)}, {raw_beta}]", encoding="utf-8")
+        code = ("import runpy, sys; sys.path[:0] = sys.argv[1:3]; program = sys.argv[3]; "
+                "sys.argv = sys.argv[3:]; runpy.run_path(program, run_name='__main__')")
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(self.root / "bin"), str(ROOT / "unharness"),
+                                 str(ROOT / "unharness/mcp_project.py"), "--repositories", str(config)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("duplicate JSON key", result.stderr)
+
+    def test_multiple_dependencies_and_unmet_edge_states_hold(self):
+        self.add("gamma")
+        self.issue("gamma")
+        entries = self.with_deps({
+            "gamma": [
+                {"repository": "alpha", "operation": "same-op"},
+                {"repository": "beta", "operation": "same-op"},
+            ],
+        })
+        wire = self.connect(entries)
+        # Passing only the first dependency must still hold on the second.
+        self.assertEqual(wire.call("dispatch", repository="alpha", operation="same-op")["verdict"], "pass")
+        with patch.object(rt.subprocess, "Popen") as spawn:
+            held = wire.call("dispatch", repository="gamma", operation="same-op")
+            spawn.assert_not_called()
+        self.assertEqual(held, {
+            "state": "held", "reason": "dependency", "repository": "gamma",
+            "dependencies": [{"repository": "beta", "operation": "same-op", "state": "unprocessed"}],
+        })
+        # Passing both allows gamma to proceed.
+        self.assertEqual(wire.call("dispatch", repository="beta", operation="same-op")["verdict"], "pass")
+        res = wire.call("dispatch", repository="gamma", operation="same-op")
+        self.assertEqual((res["state"], res["verdict"], res["repository"]), ("finished", "pass", "gamma"))
+
+        # Upstream finished with verdict=="unverified" on current input must hold as unresolved.
+        self.issue("alpha", "unverified-op", run="r-unv")
+        self.issue("beta", "wait-unv", run="r-unv")
+        popen = subprocess.Popen
+        registered = (self.root / "alpha/manifest.json").read_bytes()
+
+        def replaced(*args, **options):
+            self.write("alpha", b"[]")
+            child = popen(*args, **options)
+            child.wait(30)
+            self.write("alpha", registered)
+            return child
+
+        wire_unv = self.connect(self.with_deps({"beta": [{"repository": "alpha", "operation": "unverified-op"}]}))
+        with patch.object(rt.subprocess, "Popen", replaced):
+            up = wire_unv.call("dispatch", repository="alpha", operation="unverified-op")
+        self.assertEqual((up["state"], up["verdict"]), ("finished", "unverified"))
+        self.assertEqual(wire_unv.call("dispatch", repository="beta", operation="wait-unv"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "unverified-op", "state": "unresolved"}],
+        })
+
+        # Upstream reconcile (corrupted launch record) and held (missing repository binding) must hold as unreadable.
+        self.issue("beta", "wait-edge", run="r-edge")
+        wire_same = self.connect(self.with_deps({"beta": [{"repository": "alpha", "operation": "same-op"}]}))
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("UPDATE launches SET code=NULL WHERE op='same-op'")
+        self.assertEqual(wire_same.call("dispatch", repository="beta", operation="wait-edge"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unreadable"}],
+        })
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("UPDATE launches SET code=0 WHERE op='same-op'")
+            db.execute("DELETE FROM repository_bindings")
+        self.assertEqual(wire_same.call("dispatch", repository="beta", operation="wait-edge"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unreadable"}],
+        })
+        mcp_project.bind_repository(self.entries[0]["db"], "client", "harness", "alpha", self.entries[0]["directory"])
+
+        # Upstream paired supervision ledger check (watch_pair without matching .watch file) must hold as unreadable.
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("CREATE TABLE watch_pair (id TEXT NOT NULL)")
+            db.execute("INSERT INTO watch_pair VALUES ('rev-1')")
+        self.assertEqual(wire_same.call("dispatch", repository="beta", operation="wait-edge"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unreadable"}],
+        })
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("DROP TABLE watch_pair")
+
+        # Deeply nested upstream ticket triggers RecursionError and must hold as unreadable, not crash.
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            orig_ticket = db.execute("SELECT ticket FROM tasks WHERE op='same-op'").fetchone()[0]
+            db.execute("UPDATE tasks SET ticket=? WHERE op='same-op'", ("[" * 5000,))
+        self.assertEqual(wire_same.call("dispatch", repository="beta", operation="wait-edge"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unreadable"}],
+        })
+        with closing(sqlite3.connect(self.entries[0]["db"])) as db, db:
+            db.execute("UPDATE tasks SET ticket=? WHERE op='same-op'", (orig_ticket,))
+
+        # Corrupted upstream SQLite file (read exception inside connect/query) must hold as unreadable.
+        (self.root / "alpha.db").write_bytes(b"not a sqlite database")
+        self.assertEqual(wire_same.call("dispatch", repository="beta", operation="wait-edge"), {
+            "state": "held", "reason": "dependency", "repository": "beta",
+            "dependencies": [{"repository": "alpha", "operation": "same-op", "state": "unreadable"}],
+        })
+        self.assertEqual(self.launches("beta"), [("same-op", "finished", 0)])
+
 
 class DependencyBackwardCompatibility(RepositoryCase):
     """Existing properties fixed for configurations without depends_on."""
@@ -683,15 +830,22 @@ class DependencyBackwardCompatibility(RepositoryCase):
         alpha = repositories.receivers["alpha"]
         beta = repositories.receivers["beta"]
         before_alpha = (self.root / "alpha.db").read_bytes()
-        with (patch.object(alpha, "_read", wraps=alpha._read) as alpha_read,
-              patch.object(alpha, "_dependency_state", wraps=alpha._dependency_state) as alpha_dep,
+        opened = []
+        real_connect = sqlite3.connect
+
+        def track_connect(database, *args, **kwargs):
+            opened.append(str(database))
+            return real_connect(database, *args, **kwargs)
+
+        with (patch.object(sqlite3, "connect", side_effect=track_connect),
+              patch.object(alpha, "_read", wraps=alpha._read) as alpha_read,
               patch.object(beta, "_read", wraps=beta._read) as beta_read):
             result = wire.call("dispatch", repository="beta", operation="same-op")
         self.assertEqual((result["state"], result["verdict"], result["repository"]), ("finished", "pass", "beta"))
         self.assertEqual(set(result), {"state", "started", "finished", "code", "target", "verdict",
                                        "evidence", "unverified", "usage", "repository"})
         alpha_read.assert_not_called()
-        alpha_dep.assert_not_called()
+        self.assertFalse(any("alpha.db" in path for path in opened), opened)
         # Only the two reads inside ProjectReceiver.dispatch (pre-check + final status); no extra read.
         self.assertEqual(beta_read.call_count, 2)
         self.assertEqual((self.root / "alpha.db").read_bytes(), before_alpha)

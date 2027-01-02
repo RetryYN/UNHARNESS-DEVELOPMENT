@@ -967,7 +967,8 @@ class WorkerDispatch(unittest.TestCase):
                 latest = dict(job, phase="started") | changed
                 db.execute("UPDATE gui_jobs SET generation=?, data=? WHERE operation=?",
                            (latest["generation"], json.dumps(latest), OP))
-                self.assertIn("restore it", dispatch.blocked(db, job, check))
+                expected = "already submitted" if "phase" in changed else "restore it"
+                self.assertIn(expected, dispatch.blocked(db, job, check))
 
             db.execute("DROP TRIGGER IF EXISTS gui_delegation_receipt")
             for raw in (None, "[" * 200000, "1" * 5000):
@@ -994,6 +995,28 @@ class WorkerDispatch(unittest.TestCase):
                 self.assertEqual(rows[0], baseline[0])
                 self.assertEqual(rows[1]["operation"], OP)
                 self.assertIn("cannot verify", rows[1]["next"])
+
+    def test_status_names_broken_peer_during_work_and_submission(self):
+        run = self.begin()
+        dispatch = wd.Dispatch(self.host)
+        for phase in ("started", "submitted"):
+            if phase == "submitted":
+                head = self.commit()
+                with patch.object(wd.Supervisor, "confirm", side_effect=OSError("interrupted")):
+                    self.refused("interrupted", *self.reply("result", self.done(run, head), "m-result"))
+            with dispatch._tx() as (db, host, _):
+                other = dict(wd._load(db, host.scope, OP), operation="other")
+            for raw in ("{", json.dumps(dict(other, phase="unknown")), json.dumps(dict(other, brief=None))):
+                with dispatch._tx() as (db, host, _):
+                    db.execute("INSERT INTO gui_jobs VALUES (?, 'other', 1, 'other-booking', ?)", (host.scope, raw))
+                try:
+                    row = next(r for r in dispatch.status() if r["operation"] == OP)
+                    self.assertEqual(row["phase"], phase)
+                    self.assertIn("other generation 1", row["next"])
+                    self.assertNotIn("stop the work", row["next"])
+                finally:
+                    with dispatch._tx() as (db, _, _):
+                        db.execute("DELETE FROM gui_jobs WHERE operation='other'")
 
     def test_status_continues_after_invalid_json(self):
         self.send()

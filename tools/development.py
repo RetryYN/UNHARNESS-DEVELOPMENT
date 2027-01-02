@@ -462,6 +462,25 @@ def mandate_done_overlay(host, db, control, *, policy_path=None, catalog=None, d
     return dict(board, tasks=new_tasks) if changed else board
 
 
+def assignments(host, db):
+    rows = db.execute("SELECT operation,generation,data FROM gui_jobs WHERE scope=? ORDER BY rowid", (host.scope,))
+    for operation, generation, raw in rows:
+        # A missing phase can hide an occupied worker. Identify the row without trusting its payload.
+        label = f"assignment {operation} generation {generation}"
+        try:
+            job = json.loads(raw)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ValueError(f"{label}: invalid JSON") from exc
+        require(isinstance(job, dict), f"{label}: invalid assignment")
+        brief = job.get("brief")
+        require(isinstance(brief, dict), f"{label}: invalid brief")
+        require(text(brief.get("request")), f"{label}: invalid brief.request")
+        phase = job.get("phase")
+        require(text(phase) and phase in ACTIVE | {"received", "stopped", "expired", "transferred"},
+                f"{label}: invalid phase")
+        yield label, job
+
+
 def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=None, project_done=True):
     """Project host-confirmed GUI receipts without letting workers advance their own steps."""
     path = host.development_path()
@@ -508,26 +527,13 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=
             data["live"][key] = dict(live if isinstance(live, dict) else {}, invalid_reason=str(exc))
     for key in data["_faults"].keys() & data["live"].keys():
         data["live"][key].setdefault("invalid_reason", data["_faults"][key])
-    rows = db.execute("SELECT operation,generation,data FROM gui_jobs WHERE scope=? ORDER BY rowid", (host.scope,))
     data["_origins"] = [(sha, json.loads(writers)) for sha, writers in db.execute(
         "SELECT sha,writers FROM gui_origins WHERE scope=? ORDER BY rowid", (host.scope,))]
     # A returned build can be received again under a different operation with the same Git head.
     data["_accepted_builds"] = {}
     data["_jobs"] = []
-    for operation, generation, raw in rows:
-        # A missing phase can hide an occupied worker. Identify the row without trusting its payload.
-        label = f"assignment {operation} generation {generation}"
-        try:
-            job = json.loads(raw)
-        except (ValueError, TypeError, RecursionError) as exc:
-            raise ValueError(f"{label}: invalid JSON") from exc
-        require(isinstance(job, dict), f"{label}: invalid assignment")
-        brief = job.get("brief")
-        require(isinstance(brief, dict), f"{label}: invalid brief")
-        require(text(brief.get("request")), f"{label}: invalid brief.request")
-        phase = job.get("phase")
-        require(text(phase) and phase in ACTIVE | {"received", "stopped", "expired", "transferred"},
-                f"{label}: invalid phase")
+    for label, job in assignments(host, db):
+        brief = job["brief"]
         data["_jobs"].append(job)
         live = data["live"].get(brief["request"])
         if not text(brief.get("scope")):

@@ -338,6 +338,8 @@ class Dispatch:
                     snap = live["snapshot"]
                     current = live["enabled"] is True and snap["run"] == brief["scope"]
                 except dev.INVALID as exc:
+                    if str(exc).startswith("assignment "):
+                        raise
                     raise ValueError("invalid live request") from exc
                 dev.require(current and type(expires) is int, "changed live request")
                 now = host.clock()
@@ -365,22 +367,25 @@ class Dispatch:
             return f"{'missing seat' if isinstance(exc, KeyError) else exc}: {actor}"
         return None
 
-    def blocked(self, db, job, check):
+    def blocked(self, db, job, check, *, preview=True):
         """Permit, connection of both ends and request, in one transaction with the record that follows."""
         why = self._precheck(db, job)
         if why:
             return why
-        if job["phase"] in ("offered", "acknowledged"):
+        if preview and job["phase"] in ("offered", "acknowledged"):
             try:
                 latest = _load(db, self._scope, job["operation"], job["generation"])
             except ValueError:
                 return "cannot verify assignment: ask the supervisor to restore it or reconcile the generation"
+            if latest.get("phase") in ("submitted", "confirmed", "received"):
+                return "already submitted: run status again"
             if latest.get("phase") == "started":
                 return "already started: run status again"
         try:
             check(db, deepcopy(job))
         except ValueError as exc:
-            if str(exc).startswith("reconcile development assignment: assignment "):
+            reason = str(exc).removeprefix("reconcile development assignment: ")
+            if reason.startswith("assignment ") and " generation " in reason:
                 return f"held: ask the supervisor to reconcile the named assignment ({exc})"
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
@@ -391,7 +396,7 @@ class Dispatch:
         dev.require(why is None, why)
         check = self.observe(job)
         with self._tx() as (db, _, _):
-            why = self.blocked(db, job, check)
+            why = self.blocked(db, job, check, preview=False)
         dev.require(why is None, why)
 
     def verify(self, job):
@@ -594,7 +599,7 @@ class Dispatch:
         with self._tx() as (db, _, _):
             job = _load(db, self._scope, operation)
             dev.require(job["generation"] == generation and self.part(job) == part, "send target changed")
-            why = self.blocked(db, job, check)
+            why = self.blocked(db, job, check, preview=False)
             dev.require(why is None, why)
             sends = self.sends(db, job, part)
             dev.require(part + " sent" not in sends, "already sent")

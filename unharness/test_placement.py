@@ -891,3 +891,91 @@ class Placement(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)
         self.assertEqual(self.db.balance(WEEK, 11).unreflected, 0)
         self.assertEqual(self.book(TASK, option())["state"], "reserved")
+
+    def test_place_clock_callable_rechecks_expiry_after_lock_wait(self):
+        from functools import partial
+        from unittest.mock import patch
+        import runtime as rt
+
+        for case, after_wait, expected_state, expected_reason in (
+                ("expired", 12, "waiting", "permission"),
+                ("within_limit", 11, "reserved", None)):
+            with self.subTest(case=case):
+                d = TemporaryDirectory()
+                self.addCleanup(d.cleanup)
+                path = Path(d.name) / "ledger.sqlite"
+                ledger = Ledger(path)
+                ledger.configure(WEEK, Policy(protect=True, review=10))
+                ledger.observe(WEEK, Reading(1, 650, 35))
+                approved_until = 11 if case == "expired" else 12
+                opt = replace(option(n=3), approved_until=approved_until)
+
+                writer = sqlite3.connect(path, isolation_level=None)
+                self.addCleanup(writer.close)
+                writer.execute("BEGIN IMMEDIATE")
+
+                now = [10]
+                released = {"done": False}
+                reads = []
+                open_db = sqlite3.connect
+
+                def clock():
+                    reads.append((released["done"], now[0]))
+                    return now[0]
+
+                class ReleaseOnBusy(sqlite3.Connection):
+                    def execute(self, sql, *params):
+                        if sql == "BEGIN IMMEDIATE" and not released["done"]:
+                            try:
+                                return super().execute(sql, *params)
+                            except sqlite3.OperationalError as error:
+                                if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                                    now[0] = after_wait
+                                    released["done"] = True
+                                    writer.rollback()
+                                raise
+                        return super().execute(sql, *params)
+
+                with (patch.object(rt.sqlite3, "connect", partial(open_db, factory=ReleaseOnBusy)),
+                      patch.object(rt, "lock_step", partial(rt.lock_step, short=True))):
+                    out = place(ledger, TASK, [opt], clock, reserve=True)
+
+                self.assertTrue(released["done"])
+                self.assertEqual(reads, [(True, after_wait)])
+                self.assertEqual(out["state"], expected_state)
+                with transaction(path) as db:
+                    if expected_state == "waiting":
+                        self.assertEqual(out["reasons"][opt.route.key()], expected_reason)
+                        self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 0)
+                        self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)
+                    else:
+                        self.assertEqual([row[0] for row in db.execute("SELECT booked FROM placements").fetchall()],
+                                         [after_wait])
+                        self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 1)
+                if expected_state == "reserved":
+                    replay = place(ledger, TASK, [opt], lambda: 15, reserve=True)
+                    self.assertEqual(replay, dict(state="existing", route=opt.route.key(), receipt="unconfirmed"))
+                    with transaction(path) as db:
+                        self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 1)
+                        self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 1)
+
+    def test_place_clock_callable_backward_clock_and_invalid_values(self):
+        # Backward clock cannot bypass an explicit provider denial and matches integer now.
+        self.db.observe(WEEK, Reading(20, 650, 35, blocked=True))
+        expected = place(self.db, TASK, [option()], 10, reserve=True)
+        out = place(self.db, TASK, [option()], lambda: 10, reserve=True)
+        self.assertEqual(out, expected)
+        self.assertEqual(out["state"], "waiting")
+        self.assertTrue(self.db.balance(WEEK, 10).refused)
+        with transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)
+
+        # Invalid clock outputs are rejected without leaving a reservation or portion.
+        self.db.observe(WEEK, Reading(25, 650, 35))
+        for bad in (None, True, False, -1, "10", 10.5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                place(self.db, TASK, [option()], lambda v=bad: v, reserve=True)
+        with transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)

@@ -600,6 +600,11 @@ class Supervisor:
 
     def holds(self):
         """Host diagnostics only. Leave unverified work out of mail without losing its reason."""
+        result, changed = self._holds(check_extension=True)
+        # Repeat at most once, outside the write transaction, so Git checks stay outside it.
+        return self._holds(check_extension=False)[0] if changed else result
+
+    def _holds(self, *, check_extension):
         data, states, unjudged, processes = None, {}, None, {}
         if self._control:
             from development import INVALID, judge
@@ -629,7 +634,19 @@ class Supervisor:
                     reason = f"unchecked: {type(exc).__name__}, reconcile the host's check with the saved assignment"
                 if reason:
                     result.append(dict(operation=op, generation=gen, reason=reason))
-            return result
+            if check_extension and data and any(r["reason"] == "dead: request expired" for r in result):
+                from development import read
+                try:
+                    live = read(self.development_path())["live"]
+                    for row in result:
+                        if row["reason"] == "dead: request expired":
+                            job = _load(db, self.scope, row["operation"], row["generation"])
+                            key = job["brief"]["request"]
+                            if live[key]["expires"] != data["live"][key]["expires"]:
+                                return result, True
+                except INVALID:
+                    return result, True
+            return result, False
 
     def expire(self, operation, generation, *, unused_proof):
         """Host only. A deadline hides a request but is not evidence of zero external use."""
@@ -698,7 +715,10 @@ class Supervisor:
             if closed:
                 # A result that can no longer count must not keep its worker. Keep the reason.
                 _expect(state == "dead", f"unrelated stop, {state}: {why}")
-                _expect(revision(current(self, db)) == revision(data), "changed assignment, retry the stop")
+                # Compare at one projection time. The stop itself uses the current deadline above.
+                projection_at = data.pop("_projection_at", None)
+                fresh = current(self, db, clock=None if projection_at is None else lambda: projection_at)
+                _expect(revision(fresh) == revision(data), "changed assignment, retry the stop")
                 open_run = checkpoint == target
             _expect((open_run or job["phase"] == "stopped")
                     and job["target"] == target and job.get("run") == ref(run)
@@ -1081,8 +1101,7 @@ class Session:
                 scope = self.host.scope
                 if seq is not None:
                     row = db.execute("""SELECT operation,generation FROM gui_mail
-                        WHERE scope=? AND seq=? AND recipient=? AND kind='request'
-                        AND acknowledged IS NULL""", (scope, seq, self.peer.actor)).fetchone()
+                        WHERE scope=? AND seq=? AND recipient=? AND kind='request'""", (scope, seq, self.peer.actor)).fetchone()
                     if not row:
                         raise
                     operation, generation = row
@@ -1091,9 +1110,9 @@ class Session:
                 except ValueError:
                     raise error
                 if seq is None:
-                    if job["phase"] != "prepared" or job["source"] != self.peer.actor:
+                    if job["phase"] not in _UNSTARTED or job["source"] != self.peer.actor:
                         raise
-                elif (job["phase"] != "offered" or job["actor"] != self.peer.actor
+                elif (job["phase"] not in ("offered", "acknowledged") or job["actor"] != self.peer.actor
                       or job["epoch"] != self.peer.epoch):
                     raise
                 if latest >= self._deadline(job):

@@ -5,8 +5,11 @@ import re
 import subprocess
 import sys
 import unittest
+from collections import UserDict, UserList
 from pathlib import Path
+from types import MappingProxyType
 
+import flow_diagnosis
 from diagnosis import diagnose
 from flow_diagnosis import report
 
@@ -89,6 +92,135 @@ BASELINE_CHANGES = {
 CHANGE_FIELDS = ("link_mb_s", "receiver_mb_s", "sender_peak_mb", "receiver_peak_mb",
                  "sender_drop_mb", "receiver_drop_mb", "delivered_mb", "dropped_mb",
                  "pending_mb", "peak_mb", "max_delivered_wait_s")
+
+
+AT43_EFFECTS = ("sender_drop_mb", "receiver_drop_mb", "sender_peak_mb", "receiver_peak_mb",
+                "dropped_mb", "delivered_mb")
+HELD = dict.fromkeys(AT43_EFFECTS, "hold:missing")
+
+
+class At43Comparison(unittest.TestCase):
+    def setUp(self):
+        # Rerun under the current conditions. Nothing is converted from a stored legacy result.
+        self.plans = report()["changes"]["both"]
+
+    def record(self, plan, **observed):
+        values = self.plans[plan]
+        return {"acceptance": "AT-43",
+                "conditions": {"demand_mb_per_second": [2, 2, 2, 2, 0, 0], "buffer_mb_per_queue": 2,
+                               "link_mb_s": values["link_mb_s"], "receiver_mb_s": values["receiver_mb_s"]},
+                "observed": {**{k: values[k] for k in AT43_EFFECTS}, **observed}}
+
+    def compare(self, before, after):
+        return flow_diagnosis.compare_at43(before, after)
+
+    def expect(self, *states):
+        return dict(zip(AT43_EFFECTS, states))
+
+    def test_rerun_under_current_conditions_is_compared(self):
+        same, up, down = "unchanged", "improved", "worsened"
+        for plan, expected in {"none": (same,) * 6, "rollback": (same,) * 6,
+                               "link": (up, down, up, down, same, same),
+                               "receiver": (same,) * 6,
+                               "both": (up, same, up, same, up, up)}.items():
+            with self.subTest(plan=plan):
+                self.assertEqual(self.compare(self.record("none"), self.record(plan)), self.expect(*expected))
+        # Provenance may stay on a record that was rerun.
+        rerun = {**self.record("both"), "derived_from": "F-017/AT-22"}
+        self.assertEqual(self.compare(self.record("none"), rerun)["dropped_mb"], "improved")
+
+    def test_missing_section_is_held_on_either_side_and_zero_is_not_missing(self):
+        complete = self.compare(self.record("none"), self.record("link"))
+        for field in AT43_EFFECTS:
+            lost = {field: None}
+            for sides in ((lost, {}), ({}, lost), (lost, lost)):
+                with self.subTest(field=field, sides=sides):
+                    result = self.compare(self.record("none", **sides[0]), self.record("link", **sides[1]))
+                    self.assertEqual(result, {**complete, field: "hold:missing"})
+        absent = self.record("link")
+        del absent["observed"]["receiver_drop_mb"]
+        self.assertEqual(self.compare(self.record("none"), absent)["receiver_drop_mb"], "hold:missing")
+        zero = self.compare(self.record("none", sender_drop_mb=0), self.record("link", sender_drop_mb=0))
+        self.assertEqual(zero["sender_drop_mb"], "unchanged")
+
+    def test_unexecuted_record_is_held(self):
+        good = self.record("none"), self.record("both")
+        for empty in (None, {}, {**good[1], "observed": None}, {**good[1], "observed": {}}):
+            for pair in ((good[0], empty), (empty, good[1]), (empty, empty)):
+                with self.subTest(pair=pair):
+                    self.assertEqual(self.compare(*pair), HELD)
+
+    def test_condition_of_another_type_or_size_is_held(self):
+        pair = [self.record("none"), self.record("both")]
+        demand = pair[0]["conditions"]["demand_mb_per_second"]
+        # repr() refuses an integer this large, and hides the type of a UserList.
+        scalars = [2.0, 1.0, True, "2", [2], {}, 0, -2, 10 ** 4300]
+        cases = [(key, value) for key in ("buffer_mb_per_queue", "link_mb_s", "receiver_mb_s") for value in scalars]
+        cases += [("demand_mb_per_second", value) for value in (
+            [*map(float, demand)], [*demand[:4], False, False], [*demand[:3], 2.0, 0, 0], tuple(demand),
+            UserList(demand), "222200", [*demand, 0], demand[:-1], [], [*demand[:5], 10 ** 4300], 10 ** 4300)]
+        for key, value in cases:
+            for side in (0, 1):
+                changed = [*pair]
+                changed[side] = {**pair[side], "conditions": {**pair[side]["conditions"], key: value}}
+                # Name the type only: a subtest prints its parameters, and this value may be too large.
+                with self.subTest(key=key, side=side, type=type(value).__name__):
+                    self.assertEqual(self.compare(*changed), HELD)
+
+    def test_any_mapping_is_read_like_a_dict(self):
+        before, after = self.record("none"), self.record("both")
+        expected = self.compare(before, after)
+        self.assertEqual(expected["dropped_mb"], "improved")
+        for wrap in (UserDict, MappingProxyType):
+            for wrapped in (wrap(after), {**after, "conditions": wrap(after["conditions"])},
+                            {**after, "observed": wrap(after["observed"])}):
+                with self.subTest(wrap=wrap.__name__):
+                    self.assertEqual(self.compare(before, wrapped), expected)
+
+    def test_damaged_value_holds_only_its_effect(self):
+        complete = self.compare(self.record("none"), self.record("both"))
+        for field in AT43_EFFECTS:
+            for value in ("0", "", [0], {}, True, False, float("nan"), float("inf"), float("-inf"), -1):
+                for sides in (({field: value}, {}), ({}, {field: value}), ({field: value},) * 2):
+                    with self.subTest(field=field, value=value, sides=sides):
+                        result = self.compare(self.record("none", **sides[0]), self.record("both", **sides[1]))
+                        self.assertEqual(result, {**complete, field: "hold:missing"})
+        # An integer beyond the float range is still a finite number and must not overflow.
+        for size in (400, 4300):
+            huge = self.compare(self.record("none"), self.record("both", dropped_mb=10 ** size))
+            self.assertEqual(huge["dropped_mb"], "worsened")
+
+    def test_damaged_container_is_held(self):
+        before, after = self.record("none"), self.record("both")
+        for damaged in ([1], "x", 1, True):
+            for broken in (damaged, {**after, "conditions": damaged}, {**after, "observed": damaged}):
+                for pair in ((before, broken), (broken, after)):
+                    with self.subTest(pair=pair):
+                        self.assertEqual(self.compare(*pair), HELD)
+
+    def test_legacy_result_is_held_even_after_its_id_is_converted(self):
+        before, after = self.record("none"), self.record("both")
+        for label in ("AT-22", "F-017", "AT-41", None):
+            for pair in (({**before, "acceptance": label}, after), (before, {**after, "acceptance": label})):
+                with self.subTest(label=label, pair=pair):
+                    self.assertEqual(self.compare(*pair), HELD)
+        legacy = [{"acceptance": "AT-22", "observed": r["observed"]} for r in (before, after)]
+        self.assertEqual(self.compare(*legacy), HELD)
+        self.assertEqual(self.compare(*({**r, "acceptance": "AT-43"} for r in legacy)), HELD)
+
+    def test_missing_or_different_conditions_are_held(self):
+        before, after = self.record("none"), self.record("both")
+        changes = {"demand_mb_per_second": [2, 2, 2, 0, 0, 0], "buffer_mb_per_queue": 3,
+                   "link_mb_s": 3, "receiver_mb_s": 3}
+        for key, other in changes.items():
+            for value in (None, other):
+                for side in (0, 1):
+                    pair = [before, after]
+                    pair[side] = {**pair[side], "conditions": {**pair[side]["conditions"], key: value}}
+                    with self.subTest(key=key, value=value, side=side):
+                        self.assertEqual(self.compare(*pair), HELD)
+        # AT-43 starts from 1 MB/s on both sections.
+        self.assertEqual(self.compare(self.record("link"), after), HELD)
 
 
 class FlowDiagnosis(unittest.TestCase):

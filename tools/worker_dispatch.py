@@ -324,9 +324,10 @@ class Dispatch:
         def check(db, job):
             dev.require(why is None, why)
             if job["phase"] in dev.ACTIVE and "started" in job:
+                dev.require(job.get("purpose") == "work", "only work purpose is supported")
                 # Git stays outside the transaction. Re-check persisted request state under the lock.
                 try:
-                    data = dev.current(host, db)
+                    data = dev.current(host, db, project_done=False)
                     brief = job["brief"]
                     key, step = brief["request"], job.get("process_step")
                     live = data["live"][key]
@@ -340,20 +341,8 @@ class Dispatch:
                 dev.require(now < expires, "request expired")
                 holds = snap.get("holds")
                 dev.require(not isinstance(holds, dict) or step not in holds, "request held")
-                if job["purpose"] != "review":
-                    state, reason = dev.verdict(data, job, now)
-                    dev.require(state == "usable", reason)
-                else:
-                    # Review independence needs Git, which stays outside the transaction.
-                    order = data["orders"][key]
-                    known = dict(dev.identity(dev.validate(data["board"])[key], order), target=order["target"])
-                    for name in ("plan", "run", "target"):
-                        dev.require(snap[name] == known[name], f"snapshot.{name} is not {known[name]}")
-                    places = [(k, s) for k, r in data["live"].items() if isinstance(r.get("grants"), dict)
-                              for s, g in r["grants"].items()
-                              if isinstance(g, dict) and g.get("operation") == job["operation"]]
-                    dev.require(any(k == key and step in (None, s) for k, s in places), "grant removed or replaced")
-                    dev.require(len(places) == 1, "restore its only grant")
+                state, reason = dev.verdict(data, job, now)
+                dev.require(state == "usable", reason)
 
         return check
 

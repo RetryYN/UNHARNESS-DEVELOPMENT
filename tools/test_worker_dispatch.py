@@ -505,12 +505,22 @@ class WorkerDispatch(unittest.TestCase):
         # (1) started
         started_job = dispatch.job(OP)
         check_unchanged_no_git(started_job)
+        # Holding a different step must not block an active build.
+        other_step = next(s for s in booked_control["live"]["A"]["snapshot"]["covered"] if s != "build")
+        with self.subTest(phase="started", case="other_step_hold"):
+            write_control(lambda d: d["live"]["A"]["snapshot"].update(holds={other_step: "security"}))
+            check = dispatch.observe(started_job)
+            with dispatch._tx() as (db, _, _):
+                self.assertIsNone(dispatch.blocked(db, started_job, check))
         for label, mut, expected in mutations:
             check_phase(started_job, label, mut, expected)
+        # Non-build purposes are rejected with a clear reason and never leak raw exceptions.
         review_job = dict(started_job, purpose="review")
-        check_unchanged_no_git(review_job)
-        check_phase(review_job, "grant_removed", lambda d: d["live"]["A"]["grants"].pop("build"),
-                    "grant removed or replaced")
+        check_phase(review_job, "review_purpose", lambda d: None, "only work purpose is supported")
+        check_phase(review_job, "review_missing_order", lambda d: d["orders"].pop("A"),
+                    "only work purpose is supported")
+        check_phase(review_job, "review_null_tasks", lambda d: d["board"].update(tasks=None),
+                    "only work purpose is supported")
 
         # (2) submitted
         write_control(lambda d: None)
@@ -535,7 +545,55 @@ class WorkerDispatch(unittest.TestCase):
         write_control(lambda d: None)
         self.assertEqual(self.ok(*self.reply("result", self.done(run, head), "m-sub"))["phase"], "received")
 
-    def test_reserve_reloads_non_mandate_config_after_grant_lock(self):
+    def test_blocked_does_not_invoke_git_with_mandate_done_row(self):
+        self.begin()
+        control = json.loads(self.control.read_text(encoding="utf-8"))
+        task_b, order_b, live_b = cases.case("B", self.repo.root, self.repo.base)
+        task_b["owners"] = ["dev"]
+        task_b["feature"] = "F-009"
+        for grant in live_b["grants"].values():
+            grant["workers"] = ["dev"]
+        identity_b = wd.dev.identity(task_b, order_b)
+        live_b["snapshot"].update(plan=identity_b["plan"], run=identity_b["run"],
+                                  covered=identity_b["steps"], origin_ms=self.now - 100_000)
+        live_b["expires"] = self.now + 3_600_000
+        control["board"]["tasks"].append(task_b)
+        control["orders"]["B"] = order_b
+        control["live"]["B"] = live_b
+        cases.receipts(control, *identity_b["steps"], key="B")
+        self.write("control.json", control)
+
+        mandate = dict(step="build", features=["F-009"],
+                       targets=[wd.dev.target(order_b, live_b)], question="q1",
+                       expires=self.now + 1_800_000, max_operations=1,
+                       worker="dev", reviewer="check", contributors=[], revoked=False)
+        config = deepcopy(self.config)
+        config["mandates"] = {"m1": mandate}
+        self.write("host.json", config)
+
+        # Normal reserve populates gui_mandate_done for completed request B while its board task stays open.
+        self.ok("reserve")
+        dispatch = wd.Dispatch(self.host)
+        with wd.transaction(dispatch._ledger_path) as db:
+            done_rows = [tuple(r) for r in db.execute(
+                "SELECT request, run FROM gui_mandate_done WHERE scope=?", (dispatch._scope,)
+            ).fetchall()]
+        self.assertIn(("B", identity_b["run"]), done_rows)
+
+        started_job = dispatch.job(OP)
+        check = dispatch.observe(started_job)
+
+        def guarded_check(db, current_job):
+            with patch.object(subprocess, "Popen", side_effect=AssertionError("git in transaction")), \
+                    patch.object(subprocess, "run", side_effect=AssertionError("git in transaction")), \
+                    patch.object(subprocess, "check_output", side_effect=AssertionError("git in transaction")), \
+                    patch.object(wd.dev, "git_options", side_effect=AssertionError("git in transaction")):
+                return check(db, current_job)
+
+        with dispatch._tx() as (db, _, _):
+            self.assertIsNone(dispatch.blocked(db, started_job, guarded_check))
+
+    def _run_mandate_reserve_with_lock_hook(self, mutate_config):
         import runtime
 
         mandate = dict(step="build", features=["F-009"], targets=[self.repo.base], question="q1",
@@ -556,32 +614,65 @@ class WorkerDispatch(unittest.TestCase):
         self.write("control.json", control)
         self.write("host.json", config)
         original_lock = runtime.lock_step
-        changed = False
+        original_valid = wd.ds._valid_mandates
+        in_mandates = False
+        hooked = False
+
+        def track_mandates(*args, **kwargs):
+            nonlocal in_mandates
+            in_mandates = True
+            return original_valid(*args, **kwargs)
 
         def acquire(db, *args, **kwargs):
-            nonlocal changed
+            nonlocal hooked
             result = original_lock(db, *args, **kwargs)
-            if permit_candidate.called and not changed:
-                changed = True
-                current = json.loads(self.host.read_text(encoding="utf-8"))
-                current["seats"]["dev"]["model"] = "other-model"
-                self.write("host.json", current)
+            if in_mandates and not hooked:
+                hooked = True
+                if mutate_config is not None:
+                    current = json.loads(self.host.read_text(encoding="utf-8"))
+                    updated = mutate_config(current)
+                    self.host.write_text(json.dumps(updated), encoding="utf-8")
             return result
 
-        with patch.object(wd.ds, "Permit", wraps=wd.ds.Permit) as permit_candidate, \
+        with patch.object(wd.ds, "_valid_mandates", side_effect=track_mandates), \
                 patch.object(runtime, "lock_step", acquire):
             result = self.ok("reserve")
-        self.assertTrue(changed, result)
-        self.assertEqual(result["assigned"], {})
+        self.assertTrue(hooked, result)
         dispatch = wd.Dispatch(self.host)
         with wd.transaction(dispatch._ledger_path) as db:
             exists = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
             ).fetchone()
-            rows = db.execute(
+            rows = [tuple(r) for r in db.execute(
                 "SELECT request FROM gui_mandate_grants WHERE scope=?", (dispatch._scope,)
-            ).fetchall() if exists else []
+            ).fetchall()] if exists else []
+        return result, rows
+
+    def test_reserve_reloads_non_mandate_config_after_grant_lock(self):
+        def change_model(current):
+            current["seats"]["dev"]["model"] = "other-model"
+            return current
+
+        result, rows = self._run_mandate_reserve_with_lock_hook(change_model)
+        self.assertEqual(result["assigned"], {})
         self.assertEqual(rows, [])
+
+    def test_reserve_mandate_succeeds_without_config_change_under_lock_hook(self):
+        result, rows = self._run_mandate_reserve_with_lock_hook(None)
+        self.assertIn("dev", result["assigned"])
+        self.assertEqual(rows, [("A",)])
+
+    def test_reserve_mandate_ignores_config_key_order_only_change(self):
+        def reverse_keys(obj):
+            if isinstance(obj, dict):
+                return {k: reverse_keys(obj[k]) for k in reversed(list(obj.keys()))}
+            if isinstance(obj, list):
+                return [reverse_keys(item) for item in obj]
+            return obj
+
+        result, rows = self._run_mandate_reserve_with_lock_hook(reverse_keys)
+        self.assertIn("dev", result["assigned"])
+        self.assertEqual(rows, [("A",)])
 
     def test_open_dispatch_mandate_change_does_not_block_handwritten_permit(self):
         control = json.loads(self.control.read_text(encoding="utf-8"))

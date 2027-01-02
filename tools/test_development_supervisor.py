@@ -1336,6 +1336,242 @@ class HostLoop(unittest.TestCase):
         self.assertEqual(next(t["state"] for t in after_mismatch["tasks"] if t["id"] == "A"), "open")
         self.assertEqual(next(t["state"] for t in after_match["tasks"] if t["id"] == "A"), "done")
 
+    def test_route_approval_expired_at_grant_lock_leaves_no_permit_or_row(self):
+        import runtime
+        from runtime import transaction
+
+        # Case 1: only route expires while waiting for the write lock -> no permit, no DB row.
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        original_lock = runtime.lock_step
+        now = 11
+        changed = False
+        mandate = self.make_mandate(
+            id="route-exp-all",
+            features=("F-009",),
+            steps=("scope",),
+            workers=("ag", "claude"),
+            routes=(self.make_route_grant("ag", approved_until=20),),
+        )
+
+        def expire_at_lock(db, *args, **kwargs):
+            nonlocal now, changed
+            result = original_lock(db, *args, **kwargs)
+            if permit_candidate.called and not changed:
+                changed = True
+                now = 20
+            return result
+
+        with patch.object(host, "clock", side_effect=lambda: now), \
+                patch.object(supervisor, "Permit", wraps=supervisor.Permit) as permit_candidate, \
+                patch.object(runtime, "lock_step", expire_at_lock):
+            permits, mandated = supervisor.materialize_permits(host, (mandate,))
+
+        self.assertTrue(changed)
+        self.assertEqual((permits, mandated), ({}, {}))
+        with transaction(host.path) as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+            ).fetchone()
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall() if exists else []
+        self.assertEqual(rows, [])
+
+        # Case 2: one of two routes expires at lock -> expired route dropped, valid route kept.
+        now = 11
+        changed = False
+        mandate_partial = self.make_mandate(
+            id="route-exp-part",
+            features=("F-009",),
+            steps=("scope",),
+            workers=("ag", "claude"),
+            routes=(
+                self.make_route_grant("ag", approved_until=20),
+                self.make_route_grant("claude", approved_until=400),
+            ),
+        )
+        with patch.object(host, "clock", side_effect=lambda: now), \
+                patch.object(supervisor, "Permit", wraps=supervisor.Permit) as permit_candidate, \
+                patch.object(runtime, "lock_step", expire_at_lock):
+            permits_part, _ = supervisor.materialize_permits(host, (mandate_partial,))
+
+        self.assertTrue(changed)
+        self.assertEqual(len(permits_part), 1)
+        permit = next(iter(permits_part.values()))
+        self.assertEqual([peer.actor for peer, _ in permit.routes], ["claude"])
+        with transaction(host.path) as db:
+            grant_json, = db.execute(
+                "SELECT grant_json FROM gui_mandate_grants WHERE scope=? AND request='A'",
+                (host.scope,),
+            ).fetchone()
+        self.assertEqual(json.loads(grant_json)["workers"], ["claude"])
+
+    def test_request_disabled_or_shortened_at_grant_lock_leaves_no_permit_or_row(self):
+        import runtime
+        from runtime import transaction
+
+        def rewrite_live_a(path, update):
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            update(raw["live"]["A"])
+            tmp = path.with_name(path.name + ".tmp-lock")
+            tmp.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, path)
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        original_live_a = json.loads(json.dumps(self.case.data["live"]["A"]))
+        original_lock = runtime.lock_step
+        for change in ("disabled", "invalid_reason", "expired"):
+            with self.subTest(change=change):
+                self.case.data["live"]["A"] = json.loads(json.dumps(original_live_a))
+                self.case.save()
+                mandate = self.make_mandate(id=f"m-req-{change}", features=("F-009",), steps=("scope",))
+                changed = False
+
+                def acquire(db, *args, **kwargs):
+                    nonlocal changed
+                    result = original_lock(db, *args, **kwargs)
+                    if permit_candidate.called and not changed:
+                        changed = True
+                        if change == "disabled":
+                            rewrite_live_a(host.development_path(), lambda live: live.update(enabled=False))
+                        elif change == "invalid_reason":
+                            rewrite_live_a(host.development_path(),
+                                           lambda live: live.update(invalid_reason="stopped"))
+                        else:
+                            rewrite_live_a(host.development_path(), lambda live: live.update(expires=11))
+                    return result
+
+                with patch.object(host, "clock", return_value=11), \
+                        patch.object(supervisor, "Permit", wraps=supervisor.Permit) as permit_candidate, \
+                        patch.object(runtime, "lock_step", acquire):
+                    result = supervisor.materialize_permits(host, (mandate,))
+
+                self.assertTrue(changed)
+                self.assertEqual(result, ({}, {}))
+                with transaction(host.path) as db:
+                    exists = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+                    ).fetchone()
+                    rows = db.execute(
+                        "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+                    ).fetchall() if exists else []
+                self.assertEqual(rows, [])
+
+        # Shortened but still active: keep grant and tighten the permit deadline.
+        self.case.data["live"]["A"] = json.loads(json.dumps(original_live_a))
+        self.case.save()
+        mandate_short = self.make_mandate(id="m-req-short", features=("F-009",), steps=("scope",))
+        changed = False
+
+        def shorten_at_lock(db, *args, **kwargs):
+            nonlocal changed
+            result = original_lock(db, *args, **kwargs)
+            if permit_candidate.called and not changed:
+                changed = True
+                rewrite_live_a(host.development_path(), lambda live: live.update(expires=150))
+            return result
+
+        with patch.object(host, "clock", return_value=11), \
+                patch.object(supervisor, "Permit", wraps=supervisor.Permit) as permit_candidate, \
+                patch.object(runtime, "lock_step", shorten_at_lock):
+            permits_short, _ = supervisor.materialize_permits(host, (mandate_short,))
+
+        self.assertTrue(changed)
+        self.assertEqual([permit.deadline for permit in permits_short.values()], [150])
+
+    def test_mandate_replaced_with_valid_same_id_at_grant_lock_leaves_no_permit_or_row(self):
+        import runtime
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        mandates = [self.make_mandate(id="m-replace-valid", features=("F-009",), steps=("scope",))]
+        original_lock = runtime.lock_step
+        changed = False
+
+        def replace_at_lock(db, *args, **kwargs):
+            nonlocal changed
+            result = original_lock(db, *args, **kwargs)
+            if permit_candidate.called and not changed:
+                changed = True
+                mandates[0] = replace(mandates[0], question="changed")
+            return result
+
+        with patch.object(supervisor, "Permit", wraps=supervisor.Permit) as permit_candidate, \
+                patch.object(runtime, "lock_step", replace_at_lock):
+            result = supervisor.materialize_permits(host, mandates)
+
+        self.assertTrue(changed)
+        self.assertEqual(result, ({}, {}))
+        with transaction(host.path) as db:
+            exists = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gui_mandate_grants'"
+            ).fetchone()
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall() if exists else []
+        self.assertEqual(rows, [])
+
+    def test_valid_duplicate_added_during_revocation_recheck_blocks_grant(self):
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        calls = []
+
+        def check():
+            calls.append(True)
+            if len(calls) == 2:
+                mandates.append(replace(mandates[0], question="duplicate-active"))
+            return False
+
+        mandates = [self.make_mandate(id="m-dup-valid", is_revoked=check)]
+        with transaction(host.path) as db:
+            supervisor._ensure_mandate_tables(db)
+        result = supervisor.materialize_permits(host, mandates)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result, ({}, {}))
+        with transaction(host.path) as db:
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchone())
+
+    def test_route_approval_deadline_seen_with_done_row_survives_clock_rollback(self):
+        from runtime import transaction
+
+        self._setup_roadmap_five_tasks()
+        host = self.g.host
+        mandates = (
+            self.make_mandate(
+                id="m-route-rb-a",
+                features=("F-009",),
+                expires=400,
+                routes=(self.make_route_grant("ag", approved_until=20),),
+            ),
+            self.make_mandate(
+                id="m-route-rb-c",
+                features=("F-019",),
+                expires=400,
+                routes=(self.make_route_grant("claude", approved_until=21),),
+            ),
+        )
+        with transaction(host.path) as db:
+            supervisor._ensure_mandate_tables(db)
+            db.execute("INSERT INTO gui_mandate_done(scope, request, run) VALUES(?, ?, ?)",
+                       (host.scope, "A", "previous-run"))
+        # Three reads precede the transaction. Inside the transaction only current() sees 20.
+        with patch.object(host, "clock", side_effect=(11, 11, 11, 20, 19, 19)):
+            permits, _ = supervisor.materialize_permits(host, mandates)
+        self.assertEqual(len(permits), 1)
+        self.assertEqual(next(iter(permits.values())).request, "C")
+        with transaction(host.path) as db:
+            rows = db.execute(
+                "SELECT request FROM gui_mandate_grants WHERE scope=?", (host.scope,)
+            ).fetchall()
+        self.assertEqual([row[0] for row in rows], ["C"])
+
 
 if __name__ == "__main__":
     unittest.main()

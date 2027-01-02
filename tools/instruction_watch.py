@@ -26,6 +26,7 @@ EVENTS = ("noticed", "removed", "received", "dismissed", "conflicted")
 # Covers a patrol or two at the same moment. A change that keeps coming can wait for the next patrol.
 ATTEMPTS = 3
 UNKNOWN = "不明"
+NO_INSTRUCTION = "なし"
 # Date, time with seconds and its fraction, then Z or an offset in hours and minutes.
 EXACT = re.compile(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})[Tt ](?:[0-9]{2}:[0-9]{2}:[0-9]{2}|[0-9]{6})"
                    r"(?:[.,]([0-9]+))?(?:Z|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)")
@@ -369,7 +370,7 @@ class Watch:
             self._log(db, "listed", None, waits)
 
     def _receive(self, item, order, tasks):
-        """Whether the answer was taken. A repeat, or a conflict with another one, is not."""
+        """Return 'received' or 'dismissed' when recorded, or None for a repeat or conflict."""
         ref = item["reference"]
         with transaction(self.path) as db:
             row = db.execute("SELECT * FROM refs WHERE ref=?", (ref,)).fetchone()
@@ -381,14 +382,14 @@ class Watch:
             check_order(order, dict(item, current=row["current"]), tasks, change, known["numbers"], adopted)
             new = answer(order)
             if any(new == old and order["observation"] < until for old, until in known["told"]):
-                return False
+                return None
             # A conflict moves the number but not the text. An answer that nobody has weighed yet still
             # counts, even after a new check, because it can withdraw work that would otherwise go on.
             if row["handled"] == seen or order["observation"] < seen:
                 # A new observation number, so none of the answers can settle it by being sent again.
                 again = self._log(db, "conflicted", ref, dict(answers=[*(known["answers"] or [known["last"]]), new]))
                 db.execute("UPDATE refs SET seen=? WHERE ref=?", (again, ref))
-                return False
+                return None
             if "dismiss" in new:
                 # Dropping a withdrawal or a priority would bring back what it had replaced.
                 require(not change, "already received: state its priorities and decisions again")
@@ -396,10 +397,11 @@ class Watch:
                 # Work that left the list can come back, so it counts too.
                 left = sorted((task, key or "priority") for task, key in named(change or {}) - named(new))
                 require(not left, f"{'、'.join(f'{task} ({key})' for task, key in left)}: state it again")
+            kind = "dismissed" if "dismiss" in new else "received"
             db.execute("UPDATE refs SET handled=? WHERE ref=?", (seen, ref))
-            self._log(db, "dismissed" if "dismiss" in new else "received", ref,
+            self._log(db, kind, ref,
                       dict(new, version=item["version"], observation=seen, issued=item["issued"]))
-        return True
+        return kind
 
     def _events(self, db):
         return [dict(r, data=json.loads(r["data"])) for r in db.execute(
@@ -536,17 +538,71 @@ class Watch:
                      for r in found["ready"] if r["id"] not in placed})
         return held
 
-    def patrol(self, fetch, confirm, board, free=None, *, begun, trigger="patrol", running=(), again=()):
+    def _skippable(self, intake, again):
+        """Sources that a complete `issue_intake` output shows unchanged since a later-second sweep."""
+        if intake is None:
+            return set()
+        try:
+            require(isinstance(intake, dict) and intake.get("status") == "ok", "intake")
+            require(all(isinstance(intake.get(k), list) and not intake[k]
+                        for k in ("invalid_issues", "unknown_gaps", "disappeared")), "gaps")
+            if "integration" in intake:
+                integ = intake["integration"]
+                require(isinstance(integ, dict) and isinstance(integ.get("pulls"), list)
+                        and all(isinstance(integ.get(k), list) and not integ[k]
+                                for k in ("missing_pulls", "invalid_rows")), "integration")
+            detected, watch_args, checkpoint = intake["detected"], intake["watch_args"], intake["checkpoint"]
+            valid_url = lambda u: isinstance(u, str) and SOURCE.fullmatch(u)
+            require(isinstance(detected, list) and all(isinstance(r, dict) and valid_url(r.get("url")) for r in detected), "detected")
+            require(isinstance(watch_args, list) and len(watch_args) % 2 == 0
+                    and all(x == "--source" for x in watch_args[::2])
+                    and all(valid_url(x) for x in watch_args[1::2]), "watch_args")
+            require(isinstance(checkpoint, dict) and text(checkpoint.get("repo"))
+                    and isinstance(checkpoint.get("issues"), dict), "checkpoint")
+            repo, issues = checkpoint["repo"].casefold(), checkpoint["issues"]
+            detected_urls = {r["url"].casefold() for r in detected}
+            watch_urls = {u.casefold() for u in watch_args[1::2]}
+            again_refs = {ref.casefold() for ref in again if require(text(ref), "again") is None}
+            with transaction(self.path) as db:
+                checked = dict(db.execute("SELECT url,checked FROM sources").fetchall())
+                refs = db.execute("SELECT url,handled,seen,updated FROM refs").fetchall()
+            unhandled, max_updated = set(), {}
+            for r in refs:
+                if r["handled"] != r["seen"] or type(r["updated"]) is not int:
+                    unhandled.add(r["url"])
+                else:
+                    max_updated[r["url"]] = max(max_updated.get(r["url"], -1), r["updated"])
+            skip = set()
+            for url in self.sources:
+                u_repo, u_num = SOURCE.fullmatch(url).groups()
+                lower, row = url.casefold(), issues.get(u_num)
+                if not (u_repo.casefold() == repo and lower in watch_urls and lower not in detected_urls
+                        and isinstance(row, dict) and text(row.get("url")) and row["url"].casefold() == lower):
+                    continue
+                updated, seen_at = exact_instant(row["updated"]), checked.get(url)
+                if (type(seen_at) is int and seen_at >= (updated // 1000 + 1) * 1000
+                        and url not in unhandled and max_updated.get(url, -1) <= updated
+                        and not any(a == lower or a.startswith(lower + "#") for a in again_refs)):
+                    skip.add(url)
+            return skip
+        except INVALID:
+            return set()
+
+    def patrol(self, fetch, confirm, board, free=None, *, begun, trigger="patrol", running=(), again=(), intake=None):
         """Read every source, hand unhandled entries to the host, then select.
 
         `confirm(item)` gets untrusted text from a listed account, which alone does not show who
         decided. It returns None to keep it as a candidate, a dismissal, or the change with the tasks
         and scope that the host checked against that exact reference, version and observation.
-        `again` names references with an answer at hand, to compare it with one already recorded."""
+        `again` names references with an answer at hand, to compare it with one already recorded.
+        `intake` is an optional `issue_intake.py` output used to skip unchanged, already-checked sources."""
         tasks, loaded = validate(board), self._loaded(begun)
-        result, refused = dict(unavailable={}, received=[], waiting={}, unverified=[]), {}
+        result, refused = dict(unavailable={}, received=[], dismissed=[], waiting={}, unverified=[]), {}
         asked = set()  # From an account outside the list, named by `again` with nothing left to handle.
+        skip = self._skippable(intake, again)
         for url in self.sources:
+            if url in skip:
+                continue
             try:
                 items = self._sweep(url, *fetch(url))
             except INVALID as exc:
@@ -564,8 +620,8 @@ class Watch:
                 try:
                     order = confirm(dict(item))
                     require(order is None or board["tasks"] is not None, "not taken without the work list")
-                    if order is not None and self._receive(item, order, tasks):
-                        result["received"].append(ref)
+                    if order is not None and (kind := self._receive(item, order, tasks)):
+                        result[kind].append(ref)
                 except INVALID as exc:
                     refused[ref] = dict(author=item["author"], issued=item["issued"], reason=f"{type(exc).__name__}: {exc}")
         plan, refs = self._plan(board, free, trigger, running, begun, loaded)
@@ -603,7 +659,8 @@ class Watch:
     def report(self):
         """Times in ms for each received instruction. A step that was not observed stays null.
 
-        One start counts for one receipt. One that cannot be tied to a single receipt is in `unlinked`."""
+        One start counts for one receipt. One that cannot be tied to a single receipt is in `unlinked`
+        (`不明` when ambiguous, `なし` when no instruction was in force)."""
         with transaction(self.path) as db:
             mode = db.execute("SELECT mode FROM settings").fetchone()[0]
             rows = [dict(r, data=json.loads(r["data"])) for r in db.execute("SELECT * FROM log ORDER BY seq")]
@@ -628,9 +685,10 @@ class Watch:
             near = [v[2:] for v in views if v[1] < at][-1:] + [v[2:] for v in views if v[1] == at]
             owners = {owner(task, *view) for view in near}
             seq = owners.pop() if len(owners) == 1 else UNKNOWN
-            if seq == UNKNOWN:
-                unlinked.append(dict(operation=operation, task=task, started=at, instruction=UNKNOWN))
-            elif seq is not None and work[seq][task]["started"] is None:
+            if seq in (None, UNKNOWN):
+                unlinked.append(dict(operation=operation, task=task, started=at,
+                                     instruction=NO_INSTRUCTION if seq is None else UNKNOWN))
+            elif work[seq][task]["started"] is None:
                 work[seq][task].update(started=at, started_display=str(at),
                                        receipt_to_start_ms=at - at_receipt[seq])
         switched = {}
@@ -684,6 +742,7 @@ def main():
     parser.add_argument("--begun", type=int, help="number from --begin, taken before the host read the board and "
                         "the running work (default: taken here, before the files are read)")
     parser.add_argument("--confirmed", type=Path, help="changes the host verified, by reference")
+    parser.add_argument("--intake", type=Path, help="issue_intake.py output to skip unchanged, already-checked Issues")
     parser.add_argument("--trigger", default="patrol", help="what caused this check, such as a finished task")
     only = parser.add_mutually_exclusive_group()
     only.add_argument("--begin", action="store_true", help="print the number for --begun, then stop")
@@ -711,9 +770,14 @@ def main():
             result = watch.view(read(args.board), args.running, begun=begun)
         else:
             confirmed = read(args.confirmed) if args.confirmed else {}
+            try:
+                intake = read(args.intake) if args.intake else None
+            except INVALID:
+                intake = None
             # The text is not printed. The host opens the reference and checks who decided what.
             result = watch.patrol(github, lambda item: confirmed.get(item["reference"]), read(args.board),
-                                  args.free, begun=begun, trigger=args.trigger, running=args.running, again=confirmed)
+                                  args.free, begun=begun, trigger=args.trigger, running=args.running, again=confirmed,
+                                  intake=intake)
     except INVALID as exc:
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2))

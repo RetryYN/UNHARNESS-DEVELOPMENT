@@ -633,10 +633,23 @@ def materialize_permits(host, mandates, *, permits=None):
                     fresh_live = raw_live_map.get(key)
                     fresh_snap = fresh_live.get("snapshot") if isinstance(fresh_live, dict) else None
                     fresh_grants = fresh_live.get("grants") if isinstance(fresh_live, dict) else None
+                    fresh_expires = fresh_live.get("expires") if isinstance(fresh_live, dict) else None
+                    fresh_deadline = (
+                        min(generated[op].deadline, fresh_expires)
+                        if dev.whole(fresh_expires) else None
+                    )
+                    valid_routes = tuple(
+                        (peer, cand) for peer, cand in generated[op].routes
+                        if dev.whole(cand.approved_until) and deadline_at < cand.approved_until
+                    )
                     if (
                         m.id not in valid_ids
-                        or not deadline_at < generated[op].deadline
+                        or fresh_deadline is None
+                        or not deadline_at < fresh_deadline
+                        or not valid_routes
                         or not isinstance(fresh_live, dict)
+                        or fresh_live.get("enabled") is not True
+                        or bool(fresh_live.get("invalid_reason"))
                         or not isinstance(fresh_snap, dict)
                         or fresh_snap.get("run") != run
                         or not isinstance(fresh_grants, dict)
@@ -645,6 +658,9 @@ def materialize_permits(host, mandates, *, permits=None):
                         generated.pop(op, None)
                         mandated_ops.pop(op, None)
                         continue
+                    if fresh_deadline < generated[op].deadline or len(valid_routes) != len(generated[op].routes):
+                        generated[op] = replace(generated[op], deadline=fresh_deadline, routes=valid_routes)
+                        grant = {**grant, "workers": list(dict.fromkeys(peer.actor for peer, _ in valid_routes))}
                     existing_live = live_grants_map.get((key, step, run))
                     if (key, run, step) in live_active_steps and existing_live != grant:
                         generated.pop(op, None)

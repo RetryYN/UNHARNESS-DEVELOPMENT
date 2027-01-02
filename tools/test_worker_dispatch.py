@@ -662,6 +662,44 @@ class WorkerDispatch(unittest.TestCase):
         self.edited(lambda c: c["window"].__setitem__(1, until))
         self.crossing(until, wd.Dispatch, "ready")
 
+    def test_status_during_start_after_ack(self):
+        self.send()
+        dispatch = wd.Dispatch(self.host)
+        host = self.supervisor()
+        session = dispatch.session(host, "dev")
+        session.ack(session.listen()[0]["seq"])
+        args = self.reply("start", self.ack(), "m-start")
+        observe = dispatch.observe
+
+        def advance(job, **kwargs):
+            self.assertEqual(job["phase"], "acknowledged")
+            self.assertTrue(self.ok(*args)["start"])
+            return observe(job, **kwargs)
+
+        with patch.object(dispatch, "observe", advance):
+            self.assertIn("changed assignment during start preparation", dispatch.status()[0]["next"])
+
+    def test_status_bad_boundary_is_local(self):
+        self.send()
+        self.edited(lambda c: c["permits"].update({"B-build": dict(c["permits"][OP])}))
+        dispatch = wd.Dispatch(self.host)
+        with dispatch._tx() as (db, host, _):
+            job = wd._load(db, host.scope, OP)
+        for fault in ("missing", "text", "observed"):
+            with self.subTest(fault=fault):
+                damaged = dict(job)
+                with dispatch._tx() as (db, host, _):
+                    if fault == "missing":
+                        del damaged["issued"]
+                    elif fault == "text":
+                        damaged["issued"] = "bad"
+                    else:
+                        db.execute("INSERT INTO gui_start_checks VALUES (?,?,?)", (host.scope, job["booking"], "bad"))
+                    db.execute("UPDATE gui_jobs SET data=? WHERE operation=?", (json.dumps(damaged), OP))
+                result = {r["operation"]: r["next"] for r in dispatch.status()}
+                self.assertEqual(result["B-build"], "reserve")
+                self.assertIn("cannot verify", result[OP])
+
     def test_status_after_rejected_start(self):
         self.send()
         until = self.config["permits"][OP]["deadline"]

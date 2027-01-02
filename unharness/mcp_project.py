@@ -148,7 +148,43 @@ class ProjectReceiver(runtime.Receiver):
     def status(self, operation):
         return self._read(operation) or {"state": "not_found"}
 
-    def dispatch(self, operation):
+    def _dependency_state(self, operation):
+        """Read-only check of an upstream operation. Returns None only when passed and current."""
+        try:
+            if not Path(self.path).is_file():
+                return "unreadable"
+            with closing(sqlite3.connect(runtime._existing_file(self.path), timeout=3, uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                runtime.check_pair(db)
+                receipt = self._receipt(db, operation)
+        except (sqlite3.Error, OSError, TypeError, ValueError, KeyError, RecursionError):
+            return "unreadable"
+        if receipt is None:
+            return "unprocessed"
+        state = receipt.get("state")
+        if state == "not_found":
+            return "not_found"
+        if state in ("claimed", "running"):
+            return "running"
+        if state == "historical":
+            return "stale"
+        if state in ("reconcile", "held"):
+            return "unreadable"
+        if state == "finished":
+            verdict = receipt.get("verdict")
+            if verdict == "fail":
+                return "failed"
+            if verdict != "pass":
+                return "unresolved"
+            current = manifest.target(self.directory)
+            if current is None:
+                return "unreadable"
+            return None if receipt.get("target") == current else "stale"
+        return "unresolved"
+
+    def dispatch(self, operation, *, before_start=None):
         # Screen out tickets for unrelated checks. The common receiver still
         # owns the actual check of permissions, reservations and replay.
         prior = self._read(operation)
@@ -158,10 +194,30 @@ class ProjectReceiver(runtime.Receiver):
                 if resumed is not None:
                     return self.status(operation) if "code" in resumed else resumed
             return prior
+        if before_start is not None:
+            held = before_start()
+            if held is not None:
+                return held
         result = super().dispatch(operation)
         if "code" not in result:
             return result
         return self.status(operation)
+
+
+def _load_json_unique(text):
+    def pairs_hook(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    return json.loads(text, object_pairs_hook=pairs_hook)
+
+
+def _valid_text(value):
+    return isinstance(value, str) and bool(value) and value == value.strip() and value.isprintable()
 
 
 def _tool(name, description, *fields):
@@ -181,33 +237,96 @@ class Repositories:
               "Starts nothing.", "repository"),
     ]
     FIELDS = {"db", "directory", "tenant", "contract", "project", "actor"}
+    DEPENDENCY_FIELDS = {"repository", "operation"}
 
     def __init__(self, entries):
         self.receivers = {}
+        self.dependencies = {}
         locations = set()
+        declared = {}
         if not isinstance(entries, list) or not entries:
             raise ValueError("expected a list of repositories")
         for entry in entries:
-            if (not isinstance(entry, dict) or entry.keys() != self.FIELDS
-                    or any(not isinstance(v, str) or not v or v != v.strip() or not v.isprintable()
-                           for v in entry.values())
+            if (not isinstance(entry, dict)
+                    or not (self.FIELDS <= entry.keys() <= self.FIELDS | {"depends_on"})
+                    or any(not _valid_text(entry[k]) for k in self.FIELDS)
                     or not os.path.isabs(entry["db"]) or not os.path.isabs(entry["directory"])):
                 raise ValueError("incomplete repository")
             location = _location(entry["directory"])
             if entry["project"] in self.receivers or location in locations:
                 raise ValueError("ambiguous repository")
             locations.add(location)
+            if "depends_on" in entry:
+                raw_deps = entry["depends_on"]
+                if not isinstance(raw_deps, list):
+                    raise ValueError("invalid dependency")
+                parsed, seen = [], set()
+                for dep in raw_deps:
+                    if (not isinstance(dep, dict) or dep.keys() != self.DEPENDENCY_FIELDS
+                            or any(not _valid_text(dep[k]) for k in self.DEPENDENCY_FIELDS)):
+                        raise ValueError("invalid dependency")
+                    pair = (dep["repository"], dep["operation"])
+                    if dep["repository"] == entry["project"]:
+                        raise ValueError("self dependency")
+                    if pair in seen:
+                        raise ValueError("duplicate dependency")
+                    seen.add(pair)
+                    parsed.append(pair)
+                if parsed:
+                    declared[entry["project"]] = tuple(parsed)
             self.receivers[entry["project"]] = ProjectReceiver(
                 entry["db"], entry["tenant"], entry["contract"], entry["project"], entry["actor"],
                 directory=entry["directory"], require_binding=True)
+        for project, deps in declared.items():
+            for dep_repo, _ in deps:
+                if dep_repo not in self.receivers:
+                    raise ValueError("unknown dependency repository")
+        marks = {}
+
+        def visit(node):
+            mark = marks.get(node, 0)
+            if mark == 1:
+                raise ValueError("cyclic dependency")
+            if mark == 2:
+                return
+            marks[node] = 1
+            for dep_repo, _ in declared.get(node, ()):
+                visit(dep_repo)
+            marks[node] = 2
+
+        for project in declared:
+            visit(project)
+        self.dependencies = declared
 
     def _call(self, repository, method, *args):
         receiver = self.receivers.get(repository)
         result = getattr(receiver, method)(*args) if receiver else ELSEWHERE
         return dict(result, repository=repository)
 
+    def _unmet_dependencies(self, repository):
+        unmet = []
+        for dep_repo, dep_op in self.dependencies.get(repository, ()):
+            upstream = self.receivers.get(dep_repo)
+            if upstream is None:
+                unmet.append({"state": "undisclosed"})
+                continue
+            state = upstream._dependency_state(dep_op)
+            if state is not None:
+                unmet.append({"repository": dep_repo, "operation": dep_op, "state": state})
+        return unmet
+
     def dispatch(self, repository, operation):
-        return self._call(repository, "dispatch", operation)
+        receiver = self.receivers.get(repository)
+        if receiver is None:
+            return dict(ELSEWHERE, repository=repository)
+        before_start = None
+        if repository in self.dependencies:
+            def before_start():
+                unmet = self._unmet_dependencies(repository)
+                if unmet:
+                    return {"state": "held", "reason": "dependency", "dependencies": unmet}
+                return None
+        return dict(receiver.dispatch(operation, before_start=before_start), repository=repository)
 
     def status(self, repository, operation):
         return self._call(repository, "status", operation)
@@ -220,7 +339,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--repositories"]:
         parser = argparse.ArgumentParser(description=Repositories.__doc__)
         parser.add_argument("--repositories", type=Path, required=True, help="host-owned JSON list")
-        repositories = Repositories(json.loads(parser.parse_args().repositories.read_text(encoding="utf-8")))
+        repositories = Repositories(_load_json_unique(parser.parse_args().repositories.read_text(encoding="utf-8")))
         import mcp_stdio
         mcp_stdio.serve(repositories, specs=Repositories.TOOLS)
         sys.exit()

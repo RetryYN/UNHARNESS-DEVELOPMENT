@@ -357,22 +357,21 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
     kind = rule.get("kind", UNKNOWN)
     included = contains(head, base)
     waits = []
+    seen_waits = set()
 
-    def wait_action(item):
-        do = item.get("do")
-        return do.strip() if isinstance(do, str) and do.strip() else None
+    def norm_text(value):
+        return " ".join(value.split()) if isinstance(value, str) and value.strip() else None
 
     def add_wait(item):
-        who, resume, do = item["who"], item["resume"], wait_action(item)
-        for idx, existing in enumerate(waits):
-            if (existing["who"], existing["resume"]) != (who, resume):
-                continue
-            ex_do = wait_action(existing)
-            if ex_do == do or do is None:
-                return
-            if ex_do is None:
-                waits[idx] = item
-                return
+        who = norm_text(item["who"])
+        resume = norm_text(item["resume"])
+        do = norm_text(item.get("do"))
+        if do == resume:
+            do = None
+        key = (who, do, resume)
+        if key in seen_waits:
+            return
+        seen_waits.add(key)
         waits.append(item)
 
     def wait(who, resume):
@@ -470,53 +469,59 @@ def describe(n, pr, pulls, rule, checked, active, base, repo, policy, report, co
                                                         for x in record["next"]), "next")
         if record.get("ready") is False:
             report_next = record["next"]
-    has_reject_next = any(
-        "未解決の指摘" in (wait_action(x) or "") or "読めない判定の記録" in (wait_action(x) or "")
-        for x in report_next
-    )
-    has_review_next = any(
-        wait_action(x) in ("現行版を独立に判定", "関与した系列を確定")
-        or x["resume"] in ("対象SHA付きの合格と未解決0件", "現行版の独立査読を完了")
-        for x in report_next
-    )
-    has_check_next = any(
-        (wait_action(x) or "").startswith(("失敗した試験を修正", "不足する試験", "消えた試験を戻す", "基準との競合を解消"))
-        or x["who"] == "検査担当"
-        for x in report_next
-    )
-    has_draft_next = any(
-        "Draftを解除" in (wait_action(x) or "") or "Draftを解除" in x["resume"]
-        for x in report_next
+    next_kinds = {x.get("kind") for x in report_next if isinstance(x.get("kind"), str)}
+    unread = sum(verdict["state"] == "unreadable" for verdict in review.get("records", []))
+    unresolved_list = review.get("unresolved") if isinstance(review.get("unresolved"), list) else []
+    open_findings = len(unresolved_list) > unread
+    unreadable_only = (
+        unread > 0 and len(unresolved_list) == unread and not rejected_record
+        and not (evidence.get("base") == base and evidence.get("result") in ("reject", "rejected"))
     )
     if (decision != "pass" or not independent or review.get("writers_complete") is not True
             or review.get("unresolved") != []):
         if decision == "pass":
             decision = UNKNOWN
-        if decision in ("reject", "rejected") or (
-                isinstance(review.get("unresolved"), list) and bool(review["unresolved"])):
-            if not has_reject_next:
+        if (decision in ("reject", "rejected") and not unreadable_only) or open_findings:
+            if "reject" not in next_kinds:
                 wait("作成側", "差戻し・未解決の指摘を解消し現行版で再査読に合格")
-        elif not has_review_next:
+        elif unreadable_only:
+            if "record" not in next_kinds:
+                wait("進行役", "読めない判定の記録を発行元で確認")
+            if "review" not in next_kinds:
+                wait("独立査読者", "現行版の独立査読を完了")
+        elif "review" not in next_kinds:
             wait("独立査読者", "現行版の独立査読を完了")
-    check_keys = {
-        item.get(field) for item in checks if isinstance(item, dict)
-        for field in ("name", "suite") if label(item.get(field))
-    }
-    req_checks = record.get("required_checks") if current else None
+
+    def check_name(item):
+        for field in ("name", "suite"):
+            if label(item.get(field)):
+                return item[field].strip()
+        return None
+
+    row_names = {name for item in checks if (name := check_name(item)) is not None}
+    required_set = {"design", "regression"} if (row_names & {"design", "regression"}) else set()
+    bad_required_checks = False
+    if current and "required_checks" in record:
+        req = record["required_checks"]
+        if isinstance(req, list) and req and all(label(x) for x in req):
+            required_set = {x.strip() for x in req}
+        else:
+            bad_required_checks = True
     partial_checks = (
-        (bool(check_keys & {"design", "regression"}) and not ({"design", "regression"} <= check_keys))
+        (bool(required_set) and not (required_set <= row_names))
         or (current and record.get("checks_complete") is False)
         or (current and bool(record.get("missing_checks")))
-        or (isinstance(req_checks, list) and any(k not in check_keys for k in req_checks))
     )
     if (not current or not SHA.fullmatch(record.get("tree") or "")
             or not checks or partial_checks or any(item.get("state") != "passed" or item["ci"]["state"] not in
                 ("passed", "not_in_workflow", "not_triggered", "wrong_environment") for item in checks)):
-        if not has_check_next:
+        if "checks" not in next_kinds:
             wait("検査担当", "現行の基準・対象・予定ツリーで独立検査の判定を確認")
+    if bad_required_checks:
+        wait("進行役", "検査の記録の形を確認")
     for item in report_next:
         add_wait(item)
-    if pr["draft"] and not has_draft_next:
+    if pr["draft"] and "draft" not in next_kinds:
         wait("作成側", "Draftを解除し再照合")
     require(isinstance(policy.get("holds", {}), dict), "holds")
     if str(n) in policy.get("holds", {}):

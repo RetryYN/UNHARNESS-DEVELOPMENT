@@ -145,7 +145,7 @@ class Render(unittest.TestCase):
             paths[1].write_text("{}", encoding="utf-8")
             self.assertEqual(subprocess.run(run, capture_output=True).returncode, 2)
 
-    def test_wait_rendering_preserves_do_and_deduplicates_same_who_resume(self):
+    def test_wait_rendering_preserves_do_and_deduplicates_in_intake(self):
         import issue_intake
         row = dict(number=7, kind="candidate", ready=False, review="missing", ci={"passed": 2},
                    next=[
@@ -156,7 +156,8 @@ class Render(unittest.TestCase):
                    ])
         text = render(intake(pulls=[row]))
         self.assertIn(
-            "| #7 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review（対象SHA付きの合格と未解決0件）"
+            "| #7 | 個別候補 | 合格なし | passed 2 | claude: 対象SHA付きの合格と未解決0件"
+            "<br>claude: independent\\_review（対象SHA付きの合格と未解決0件）"
             "<br>進行役: 確認する<br>検査担当: a\\|b &lt;x> &#64;y（再確認） |",
             text,
         )
@@ -172,19 +173,24 @@ class Render(unittest.TestCase):
             review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
             checks=[dict(name="design", state="passed", ci=dict(state="passed")),
                     dict(name="regression", state="passed", ci=dict(state="passed"))],
-            next=[dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件")],
+            next=[
+                dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件", kind="review"),
+                dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
+                dict(who="検査担当", do="Linux\nで検査を再実行", resume="検査に成功\n"),
+            ],
         )])
         ordered = issue_intake.order(snap, pol, rep, contains=lambda a, b: False)
+        self.assertEqual(len(ordered["pulls"][0]["next"]), 2)
         combined = render(dict(status="ok", integration=ordered, timing=dict(report_ms=1798862460000)))
         self.assertIn(
-            "| #262 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review（対象SHA付きの合格と未解決0件） |",
+            "| #262 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review（対象SHA付きの合格と未解決0件）"
+            "<br>検査担当: Linux で検査を再実行（検査に成功） |",
             combined,
         )
         self.assertNotIn("独立査読者", combined)
-        self.assertNotIn("検査担当", combined)
         self.assertNotIn("指摘を解消", combined)
 
-    def test_distinct_actions_kept_and_markdown_filename_escaped(self):
+    def test_distinct_actions_kept_and_markdown_escaped_except_urls(self):
         row = dict(
             number=9,
             kind="candidate",
@@ -194,7 +200,11 @@ class Render(unittest.TestCase):
             next=[
                 dict(who="検査担当", do="Linux で検査を再実行", resume="検査に\n成功"),
                 dict(who="検査担当", do="Windows で検査を再実行", resume="検査に 成功"),
-                dict(who="統合担当", do="基準との競合を解消 app/__core__.py | a\nb [link](https://example.com)", resume="再照合"),
+                dict(
+                    who="統合担当",
+                    do="基準との競合を解消 app/__core__.py *em* `code` ~tilde~ | a\nb [link](https://example.com/a_b)",
+                    resume="https://example.com/app/__core__.py",
+                ),
             ],
         )
         text = render(intake(pulls=[row]))
@@ -203,10 +213,33 @@ class Render(unittest.TestCase):
             text,
         )
         self.assertIn(
-            "統合担当: 基準との競合を解消 app/\\_\\_core\\_\\_.py \\| a b \\[link\\](https://example.com)（再照合）",
+            "統合担当: 基準との競合を解消 app/\\_\\_core\\_\\_.py \\*em\\* \\`code\\` \\~tilde\\~ \\| a b "
+            "\\[link\\](https://example.com/a_b)（https://example.com/app/__core__.py）",
             text,
         )
         table_line = next(line for line in text.splitlines() if line.startswith("| #9 |"))
+        self.assertEqual(len(table_line.split(" | ")), 5)
+
+    def test_url_schemes_pipe_in_url_and_invalid_wait_fields(self):
+        row = dict(
+            number=10,
+            kind="candidate",
+            ready=False,
+            review="missing",
+            ci={"passed": 2},
+            next=[
+                "bad",
+                dict(who="A", do="   ", resume="http://example.com/a_b"),
+                dict(who="B", do=123, resume="https://example.com/a~b*c"),
+                dict(who="C", do="確認", resume="https://example.com/a|b"),
+            ],
+        )
+        text = render(intake(pulls=[row]))
+        self.assertIn(
+            "A: http://example.com/a_b<br>B: https://example.com/a~b*c<br>C: 確認（https://example.com/a\\|b）",
+            text,
+        )
+        table_line = next(line for line in text.splitlines() if line.startswith("| #10 |"))
         self.assertEqual(len(table_line.split(" | ")), 5)
 
 

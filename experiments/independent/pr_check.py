@@ -1046,54 +1046,54 @@ def inspect(repo, snapshot):
         free = sorted({_family(f) for f in snapshot.get("families", ())} - set(review["writers"])) if review["writers_complete"] else []
         next_steps = []
 
-        def ask(who, action, resume):
-            next_steps.append({"who": who, "do": action, "resume": resume})
+        def ask(who, action, resume, kind):
+            next_steps.append({"who": who, "do": action, "resume": resume, "kind": kind})
 
         parent = pull.row.get("parent")
         if not valid_parent(number, parent):
-            ask("統合担当", "親PR番号を確認", "別のPRを指す正の整数を指定。親がなければ parent を省略するか null にする")
+            ask("統合担当", "親PR番号を確認", "別のPRを指す正の整数を指定。親がなければ parent を省略するか null にする", "branch")
         elif parent is not None and not merged:
             waits = parent in by_number and by_number[parent] in active
             ask("統合担当", f"#{parent} の合流後に合流先を切り替える" if waits else f"#{parent} は合流済み。合流先を切り替える",
-                f"合流先が {snapshot.get('ref', '統合先')}")
+                f"合流先が {snapshot.get('ref', '統合先')}", "branch")
         if stale:
-            ask(writer, "先行PRの現行版を取り込む " + "、".join(f"#{d['pr']}" for d in stale), "先行PRの現在の先端を含む")
+            ask(writer, "先行PRの現行版を取り込む " + "、".join(f"#{d['pr']}" for d in stale), "先行PRの現在の先端を含む", "order")
         if pull.conflicts and not merged:
-            ask("統合担当", "基準との競合を解消 " + "、".join(c["path"] for c in pull.conflicts), "競合なしの新しい版")
+            ask("統合担当", "基準との競合を解消 " + "、".join(c["path"] for c in pull.conflicts), "競合なしの新しい版", "conflict")
         elif planned.get(number, {}).get("conflicts"):
             ask("統合担当", "先に入るPRとの競合を解消 " + "、".join(planned[number]["conflicts"]),
-                "統合順で競合しない新しい版、または順番の変更")
+                "統合順で競合しない新しい版、または順番の変更", "conflict")
         if mixed := together.get(number, []):
             ask(writer, "ほかのPRと合わせると失敗か結果の欠落がある試験を解消 "
                 + "、".join(dict.fromkeys(m["suite"] or "試験名を読めない記録" for m in mixed)),
-                "同じ内容、または現在の統合順の内容で、同じOSの全IDが成功。読めない記録は、発行元で直すか除く")
+                "同じ内容、または現在の統合順の内容で、同じOSの全IDが成功。読めない記録は、発行元で直すか除く", "together")
         unread = sum(r["state"] == "unreadable" for r in review["records"])
         if unread:
-            ask("進行役", f"読めない判定の記録 {unread}件を発行元で確認", "対応するPRと必要な項目のそろった記録")
+            ask("進行役", f"読めない判定の記録 {unread}件を発行元で確認", "対応するPRと必要な項目のそろった記録", "record")
         if open_findings := len(review["unresolved"]) - unread:
-            ask(writer, f"未解決の指摘 {open_findings}件を修正または反証", "指摘した側が現行版を再判定。修正に参加した側は指摘の解消だけを確認")
+            ask(writer, f"未解決の指摘 {open_findings}件を修正または反証", "指摘した側が現行版を再判定。修正に参加した側は指摘の解消だけを確認", "reject")
         if any(c["state"] == "failed" for c in gaps):
-            ask(writer, "失敗した試験を修正", "現行版で全IDが成功")
+            ask(writer, "失敗した試験を修正", "現行版で全IDが成功", "checks")
         if any(c["state"] == "missing" for c in gaps):
             ask(writer, f"不足する試験 {sum(c['state'] == 'missing' for c in gaps)}ファイルを現行版で実行",
-                "対象版・環境・試験IDのそろった記録")
+                "対象版・環境・試験IDのそろった記録", "checks")
         if (any(c["local"].get("order") == "unknown" for c in gaps)
                 or any(r["state"] == "order_unknown" for r in review["records"])):
-            ask("進行役", "食い違う記録の順番を発行元で確認", "試行・判定ごとの発行日時（時差付きの at）")
+            ask("進行役", "食い違う記録の順番を発行元で確認", "試行・判定ごとの発行日時（時差付きの at）", "record")
         if removed := [i for c in gaps for i in c.get("removed", ())]:
             ask(writer, "消えた試験を戻すか、独立の担当が削除を確認 " + "、".join(removed),
-                "試験の復帰、または現行版の判定の removals に記載")
+                "試験の復帰、または現行版の判定の removals に記載", "checks")
         if invalid:
-            ask("進行役", "environments を修正 " + "、".join(invalid), "試験ごとに必要なOS名を文字列のリストで指定")
+            ask("進行役", "environments を修正 " + "、".join(invalid), "試験ごとに必要なOS名を文字列のリストで指定", "record")
         for step in _skip_advice(pull, [c for c in gaps if c["suite"] not in invalid], environments,
                                  mine, approved, writer):
-            ask(*step)
+            ask(*step, "checks")
         if not review["writers_complete"]:
-            ask("進行役", "関与した系列を確定", "作成・共同・子作業・統合の一覧")
+            ask("進行役", "関与した系列を確定", "作成・共同・子作業・統合の一覧", "review")
         elif review["state"] != "pass":
-            ask("・".join(free) or "未関与の系列なし", "現行版を独立に判定", "対象SHA付きの合格と未解決0件")
+            ask("・".join(free) or "未関与の系列なし", "現行版を独立に判定", "対象SHA付きの合格と未解決0件", "review")
         if pull.row.get("draft") and not merged and not next_steps:
-            ask(writer, "Draftを解除", "作成側が査読・合流へ進めると確認")
+            ask(writer, "Draftを解除", "作成側が査読・合流へ進めると確認", "draft")
         ready = not next_steps
         report.append({
             "pr": number, "state": pull.row.get("state", "OPEN"), "draft": pull.row.get("draft"),
@@ -1106,7 +1106,7 @@ def inspect(repo, snapshot):
             "stop": [] if ready else ["合格扱い・後続の採用判断" if merged else f"#{number} の合流"],
             "continue": ["修正", "試験", "査読の準備", *(f"#{p.number}" for p in active if p is not pull)],
             "next": next_steps or [{"who": "統合担当", "do": "実行直前に版・判定・権限を再照会",
-                                    "resume": "照会結果がこの報告と一致"}],
+                                    "resume": "照会結果がこの報告と一致", "kind": "ready"}],
         })
     digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return {"snapshot_sha256": digest, "taken_at": snapshot.get("taken_at"), "base": base,

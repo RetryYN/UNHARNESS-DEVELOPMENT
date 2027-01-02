@@ -29,10 +29,23 @@ REVIEWS = {"pass": "合格", "reject": "差戻し", "rejected": "差戻し", "wi
 PASSING = {"passed", "not_in_workflow", "not_triggered", "wrong_environment"}
 
 
+URL = re.compile(r"https?://[^\s<>|)\]`]+")
+
+
+def _escape_md(text):
+    return re.sub(r"([|_*`\[\]~])", r"\\\1", text)
+
+
 def cell(value):
     text = " ".join(str(value).split()) if value not in (None, "", "未確認") else UNKNOWN
     text = text.replace("\\", "\\\\").replace("&", "&amp;").replace("<", "&lt;").replace("@", "&#64;")
-    return re.sub(r"([|_*`\[\]~])", r"\\\1", text)
+    parts, pos = [], 0
+    for match in URL.finditer(text):
+        parts.append(_escape_md(text[pos:match.start()]))
+        parts.append(match.group(0))
+        pos = match.end()
+    parts.append(_escape_md(text[pos:]))
+    return "".join(parts)
 
 
 def moment(ms):
@@ -50,27 +63,11 @@ def ready(row, complete):
             and isinstance(ci, dict) and bool(ci) and ci.keys() <= PASSING)
 
 
-def format_waits(items):
-    order, actions = [], {}
-    for w in items or ():
-        if not isinstance(w, dict):
-            continue
-        who, resume = cell(w.get("who")), cell(w.get("resume"))
-        do = w.get("do")
-        action = cell(do) if isinstance(do, str) and do.strip() else None
-        if action == resume:
-            action = None
-        key = (who, resume)
-        if key not in actions:
-            order.append(key)
-            actions[key] = []
-        if action is None:
-            if not actions[key]:
-                actions[key].append(None)
-        elif action not in actions[key]:
-            actions[key] = [a for a in actions[key] if a is not None] + [action]
-    return [f"{who}: {action}（{resume}）" if action else f"{who}: {resume}"
-            for key in order for who, resume in (key,) for action in actions[key]]
+def format_wait(w):
+    who, resume = cell(w.get("who")), cell(w.get("resume"))
+    do = w.get("do")
+    action = cell(do) if isinstance(do, str) and do.strip() else None
+    return f"{who}: {action}（{resume}）" if action and action != resume else f"{who}: {resume}"
 
 
 def line(row, complete):
@@ -87,7 +84,7 @@ def line(row, complete):
         kind += f"（合流可、{moment(row.get('ready_since_ms'))} から）"
     elif row.get("ready") is True:
         kind += f"（合流可否は{UNKNOWN}）"
-    waits = format_waits(row.get("next"))
+    waits = dict.fromkeys(format_wait(w) for w in row.get("next") or () if isinstance(w, dict))
     return f"| #{cell(row.get('number'))} | {kind} | {review} | {ci} | {'<br>'.join(waits) or UNKNOWN} |"
 
 

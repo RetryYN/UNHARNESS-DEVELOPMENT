@@ -1326,27 +1326,33 @@ class Integration(unittest.TestCase):
             review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
             next=[
                 dict(who="独立査読者", resume="現行版の独立査読を完了"),
-                dict(who="独立査読者", do="現行版を独立に判定", resume="現行版の独立査読を完了"),
-                dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件"),
+                dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
+                dict(who="検査担当", do="Linux\nで検査を再実行", resume="検査に成功\n"),
+                dict(who="検査担当", do="Windows で検査を再実行", resume="検査に成功"),
             ],
         )
         row = self.result()["pulls"][0]
         self.assertFalse(row["ready"])
         self.assertEqual(row["next"], [
-            dict(who="独立査読者", do="現行版を独立に判定", resume="現行版の独立査読を完了"),
-            dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件"),
+            dict(who="独立査読者", resume="現行版の独立査読を完了"),
+            dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
+            dict(who="検査担当", do="Windows で検査を再実行", resume="検査に成功"),
         ])
 
     def test_valid_reject_with_failed_ci_shows_rejection_and_check_failure(self):
-        for report_next in (
-            [
-                dict(who="codex", do="未解決の指摘 1件を修正または反証", resume="指摘した側が現行版を再判定"),
-                dict(who="codex", do="失敗した試験を修正", resume="現行版で全IDが成功"),
-                dict(who="anthropic・gemini", do="現行版を独立に判定", resume="対象SHA付きの合格と未解決0件"),
-            ],
-            [],
+        typed = [
+            dict(who="codex", do="未解決の指摘 1件を修正または反証", resume="指摘した側が現行版を再判定", kind="reject"),
+            dict(who="codex", do="失敗した試験を修正", resume="現行版で全IDが成功", kind="checks"),
+            dict(who="anthropic・gemini", do="現行版を独立に判定", resume="対象SHA付きの合格と未解決0件", kind="review"),
+        ]
+        for label, report_next, expected in (
+            ("typed", typed, typed),
+            ("empty", [], [
+                dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+                dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"),
+            ]),
         ):
-            with self.subTest(has_next=bool(report_next)):
+            with self.subTest(case=label):
                 self.setUp()
                 self.record.update(
                     ready=False,
@@ -1362,48 +1368,136 @@ class Integration(unittest.TestCase):
                 row = self.result()["pulls"][0]
                 self.assertFalse(row["ready"])
                 self.assertEqual(row["review"], "reject")
-                if report_next:
-                    self.assertEqual(row["next"], report_next)
-                else:
-                    self.assertEqual(row["next"], [
-                        dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
-                        dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"),
-                    ])
+                self.assertEqual(row["next"], expected)
 
-    def test_unreviewed_report_deduplicates_generic_reviewer(self):
-        specific = dict(who="anthropic・gemini", do="現行版を独立に判定", resume="対象SHA付きの合格と未解決0件")
+        # Alias result="rejected" and bad SHA on valid reject record.
+        self.setUp()
         self.record.update(
             ready=False,
-            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
-            next=[specific],
+            review=dict(state="pass", writers_complete=True, unresolved=[],
+                        records=[dict(state="valid", result="rejected", head=HEAD)]),
         )
         row = self.result()["pulls"][0]
         self.assertFalse(row["ready"])
-        self.assertEqual(row["next"], [specific])
+        self.assertEqual(row["review"], "reject")
+        self.assertIn(dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"), row["next"])
 
-    def test_distinct_actions_and_draft_dedup_and_partial_checks(self):
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="pass", writers_complete=True, unresolved=[],
+                        records=[dict(state="valid", result="reject", head="bad-sha")]),
+        )
+        held = self.result()["pulls"][0]
+        self.assertFalse(held["ready"])
+        self.assertIn("SHA", str(held["next"]))
+
+    def test_kind_only_suppression_keeps_unrelated_waits_and_legacy_records(self):
+        # Matching kind="review" suppresses only generic reviewer wait.
+        specific_review = dict(who="anthropic・gemini", do="現行版を独立に判定",
+                               resume="対象SHA付きの合格と未解決0件", kind="review")
         self.record.update(
             ready=False,
             review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
-            next=[
-                dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
-                dict(who="検査担当", do="Windows で検査を再実行", resume="検査に成功"),
-            ],
+            next=[specific_review],
         )
-        row = self.result()["pulls"][0]
-        self.assertEqual(row["next"], [
+        self.assertEqual(self.result()["pulls"][0]["next"], [specific_review])
+
+        # Without kind (legacy record), generic reviewer wait is NOT dropped.
+        self.setUp()
+        legacy_review = dict(who="anthropic・gemini", do="現行版を独立に判定",
+                             resume="対象SHA付きの合格と未解決0件")
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            next=[legacy_review],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
             dict(who="独立査読者", resume="現行版の独立査読を完了"),
-            dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
-            dict(who="検査担当", do="Windows で検査を再実行", resume="検査に成功"),
+            legacy_review,
         ])
 
+        # Conflict or another check note does NOT hide failing checks (Medium 1).
+        for other in (
+            dict(who="統合担当", do="基準との競合を解消 app/core.py", resume="競合なしの新しい版", kind="conflict"),
+            dict(who="検査担当", do="design の結果を台帳に転記", resume="転記完了", kind="record"),
+            dict(who="検査担当", do="design の結果を台帳に転記", resume="転記完了"),
+        ):
+            with self.subTest(other=other):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+                    checks=[dict(name="design", state="passed", ci=dict(state="passed")),
+                            dict(name="regression", state="failed", ci=dict(state="failed"))],
+                    next=[other, specific_review],
+                )
+                row = self.result()["pulls"][0]
+                self.assertIn(dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"), row["next"])
+                self.assertIn(other, row["next"])
+                self.assertIn(specific_review, row["next"])
+
+        # Unreadable verdict note (kind="record") does NOT hide rejection wait (Low 2).
+        self.setUp()
+        record_note = dict(who="進行役", do="読めない判定の記録 1件を発行元で確認", resume="記録を修正", kind="record")
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[], writers_complete=True, unresolved=[dict(text="bug")]),
+            next=[record_note, specific_review],
+        )
+        row = self.result()["pulls"][0]
+        self.assertIn(dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"), row["next"])
+        self.assertIn(record_note, row["next"])
+
+        # Filename mentioning "Draftを解除" in a conflict wait does NOT hide Draft wait (Low 2).
+        self.setUp()
+        self.snapshot["pulls"][0]["draft"] = True
+        conflict_note = dict(who="統合担当", do="基準との競合を解消 app/Draftを解除する手順.md",
+                             resume="競合なしの新しい版", kind="conflict")
+        self.record.update(draft=True, ready=False, next=[conflict_note])
+        row = self.result()["pulls"][0]
+        self.assertIn(dict(who="作成側", resume="Draftを解除し再照合"), row["next"])
+        self.assertIn(conflict_note, row["next"])
+
+        # Matching kind="draft" suppresses generic Draft wait only.
+        self.setUp()
+        self.snapshot["pulls"][0]["draft"] = True
+        draft_note = dict(who="作成側", do="下書きを確認", resume="Draftを解除し再照合", kind="draft")
+        self.record.update(draft=True, ready=False, next=[draft_note])
+        self.assertEqual(self.result()["pulls"][0]["next"], [draft_note])
+
+        # Non-False ready (None) ignores record["next"].
+        self.setUp()
+        self.record.update(ready=None, review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+                           next=[specific_review])
+        self.assertEqual(self.result()["pulls"][0]["next"], [dict(who="独立査読者", resume="現行版の独立査読を完了")])
+
+        # Standalone kind="checks" suppresses generic check wait only.
+        self.setUp()
+        typed_checks = dict(who="codex", do="失敗した試験を修正", resume="現行版で全IDが成功", kind="checks")
+        self.record.update(ready=False, checks=[dict(state="failed", ci=dict(state="failed"))], next=[typed_checks])
+        self.assertEqual(self.result()["pulls"][0]["next"], [typed_checks])
+
+        # Standalone kind="reject" suppresses generic rejection wait only.
+        self.setUp()
+        typed_reject = dict(who="codex", do="未解決の指摘 1件を修正または反証", resume="再判定", kind="reject")
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[], writers_complete=True, unresolved=[dict(text="bug")]),
+            next=[typed_reject],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [typed_reject])
+
+    def test_distinct_actions_and_partial_and_invalid_required_checks(self):
+        # One row counts as one check (name wins over suite).
         for partial in (
             dict(checks=[dict(name="design", state="passed", ci=dict(state="passed"))]),
             dict(checks=[dict(suite="design", state="passed", ci=dict(state="passed"))]),
+            dict(checks=[dict(name="design", suite="regression", state="passed", ci=dict(state="passed"))]),
             dict(checks=[dict(state="passed", ci=dict(state="passed"))], checks_complete=False),
             dict(checks=[dict(state="passed", ci=dict(state="passed"))], missing_checks=["regression"]),
-            dict(checks=[dict(suite="design", state="passed", ci=dict(state="passed"))],
-                 required_checks=["design", "regression"]),
+            dict(checks=[dict(name="test_a.py", state="passed", ci=dict(state="passed"))],
+                 required_checks=["test_a.py", "test_b.py"]),
         ):
             with self.subTest(partial=partial):
                 self.setUp()
@@ -1417,16 +1511,31 @@ class Integration(unittest.TestCase):
                 self.assertIn(dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"), row["next"])
                 self.assertIn(dict(who="独立査読者", resume="現行版の独立査読を完了"), row["next"])
 
+        # Explicit required_checks=["design"] permits a design-only passing report.
         self.setUp()
-        self.snapshot["pulls"][0]["draft"] = True
         self.record.update(
-            draft=True,
-            ready=False,
-            next=[dict(who="作成側", do="下書きを確認", resume="Draftを解除し再照合")],
+            ready=True,
+            checks=[dict(name="design", state="passed", ci=dict(state="passed"))],
+            required_checks=["design"],
+            checks_complete=True,
         )
-        row = self.result()["pulls"][0]
-        self.assertFalse(row["ready"])
-        self.assertEqual(row["next"], [dict(who="作成側", do="下書きを確認", resume="Draftを解除し再照合")])
+        self.assertTrue(self.result()["pulls"][0]["ready"])
+
+        # Malformed required_checks adds a shape-check wait without dropping other waits.
+        for bad_req in ([{"name": "test_b.py"}], [], "design"):
+            with self.subTest(bad_req=bad_req):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+                    checks=[dict(name="test_a.py", state="failed", ci=dict(state="failed"))],
+                    required_checks=bad_req,
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertIn(dict(who="独立査読者", resume="現行版の独立査読を完了"), row["next"])
+                self.assertIn(dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"), row["next"])
+                self.assertIn(dict(who="進行役", resume="検査の記録の形を確認"), row["next"])
 
     def test_check_state_ci_state_partial_failure_and_tree_format(self):
         for ci_state in ("passed", "not_in_workflow", "not_triggered", "wrong_environment"):
@@ -1454,6 +1563,184 @@ class Integration(unittest.TestCase):
                 row = self.result()["pulls"][0]
                 self.assertFalse(row["ready"])
                 self.assertEqual(row["next"], [dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認")])
+
+    def test_boundaries_for_dedup_unreadable_records_and_required_checks(self):
+        # (a) do == resume (including whitespace/newline differences) deduplicates to one wait.
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            next=[
+                dict(who="独立査読者", do="現行版の独立査読を完了", resume="現行版の独立査読を完了"),
+                dict(who="進行役", do="a\nb", resume="a b"),
+                dict(who="進行役", do="  a b  ", resume="a\nb"),
+            ],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="独立査読者", resume="現行版の独立査読を完了"),
+            dict(who="進行役", do="a\nb", resume="a b"),
+        ])
+
+        # (b) Non-string kind does not crash or suppress generic waits.
+        for bad_kind in (["review"], 123, None):
+            with self.subTest(bad_kind=bad_kind):
+                self.setUp()
+                item = dict(who="claude", do="独立に判定", resume="対象SHA付きの合格", kind=bad_kind)
+                self.record.update(
+                    ready=False,
+                    review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+                    next=[item],
+                )
+                self.assertEqual(self.result()["pulls"][0]["next"], [
+                    dict(who="独立査読者", resume="現行版の独立査読を完了"),
+                    item,
+                ])
+
+        # (c) Falsy ready values other than False do not import report["next"].
+        for flag in (0, ""):
+            with self.subTest(ready_flag=flag):
+                self.setUp()
+                item = dict(who="claude", do="独立に判定", resume="対象SHA付きの合格", kind="review")
+                self.record.update(
+                    ready=flag,
+                    review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+                    next=[item],
+                )
+                self.assertEqual(self.result()["pulls"][0]["next"], [
+                    dict(who="独立査読者", resume="現行版の独立査読を完了"),
+                ])
+
+        # (d) Unreadable verdict record handling vs real rejections/findings.
+        unreadable = dict(state="unreadable")
+        # d1: pr_check shape (record + review next) emits no writer rejection wait.
+        self.setUp()
+        rec_wait = dict(who="進行役", do="読めない判定の記録 1件を発行元で確認", resume="記録を修正", kind="record")
+        rev_wait = dict(who="claude", do="現行版を独立に判定", resume="合格", kind="review")
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[unreadable], writers_complete=True,
+                        unresolved=[dict(severity="High", text="判定の記録を読めない")]),
+            next=[rec_wait, rev_wait],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [rec_wait, rev_wait])
+
+        # d2: Legacy shape (no kind) adds facilitator record wait + reviewer wait, not writer wait.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[unreadable], writers_complete=True,
+                        unresolved=[dict(severity="High", text="判定の記録を読めない")]),
+            next=[],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
+            dict(who="独立査読者", resume="現行版の独立査読を完了"),
+        ])
+
+        # d3: Missing review with 0 unreadable and 0 unresolved is not treated as unreadable_only.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="独立査読者", resume="現行版の独立査読を完了"),
+        ])
+
+        # d4: Unreadable + real finding -> writer rejection wait.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[unreadable], writers_complete=True,
+                        unresolved=[dict(severity="High", text="unreadable"), dict(severity="High", text="bug")]),
+            next=[],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+        ])
+
+        # d5: Unreadable + valid reject record -> writer rejection wait.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="rejected", records=[unreadable, dict(state="valid", result="reject", head=HEAD)],
+                        writers_complete=True, unresolved=[dict(severity="High", text="unreadable")]),
+            next=[],
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+        ])
+
+        # d6: Unreadable + matching-base evidence reject -> writer wait; stale-base evidence -> unreadable_only.
+        for ev_base, expects_writer in ((BASE, True), ("e" * 40, False)):
+            with self.subTest(ev_base=ev_base):
+                self.setUp()
+                self.rule["evidence"] = dict(base=ev_base, result="reject")
+                self.record.update(
+                    ready=False,
+                    review=dict(state="rejected", records=[unreadable], writers_complete=True,
+                                unresolved=[dict(severity="High", text="unreadable")]),
+                    next=[],
+                )
+                waits = self.result()["pulls"][0]["next"]
+                if expects_writer:
+                    self.assertEqual(waits, [dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格")])
+                else:
+                    self.assertEqual(waits, [
+                        dict(who="進行役", resume="読めない判定の記録を発行元で確認"),
+                        dict(who="独立査読者", resume="現行版の独立査読を完了"),
+                    ])
+
+        # d7: Non-list unresolved with 0 unreadable records still holds cleanly without crashing.
+        self.setUp()
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved="bad"),
+        )
+        self.assertEqual(self.result()["pulls"][0]["next"], [
+            dict(who="独立査読者", resume="現行版の独立査読を完了"),
+        ])
+
+        # (e) check_name priority (name before suite), blank fallback, and whitespace stripping.
+        for check, req in (
+            (dict(name="design", suite="other", state="passed", ci=dict(state="passed")), ["design"]),
+            (dict(name="  ", suite="design", state="passed", ci=dict(state="passed")), ["design"]),
+            (dict(name=" design ", state="passed", ci=dict(state="passed")), [" design "]),
+        ):
+            with self.subTest(check=check, req=req):
+                self.setUp()
+                self.record.update(checks=[check], required_checks=req)
+                self.assertTrue(self.result()["pulls"][0]["ready"])
+
+        # (f) required_checks boundaries (non-current base, whitespace/None, malformed + default design/regression).
+        self.setUp()
+        self.record.update(base="e" * 40, required_checks="design")
+        self.assertNotIn("検査の記録の形を確認", str(self.result()["pulls"][0]["next"]))
+
+        for bad_req in (["design", "   "], None, "design"):
+            with self.subTest(bad_req=bad_req):
+                self.setUp()
+                self.record.update(checks=[dict(name="other", state="passed", ci=dict(state="passed"))],
+                                   required_checks=bad_req)
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["next"], [dict(who="進行役", resume="検査の記録の形を確認")])
+
+        # Malformed required_checks keeps the default design/regression completeness check.
+        self.setUp()
+        self.record.update(checks=[dict(name="design", state="passed", ci=dict(state="passed"))],
+                           required_checks="design")
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual(row["next"], [
+            dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"),
+            dict(who="進行役", resume="検査の記録の形を確認"),
+        ])
+
+        # Empty missing_checks and checks_complete=True stay ready.
+        self.setUp()
+        self.record.update(checks=[dict(name="other", state="passed", ci=dict(state="passed"))],
+                           checks_complete=True, missing_checks=[])
+        self.assertTrue(self.result()["pulls"][0]["ready"])
 
 
 if __name__ == "__main__":

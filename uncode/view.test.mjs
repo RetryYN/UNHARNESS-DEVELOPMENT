@@ -14,6 +14,12 @@ test("GUI receipt and MCP check stay separate", () => {
   const s = sample();
   s.sessions[0].comparison = {gui:"started", mcp:"pass", same_revision:null};
   assert.match(page(s), /GUI の段階 started ／ MCP の検査 pass。版の一致は未確認/);
+  s.sessions[0].comparison.gui = "confirmed";
+  s.sessions[0].comparison.connection = "disconnected";
+  assert.match(page(s), /confirmed/);
+  s.sessions[0].comparison.connection = "invalid";
+  assert.throws(() => page(s));
+  delete s.sessions[0].comparison.connection;
   s.sessions[0].comparison.same_revision = true;
   assert.throws(() => page(s));
 });

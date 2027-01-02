@@ -129,7 +129,12 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
   // Old or missing observation says nothing about whether the run itself has stalled.
   const notes = [];
   if (r.comparison != null) {
-    const c = fields(r.comparison, ["gui", "mcp", "same_revision"], "comparison");
+    const lost = Object.hasOwn(r.comparison, "connection");
+    const keys = ["gui", "mcp", "same_revision"];
+    if (lost) keys.push("connection");
+    const c = fields(r.comparison, keys, "comparison");
+    if (lost) requireValue(c.connection === "disconnected", "invalid comparison connection");
+    if (lost && r.connection == null) notes.push("担当の接続を確認できません");
     requireValue(c.same_revision === null, "version correspondence is not verified");
     notes.push(`GUI の段階 ${text(c.gui, "gui")} ／ MCP の検査 ${text(c.mcp, "mcp")}。版の一致は未確認です。`);
   }

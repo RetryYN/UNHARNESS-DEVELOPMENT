@@ -158,6 +158,54 @@ class Links(unittest.TestCase):
         with self.assertRaises(ValueError):
             links.register(self.path, "one", 2, "tree1", b)
 
+    def test_phase_and_connection_are_independent(self):
+        import uncode_snapshot
+        from unittest.mock import patch
+
+        g, t = self.g, self.a
+        links.register(g.path, "one", 1, "tree1", t)
+        repos = mcp_project.Repositories([dict(db=str(g.path), directory=str(g.path.parent),
+                                              tenant=t.tenant, contract=t.contract, project=t.project, actor=t.actor)])
+        repos.view = links.View(repos.receivers[t.project], "one", 1, "tree1", t, lambda *a: True, clock=lambda: g.now)
+        deadline = g.host.status("one")["expires"]
+
+        def verify(phase, state):
+            for now in (deadline - 1, deadline, deadline + 1):
+                for mode in ("active", "revoked", "expired", "rebound", "missing"):
+                    with self.subTest(phase=phase, now=now, mode=mode):
+                        with closing(sqlite3.connect(g.path)) as db, db:
+                            db.execute("UPDATE gui_peers SET epoch=?, expires=? WHERE actor='ag'",
+                                       (2 if mode == "rebound" else 1, {"expired": now, "revoked": 0}.get(mode, 610)))
+                            if mode == "missing":
+                                db.execute("DELETE FROM gui_peers WHERE actor='ag'")
+                        g.now = now
+                        late = phase == "offered" and now >= deadline
+                        expected = dict(gui="expired-unsettled" if late else phase, mcp="unprocessed", same_revision=None)
+                        if mode != "active" and phase in ("offered", "started", "submitted", "confirmed"):
+                            expected["connection"] = "disconnected"
+                        status = repos.status(t.project, t.operation)
+                        snap = uncode_snapshot.snapshot(g.path, t.tenant, t.contract, [t.project], "pc",
+                                                        clock=lambda: g.now, view=repos.view)
+                        row = snap["sessions"][0]
+                        self.assertEqual(status["comparison"], expected)
+                        self.assertEqual(row["comparison"], expected)
+                        self.assertEqual(row["state"], "reconciling" if late else state)
+                        if mode == "missing":
+                            g.now = 11
+                            g.host.bind(gui.Peer("ag", 1), gui.candidate("ag", gui.TASK).route, "gemini", 610)
+
+        with patch.object(project_manifest, "target", return_value=t.target):
+            verify("offered", "queued")
+            run = g.take("ag", g.job)
+            verify("started", "running")
+            g.ui["ag"].report("one", 1, run, "done", "proof")
+            verify("submitted", "reconciling")
+            g.host.confirm("one", 1, target="tree1", run=run, evidence="proof", decision="done",
+                           actuals={replace(gui.WEEK, source="ag"): 1}, observed=("ag", "gemini"))
+            verify("confirmed", "completed")
+            g.source.receive("one", 1, run, "proof")
+            verify("received", "completed")
+
     def test_both_views_and_withdrawal(self):
         import uncode_snapshot
         from unittest.mock import patch
@@ -181,12 +229,12 @@ class Links(unittest.TestCase):
             snap = uncode_snapshot.snapshot(g.path, *ids[:2], [t.project], "pc", clock=lambda: g.now, view=access)
             return status, snap["sessions"][0]
 
-        def compare(phase, check):
+        def compare(phase, check, **detail):
             with patch.object(project_manifest, "target", return_value=t.target):
                 before = read(None)
                 after = read(view)
                 for row in after:
-                    self.assertEqual(row.pop("comparison"), dict(gui=phase, mcp=check, same_revision=None))
+                    self.assertEqual(row.pop("comparison"), dict(gui=phase, mcp=check, same_revision=None, **detail))
                 self.assertEqual(before, after)
 
         self.assertEqual(read(view), read(None))
@@ -199,10 +247,10 @@ class Links(unittest.TestCase):
         run = g.take("ag", g.job)
         compare("started", "unprocessed")
         g.now = 610
-        compare("disconnected", "unprocessed")
+        compare("started", "unprocessed", connection="disconnected")
         g.now = original
         g.host.revoke(g.ui["ag"].peer)
-        compare("disconnected", "unprocessed")
+        compare("started", "unprocessed", connection="disconnected")
         for visible in (False, None, 1, "yes"):
             self.assertEqual(read(view), read(None))
         def deny(*args):

@@ -74,6 +74,7 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
         return None
     scope = gui._encode([ticket.tenant, ticket.contract, ticket.project])
     invalid = (ValueError, TypeError, KeyError, RecursionError, sqlite3.Error, OSError, AttributeError)
+    detail = {}
     try:
         job = gui._load(db, scope, operation)
         if not gui._complete(job):
@@ -86,11 +87,11 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
             phase = job["phase"]
             if phase in gui._UNSTARTED and not gui._open(job, now):
                 phase = "expired-unsettled"
-            elif phase in (*gui._UNSTARTED, *gui._RUNNING):
+            if job["phase"] in (*gui._UNSTARTED, *gui._RUNNING):
                 try:
                     gui._current(db, scope, gui.Peer(job["actor"], job["epoch"]), now)
                 except ValueError:
-                    phase = "disconnected"
+                    detail["connection"] = "disconnected"
     except invalid:
         phase = "invalid_assignment"
     try:
@@ -110,7 +111,7 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
                 check = "unverified"
     except invalid:
         check = "unverified"
-    return dict(gui=phase, mcp=check, same_revision=None)
+    return dict(gui=phase, mcp=check, same_revision=None, **detail)
 
 
 class View:

@@ -364,6 +364,9 @@ def main():
         except OSError as exc:
             parser.error(str(exc))
     if args.json:
+        # A legacy codec can silently substitute or alias characters even when encoding succeeds.
+        if getattr(sys.stdout, "encoding", None) not in (None, "utf-8", "utf8"):
+            raw = json.dumps(rows, ensure_ascii=True, allow_nan=False)
         print(raw)
     else:
         summary(rows)

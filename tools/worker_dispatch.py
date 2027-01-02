@@ -385,8 +385,10 @@ class Dispatch:
             check(db, deepcopy(job))
         except ValueError as exc:
             reason = str(exc).removeprefix("reconcile development assignment: ")
+            # A request-local hold from verdict() can wrap the same ledger fault.
+            reason = reason.removeprefix("restore the request: ")
             if reason.startswith("assignment ") and " generation " in reason:
-                return f"held: ask the supervisor to reconcile the named assignment ({exc})"
+                return f"held: ask the supervisor to reconcile the named assignment ({reason})"
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 

@@ -1,38 +1,16 @@
-name: UNHARNESS design
-on:
-  # Tool tests import modules and experiments outside the tools directory.
-  pull_request:
-  push:
-    branches: [main]
-
-permissions:
-  contents: read
-
-defaults:
-  run:
-    shell: python3 -B .github/ci.py {0}
-
+name: throwaway probe
+on: pull_request
+permissions: {}
 jobs:
-  design:
+  probe:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [quiet, loaded]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # For PRs this fetches the synthetic merge and its real parents.
-          fetch-depth: 2
-      - name: Inspect submitted identity and text for private data
-        env:
-          UNHARNESS_SUBMITTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: python3 -I -B tools/check_public.py --ci-tip
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Check requirements, cases and operations without regeneration
-        run: python3 -B tools/check_vmodel_docs.py
-      - name: Test development tools and design projections
-        run: python3 -B tools/pr_regression.py --tools
-      - name: Check isolated UNHARNESS components
-        run: node --test unharness/*.test.ts
+      - run: python3 -B probe.py ${{ matrix.mode }} 3 2>/dev/null

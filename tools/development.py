@@ -717,7 +717,17 @@ def judge(host, *, policy_path=None, catalog=None, design_dir=None):
     from runtime import transaction
     ext = _ext_kwargs(policy_path=policy_path, catalog=catalog, design_dir=design_dir)
     with transaction(host.path) as db:
-        data = current(host, db, **ext)
+        projection_at = None
+
+        def projection_clock():
+            nonlocal projection_at
+            projection_at = host.clock()
+            return projection_at
+
+        data = current(host, db, clock=projection_clock, **ext)
+    # Reproduce the same completion display when comparing the underlying records.
+    if projection_at is not None:
+        data["_projection_at"] = projection_at
     now = host.clock()
     return data, {j["operation"]: verdict(data, j, now, **ext)
                   for j in data["_jobs"] if j["phase"] in ACTIVE and "started" in j}

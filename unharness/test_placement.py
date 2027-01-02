@@ -273,6 +273,95 @@ class Placement(unittest.TestCase):
         self.assertEqual(reopened.balance(WEEK, 11).unreflected, 3)
         self.assertEqual(place(reopened, TASK, [option()], 11, reserve=True)["receipt"], "unconfirmed")
 
+    def test_wait_for_reservation_lock_rechecks_committed_denial_and_capacity(self):
+        from functools import partial
+        from unittest.mock import Mock, patch
+        import placement as pl
+        import runtime as rt
+
+        def busy():
+            err = sqlite3.OperationalError("injected contention")
+            err.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            return err
+
+        for case, expected_reason in (("denial", "provider"), ("capacity", "allocation")):
+            with self.subTest(case=case):
+                d = TemporaryDirectory()
+                self.addCleanup(d.cleanup)
+                path = Path(d.name) / "ledger.sqlite"
+                ledger = Ledger(path)
+                ledger.configure(WEEK, Policy(protect=True, review=10))
+                ledger.observe(WEEK, Reading(1, 650, 35))
+                writer = sqlite3.connect(path, isolation_level=None)
+                writer.row_factory = sqlite3.Row
+                self.addCleanup(writer.close)
+                writer.execute("BEGIN IMMEDIATE")
+                if case == "denial":
+                    writer.execute("INSERT INTO quota_access VALUES(?, 10, 1)", (WEEK.key(),))
+                else:
+                    other = replace(TASK, operation="other")
+                    self.assertEqual(
+                        pl.place_in(writer, other, (option(n=25, task=other),), 10, reserve=True)["state"],
+                        "reserved")
+                released = {"done": False}
+                open_db = sqlite3.connect
+
+                class ReleaseOnBusy(sqlite3.Connection):
+                    def execute(self, sql, *params):
+                        if sql == "BEGIN IMMEDIATE" and not released["done"]:
+                            try:
+                                return super().execute(sql, *params)
+                            except sqlite3.OperationalError as error:
+                                if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                                    released["done"] = True
+                                    writer.commit()
+                                raise
+                        return super().execute(sql, *params)
+
+                with (patch.object(rt.sqlite3, "connect", partial(open_db, factory=ReleaseOnBusy)),
+                      patch.object(rt, "lock_step", partial(rt.lock_step, short=True))):
+                    out = place(ledger, TASK, (option(n=3),), 10, reserve=True)
+                self.assertTrue(released["done"])
+                self.assertEqual(out["state"], "waiting")
+                self.assertEqual(out["reasons"][option().route.key()], expected_reason)
+                with transaction(path) as db:
+                    expected_rows = 0 if case == "denial" else 1
+                    self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], expected_rows)
+                    self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], expected_rows)
+
+        # Distinguish failure before lock acquisition from failure at commit: never retry the body.
+        for stage in ("before_lock", "commit"):
+            with self.subTest(stage=stage):
+                d = TemporaryDirectory()
+                self.addCleanup(d.cleanup)
+                path = Path(d.name) / "ledger.sqlite"
+                ledger = Ledger(path)
+                ledger.configure(WEEK, Policy(protect=True, review=10))
+                ledger.observe(WEEK, Reading(1, 650, 35))
+                calls = Mock(wraps=pl.place_in)
+                open_db = sqlite3.connect
+
+                class FailStage(sqlite3.Connection):
+                    def execute(self, sql, *params):
+                        if stage == "before_lock" and sql == "BEGIN IMMEDIATE":
+                            raise busy()
+                        return super().execute(sql, *params)
+
+                    def __exit__(self, *exc):
+                        if stage == "commit" and exc[0] is None:
+                            super().rollback()
+                            raise busy()
+                        return super().__exit__(*exc)
+
+                with (patch.object(pl, "place_in", calls),
+                      patch.object(rt.sqlite3, "connect", partial(open_db, factory=FailStage)),
+                      self.assertRaises(sqlite3.OperationalError)):
+                    place(ledger, TASK, (option(n=3),), 10, reserve=True)
+                self.assertEqual(calls.call_count, 0 if stage == "before_lock" else 1)
+                with transaction(path) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 0)
+                    self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)
+
     def test_wrong_review_role_cannot_skip_independence(self):
         role = replace(REVIEW, purpose="work")
         self.assertEqual(self.book(role, replace(option(task=role), independent=False))["state"], "waiting")
@@ -769,3 +858,36 @@ class Placement(unittest.TestCase):
         self.assertEqual(result["route"], driver.key())
         self.assertEqual(self.db.balance(quota, start+2).available, 2500)
         self.assertEqual(self.db.balance(alt, start+2).available, 5800)
+
+    def test_place_commit_busy_with_reader_lock_rolls_back_without_retry(self):
+        from unittest.mock import Mock, patch
+        import placement as pl
+        import runtime as rt
+
+        open_ = sqlite3.connect
+        reader = open_(self.path, isolation_level=None)
+        self.addCleanup(reader.close)
+        real_place_in = pl.place_in
+
+        def place_in_then_hold_reader(*args, **kwargs):
+            result = real_place_in(*args, **kwargs)
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM placements").fetchall()
+            return result
+
+        def connect(path, **kwargs):
+            return open_(path, **{**kwargs, "timeout": 0.025})
+
+        calls = Mock(side_effect=place_in_then_hold_reader)
+        with (patch.object(pl, "place_in", calls),
+              patch.object(rt.sqlite3, "connect", connect)):
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                self.book(TASK, option())
+        self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+        calls.assert_called_once()
+        reader.rollback()
+        with transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)
+        self.assertEqual(self.db.balance(WEEK, 11).unreflected, 0)
+        self.assertEqual(self.book(TASK, option())["state"], "reserved")

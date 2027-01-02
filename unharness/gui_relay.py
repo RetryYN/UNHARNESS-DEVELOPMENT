@@ -462,14 +462,14 @@ class Supervisor:
         _expect(self._control is not None, "development scope not enabled")
         return self._control
 
-    def _process(self, operation, *, starting, offers=None, source=None, save=True):
+    def _process(self, operation, *, starting, offers=None, source=None, save=True, clock=None):
         # No Git subprocesses under the shared SQLite write lock.
         check = None
         reason = "reconcile development assignment"
         if self._control:
             from development import INVALID, prepare
             try:
-                check = prepare(self, operation, self.clock(), starting=starting, offers=offers, source=source,
+                check = prepare(self, operation, (clock or self.clock)(), starting=starting, offers=offers, source=source,
                                 **({} if save else {"save": False}))
             except (*INVALID, *(() if save else (subprocess.SubprocessError,))) as exc:
                 # Keep the reason for this operation. Receipt lookup and stops remain accessible.
@@ -480,7 +480,7 @@ class Supervisor:
             if self._control:
                 _expect(check is not None, reason)
                 try:
-                    check(db, job, self.clock)
+                    check(db, job, clock or self.clock)
                 except INVALID as exc:
                     raise ValueError(f"changed development assignment: {exc}") from exc
 
@@ -600,6 +600,11 @@ class Supervisor:
 
     def holds(self):
         """Host diagnostics only. Leave unverified work out of mail without losing its reason."""
+        result, changed = self._holds(check_extension=True)
+        # Repeat at most once, outside the write transaction, so Git checks stay outside it.
+        return self._holds(check_extension=False)[0] if changed else result
+
+    def _holds(self, *, check_extension):
         data, states, unjudged, processes = None, {}, None, {}
         if self._control:
             from development import INVALID, judge
@@ -629,7 +634,19 @@ class Supervisor:
                     reason = f"unchecked: {type(exc).__name__}, reconcile the host's check with the saved assignment"
                 if reason:
                     result.append(dict(operation=op, generation=gen, reason=reason))
-            return result
+            if check_extension and data and any(r["reason"] == "dead: request expired" for r in result):
+                from development import read
+                try:
+                    live = read(self.development_path())["live"]
+                    for row in result:
+                        if row["reason"] == "dead: request expired":
+                            job = _load(db, self.scope, row["operation"], row["generation"])
+                            key = job["brief"]["request"]
+                            if live[key]["expires"] != data["live"][key]["expires"]:
+                                return result, True
+                except INVALID:
+                    return result, True
+            return result, False
 
     def expire(self, operation, generation, *, unused_proof):
         """Host only. A deadline hides a request but is not evidence of zero external use."""
@@ -698,7 +715,10 @@ class Supervisor:
             if closed:
                 # A result that can no longer count must not keep its worker. Keep the reason.
                 _expect(state == "dead", f"unrelated stop, {state}: {why}")
-                _expect(revision(current(self, db)) == revision(data), "changed assignment, retry the stop")
+                # Compare at one projection time. The stop itself uses the current deadline above.
+                projection_at = data.pop("_projection_at", None)
+                fresh = current(self, db, clock=None if projection_at is None else lambda: projection_at)
+                _expect(revision(fresh) == revision(data), "changed assignment, retry the stop")
                 open_run = checkpoint == target
             _expect((open_run or job["phase"] == "stopped")
                     and job["target"] == target and job.get("run") == ref(run)
@@ -1043,9 +1063,9 @@ class Session:
     def __init__(self, host, peer):
         self.host, self.peer = host, peer
 
-    def _get(self, db, operation, generation):
+    def _get(self, db, operation, generation, clock=None):
         _expect(type(generation) is int, "missing generation")
-        peer = _current(db, self.host.scope, self.peer, self.host.clock())
+        peer = _current(db, self.host.scope, self.peer, (clock or self.host.clock)())
         job = _load(db, self.host.scope, operation, generation)
         if job["source"] != self.peer.actor and not (
                 job["phase"] != "prepared" and job["actor"] == self.peer.actor
@@ -1055,16 +1075,64 @@ class Session:
             raise _Unavailable("changed evidence or authority")
         return job
 
+    @contextmanager
+    def _offer_attempt(self, operation=None, generation=None, *, seq=None):
+        """Keep only the boundary observation if an earlier gate rejects the request."""
+        latest = None
+
+        def clock():
+            nonlocal latest
+            now = self.host.clock()
+            latest = now if latest is None else max(latest, now)
+            return now
+
+        # Prepare outside the write lock, keeping its clock sample on refusal.
+        process = self.host._process(operation, starting=True, clock=clock) if operation is not None else None
+        with transaction(self.host.path) as db:
+            db.execute("SAVEPOINT offer_attempt")
+            try:
+                yield db, clock, process
+                return
+            except ValueError as exc:
+                db.execute("ROLLBACK TO offer_attempt")
+                error = exc
+                if latest is None:
+                    raise
+                scope = self.host.scope
+                if seq is not None:
+                    row = db.execute("""SELECT operation,generation FROM gui_mail
+                        WHERE scope=? AND seq=? AND recipient=? AND kind='request'""", (scope, seq, self.peer.actor)).fetchone()
+                    if not row:
+                        raise
+                    operation, generation = row
+                try:
+                    job = _load(db, scope, operation, generation)
+                except ValueError:
+                    raise error
+                if seq is None:
+                    if job["phase"] not in _UNSTARTED or job["source"] != self.peer.actor:
+                        raise
+                elif (job["phase"] not in ("offered", "acknowledged") or job["actor"] != self.peer.actor
+                      or job["epoch"] != self.peer.epoch):
+                    raise
+                if latest >= self._deadline(job):
+                    self._remember_boundary(db, job, latest)
+        raise error
+
+    def _remember_boundary(self, db, job, at):
+        db.execute("""INSERT INTO gui_start_checks VALUES (?,?,?)
+            ON CONFLICT(scope,booking) DO UPDATE SET observed=max(observed,excluded.observed)""",
+                   (self.host.scope, job["booking"], at))
+
     def send(self, operation, generation):
         """The originator can signal only a specific host-prepared assignment."""
-        process = self.host._process(operation, starting=True)
-        with transaction(self.host.path) as db:
-            job = self._get(db, operation, generation)
+        with self._offer_attempt(operation, generation) as (db, clock, process):
+            job = self._get(db, operation, generation, clock)
             _expect(job["source"] == self.peer.actor, "wrong sender")
             if job["phase"] == "prepared":
                 _check_reviewer(db, self.host, job)
                 process(db, job)
-                now = self.host.clock()
+                now = clock()
                 _expect(_open(job, now), "expired")
                 _current(db, self.host.scope, Peer(job["actor"], job["epoch"]), now)
                 post(db, self.host.scope, operation, generation, self.peer.actor, job["actor"],
@@ -1216,13 +1284,13 @@ class Session:
 
     def ack(self, seq):
         """Acknowledge one notice, never mark the work started or accept a result here."""
-        with transaction(self.host.path) as db:
+        with self._offer_attempt(seq=seq) as (db, clock, _):
             scope = self.host.scope
             row = db.execute("SELECT * FROM gui_mail WHERE seq=? AND scope=? AND recipient=?",
                              (seq, scope, self.peer.actor)).fetchone()
             _expect(row, "notice missing")
-            job = self._get(db, row["operation"], row["generation"])
-            at = self.host.clock()
+            job = self._get(db, row["operation"], row["generation"], clock)
+            at = clock()
             _current(db, scope, self.peer, at)
             if row["kind"] in ("handoff", "renewal-required"):
                 _expect(row["kind"] == _resume(job, at), "superseded notice")
@@ -1235,11 +1303,7 @@ class Session:
                 _save(db, scope, job)
             return job["phase"]
 
-    def _start_ready(self, db, job, at):
-        """Remember a reached boundary even when an earlier dispatch check would refuse."""
-        key = self.host.scope, job["booking"]
-        prior = db.execute("SELECT observed FROM gui_start_checks WHERE scope=? AND booking=?", key).fetchone()
-        latest = max(at, prior[0]) if prior else at
+    def _deadline(self, job):
         expires = job["expires"]
         if self.host._control:
             import development as dev
@@ -1249,12 +1313,18 @@ class Session:
                     expires = min(expires, live["expires"])
             except dev.INVALID:
                 pass  # The mandatory process check handles missing or invalid control data.
-        if latest < expires and all(
+        return expires
+
+    def _start_ready(self, db, job, at):
+        """Remember a reached boundary even when an earlier dispatch check would refuse."""
+        key = self.host.scope, job["booking"]
+        prior = db.execute("SELECT observed FROM gui_start_checks WHERE scope=? AND booking=?", key).fetchone()
+        latest = max(at, prior[0]) if prior else at
+        if latest < self._deadline(job) and all(
                 _open(job, instant) and (rooms := _windows(db, job["booking"], instant))
                 and not any(r["blocked"] for r in rooms) for instant in dict.fromkeys((at, latest))):
             return True
-        if not prior or at > prior[0]:
-            db.execute("INSERT OR REPLACE INTO gui_start_checks VALUES (?,?,?)", (*key, at))
+        self._remember_boundary(db, job, at)
         return False
 
     @contextmanager

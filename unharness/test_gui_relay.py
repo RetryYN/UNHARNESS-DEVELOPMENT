@@ -473,6 +473,110 @@ class Relay(unittest.TestCase):
             reopened.start(*args)
         return reopened, args
 
+    def check_request_refusal(self, stage, at=600):
+        self.offer(defer=True)
+        ui = self.ui["ag"]
+        args = ("one", 1, "tree1", "q1")
+        if stage != "send":
+            self.source.send("one", 1)
+            seq = ui.listen()[0]["seq"]
+            if stage == "start":
+                ui.ack(seq)
+        self.now = at
+        with self.assertRaises(ValueError):
+            if stage == "send":
+                self.source.send("one", 1)
+            elif stage == "ack":
+                ui.ack(seq)
+            else:
+                ui.start(*args)
+        self.now = 599
+        host = self.reopen()
+        worker = Session(host, ui.peer)
+        if stage == "send":
+            Session(host, self.source.peer).send("one", 1)
+            seq = worker.listen()[0]["seq"]
+        if stage != "start":
+            worker.ack(seq)
+        with self.assertRaises(ValueError):
+            worker.start(*args)
+        other = task_for("two", target="tree2")
+        self.offer(other, "claude")
+        self.take("claude", other)
+
+    def test_request_refusal_send_610(self):
+        self.check_request_refusal("send", 610)
+
+    def test_request_refusal_ack_610(self):
+        self.check_request_refusal("ack", 610)
+
+    def test_request_refusal_start_610(self):
+        self.check_request_refusal("start", 610)
+
+    def test_request_refusal_send_1000000(self):
+        self.check_request_refusal("send", 1000000)
+
+    def test_request_refusal_ack_1000000(self):
+        self.check_request_refusal("ack", 1000000)
+
+    def test_request_refusal_start_1000000(self):
+        self.check_request_refusal("start", 1000000)
+
+    def check_retry_expiry(self, send, acknowledged):
+        self.offer()
+        worker = self.ui["ag"]
+        seq = worker.listen()[0]["seq"]
+        if acknowledged:
+            worker.ack(seq)
+        retry = (lambda: self.source.send("one", 1)) if send else (lambda: worker.ack(seq))
+        self.now = 600
+        self.assertEqual(retry(), "acknowledged" if acknowledged else "offered")
+        with transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT * FROM gui_start_checks").fetchall())
+        self.now = 610
+        with self.assertRaisesRegex(ValueError, "inactive connection"):
+            retry()
+        self.now = 599
+        worker = Session(self.reopen(), worker.peer)
+        worker.ack(seq)
+        with self.assertRaisesRegex(ValueError, "not ready"):
+            worker.start("one", 1, "tree1", "q1")
+
+    def test_retry_expiry_send_offered(self):
+        self.check_retry_expiry(True, False)
+
+    def test_retry_expiry_send_acknowledged(self):
+        self.check_retry_expiry(True, True)
+
+    def test_retry_expiry_ack_acknowledged(self):
+        self.check_retry_expiry(False, True)
+
+    def test_pre_issue_refusal_is_not_an_expiry(self):
+        self.offer(defer=True)
+        self.now = 10
+        with self.assertRaisesRegex(ValueError, "expired"):
+            self.source.send("one", 1)
+        self.now = 11
+        self.source.send("one", 1)
+        ui = self.ui["ag"]
+        seq = ui.listen()[0]["seq"]
+        self.now = 10
+        with self.assertRaisesRegex(ValueError, "expired request"):
+            ui.ack(seq)
+        with transaction(self.path) as db:
+            self.assertFalse(db.execute("SELECT * FROM gui_start_checks").fetchall())
+        self.now = 11
+        self.take("ag", self.job)
+
+    def test_request_refusal_send(self):
+        self.check_request_refusal("send")
+
+    def test_request_refusal_ack(self):
+        self.check_request_refusal("ack")
+
+    def test_request_refusal_start(self):
+        self.check_request_refusal("start")
+
     def test_start_after_request_clock_rollback(self):
         self.check_start_boundary(600)
         other = task_for("two", target="tree2")

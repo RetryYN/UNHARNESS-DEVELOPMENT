@@ -38,9 +38,8 @@ def _context(db, t):
         (t.namespace, t.run)).fetchone()
     if not row:
         raise ValueError("missing plan")
-    if row[0] != "text" or row[2] != "text":
-        raise ValueError("damaged plan")
-    plan, snap = json.loads(row[1].decode("utf-8")), json.loads(row[3].decode("utf-8"))
+    plan = json.loads(rt._decode_json_column(db, row[0], row[1]))
+    snap = json.loads(rt._decode_json_column(db, row[2], row[3]))
     if rt.revision(plan) != t.plan or snap["plan"] != t.plan or snap["run"] != t.run:
         raise ValueError("changed plan")
     return plan, snap

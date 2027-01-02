@@ -866,5 +866,143 @@ class MarkdownIntegrity(unittest.TestCase):
         self.assertTrue(verdicts["new1"]["verified"])
 
 
+class StartedAt(unittest.TestCase):
+    BAD_TIMESTAMPS = (
+        None, True, 123, "", " 2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z\n",
+        "2020-01-01T00:00:00", "2020-01-01X00:00:00Z",
+        "2020-01-01T24:00:00Z", "2020-01-01T00:00:60Z", "2020-02-30T00:00:00Z",
+        "2020-01-01T00:59:59+00:60", "2020-01-01T00:00:00+24:00",
+        "2020-01-01T00:00:00.500000Z", "2020-01-01T00:00:00+00:00:00.9",
+        "２０２０-01-01T00:00:00Z",
+        "0001-01-01T00:00:00+00:01", "9999-12-31T23:59:59-00:01",
+    )
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def assertPlainValueError(self, pattern, fn):
+        with self.assertRaises(ValueError) as ctx:
+            fn()
+        self.assertIs(type(ctx.exception), ValueError)
+        self.assertRegex(str(ctx.exception), pattern)
+
+    def test_strict_format_boundaries_for_started_at_and_at(self):
+        for bad in self.BAD_TIMESTAMPS:
+            for field, row in (
+                ("started_at", decision(started_at=bad, at="2020-01-02T00:00:00Z")),
+                ("at", decision(started_at="2020-01-01T00:00:00Z", at=bad)),
+            ):
+                with self.subTest(field=field, bad=bad), TemporaryDirectory() as folder:
+                    d = Path(folder)
+                    self.assertPlainValueError(f"invalid {field}", lambda: append(d, 86, row))
+                    self.assertFalse((d / "86.jsonl").exists())
+                    self.assertIsNone(review_records.duration_seconds(row))
+
+        no_at = decision(started_at="2020-01-01T00:00:00Z")
+        del no_at["at"]
+        with TemporaryDirectory() as folder:
+            d = Path(folder)
+            self.assertPlainValueError("missing at", lambda: append(d, 86, no_at))
+            self.assertFalse((d / "86.jsonl").exists())
+        self.assertIsNone(review_records.duration_seconds(no_at))
+        for non_dict in (None, "str", [], 123):
+            self.assertIsNone(review_records.duration_seconds(non_dict))
+
+    def test_ordering_equal_time_and_timezones(self):
+        for started, at, expected in (
+            ("2020-01-01T00:00:01Z", "2020-01-01T00:00:01Z", 0.0),
+            ("2020-01-01T09:00:01+09:00", "2020-01-01T00:00:01Z", 0.0),
+            ("2020-01-01T08:50:00+09:00", "2020-01-01T00:00:01Z", 601.0),
+            ("2020-01-01T01:00:00+01:00", "2020-01-01T00:05:00-00:00", 300.0),
+            ("2020-01-01T00:00:00-00:00", "2020-01-01T00:00:00Z", 0.0),
+            ("2020-01-01T23:59:00+23:59", "2020-01-01T00:00:00Z", 0.0),
+            ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z", 315537897599.0),
+        ):
+            with self.subTest(started=started, at=at):
+                row = decision(started_at=started, at=at)
+                dur = review_records.duration_seconds(row)
+                self.assertIs(type(dur), float)
+                self.assertEqual(dur, expected)
+                with TemporaryDirectory() as folder:
+                    self.assertTrue(append(Path(folder), 86, row))
+
+        for started, at in (
+            ("2020-01-01T00:00:02Z", "2020-01-01T00:00:01Z"),
+            ("2020-01-01T09:00:02+09:00", "2020-01-01T00:00:01Z"),
+            ("2020-01-01T01:00:01+01:00", "2020-01-01T00:00:00-00:00"),
+        ):
+            with self.subTest(reverse=(started, at)), TemporaryDirectory() as folder:
+                d = Path(folder)
+                row = decision(started_at=started, at=at)
+                self.assertPlainValueError("started_at after at", lambda: append(d, 86, row))
+                self.assertFalse((d / "86.jsonl").exists())
+                self.assertIsNone(review_records.duration_seconds(row))
+
+    def test_omitted_started_at_keeps_legacy_at_compatibility(self):
+        row = decision(1, at="2020-01-01T00:00:01.500000Z")
+        self.assertTrue(append(self.root, 86, row))
+        data = evidence(self.root, 86, *V86, ["Codex"])
+        verdict = data["verdicts"][0]
+        self.assertNotIn("started_at", verdict)
+        self.assertEqual(set(verdict.keys()), set(row.keys()))
+        self.assertIsNone(review_records.duration_seconds(verdict))
+        self.assertTrue(verdict["verified"])
+
+    def test_invalid_started_at_or_at_does_not_affect_reconcile_or_merge_evidence(self):
+        from datetime import datetime, timezone
+        import merge_evidence
+
+        now = datetime(2020, 1, 2, 0, 0, 0, tzinfo=timezone.utc)
+        writers_row = dict(
+            pr=86, id="w1", kind="writers", head=V86[1], families=["Codex"],
+            complete=True, verified=True, at="2020-01-01T00:00:00Z", source="fixture/w1",
+        )
+        base_pass = dict(
+            repository="owner/repo", mission="red-team", revoked=False,
+            component="notes/comp-1", composition="notes/compo-1",
+            expires="2020-01-10T00:00:00Z",
+        )
+        # Current passing row itself carries invalid/reversed started_at or fractional at, or writers has invalid started_at.
+        for label, w_changes, pass_changes, expect_pass_dur in (
+            ("invalid_started_at_on_current_pass", {}, dict(at="2020-01-01T00:00:10Z", started_at=True), None),
+            ("reversed_started_at_on_current_pass", {},
+             dict(at="2020-01-01T00:00:10Z", started_at="2020-01-01T00:00:11Z"), None),
+            ("fractional_at_with_started_at_on_current_pass", {},
+             dict(at="2020-01-01T00:00:10.500000Z", started_at="2020-01-01T00:00:09Z"), None),
+            ("invalid_started_at_on_writers_only", dict(started_at=True), dict(at="2020-01-01T00:00:10Z"), None),
+            ("valid_started_at_on_current_pass", {},
+             dict(at="2020-01-01T00:00:10Z", started_at="2020-01-01T00:00:00Z"), 10.0),
+        ):
+            with self.subTest(label=label), TemporaryDirectory() as folder:
+                d = Path(folder)
+                w_row = dict(writers_row, **w_changes)
+                p_row = decision(1, **base_pass, **pass_changes)
+                rows = [
+                    w_row,
+                    p_row,
+                    decision(2, kind="check", at="2020-01-01T00:00:12Z", started_at="2020-01-01T24:00:00Z"),
+                    decision(3, version=OLD86, at="2020-01-01T00:00:02Z", repository="owner/repo",
+                             started_at="2020-01-01T00:00:05Z"),
+                ]
+                lines = [review_records.encode(r) for r in rows]
+                (d / "86.jsonl").write_bytes(b"".join(lines))
+
+                verdicts, authors, complete = review_records.reconcile(lines, 86, V86, set(), root=d)
+                self.assertTrue(complete)
+                self.assertEqual(authors, {"codex"})
+                by_id = {v["id"]: v for v in verdicts}
+                self.assertTrue(by_id["1"]["verified"])
+                self.assertEqual(review_records.duration_seconds(p_row), expect_pass_dur)
+                self.assertIsNone(review_records.duration_seconds(w_row))
+                self.assertIsNone(review_records.duration_seconds(rows[2]))
+                self.assertIsNone(review_records.duration_seconds(rows[3]))
+
+                ev = evidence(d, 86, *V86)
+                self.assertTrue(any(v["id"] == "1" and v["verified"] for v in ev["verdicts"]))
+                merge_evidence.check_review(ev, "owner/repo", 86, now, directory=d, current=V86)
+
+
 if __name__ == "__main__":
     unittest.main()

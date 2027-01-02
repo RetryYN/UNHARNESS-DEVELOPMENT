@@ -298,11 +298,13 @@ class Supervisor:
                 scope TEXT, operation TEXT, generation INTEGER, booking TEXT UNIQUE, data TEXT,
                 PRIMARY KEY(scope,operation,generation))""")
             # Only a writer that rechecked this booking can clear its observation.
+            # SQLite may evaluate the terms of AND in any order. CASE reads the phase of valid JSON only.
             db.execute("""CREATE TRIGGER IF NOT EXISTS gui_start_recheck
                 BEFORE UPDATE OF data ON gui_jobs
                 WHEN EXISTS (SELECT 1 FROM gui_start_checks
                              WHERE scope=OLD.scope AND booking=OLD.booking)
-                    AND json_valid(NEW.data) AND json_extract(NEW.data,'$.phase')='started'
+                    AND CASE WHEN json_valid(NEW.data)
+                        THEN json_extract(NEW.data,'$.phase')='started' END
                 BEGIN SELECT RAISE(ABORT, 'start requires recheck'); END""")
             # An older receiver can open this ledger but cannot record receipt under the old source.
             db.execute("""CREATE TRIGGER IF NOT EXISTS gui_delegation_receipt

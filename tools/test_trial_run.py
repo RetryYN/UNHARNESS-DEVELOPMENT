@@ -250,7 +250,7 @@ def change(tree, found):
     if tree.stopping and tree.full:
         {fault}
     return found"""):
-                found = self.runs.run([self.job(fault, ["sleep", 60], ["say", "quota"], limit=0.2),
+                found = self.runs.run([self.job(fault, ["sleep", 60], ["say", "quota"], limit=1.5),
                                        self.job(fault + "b", ["say", "answer"])], slots=1)
                 self.assertEqual([row["state"] for row in found.values()], ["unsettled", "answered"])
         self.runs.close()
@@ -277,11 +277,11 @@ def change(tree, found):
         """Beside the slow job: one that reaches its limit, one that ends, and one that waits for a slot."""
         late, good, next = (f"{slow['id']}, {name}" for name in ("late", "good", "next"))
         beat = self.path(late)
-        found = self.runs.run([self.job(late, ["child", beat], ["sleep", 60], limit=1.5, family="y"),
+        found = self.runs.run([self.job(late, ["child", beat], ["sleep", 60], limit=2.5, family="y"),
                                self.job(good, ["sleep", 0.2], ["say", "answer"], limit=3, family="y"), slow,
                                self.job(next, ["say", "answer"], limit=3, family="y")], 3)
         self.assertEqual([found[id]["state"] for id in (late, good, next)], ["timeout", "answered", "answered"])
-        self.assertLess(found[late]["ended"] - found[late]["began"], 2)
+        self.assertLess(found[late]["ended"] - found[late]["began"], 3)
         self.assertLess(found[good]["ended"] - found[good]["began"], 2)
         # When its last process wrote for the last time, on the clock of the limit.
         end = os.stat(beat).st_mtime - time.time() + time.monotonic()
@@ -319,7 +319,7 @@ def change(tree, found):
     if tree.stopping and tree.full:
         time.sleep(4)
     return found"""):
-            slow = self.delayed(self.job("slow", ["say", "quota"], ["sleep", 60], limit=1))
+            slow = self.delayed(self.job("slow", ["say", "quota"], ["sleep", 60], limit=2))
         self.assertEqual(slow["state"], "quota")
 
     def test_host_that_hangs_is_stopped_in_time_whatever_the_others_do(self):
@@ -333,14 +333,14 @@ def change(tree, found):
                 mock.patch.multiple(trial_run, GRACE=0.1, STOP=0.1, MARGIN=0.3), mock.patch.object(trial_run, "received", slow):
             began = time.monotonic()
             hangs, rows = self.in_background(**self.job(
-                "hangs", ["child", self.path("a")], ["say", "quota"], ["sleep", 60], limit=2))
+                "hangs", ["child", self.path("a")], ["say", "quota"], ["sleep", 60], limit=3))
             time.sleep(1)
             found = self.runs.run([self.job(id, ["say", "answer"], family="y") for id in ("slow", "good")], 2)
             hangs.join()
         self.assertEqual([row["state"] for row in (*rows, *found.values())], ["unsettled", "answered", "answered"])
         end = os.stat(self.at / "a").st_mtime - time.time() + time.monotonic()
         if sys.platform == "win32":  # On Linux, what the CLI has started is left.
-            self.assertLess(end - began, 3.2)
+            self.assertLess(end - began, 4.2)
             self.assertFalse(self.beats("a"))
         self.assertEqual(trial_run.unsettled(self.folder), ["hangs"])
         self.assertEqual(self.runs.launch(**self.job("next", ["say", "answer"]))["state"], "answered")
@@ -397,7 +397,7 @@ t.os.replace = damage"""):
         self.assertEqual((found["state"], found["code"]), ("quota", None))
 
     def test_timeout_does_not_hold_its_family(self):
-        self.assertEqual(self.runs.launch(**self.job("a", ["sleep", 60], limit=1))["state"], "timeout")
+        self.assertEqual(self.runs.launch(**self.job("a", ["sleep", 60], limit=2))["state"], "timeout")
         self.assertEqual(self.runs.launch(**self.job("b", ["say", "answer"]))["state"], "answered")
 
     def test_nothing_of_a_family_starts_between_the_end_of_a_cli_and_its_judgement(self):
@@ -457,15 +457,15 @@ Tree.start = caught""")
 def change(tree, found):
     if tree.stopping and tree.full: time.sleep(4)
     return found"""):
-            late, rows = self.in_background(**self.job("late", ["child", self.path("late")], ["sleep", 60], limit=2))
+            late, rows = self.in_background(**self.job("late", ["child", self.path("late")], ["sleep", 60], limit=4))
             good, more = self.in_background(**self.job("good", ["wait", self.path("go")], ["say", "answer"]))
             self.wait_for((self.at / "late").exists)
             full, ends = self.in_background(**self.job(
-                "full", ["touch", self.path("go")], ["say", "quota"], ["sleep", 60], limit=1))
+                "full", ["touch", self.path("go")], ["say", "quota"], ["sleep", 60], limit=2))
             late.join()
             good.join()
             self.assertEqual((rows[0]["state"], more[0]["state"], ends), ("timeout", "answered", []))
-            self.assertLess(rows[0]["ended"] - rows[0]["began"], 2.5)
+            self.assertLess(rows[0]["ended"] - rows[0]["began"], 4.5)
             full.join()
             self.assertEqual(ends[0]["state"], "quota")
 

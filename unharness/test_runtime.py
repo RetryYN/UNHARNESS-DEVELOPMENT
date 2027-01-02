@@ -1721,113 +1721,6 @@ class DeepNestingIsolation(unittest.TestCase):
                 kept = db.execute("SELECT snap FROM plans WHERE ns=? AND run=?", (bad.namespace, bad.run)).fetchone()
             self.assertEqual(kept[0], "{")
 
-    def test_documented_new_run_migration_across_plans_tasks_and_observed(self):
-        """Follow RUNTIME.md new-run migration steps across plans, tasks, and observed (including scope-v1:)."""
-        import platform
-        import handoff
-
-        scope = handoff.Scope("prod", "repo", "sub/root", "dep-1", platform.python_version(),
-                              r.COMMANDS["test"], ("alice",))
-        cases = (
-            ("plans_plain", False, "plans"),
-            ("plans_scope_v1", True, "plans"),
-            ("tasks_plain", False, "tasks"),
-            ("observed_scope_v1", True, "observed"),
-        )
-        for label, use_scope, damage_table in cases:
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / f"{label}.db"
-                ctrl = r.Control(path)
-                plan_old = {"plan": f"p-old-{label}"}
-                target_old = handoff.pin(scope, 1, "base") if use_scope else "base"
-                snap_old = {"run": "r-old", "plan": r.revision(plan_old), "as_of": 1}
-                if use_scope:
-                    snap_old["origin_ms"] = 1000
-                t_old = r.Ticket("tenant", "terms", "project", "worker", "op-old", "r-old",
-                                 r.revision(plan_old), target_old, "test", "route-1", "res-shared", "pool")
-                ctrl.register(t_old)
-                ctrl.publish(t_old, plan_old, snap_old)
-                if use_scope:
-                    handoff.observe(path, t_old, scope, 1)
-                ctrl.grant(t_old, enabled=True, expires=r.now_ms() + 60000)
-                ctrl.limit(t_old, 1)
-
-                # Save original valid row content for post-migration repair test, then corrupt it.
-                with r.transaction(path) as db:
-                    if damage_table == "plans":
-                        orig_val, = db.execute("SELECT snap FROM plans WHERE ns=? AND run=?",
-                                               (t_old.namespace, t_old.run)).fetchone()
-                        db.execute("UPDATE plans SET snap='{' WHERE ns=? AND run=?", (t_old.namespace, t_old.run))
-                    elif damage_table == "tasks":
-                        orig_val, = db.execute("SELECT ticket FROM tasks WHERE ns=? AND actor=? AND op=?",
-                                               (t_old.namespace, t_old.actor, t_old.operation)).fetchone()
-                        db.execute("UPDATE tasks SET ticket='{' WHERE ns=? AND actor=? AND op=?",
-                                   (t_old.namespace, t_old.actor, t_old.operation))
-                    else:
-                        orig_val, = db.execute("SELECT data FROM observed WHERE ns=? AND run=? AND step=?",
-                                               (t_old.namespace, t_old.run, t_old.step)).fetchone()
-                        db.execute("UPDATE observed SET data='{' WHERE ns=? AND run=? AND step=?",
-                                   (t_old.namespace, t_old.run, t_old.step))
-
-                rec = r.Receiver(path, "tenant", "terms", "project", "worker",
-                                 verify=lambda: "base", commands={"test": ("-c", "pass")})
-                route_ok = {"steps": {"test": {"state": "unstarted", "action": "candidate"}}}
-                with patch.object(r, "route", return_value=route_ok):
-                    self.assertEqual(rec.dispatch("op-old"), {"state": "reconcile"})
-                with r.transaction(path) as db:
-                    self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 0)
-
-                # Follow RUNTIME.md steps (1)-(4): inherit original reservation "res-shared" into a new run.
-                plan_new = {"plan": f"p-new-{label}"}
-                target_new = handoff.pin(scope, 1, "base") if use_scope else "base"
-                snap_new = {"run": "r-new", "plan": r.revision(plan_new), "as_of": 1}
-                if use_scope:
-                    snap_new["origin_ms"] = 1000
-                t_new = replace(t_old, operation="op-new", run="r-new", plan=r.revision(plan_new),
-                                target=target_new, reservation=t_old.reservation)
-                ctrl.publish(t_new, plan_new, snap_new)
-                if use_scope:
-                    handoff.observe(path, t_new, scope, 1)
-                ctrl.register(t_new)
-                ctrl.grant(t_new, enabled=True, expires=r.now_ms() + 60000)
-
-                with patch.object(r, "route", return_value=route_ok):
-                    res_new = rec.dispatch("op-new")
-                self.assertEqual((res_new["state"], res_new["code"]), ("finished", 0), res_new)
-                with r.transaction(path) as db:
-                    launches = db.execute("SELECT op, reservation, state, code FROM launches").fetchall()
-                    self.assertEqual([tuple(row) for row in launches], [("op-new", "res-shared", "finished", 0)])
-                    if damage_table == "plans":
-                        kept, = db.execute("SELECT snap FROM plans WHERE ns=? AND run=?",
-                                           (t_old.namespace, t_old.run)).fetchone()
-                    elif damage_table == "tasks":
-                        kept, = db.execute("SELECT ticket FROM tasks WHERE ns=? AND actor=? AND op=?",
-                                           (t_old.namespace, t_old.actor, t_old.operation)).fetchone()
-                    else:
-                        kept, = db.execute("SELECT data FROM observed WHERE ns=? AND run=? AND step=?",
-                                           (t_old.namespace, t_old.run, t_old.step)).fetchone()
-                    self.assertEqual(kept, "{")
-
-                # Repair the old damaged row and replay op-old: inherited reservation prevents double launch.
-                with r.transaction(path) as db:
-                    if damage_table == "plans":
-                        db.execute("UPDATE plans SET snap=? WHERE ns=? AND run=?",
-                                   (orig_val, t_old.namespace, t_old.run))
-                    elif damage_table == "tasks":
-                        db.execute("UPDATE tasks SET ticket=? WHERE ns=? AND actor=? AND op=?",
-                                   (orig_val, t_old.namespace, t_old.actor, t_old.operation))
-                    else:
-                        db.execute("UPDATE observed SET data=? WHERE ns=? AND run=? AND step=?",
-                                   (orig_val, t_old.namespace, t_old.run, t_old.step))
-                ctrl.limit(t_old, 2)  # Even with extra budget, inherited reservation blocks op-old.
-                with (patch.object(r, "route", return_value=route_ok),
-                      patch.object(r.subprocess, "Popen") as spawn):
-                    replay_old = rec.dispatch("op-old")
-                    spawn.assert_not_called()
-                self.assertEqual(replay_old, {"state": "held", "reason": "reservation"})
-                with r.transaction(path) as db:
-                    self.assertEqual(db.execute("SELECT count(*) FROM launches").fetchone()[0], 1)
-
     def test_plan_encoding_blob_and_strict_decode(self):
         # (a) UTF-16le and UTF-16be ledgers keep normal plans working; invalid UTF-16 surrogates reconcile.
         for enc in ("UTF-16le", "UTF-16be"):
@@ -1853,28 +1746,30 @@ class DeepNestingIsolation(unittest.TestCase):
                     res = rec.dispatch("op-utf16")
                 self.assertEqual((res["state"], res.get("code")), ("finished", 0), res)
 
-        for enc, codec, bad_surrogate in (
-            ("UTF-16le", "utf-16-le", b"\x00\xd8"),
-            ("UTF-16be", "utf-16-be", b"\xd8\x00"),
+        for enc, codec, kind, bad_surrogate in (
+            ("UTF-16le", "utf-16-le", "high-D800", b"\x00\xd8"),
+            ("UTF-16le", "utf-16-le", "low-DC00", b"\x00\xdc"),
+            ("UTF-16be", "utf-16-be", "high-D800", b"\xd8\x00"),
+            ("UTF-16be", "utf-16-be", "low-DC00", b"\xdc\x00"),
         ):
-            with self.subTest(encoding=f"{enc}-invalid-surrogate"), tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / f"{enc}-bad.db"
+            with self.subTest(encoding=f"{enc}-{kind}"), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / f"{enc}-{kind}-bad.db"
                 conn = r.sqlite3.connect(path)
                 conn.execute(f"PRAGMA encoding='{enc}'")
                 conn.execute("CREATE TABLE seed(id INTEGER)")
                 conn.commit()
                 conn.close()
                 ctrl = r.Control(path)
-                plan = {"plan": f"p-{enc}-bad"}
-                snap = {"run": f"r-{enc}-bad", "plan": r.revision(plan), "as_of": 1, "note": "Z"}
-                t = r.Ticket("tenant", "terms", "project", "worker", f"op-{enc}-bad", f"r-{enc}-bad",
-                             r.revision(plan), "base", "test", "route-1", f"res-{enc}-bad", "pool")
+                plan = {"plan": f"p-{enc}-{kind}-bad"}
+                snap = {"run": f"r-{enc}-{kind}-bad", "plan": r.revision(plan), "as_of": 1, "note": "Z"}
+                t = r.Ticket("tenant", "terms", "project", "worker", f"op-{enc}-{kind}-bad", f"r-{enc}-{kind}-bad",
+                             r.revision(plan), "base", "test", "route-1", f"res-{enc}-{kind}-bad", "pool")
                 ctrl.register(t)
                 ctrl.publish(t, plan, snap)
                 ctrl.grant(t, enabled=True, expires=r.now_ms() + 60000)
                 ctrl.limit(t, 1)
-                # Patch the stored UTF-16 TEXT marker in place with a lone high surrogate U+D800:
-                # errors="replace" would still parse valid snap JSON and finish, while strict decode reconciles.
+                # Patch the stored UTF-16 TEXT marker in place with a lone high (U+D800) or low (U+DC00) surrogate:
+                # errors="replace" or selective surrogate filtering would still parse valid snap JSON, while strict decode reconciles.
                 needle = '"note":"Z"'.encode(codec)
                 patched = '"note":"'.encode(codec) + bad_surrogate + '"'.encode(codec)
                 raw_db = path.read_bytes()

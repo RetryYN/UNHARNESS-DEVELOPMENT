@@ -1915,6 +1915,82 @@ class DevelopmentGUI(unittest.TestCase):
                     terminated=True, children_terminated=True, edits_saved=True)
         return self.g.host.record_stop(operation, 1, **(data | changed))
 
+    def test_expiry_extension_during_lock_wait(self):
+        self.first_build({"test.1": "test"})
+        held = self.start_check()
+        deadline = self.g.now + 2
+        self.live["expires"] = deadline
+        self.save()
+        judge = dev.judge
+
+        def extend(host):
+            result = judge(host)
+            self.live["expires"] = deadline + 100
+            self.save()
+            self.g.now = deadline
+            return result
+
+        with patch.object(dev, "judge", extend):
+            self.assertEqual(self.g.host.holds(), [])
+        self.assertEqual(self.g.host.holds(), [])
+        with self.assertRaisesRegex(ValueError, "unrelated stop"):
+            self.release(held)
+
+        self.live["expires"] = deadline
+        self.g.now = deadline - 1
+        self.save()
+        with patch.object(dev, "judge", extend), self.assertRaisesRegex(ValueError, "changed assignment"):
+            self.release(held)
+
+    def test_expiry_does_not_replace_a_hold(self):
+        self.first_build({"test.1": "test"})
+        held = self.start_check()
+        self.live["expires"] = self.g.now + 1
+        self.save()
+        judge = dev.judge
+
+        def delayed(host):
+            data, states = judge(host)
+            states["observe.1"] = ("held", "restore evidence")
+            self.g.now = self.live["expires"]
+            return data, states
+
+        with patch.object(dev, "judge", delayed):
+            reasons = {r["operation"]: r["reason"] for r in self.g.host.holds()}
+            self.assertEqual(reasons["observe.1"], "held: restore evidence")
+            with self.assertRaisesRegex(ValueError, "held: restore evidence"):
+                self.release(held)
+
+    def test_stop_ignores_other_request_completion_clock(self):
+        self.first_build({"test.1": "test"})
+        held = self.start_check()
+        deadline = self.g.now + 2
+        self.live["expires"] = deadline
+        self.add_task("B", self.repo.base)
+        other = self.data["live"]["B"]
+        other["expires"] = deadline - 1
+        self.save()
+        with sqlite3.connect(self.g.host.path) as db:
+            db.execute("CREATE TABLE gui_mandate_done(scope TEXT, request TEXT, run TEXT)")
+            db.execute("INSERT INTO gui_mandate_done VALUES(?,?,?)",
+                       (self.g.host.scope, "B", other["snapshot"]["run"]))
+        judge = dev.judge
+
+        def delayed(host):
+            result = judge(host)
+            self.g.now = deadline
+            return result
+
+        def complete(task, order, live, jobs, now, **kw):
+            return now < live["expires"]
+
+        with patch.object(dev, "_is_mandate_done", complete):
+            self.g.now = deadline - 1
+            self.assertEqual(self.g.host.holds(), [])
+            self.g.now = deadline - 2
+            with patch.object(dev, "judge", delayed):
+                self.assertEqual(self.release(held), "stopped")
+
     def test_review_expires_between_judgment_and_ledger_entry(self):
         self.first_build({"test.1": "test"})
         held = self.start_check()

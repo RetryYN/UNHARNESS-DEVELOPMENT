@@ -37,7 +37,11 @@ class WindowsTree:
     def __init__(self):
         self.process, self.job = None, HANDLE(KERNEL.CreateJobObjectW(None, None))
         rule = (ctypes.c_uint64 * 18)(0, 0, 0x2000)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, KILL_ON_JOB_CLOSE
-        need(self.job and KERNEL.SetInformationJobObject(self.job, 9, rule, ctypes.sizeof(rule)))
+        try:
+            need(self.job and KERNEL.SetInformationJobObject(self.job, 9, rule, ctypes.sizeof(rule)))
+        except BaseException:
+            self.close()
+            raise
 
     def start(self, cmd, files, cwd, env, gate):
         """What subprocess.Popen does, which cannot name a job. Only if gate(), its last step before, lets it."""
@@ -91,10 +95,12 @@ class WindowsTree:
     def memory(self):
         return self._ask(9, (ctypes.c_uint64 * 18)())[17]  # PeakJobMemoryUsed
 
-    def close(self):
-        """Ends what is left."""
-        for handle in filter(None, (self.job, self.process)):
-            KERNEL.CloseHandle(handle)
+    def close(self, *names):
+        """To close the job ends what is left in it. False if something could not be closed."""
+        for name in names or ("job", "process"):
+            if getattr(self, name) and KERNEL.CloseHandle(getattr(self, name)):
+                setattr(self, name, None)
+        return not (self.job or self.process)
 
 
 Tree = WindowsTree if WINDOWS else None
@@ -105,14 +111,21 @@ def clocks():
     return min(((monotonic(), time(), monotonic()) for _ in range(3)), key=lambda found: found[2] - found[0])[1:]
 
 
-def times(tree, ended=False):
-    """When the CLI started, as monotonic() counts, and for how many seconds it ran: until its end, or until now."""
+def spans(tree, ended=False):
+    """The least and the most seconds from tree.asked until the CLI was created, and from then until its end or now.
+
+    Somebody may set the clock of the stamps. How far it went apart from monotonic() is how wrong they may be."""
     created, end = tree.stamps()
     wall, now = clocks()
     sure = now - tree.asked  # Never too short, but too long if this thread was held up.
-    if abs(wall - tree.wall - sure) >= 1:  # Somebody has set the clock that the stamps are from.
-        return now, sure
-    return tree.asked + max(0, created - tree.wall), min(sure, (end if ended else wall) - created)
+    off = abs(wall - tree.wall - sure)
+    return [(max(0, found - off), max(0, min(sure, found + off)))
+            for found in (created - tree.wall, (end if ended else wall) - created)]
+
+
+def reached(span, bound):
+    """None if nobody knows."""
+    return True if span[0] >= bound else False if span[1] < bound else None
 
 
 def patiently(step):
@@ -125,10 +138,22 @@ def patiently(step):
     return step()
 
 
+def digest(data):
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
 def put(path, data):
-    """The whole file or none."""
-    path.with_suffix(".tmp").write_text(json.dumps(data))
+    """The whole file or none. load() notices if anything in it is changed."""
+    path.with_suffix(".tmp").write_text(json.dumps(data | dict(check=digest(data))))
     patiently(lambda: os.replace(path.with_suffix(".tmp"), path))
+
+
+def load(path):
+    with suppress(OSError, ValueError, RecursionError, LookupError, TypeError, AttributeError):
+        found = json.loads(path.read_bytes())
+        if found.pop("check") == digest(found):
+            return found
+    return {}
 
 
 def checked_rule(evidence, stream, text, codes):
@@ -169,7 +194,8 @@ class Trial:
             raise ValueError("wrong number of slots")
         self.folder, self.trial, self.slots = Path(os.path.abspath(folder)), os.urandom(8).hex(), slots
         self.runs, self.held, self.closed, self.stop = [], set(), False, False
-        self.lock = threading.RLock()  # Only for changes in memory. Threads that wait for a slot do not hold it.
+        self.lost = 0  # Slots of CLIs that may still run although all was tried. They never come back.
+        self.lock = threading.RLock()  # Only for changes in memory: nobody waits while he holds it.
         self.family = {family: threading.Lock() for family in rules}  # Held from the last check to the started CLI.
         self.folder.mkdir()  # FileExistsError: a trial is never continued.
         put(self.folder / "trial.json", dict(trial=self.trial))
@@ -182,24 +208,25 @@ class Trial:
                 and {type(limit), type(start_by)} <= {int, float} and 0 < limit < math.inf and start_by == start_by
                 and not any("\0" in key + env[key] or "=" in key[1:] or not key for key in env or ())):
             raise ValueError("wrong job")
+        start_by = float(max(-1e300, min(start_by, 1e300)))  # An int may be too large for a float.
         names = "id family state evidence error code began ended stopped released memory outputs".split()
         run = SimpleNamespace(
             row=dict.fromkeys(names) | dict(id=id, family=family), family=family, limit=float(limit), start_by=start_by,
             cmd=cmd, stdin=os.fsdecode(stdin), cwd=None if cwd is None else os.fsdecode(cwd), env=env, tree=None,
-            claimed=False, waits=False, slot=False, pending=False,  # The last one: its family has to wait.
+            stop=False, claimed=False, closed=False, waits=False, slot=False, pending=False,  # Last: its family waits.
             ready=threading.Event(), turn=threading.Event(), future=Future())
         run.future.set_running_or_notify_cancel()
-        with self.lock:
-            if self.closed or any(other.row["id"] == id for other in self.runs):
-                raise ValueError("closed, or this id was used")
-            run.before = self.runs[-1].ready if self.runs else None
-            run.folder = self.folder / f"{self.trial}-{len(self.runs) + 1}"
-            try:
+        try:
+            with self.lock:
+                if self.closed or any(other.row["id"] == id for other in self.runs):
+                    raise ValueError("closed, or this id was used")
+                run.before = self.runs[-1].ready if self.runs else None
+                run.folder = self.folder / f"{self.trial}-{len(self.runs) + 1}"
                 self.runs.append(run)  # From here it belongs to the trial, whatever happens to this thread.
-                threading.Thread(target=self._work, args=(run,)).start()
-            except BaseException as exc:  # Ctrl+C: nobody knows whether the thread has started.
-                run.row.update(state="not_started", error=type(exc).__name__)
-                raise
+            threading.Thread(target=self._work, args=(run,)).start()  # It may take long. Nobody else waits for it.
+        except BaseException:  # Ctrl+C: nobody knows whether the thread has started. If so, it stops the job.
+            run.stop = True
+            raise
         return run.future
 
     def __enter__(self):
@@ -213,8 +240,10 @@ class Trial:
                 with self.lock:
                     self.closed = True
                 for run in self.runs:
-                    if not run.claimed:  # Its thread may never have started. Only one of them gets it.
-                        threading.Thread(target=self._work, args=(run,)).start()
+                    if (run.stop or self.stop) and not run.claimed:  # It may have no thread. Here it only is recorded.
+                        self._work(run)
+                        if "KeyboardInterrupt" in str(run.row["error"]):
+                            raise KeyboardInterrupt
                 wait([run.future for run in self.runs], 0.5)  # Without a time, Windows lets no Ctrl+C through.
             except BaseException as exc:
                 self.stop, interrupt = True, exc
@@ -225,7 +254,8 @@ class Trial:
 
     def _refused(self, run):
         """Why it must not start any more."""
-        why = "stopped" if self.stop else "too late" if monotonic() >= run.start_by else None
+        why = ("stopped" if self.stop or run.stop else "no slot is left" if self.lost >= self.slots else
+               "too late" if monotonic() >= run.start_by else None)
         run.row.update(dict(state="held") if run.family in self.held else dict(state=why and "not_started", error=why))
         return run.row["state"]
 
@@ -248,30 +278,34 @@ class Trial:
             return run.tree.over(seconds)
 
     def _work(self, run):
-        row = run.row
+        """Each step is done, whatever happens in the one before. So the Future always gets its result."""
         with self.lock:
             if run.claimed:
                 return
             run.claimed = True
         try:
-            run.folder.mkdir()
-            put(run.folder / "start.json", dict(job=run.folder.name, id=row["id"], family=run.family))
-            if run.before:
-                run.before.wait(GRACE)  # To keep the order, unless the record of the one before is held up.
-            while not run.tree and not row["state"]:
-                self._launch(run)
-        except BaseException as exc:
-            row.update(state="not_started", error=type(exc).__name__)  # If it did start, _watch() corrects this.
-        run.ready.set()
-        if run.tree:
-            self._watch(run)
-            self._judge(run)
-        self._mark(run, slot=False, pending=False)
+            for step in self._begin, self._watch, self._end, self._judge, self._free, self._record:
+                try:
+                    step(run)
+                except BaseException as exc:
+                    run.row.update(state="unsettled", error=run.row["error"] or type(exc).__name__)
+        finally:
+            run.future.set_result(run.row | dict(folder=str(run.folder)))
+
+    def _begin(self, run):
         try:
-            put(run.folder / "end.json", dict(job=run.folder.name) | row)
-        except BaseException as exc:
-            row.update(state="unsettled", error=f"record: {type(exc).__name__}")
-        run.future.set_result(row | dict(folder=str(run.folder)))
+            run.folder.mkdir()
+            put(run.folder / "start.json", dict(job=run.folder.name, id=run.row["id"], family=run.family))
+            try:
+                if run.before:
+                    run.before.wait(GRACE)  # To keep the order, unless the record of the one before is held up.
+                self._refused(run)  # __exit__() relies on it: for a job that is stopped here, _mark() is not called.
+                while not run.tree and not run.row["state"]:
+                    self._launch(run)
+            except BaseException as exc:
+                run.row.update(state="not_started", error=type(exc).__name__)  # _watch() knows better if it did start.
+        finally:
+            run.ready.set()
 
     def _launch(self, run):
         """Waits for a slot and starts the CLI. Leaves no tree and no state if it has to wait again."""
@@ -289,10 +323,11 @@ class Trial:
                 return False
             others = [other for other in [*self.runs] if other.family == run.family and other is not run]
             for other in others:
-                over = not other.slot or self._over(other)
-                with self.lock:
-                    if over is not False and other.slot:  # Its own thread has not noticed yet.
-                        self._mark(other, slot=over is None, pending=True)
+                if other.slot and other.tree:  # Without a tree it is being started, or nothing more can be known of it.
+                    over = self._over(other)
+                    with self.lock:
+                        if over is not False and other.slot:  # Its own thread has not noticed yet.
+                            self._mark(other, slot=over is None, pending=True)
             return not (self._refused(run) or any(other.pending for other in others))
         tree, family, run.locked = Tree(), self.family[run.family], False
         try:
@@ -300,90 +335,125 @@ class Trial:
                     open(run.folder / "err", "wb") as err:
                 tree.start(run.cmd, (stdin, out, err), run.cwd, run.env, gate)
         finally:
+            if tree.process:
+                run.tree = tree
             if run.locked:
                 family.release()
-            run.tree = tree if tree.process else tree.close()
+            if not tree.process:
+                tree.close()
 
     def _watch(self, run):
         """Waits for no other job: self.lock is held for no call of the system."""
         tree, row = run.tree, run.row
+        if not tree:
+            return
         row.update(state="unsettled", stopped=False, released=False)
-        try:
-            if row["error"]:  # It was started, but then something failed.
-                raise ChildProcessError
-            self._mark(run, pending=False)
-            row["began"] = began = times(tree)[0]
-            late = began >= run.start_by
-            while True:
-                ran, over = times(tree)[1], tree.over()  # In this order: alive at its limit is late.
-                if over or late or ran >= run.limit or self.stop:
-                    break
-                tree.over(min(run.limit - ran, 0.5))
-            if over:
-                self._mark(run, slot=False, pending=True)
-                row["code"], ran = tree.code(), times(tree, ended=True)[1]
-                row["ended"] = began + ran
-            row["state"] = "timeout" if late or ran >= run.limit else "unknown" if over else "stopped"
-        except BaseException as exc:
-            row["error"] = row["error"] or type(exc).__name__
-        until = monotonic() + STOP
-        while not row["stopped"] and monotonic() < until:
+        if row["error"]:  # It was started, but then something failed.
+            raise ChildProcessError
+        self._mark(run, pending=False)
+        since, created = monotonic(), spans(tree)[0]
+        row["began"] = tree.asked + sum(created) / 2
+        late = reached([tree.asked + seconds for seconds in created], run.start_by)
+        while True:
+            ran = max(spans(tree)[1][0], monotonic() - since), math.inf
+            over = tree.over()  # In this order: alive at its limit is late.
+            if over or late is not False or reached(ran, run.limit) or self.stop or run.stop:
+                break
+            tree.over(min(run.limit - ran[0], 0.5))
+        if over:
+            self._mark(run, slot=False, pending=True)
+            row["code"], ran = tree.code(), spans(tree, ended=True)[1]
+            row["ended"] = row["began"] + sum(ran) / 2
+        found = {late, reached(ran, run.limit) if over else ran[0] >= run.limit}
+        if True not in found and None in found:
+            row["error"] = "the clock was set"
+        else:
+            row["state"] = "timeout" if True in found else "unknown" if over else "stopped"
+
+    def _end(self, run):
+        """Until all is gone. Only a CLI that may still run keeps its slot."""
+        row, until = run.row, monotonic() + STOP
+        while run.tree and not row["stopped"] and monotonic() < until:
             with suppress(BaseException):
-                tree.kill()
-            self._mark(run, slot=run.slot and not self._over(run, 0.5), pending=True)
+                run.tree.kill()
+            over = self._over(run, 0.5)
+            if not run.pending or run.slot and over:
+                self._mark(run, slot=run.slot and not over, pending=True)
             with suppress(BaseException):
-                row["stopped"] = not tree.left()
-            sleep(0 if row["stopped"] else 0.02)
-        row.update(dict(ended=row["ended"] or monotonic()) if row["stopped"] else dict(state="unsettled"))
-        self._mark(run, slot=not row["stopped"], pending=True)
+                row["stopped"] = not run.tree.left()
+            with suppress(BaseException):
+                sleep(0 if row["stopped"] else 0.02)
+        if row["stopped"]:
+            row["ended"] = row["ended"] or monotonic()
+            if run.slot:
+                self._mark(run, slot=False)
+        elif run.tree:
+            row["state"] = "unsettled"
 
     def _judge(self, run):
         """Only the family waits for it. What the output proves is kept apart from how the job ended."""
+        if not run.tree:
+            return
         row = run.row
-        try:
-            with self.family[run.family]:
-                with suppress(BaseException):
-                    row["memory"] = run.tree.memory()
-                self._mark(run, slot=False)  # No other thread looks at a closed one.
-                run.tree.close()
-                row["evidence"], row["outputs"] = judge(self.rules[run.family], row["code"], run.folder)
-                if row["evidence"] == "quota":
-                    self.held.add(run.family)
-            if row["state"] == "unknown":
-                row["state"] = {"answer": "answered", "quota": "quota"}.get(row["evidence"], "unknown")
-        except BaseException as exc:
-            row.update(state="unsettled", error=row["error"] or type(exc).__name__)
-        self._mark(run, slot=False, pending=False)
-        with suppress(OSError):
-            if row["stopped"]:  # To rename a file fails while it is in use.
+        with self.family[run.family]:
+            with suppress(BaseException):
+                row["memory"] = run.tree.memory()
+            with suppress(BaseException):
+                run.tree.close("job")
+            if run.slot and self._over(run, 1):
+                self._mark(run, slot=False)
+            with suppress(BaseException):
+                run.closed = run.tree.close() is True
+            run.tree = None  # No other thread looks at a closed one.
+            row["evidence"], row["outputs"] = judge(self.rules[run.family], row["code"], run.folder)
+            if row["evidence"] == "quota":
+                self.held.add(run.family)
+        if row["state"] == "unknown":
+            row["state"] = {"answer": "answered", "quota": "quota"}.get(row["evidence"], "unknown")
+
+    def _free(self, run):
+        """From here its family goes on. Its slot is lost if the CLI was started and nobody knows that it has ended."""
+        row = run.row
+        if run.slot or run.pending:
+            with self.lock:
+                lost = run.slot and row["stopped"] is False
+                self.lost += lost
+                self._mark(run, slot=lost, pending=False)
+        if run.tree:  # _judge() did not get that far.
+            run.tree.close()
+        if row["stopped"] and run.closed:
+            with suppress(OSError):  # To rename a file fails while it is in use.
                 patiently(lambda: [os.rename(run.folder / name, run.folder / name) for name in ("out", "err")])
                 row["released"] = True
+
+    def _record(self, run):
+        try:
+            put(run.folder / "end.json", dict(job=run.folder.name) | run.row)
+        except BaseException as exc:
+            run.row.update(state="unsettled", error=f"record: {type(exc).__name__}")
 
 
 def read(folder):
     """Confirmed results by id, the ids (or folders) of the others, and if all is there. Foreign files do not count."""
-    def load(path):
-        with suppress(OSError, ValueError, RecursionError):
-            return dict(found) if isinstance(found := json.loads(path.read_bytes()), dict) else {}
-        return {}
     folder = Path(folder)
-    top, names = load(folder / "trial.json"), [
-        name for name in sorted(os.listdir(folder)) if re.fullmatch("[0-9a-f]{16}-[0-9]+", name)]
-    trials = {top["trial"]} if isinstance(top.get("trial"), str) else {name[:16] for name in names}
-    received, unsettled = {}, []
-    for name in names:
-        start, end = [found if found.get("job") == name and isinstance(found.get("id"), str) and {name[:16]} == trials
-                      else {} for found in (load(folder / name / "start.json"), load(folder / name / "end.json"))]
-        id, good = start.get("id", end.get("id", name)), False
-        with suppress(OSError, KeyError):
-            good = end["id"] == id and end["state"] in CONFIRMED and (end["began"] is None or bool(start) and (
-                end["outputs"] == {kind: scan(folder / name / kind)[0] for kind in ("out", "err")}))
+    top, received, unsettled = load(folder / "trial.json"), {}, []
+    jobs = {name: [load(folder / name / file) for file in ("start.json", "end.json")]
+            for name in sorted(os.listdir(folder)) if re.fullmatch("[0-9a-f]{16}-[0-9]+", name)}
+    trials = {name[:16] for name in jobs} | {
+        str(found.get("job") or found.get("trial"))[:16] for found in [top, *sum(jobs.values(), [])] if found}
+    for name, (start, end) in jobs.items():
+        good, mine = False, [found for found in (start, end) if len(trials) == 1 and found.get("job") == name]
+        with suppress(OSError, KeyError):  # Of parts of several trials nobody knows what belongs together.
+            outputs = None if end["began"] is None else {
+                kind: scan(folder / name / kind)[0] for kind in ("out", "err")}
+            good = mine == [start, end] and start == {key: end[key] for key in ("job", "id", "family")} and (
+                isinstance(end["id"], str) and end["state"] in CONFIRMED and end["outputs"] == outputs)
         if good:
-            received[id] = end
+            received[end["id"]] = end
         else:
-            unsettled.append(id)
+            unsettled.append(mine[0].get("id", name) if mine else name)
     return dict(received=received, unsettled=unsettled, complete=(
-        not unsettled and [top.get("trial")] == [*trials] and top.get("jobs") == len(received)))
+        not unsettled and len(trials) == 1 and top.get("jobs") == len(received)))
 
 
 if __name__ == "__main__":

@@ -67,8 +67,9 @@ class StandIn:
             with suppress(ProcessLookupError):
                 os.killpg(self.process.pid, signal.SIGKILL)
 
-    def close(self):
+    def close(self, *names):
         StandIn.kill(self)
+        return True
 
 
 REFUSES = trial_run.Tree is None
@@ -302,9 +303,10 @@ class TrialRun(unittest.TestCase):
         now, here = time.monotonic(), self.at
         cases = dict(
             answered=(DONE, {}), failed=(DONE + "; sys.exit(3)", {}), silent=("", {}),
-            forever=(DONE, dict(limit=1e300)), integer=(DONE, dict(limit=10 ** 300)),
+            forever=(DONE, dict(limit=1e300, start_by=10 ** 400)), integer=(DONE, dict(limit=10 ** 300)),
             late=("print('DONE', flush=True)\n" + LONG, dict(limit=1)),
             limit=("print('LIMIT', flush=True)\n" + LONG, dict(family="y", limit=1)), past=(DONE, dict(start_by=now)),
+            long_ago=(DONE, dict(start_by=-10 ** 400)),
             no_stdin=(DONE, dict(stdin=here / "no")), no_folder=(DONE, dict(cwd=here / "no")))
         with self.trial(len(cases)) as trial:
             jobs = {id: self.submit(trial, id, options.pop("family", "x"), code, **options)
@@ -317,7 +319,7 @@ class TrialRun(unittest.TestCase):
         self.assertEqual(dict(
             answered=("answered", "answer", 0), failed=("unknown", None, 3), silent=("unknown", None, 0),
             forever=("answered", "answer", 0), integer=("answered", "answer", 0), late=("timeout", None, None),
-            limit=("timeout", "quota", None), past=none, no_stdin=none, no_folder=none, no_cli=none,
+            limit=("timeout", "quota", None), past=none, long_ago=none, no_stdin=none, no_folder=none, no_cli=none,
             after_limit=("held", None, None)),
             {id: (row["state"], row["evidence"], row["code"]) for id, row in rows.items()})
         self.assertEqual(["too late", "FileNotFoundError"], [rows[id]["error"] for id in ("past", "no_stdin")])
@@ -357,36 +359,48 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 (0, 10, 99, 0, "timeout"), (0, 10.012, 99, 0, "timeout"), (0, math.inf, 0, 0, "timeout"),
                 (3, 12.99, 99, 0, "unknown"), (3, 13, 99, 0, "timeout"), (4.99, 5.5, 99, 0, "unknown"),
                 (5, 5.5, 99, 0, "timeout"), (5, math.inf, 5, 0, "timeout"),
-                (0, 8, 99, 1.1, "timeout"), (0, 9.5, 99, -.9, "unknown"),
-                # Somebody sets the clock. Then only what was seen in time was in time.
-                (0, 8, 8, 3600, "unknown"), (0, 8, 8, -3600, "unknown"), (0, 12, 99, -3600, "timeout"),
+                # Somebody sets the clock. Then what may have been in time as well as late is neither.
+                (0, 8, 99, 1.1, "unsettled"), (0, 8, 99, .9, "unknown"), (0, 9.5, 99, -.4, "unknown"),
+                (0, 9.8, 99, .5, "unsettled"), (0, 10.2, 99, -.5, "unsettled"), (0, 10.2, 99, .1, "timeout"),
+                (0, 6, 99, 2, "unknown"), (0, 6, 99, 5, "unsettled"), (0, 6, 99, -3, "unknown"),
+                (0, 8, 8, 3600, "unknown"), (0, 8, 8, -3600, "unknown"), (0, 12, 99, -3600, "unsettled"),
                 (0, 12, 99, 3600, "timeout"), (0, math.inf, 0, -3600, "timeout"), (0, math.inf, 0, 3600, "timeout")):
-            now, kills, late = [max(seen, created)], [], [seen == 0 and end < 10]
-            wall = lambda at: at + 1e9 + step * (at >= 7 or seen > 7)
+            now, late = [max(seen, created)], [seen == 0 and end < 10]
+            base = 2 ** 20  # So that the sums are exact.
+            wall = lambda at: at + base + step * (at >= 7 or seen > 7)
             def over(seconds=0):  # It comes back too early, as a wait may.
                 now[0] = max(now[0], min(now[0] + (seconds / 2 if seconds > .001 else seconds), end))
                 found = now[0] >= end
                 if late[0] and not found and not seconds:  # This thread is held up right after a look.
                     now[0], late[0] = 99, False
                 return found
-            tree = SimpleNamespace(wall=1e9, asked=0, stamps=lambda: (created + 1e9, end + 1e9 + step * (end >= 7)),
-                                   over=over, code=lambda: 0, left=lambda: False, kill=lambda: kills.append(now[0]))
-            run = SimpleNamespace(tree=tree, slot=True, limit=10, start_by=5, row=dict.fromkeys(("error", "ended")))
-            if step:
-                run.start_by = math.inf
-            trial = SimpleNamespace(stop=False, _mark=lambda *_, **__: None, _over=lambda *_: True)
+            tree = SimpleNamespace(wall=base, asked=0, stamps=lambda: (created + base, end + base + step * (end >= 7)),
+                                   over=over, code=lambda: 0)
+            run = SimpleNamespace(tree=tree, slot=True, stop=False, limit=10, start_by=math.inf if step else 5,
+                                  row=dict.fromkeys(("error", "ended")))
+            trial = SimpleNamespace(stop=False, _mark=lambda *_, **__: None)
             with self.subTest(created=created, end=end, seen=seen, step=step), \
                     mock.patch.object(trial_run, "monotonic", lambda: now[0]), \
                     mock.patch.object(trial_run, "time", lambda: wall(now[0])):
                 trial_run.Trial._watch(trial, run)
-                self.assertEqual((expected, None), (run.row["state"], run.row["error"]))
-                if end == math.inf:  # Neither early nor late.
-                    self.assertEqual([5 if created == 5 else 10], kills)
+                self.assertEqual((expected, "the clock was set" if expected == "unsettled" else None),
+                                 (run.row["state"], run.row["error"]))
+                if end == math.inf:  # It is stopped neither early nor late.
+                    self.assertAlmostEqual(5 if created == 5 else 10, now[0], delta=.001)
+        # The same for start_by: the clock is set by step between the last check at 4 and the first look at 6.
+        for created, step, expected in (
+                (4.5, .4, False), (4.5, .6, None), (5.5, .4, True), (5.5, .6, None), (4.5, 9, None)):
+            tree = SimpleNamespace(wall=4, asked=4, stamps=lambda: (created, 0))
+            with self.subTest(created=created, step=step), mock.patch.object(trial_run, "monotonic", lambda: 6), \
+                    mock.patch.object(trial_run, "time", lambda: 6 + step):
+                least, most = trial_run.spans(tree)[0]
+                self.assertEqual(expected, trial_run.reached((4 + least, 4 + most), 5))
 
         for now, expected in (4.999, None), (5, "not_started"):  # The last check before a start.
-            run = SimpleNamespace(family="x", start_by=5, row={})
+            run = SimpleNamespace(family="x", start_by=5, stop=False, row={})
             with mock.patch.object(trial_run, "monotonic", lambda: now):
-                self.assertEqual(expected, trial_run.Trial._refused(SimpleNamespace(stop=False, held=set()), run))
+                self.assertEqual(expected, trial_run.Trial._refused(
+                    SimpleNamespace(stop=False, held=set(), lost=0, slots=1), run))
 
     def test_held_up_around_the_start_and_the_end(self):
         """The system knows when it was: only a start or an end that was really late is late."""
@@ -466,6 +480,34 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             self.go.set()
             self.assertEqual(["timeout", "answered"], [first.result()["state"], second.result()["state"]])
 
+    def test_slots_of_what_does_not_end(self):
+        """As long as nobody knows that it has ended, also while its handles are closed. Then the slot is lost."""
+        base, alive = trial_run.Tree, lambda tree: "forever" in tree.cmd
+        def close(tree, call):
+            if alive(tree):
+                self.hold("close")
+            return call()
+        self.addCleanup(lambda: [base.kill(tree) or base.close(tree) for tree in kept])
+        kept = []
+        with mock.patch.object(trial_run, "STOP", .3), self.trial(2) as trial, hooked(
+                start=lambda tree, call: (alive(tree) and kept.append(tree), call())[1], close=close,
+                kill=lambda tree, call: alive(tree) or call(), left=lambda tree, call: alive(tree) or call(),
+                over=lambda tree, call: False if alive(tree) else call()):
+            first = self.submit(trial, "a", "x", "'forever'\n" + LONG, limit=.3)
+            until(lambda: self.held)
+            self.assertEqual("answered", self.submit(trial, "b", "y").result(20)["state"])
+            self.assertEqual((True, False), (trial.runs[0].slot, first.done()))
+            self.go.set()
+            self.assertEqual(("unsettled", False, False),
+                             tuple(first.result(20)[name] for name in ("state", "stopped", "released")))
+            self.assertEqual("answered", self.submit(trial, "c", "x").result(20)["state"])  # In the other slot.
+            last = self.submit(trial, "d", "x", "'forever'\n" + LONG, limit=1)
+            waits = self.submit(trial, "e", "y")  # Without a slot nobody waits forever.
+            self.assertEqual(["unsettled", "not_started"], [job.result(20)["state"] for job in (last, waits)])
+            rows = [waits.result(), self.submit(trial, "f", "z").result(20)]
+            self.assertEqual(["no slot is left"] * 2, [row["error"] for row in rows])
+        self.assertEqual(["a", "d"], trial_run.read(self.folder)["unsettled"])
+
     def test_record_is_whole_or_missing(self):
         (self.at / "a.tmp").mkdir()
         with self.assertRaises(OSError):
@@ -477,8 +519,8 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 raise left.pop()
             real(*args)
         with mock.patch.object(trial_run.os, "replace", replace):
-            trial_run.put(self.at / "b.json", {})
-        self.assertEqual({}, json.loads((self.at / "b.json").read_text()))
+            trial_run.put(self.at / "b.json", {"a": 1})
+        self.assertEqual({"a": 1}, trial_run.load(self.at / "b.json"))
 
     def test_start_that_is_not_recorded(self):
         def record(id, name, call):
@@ -532,6 +574,19 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             trial._work(trial.runs[0])  # As if a second thread had been started for it: nothing happens.
         self.assertTrue(all(a["ended"] <= b["began"] for a, b in zip(rows, rows[1:])))
 
+    def test_waiting_jobs_are_looked_at_only_after_a_change(self):
+        with self.trial(1) as trial:
+            idle, real = [], trial._mark
+            def mark(run, **marks):
+                idle.extend([marks] * all(getattr(run, name) == value for name, value in marks.items()))
+                real(run, **marks)
+            trial._mark = mark
+            jobs = [self.submit(trial, str(n), "x", code, **options) for n, (code, options) in enumerate((
+                (DONE, {}), (LONG, dict(limit=.5)), (DONE, dict(start_by=0)), (LIMIT, {}), (DONE, {})))]
+            self.assertEqual(["answered", "timeout", "not_started", "quota", "held"],
+                             [job.result()["state"] for job in jobs])
+            self.assertEqual([], idle)
+
     def test_order_while_a_start_is_recorded(self):
         """A later job waits for the record of an earlier one, for a moment."""
         for grace, first in (60, "a"), (.1, "b"):
@@ -551,7 +606,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             self.assertEqual(first == "a", a["began"] < b["began"])
 
     def test_interrupt_of_submit(self):
-        """Before or after the thread has started. The job belongs to the trial, and nothing else gets its folder."""
+        """Before or after the thread has started. The job belongs to the trial, which starts it no more or stops it."""
         real = threading.Thread.start
         for name, error in ("before", RuntimeError), ("before", KeyboardInterrupt), ("after", KeyboardInterrupt):
             todo = [1]
@@ -566,15 +621,85 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
             at = f"{name} {error.__name__}"
             with self.subTest(at), self.trial(1, name=at) as trial:
                 with mock.patch.object(threading.Thread, "start", start), self.assertRaises(error):
-                    self.submit(trial, "a", "x", MARK, self.at / at / "mark")
+                    self.submit(trial, "a", "x", BEAT, self.at / at / "beat", self.at / "no")
                 rows = [self.submit(trial, id, "xy"[n]).result(30) for n, id in enumerate("bc")]
                 self.assertEqual(["answered"] * 2, [row["state"] for row in rows])
                 with self.assertRaises(ValueError):
                     self.submit(trial, "a")
             found = trial_run.read(self.at / at)
-            self.assertEqual(({"a": "not_started", "b": "answered", "c": "answered"}, True), (
+            self.assertEqual(({"a": "stopped" if name == "after" else "not_started",
+                               "b": "answered", "c": "answered"}, True), (
                 {id: row["state"] for id, row in found["received"].items()}, found["complete"]))
-            self.assertFalse((self.at / at / "mark").exists())
+            self.assertEqual(name == "after", (self.at / at / "beat").exists())
+            self.assertTrue(name == "before" or self.still(self.at / at / "beat"))
+
+    def test_threads_that_do_not_start(self):
+        """Never: the end of the trial needs none for the jobs that have none. Ctrl+C may come meanwhile."""
+        real, end = trial_run.put, self.at / "end"
+        for error in None, KeyboardInterrupt:
+            name = "trial" if error else "end"
+            def put(path, data):
+                if error and data.get("id") == "b":
+                    raise error
+                real(path, data)
+            def start(thread):
+                raise RuntimeError
+            with self.subTest(name), mock.patch.object(trial_run, "put", put), \
+                    self.assertRaises(error) if error else suppress(), self.trial(name=name) as trial:
+                first = self.submit(trial, "a", "x", "time.sleep(1)\n" + DONE if not error else LONG)
+                until(lambda: trial.runs[0].tree)
+                patch = mock.patch.object(threading.Thread, "start", start)
+                patch.start()
+                self.addCleanup(patch.stop)
+                for id in "bc":
+                    with self.assertRaises(RuntimeError):
+                        self.submit(trial, id)
+            patch.stop()
+            self.assertEqual("stopped" if error else "answered", first.result(0)["state"])
+            self.assertEqual(["unsettled" if error else "not_started", "not_started"],
+                             [run.future.result(0)["state"] for run in trial.runs[1:]])
+            self.assertEqual(not error, trial_run.read(self.at / name)["complete"])
+
+    def test_others_go_on_while_a_thread_starts(self):
+        real = threading.Thread.start
+        def start(thread):
+            if threading.current_thread() is slow:
+                self.hold("start")
+            real(thread)
+        with self.trial() as trial:
+            ok = self.submit(trial, "ok", "x", "time.sleep(.5)\n" + DONE)
+            late = self.submit(trial, "late", "y", LONG, limit=.5)
+            slow = threading.Thread(target=self.submit, args=(trial, "slow", "z"))
+            with mock.patch.object(threading.Thread, "start", start):
+                real(slow)
+                until(lambda: self.held)
+                self.assertEqual(["answered", "timeout"], [job.result(20)["state"] for job in (ok, late)])
+                self.assertEqual("answered", self.submit(trial, "new", "z").result(20)["state"])
+                self.go.set()
+                slow.join()
+        self.assertEqual("answered", trial.runs[2].future.result(0)["state"])
+
+    def test_failure_in_any_step(self):
+        """Before or after it is done, by whatever. The Future gets a result, and nothing is kept."""
+        names = "_begin", "_watch", "_end", "_judge", "_free", "_record"
+        for name, late in itertools.product(names, (False, True)):
+            real, trees = getattr(trial_run.Trial, name), []
+            def step(trial, run):
+                trees.append(run.tree)
+                if late or run.row["id"] != "a":
+                    real(trial, run)
+                trees.append(run.tree)
+                if run.row["id"] == "a":
+                    raise KeyboardInterrupt
+            at = f"{name} {late}"
+            with self.subTest(at), mock.patch.object(trial_run.Trial, name, step), self.trial(1, name=at) as trial:
+                row = self.submit(trial, "a", "x", DONE).result(30)
+                self.assertEqual("unsettled", row["state"])
+                self.assertIn("record: " if at == "_begin False" else "KeyboardInterrupt", row["error"])
+                if name != "_free" or late:  # Otherwise its family waits for what nobody can tell.
+                    self.assertEqual("answered", self.submit(trial, "b", "x").result(30)["state"])
+                self.assertTrue(all(tree.over() for tree in trees if tree and tree.process))
+                self.assertFalse(WINDOWS and any(tree.job or tree.process for tree in trees if tree))
 
     def test_failure_after_the_start(self):
         """The CLI runs, but its start is not reported. It is stopped and proves no answer."""
@@ -674,10 +799,12 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         copy = lambda source, target, *names: [
             shutil.copy(source / name, target / name) for name in names or ("start.json", "end.json", "out", "err")]
         edit = lambda path, **change: path.write_text(json.dumps(json.loads(path.read_text()) | change))
+        forge = lambda path, **change: trial_run.put(path, trial_run.load(path) | change)  # Its check fits again.
         cut = lambda path, size: path.write_bytes(path.read_bytes()[:size])
         def folder(path):
             path.unlink()
             path.mkdir()
+        every = [a1.name, a2.name]
         both, one, top = {"same", "one"}, {"one"}, self.at / "A" / "trial.json"
         start, end, out, err = [a1 / name for name in ("start.json", "end.json", "out", "err")]
         for name, change, received, unsettled, complete in (
@@ -701,16 +828,33 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 ("other id", lambda: edit(end, id="one"), one, ["same"], False),
                 ("odd state", lambda: edit(end, state=None), one, ["same"], False),
                 ("odd outputs", lambda: edit(end, outputs=5), one, ["same"], False),
-                ("end of the same id of B", lambda: copy(b1, a1, "end.json"), one, ["same"], False),
-                ("records of the same id of B", lambda: copy(b1, a1, "start.json", "end.json"), one, [a1.name], False),
-                ("start of another id of B", lambda: copy(b2, a1, "start.json"), one, ["same"], False),
+                ("end of the same id of B", lambda: copy(b1, a1, "end.json"), set(), every, False),
+                ("records of the same id of B", lambda: copy(b1, a1, "start.json", "end.json"), set(), every, False),
+                ("start of another id of B", lambda: copy(b2, a1, "start.json"), set(), every, False),
                 ("start of another id of A", lambda: copy(a2, a1, "start.json"), one, ["same"], False),
                 ("out of B", lambda: copy(b1, a1, "out"), one, ["same"], False),
-                ("all of a job of B", lambda: shutil.copytree(b2, self.at / "A" / b2.name), both, [b2.name], False),
+                ("all of a job of B", lambda: shutil.copytree(b2, self.at / "A" / b2.name), set(),
+                 sorted([*every, b2.name]), False),
+                ("folder of B", (self.at / "A" / b2.name).mkdir, set(), sorted([*every, b2.name]), False),
+                ("top and a job of B", lambda: (shutil.copytree(b1, self.at / "A" / b1.name), shutil.copy(
+                    self.at / "B" / "trial.json", top)), set(), sorted([*every, b1.name]), False),
+                ("top as a start", lambda: shutil.copy(top, start), one, ["same"], False),
+                ("start as the top", lambda: shutil.copy(start, top), both, [], False),
+                *((f"odd {name} {path.name}", lambda path=path, name=name: edit(path, **{name: ["x"]}), one, ["same"],
+                   False) for path, name in itertools.product((start, end), ("job", "id", "family", "check"))),
+                *((f"odd {name}", lambda name=name: edit(end, **{name: 5}), one, ["same"], False)
+                  for name in json.loads(end.read_text())),
+                *((f"forged {where.name} {change}", lambda where=where, change=change: forge(where, **change), one,
+                   ["same"], False) for where, change in (
+                    (start, dict(family=["x"])), (start, dict(family="y")), (start, dict(more=1)),
+                    (end, dict(family="y")), (end, dict(began=None)), (end, dict(state="unsettled")))),
+                ("other forged id", lambda: forge(start, id="two"), one, ["two"], False),
+                ("forged id", lambda: [forge(path, id=["same"]) for path in (start, end)], one, [["same"]], False),
+                ("odd number of jobs", lambda: edit(top, jobs=3), both, [], False),
                 ("job is gone", lambda: shutil.rmtree(a1), one, [], False),
                 ("odd trial", lambda: edit(top, trial=["a"]), both, [], False),
                 ("no top", top.unlink, both, [], False), ("cut top", lambda: cut(top, 9), both, [], False),
-                ("top of B", lambda: shutil.copy(self.at / "B" / "trial.json", top), set(), [a1.name, a2.name], False)):
+                ("top of B", lambda: shutil.copy(self.at / "B" / "trial.json", top), set(), every, False)):
             with self.subTest(name):
                 shutil.copytree(self.at / "A", self.at / "kept")
                 try:
@@ -856,6 +1000,27 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                 for n in range(40):
                     trial.submit(str(n), "xyz"[n % 3], python(DONE) if n % 4 else ["no such"], 60)
             self.assertLess(handles() - before, 20)
+
+        def test_handles_after_a_failure(self):
+            """What was made is closed. What could not be closed is not reported as released."""
+            kernel, closed = trial_run.KERNEL, []
+            for name, call in ("rule", "SetInformationJobObject"), ("job", "CloseHandle"), ("process", "CloseHandle"):
+                made, close, left = [], kernel.CloseHandle, [1]
+                create = kernel.CreateJobObjectW
+                def fail(handle, *args):
+                    tree = trial.runs[0].tree
+                    if name == "rule" or left and tree and handle is getattr(tree, name):
+                        left.clear()
+                        made.append(handle)
+                        return 0
+                    return close(handle)
+                with self.subTest(name), self.trial(name=name) as trial:
+                    with mock.patch.object(kernel, call, fail):
+                        row = self.submit(trial, "a").result()
+                    self.assertEqual(("not_started", None) if name == "rule" else ("answered", name == "job"),
+                                     (row["state"], row["released"]))
+                    for handle in made if name != "job" else ():
+                        self.assertEqual(name != "rule", bool(close(handle)))
 
         def test_outputs_are_released(self):
             with self.trial(8) as trial:

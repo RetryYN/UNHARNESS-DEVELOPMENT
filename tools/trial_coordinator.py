@@ -2,6 +2,7 @@
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 
 from review_records import unique
@@ -27,10 +28,46 @@ class Result:
     blind: bool = False
 
 
+class Cli:
+    """Host prepares argv and observes identity/usage. Executor follows trial_run.Trial.submit."""
+
+    def __init__(self, folder, executor, prepare, observe, limit, check):
+        self.folder = Path(folder)
+        self.executor = executor
+        self.prepare = prepare
+        self.observe = observe
+        self.limit = limit
+        self.check = check
+
+    def __call__(self, identity, request):
+        run = request["run"]
+        cwd = self.folder / sha256(run.encode()).hexdigest()
+        cwd.mkdir()
+        stdin = cwd / "request.json"
+        stdin.write_text(json.dumps(request), encoding="utf-8")
+        cmd, env = self.prepare(identity, request.copy(), cwd)
+        self.check()
+        row = self.executor.submit(run, identity[1], cmd, self.limit, stdin=stdin,
+                                   cwd=cwd, env=env).result()
+        require(row and row["id"] == run and row["family"] == identity[1]
+                and row["state"] == "answered" and row["evidence"] == "answer"
+                and row["stopped"] is True and row["released"] is True
+                and type(row["code"]) is int and row["code"] == 0, "unsettled CLI")
+        stdout = None
+        for name in ("out", "err"):
+            data = (Path(row["folder"]) / name).read_bytes()
+            if name == "out":
+                stdout = data
+            require(row["outputs"][name] == [len(data), sha256(data).hexdigest()], "output changed")
+        observed, usage, blind, children, imported = self.observe(row, cwd)
+        require(children == imported == (), "unverified lineage")
+        return Result(observed, usage, stdout, (cwd / "artifact").read_bytes(), blind)
+
+
 class Rehearsal:
     """Use a fresh directory and an isolated relay. A stopped trial is never resumed."""
 
-    def __init__(self, folder, source, sessions, permit, invoke, verify):
+    def __init__(self, folder, source, sessions, permit, invoke, verify, *, recovery=None):
         self.folder = Path(folder)
         self.source = source
         self.host = source.host
@@ -38,6 +75,7 @@ class Rehearsal:
         self.permit = permit
         self.invoke = invoke
         self.verify = verify
+        self.recovery = recovery
 
     def record(self, event, **fields):
         row = dict(event=event, step=self.step, operation=self.operation,
@@ -45,6 +83,8 @@ class Rehearsal:
         line = json.dumps(row, sort_keys=True) + "\n"
         with self.log.open("a", encoding="utf-8", newline="") as stream:
             stream.write(line)
+            stream.flush()
+            os.fsync(stream.fileno())
         self.history += line
         require(self.log.read_text(encoding="utf-8") == self.history, "journal changed")
 
@@ -54,6 +94,31 @@ class Rehearsal:
         for digest in self.proofs:
             require(sha256((self.folder / digest).read_bytes()).hexdigest() == digest, "artifact changed")
         require(self.host.clock() < self.deadline, "expired")
+
+    def claim(self, generation, run):
+        from runtime import transaction
+        with transaction(self.host.path) as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS trial_launch(
+                scope TEXT, operation TEXT, generation INTEGER, run TEXT,
+                PRIMARY KEY(scope, operation, generation))""")
+            db.execute("INSERT INTO trial_launch VALUES(?,?,?,?)",
+                       (self.host.scope, self.operation, generation, run))
+
+    def settle(self):
+        # Never infer zero use or tree termination from a missing response.
+        if self.recovery is None or self.step not in ("build", "review", "dispatch"):
+            return
+        job = self.host.status(self.operation)
+        if not job:
+            return
+        evidence = self.recovery(job.copy())
+        if not evidence:
+            return
+        args = self.operation, job["generation"]
+        if "run" not in job and self.host.clock() >= job["expires"]:
+            self.host.expire(*args, unused_proof=evidence["unused_proof"])
+        elif job["phase"] == "started" and job["purpose"] == "work":
+            self.host.record_stop(*args, target=job["target"], run=job["run"], **evidence)
 
     def work(self, change, attempt, target, previous, authors, *, review=False):
         from placement import ReviewPlan
@@ -89,6 +154,7 @@ class Rehearsal:
         request = dict(operation=self.operation, generation=generation, run=start["run"],
                        role=role, target=target, previous=previous, request=brief.request,
                        prior_proof=self.host.status(previous)['submission'] if previous else None)
+        self.claim(generation, start["run"])
         self.record("launch_intent", binding=request, identity=identity)
         self.check()
         result = self.invoke(identity, request.copy())
@@ -156,11 +222,15 @@ class Rehearsal:
                         break
                     previous, target = self.operation, head
                 else:
-                    self.record("rejected")
+                    self.record("rejected", held=True)
                     return "rejected", accepted
         except Exception as exc:
             # Keep a separate marker even when the journal itself is unreadable.
             with (self.folder / "uncertain.json").open("x", encoding="utf-8") as marker:
                 json.dump(dict(operation=self.operation, step=self.step, reason=type(exc).__name__), marker)
+            try:
+                self.settle()
+            except Exception as error:
+                (self.folder / "settlement-error").write_text(type(error).__name__)
             return "uncertain", accepted
         return "local_only", accepted

@@ -2,13 +2,15 @@
 from dataclasses import replace
 import json
 import os
+from concurrent.futures import Future
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
 
-from trial_coordinator import Change, Rehearsal, Result
+from trial_coordinator import Cli, Change, Rehearsal, Result
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1] / "unharness"), *sys.path]):
     import test_gui_relay as gui
@@ -18,8 +20,16 @@ CLI = """
 import hashlib, json, sys
 from pathlib import Path
 request = json.load(sys.stdin)
-decision, head, path = sys.argv[1:]
+decision, head, path = sys.argv[1:4]
 artifact = json.dumps([request, decision, head]).encode()
+if len(sys.argv) > 4 and request["role"] == "build":
+    import subprocess
+    def git(*args, data=None):
+        return subprocess.check_output(["git", "-C", sys.argv[4], *args], input=data).decode().strip()
+    blob = git("hash-object", "-w", "--stdin", data=artifact)
+    tree = git("mktree", data=f"100644 blob {blob}\\tresult\\n".encode())
+    head = git("commit-tree", tree, "-p", request["target"], "-m", request["operation"])
+    git("update-ref", "refs/heads/" + request["request"], head)
 Path(path).write_bytes(artifact)
 print(json.dumps(dict(binding=request, decision=decision, head=head,
                       proof=hashlib.sha256(artifact).hexdigest())))
@@ -45,19 +55,75 @@ class Local(unittest.TestCase):
     def verify(self, request, head, decision, artifact):
         return json.loads(artifact) == [request, decision, head]
 
+    def submit(self, id, family, cmd, limit, *, stdin, cwd, env):
+        self.assertEqual(json.loads(self.trial.log.read_text().splitlines()[-1])["binding"]["run"], id)
+        with stdin.open("rb") as stream:
+            proc = subprocess.run(cmd, cwd=cwd, env=env, stdin=stream, capture_output=True, timeout=limit)
+        outputs = {}
+        for name, data in (("out", proc.stdout), ("err", proc.stderr)):
+            (cwd / name).write_bytes(data)
+            outputs[name] = [len(data), sha256(data).hexdigest()]
+        row = dict(id=id, family=family, state="answered", stopped=True, released=True,
+                   evidence="answer", code=proc.returncode, outputs=outputs, folder=str(cwd))
+        row.update(getattr(self, "fault", {}))
+        future = Future()
+        future.set_result(row)
+        return future
+
     def invoke(self, who, request):
         op = request["operation"]
         self.calls.append(op)
         review = request["role"] == "review"
         head = request["target"] if review else "head-" + op
         decision = ("fail" if op in self.reject else "pass") if review else "done"
-        path = self.g.path.parent / op
-        stdout = subprocess.check_output([sys.executable, "-B", "-c", CLI, decision, head, str(path)],
-                                         input=json.dumps(request).encode(), timeout=10)
-        return Result(who, {replace(gui.WEEK, source=who[0]): 2}, stdout, path.read_bytes(), review)
+        def prepare(identity, binding, cwd):
+            cmd = [sys.executable, "-B", "-c", CLI, decision, head, str(cwd / "artifact")]
+            return cmd + getattr(self, "repo", []), getattr(self, "env", None)
+        def observe(row, cwd):
+            return who, {replace(gui.WEEK, source=who[0]): 2}, review, (), ()
+        return Cli(self.trial.folder, self, prepare, observe, 10, self.trial.check)(who, request)
+
+    def test_unconfirmed(self):
+        for fault in [dict(state=s) for s in ("quota", "timeout", "unknown", "held", "stopped",
+                                              "not_started", "unsettled")] + [
+                dict(stopped=False), dict(released=False), dict(code=1), dict(outputs={}),
+                dict(id="other"), dict(family="other"), dict(evidence=None)]:
+            with self.subTest(fault=fault):
+                self.setup_trial()
+                self.fault = fault
+                self.assertEqual(self.run_trial(), ("uncertain", {}))
+                self.assertEqual(self.calls, ["a-build-1"])
 
     def run_trial(self):
         return self.trial.run(self.changes)
+
+    def test_lost_response(self):
+        from contextlib import closing
+        import sqlite3
+        self.setup_trial()
+        def missing(who, request):
+            with closing(sqlite3.connect(self.g.path)) as db:
+                self.assertEqual(db.execute("SELECT run FROM trial_launch").fetchall(), [(request["run"],)])
+            self.invoke(who, request)
+            return None
+        self.trial.invoke = missing
+        self.trial.recovery = lambda job: dict(
+            observed=(job["actor"], job["family"]), reason="stopped", evidence="saved",
+            checkpoint=job["target"], remaining="held", contributors=(),
+            actuals={replace(gui.WEEK, source=job["actor"]): 2},
+            terminated=True, children_terminated=True, edits_saved=True)
+        self.assertEqual(self.run_trial(), ("uncertain", {}))
+        self.assertEqual(self.calls, ["a-build-1"])
+        self.assertEqual(self.g.host.status("a-build-1")["phase"], "stopped")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.trial.claim(self.g.host.status("a-build-1")["generation"], "again")
+
+    def test_revoke_after_launch(self):
+        self.setup_trial()
+        self.trial.permit = lambda op, step: not self.calls
+        self.assertEqual(self.run_trial(), ("uncertain", {}))
+        self.assertEqual(self.calls, ["a-build-1"])
+        self.assertEqual(self.g.host.status("a-build-1")["phase"], "started")
 
     def test_three(self):
         self.setup_trial()
@@ -171,27 +237,11 @@ class Local(unittest.TestCase):
         base = git("rev-parse", "HEAD")
         self.changes = [replace(c, build=replace(c.build, target=base)) for c in self.changes]
 
-        def invoke(who, request):
-            response = self.invoke(who, request)
-            branch = "refs/heads/" + request["request"]
-            if request["role"] == "build":
-                blob = subprocess.check_output(["git","hash-object","-w","--stdin"], cwd=root,
-                                               env=env, input=response.artifact).decode().strip()
-                tree = subprocess.check_output(["git","mktree"], cwd=root, env=env,
-                                               input=f"100644 blob {blob}\tresult\n".encode()).decode().strip()
-                head = git("commit-tree", tree, "-p", request["target"], "-m", request["operation"])
-                git("update-ref", branch, head)
-                answer = json.loads(response.stdout)
-                answer["head"] = head
-                return replace(response, stdout=json.dumps(answer).encode())
-            self.assertEqual(git("rev-parse", branch), request["target"])
-            return response
-
+        self.repo, self.env = [str(root)], env
         def verify(req, head, decision, artifact):
             if req["role"] == "review":
-                return self.verify(req, head, decision, artifact)
+                return git("rev-parse", "refs/heads/"+req["request"]) == head and self.verify(req, head, decision, artifact)
             return git("rev-parse", head+"^") == req["target"] and git("show", head+":result") == artifact.decode()
-        self.trial.invoke = invoke
         self.trial.verify = verify
         self.reject.add("b-review-1")
         state, accepted = self.run_trial()

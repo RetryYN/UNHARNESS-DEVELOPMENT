@@ -13,7 +13,7 @@ python3 -B tools/pr_regression.py
 
 最後のコマンドは Git の追跡ファイルを列挙します。ZIP を展開しただけの状態では動きません。Git のない配布物を使う場合は、独立した作業先に展開し、内容を確認してからローカルで `git init -b main` と `git add --all` を実行します。上位のリポジトリ内で試すときも、作業先自身に Git の管理領域があることを確認してください。
 
-- [設計のワークフロー](.github/workflows/design.yml)は PR と main の更新時に、提出内容の検査と文書、ツール、TypeScript の試験を実行します。実験ファイルだけの変更も対象です。
+- [設計のワークフロー](.github/workflows/design.yml)は PR と main の更新時に、提出内容の検査と文書、ツール、TypeScript の試験を実行します。実験ファイルだけの変更も対象です。`tools/` の試験は `python3 -B tools/pr_regression.py --tools`（並列実行、`TOOLS_SUPPORT` の補助モジュールを除外、スキップ理由と上限を検査）を使います。Windows で直列の `python -B -m unittest discover -s tools -p 'test_*.py'` を実行した確認では約 70 分時点で未完となり、合否は未確認です。
 - [回帰試験](.github/workflows/pr-regression.yml)は PR と main の更新ごとに別の実験や実装を実行します。同じ PR の古い実行だけを取り消し、main の実行は更新ごとに残します。テストが空の場合や、登録していない理由でスキップされた場合は失敗します。
 - Python の OS 固有機能、MCP SDK、通信障害の模擬、FFmpeg などには[許容する理由と上限](tools/pr_regression.py)があります。スキップは未検証です。外部の実行環境を要する比較試験も同じファイルの `EXTERNAL` に列挙しています。
 - [展開結果の照合](.github/workflows/platform-export.yml)は、[展開処理](tools/snapshot.py)と[照合処理](tools/snapshot_check.py)、その試験を変更したときに、同じ版を Linux と Windows で各2回展開して比べます。必須チェックではありません。Windows では各ファイルの実行属性を確認できないため、`modes_unverified` に未確認のファイル数を示します。`python -B tools/snapshot.py --repo <repo> --sha <sha> --out <out> --manifest <manifest.json>` で属性と未確認項目を記録した `snapshot-manifest/v1` を併せて出力でき、`problems` が空でなければ終了コード 1 を返します。`unverified` は両出力とも `reason`・`count`・`paths` の形式で理由ごとにまとめます。`snapshot/v1` と `snapshot-check/v1` は版名を変えずに後方互換の追加フィールドを許します。領域内を指すシンボリックリンクの一律拒否は変更前からの動作であり、この変更の対象外とします。環境差（`unverified`・`environment_differences`）の比較試験への受け取り側は未実装です（課題 #2 に残します）。
@@ -130,7 +130,7 @@ python3 -B tools/check_public.py --initial
 python3 -B tools/check_public.py --history
 ```
 
-現在のファイルに加えて、HEAD とローカルで見える全参照からたどれるコミット・タグ・ブランチ名・本文・過去のファイルを調べます。前の版で追加し後で削除した連絡先も検査対象です。メール欄の扱いは[送信前の検査](#送信前の自動検査)と同じです。浅いクローンで過去の版を確認できない場合は停止します。公開先への送信や履歴の修正は行いません。
+現在のファイルに加えて、HEAD とローカルで見える全参照からたどれるコミット・タグ・ブランチ名・本文・過去のファイルを調べます。前の版で追加し後で削除した連絡先も検査対象です。メール欄の扱いは[送信前の検査](#送信前の自動検査)と同じです。浅いクローンで過去の版を確認できない場合は停止します。浅いクローン（`--depth` 付き）から実行する場合は、先に `git fetch --unshallow --no-tags` で履歴を取得し、Windows PowerShell では `$env:PYTHONUTF8 = '1'` を設定してから再実行してください。公開先への送信や履歴の修正は行いません。
 
 ホスト上での編集、マージ、投稿、生成される記録は、手元にない間は調べられません。外部サービスが空のメール欄を受理するかも、このローカル検査の範囲外です。
 

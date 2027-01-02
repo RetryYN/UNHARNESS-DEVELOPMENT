@@ -19,28 +19,27 @@ python3 -B -m unittest discover -s modules/design_cycle -p 'test_*.py'
 - `--json` は入出力と期待、照会元、未確認の問い、戻り先を含みます。標準出力が UTF-8 以外（CP932 など）のときは `ensure_ascii=True` に切り替えて文字化けを防ぎます。通常の標準出力（`--observations` の判定表示）・HTML・JSON は採点側の記録です。[独立観測用](../../docs/design/README.md#コマンドと証拠の扱い)には中立な操作票を使います。
 - `--probes` は計画に結合試験を含む場合だけ、登録済みの隔離先を実行します。全件にはLinux、SQLiteが利用できるPython、FFmpeg、ffprobeが必要です。
 - 重点試験案の実施は `--target`（試験する版）と `--key`（鍵のファイル）を指定して追えます。`--target` と `--key` は `--assign` または `--observations` と組でのみ使え、`--json` 単独など他の用途では指定できません。`--assign` は、期待が決まっている案だけを、`expect` の欄を含まない作業票の一覧にします。`--json`・`--html` とは併用できません。再起動後などに `--assign` へ `--observations` を併用すると、既存の結果行を `--observations` 単独時と同じ規則で検証し（`null` を含む非一覧や破損行は票を出さず終了値 2 で拒否）、現在 `pending`（未実施）の案だけを作業票として再発行します（実行中・受領済みの案は二重発行しません）。結果を渡すときも同じ鍵と同じ `--precedents` の有無を使います。
-- **記録前の二重起動を防ぐ手順**: 観測者を起動する**前**に、選んだ票へ `run`・`state: "running"`・`observed: null`・`match: null`・`expect: null` を付与し、**既存の観測行を残したまま**排他ロックまたは一時ファイルからの原子的置換（`os.replace`）で観測ファイルへ保存してから観測者を起動します。再起動時や次の票へ進むときは必ず `--assign --observations` を使い、未着手（`pending`）の票だけを再発行します（`running` を保存する前に停止すると、空の一覧から同じ票が再発行されます）。別の鍵や別版などで使われなかった行がないか確かめる場合は、`--observations` 単独（または `--json`）の `ignored` を確認します。
-- **前提と鍵の作成**: 鍵は最初の票を発行する前に呼出し側が1回だけ作ります。道具は鍵を作らず、ファイルの読取り権限も確かめません。鍵・作業票・観測ファイルはリポジトリの外の、保管する人だけが読めるフォルダ（下の例では `$WORK`）に置き、リポジトリには入れず、鍵は観測者にも渡しません。既にある鍵ファイルは上書きしません。以下の手順例は POSIX シェル（Linux / macOS の `sh`・`bash`、Windows の Git Bash。Windows で `python3` がない環境では `python` に読み替え）で動作確認しています。Windows PowerShell 5.1 ではリダイレクト `>` が UTF-16 で保存するため、PowerShell では UTF-8 で書き出す（Python からファイルへ直接書くなど）必要があります。
+- **記録前の二重起動と票の取り違えを防ぐ手順**: 観測者を起動する**前**に、選んだ票へ一意の `run`・`state: "running"`・`observed: null`・`match: null`・`expect: null` を付与し、**既存の観測行を残したまま**排他ロックまたは一時ファイルからの原子的置換（`os.replace`）で観測ファイルへ保存してから観測者を起動します。観測が終わったら、`tasks.json` ではなく**観測ファイル内の該当 `run` の `running` 行**から票を特定して `state: "observed"` の行を追記・原子的保存します。これにより、実行中に再起動して `tasks.json` を作り直した後で前の観測結果が遅れて届いても、必ず起動時に記録した票に付き、未実施の票が受領済みになることはありません。別の鍵や別版などで使われなかった行がないか確かめる場合は、`--observations` 単独（または `--json`）の `ignored` を確認します。
+- **前提・保管場所・止まった位置ごとの戻り先**: 鍵と空の観測ファイル（`[]`）は、最初の票を発行する前に呼出し側が1回だけ作ります。道具は鍵を作らず、ファイルの読取り権限も確かめません。鍵・作業票・観測ファイルはリポジトリの外の、再起動後も消えず保管する人だけが読めるフォルダ（下の例では `$WORK`）に置き、場所を控えて再起動後も同じ `$WORK` を使います（OS の一時フォルダは再起動で消えるため避けます）。鍵はリポジトリには入れず、観測者にも渡しません。既存の鍵と観測ファイルは上書きしません。以下の手順例は POSIX シェル（Linux / macOS の `sh`・`bash`、Windows の Git Bash。Windows で `python3` がない環境では `python` に読み替え）で動作確認しています。Windows PowerShell 5.1 ではリダイレクト `>` が UTF-16 で保存するため、PowerShell では UTF-8 で書き出す（Python からファイルへ直接書くなど）必要があります。
 
 ~~~sh
-# 0. リポジトリ外の作業フォルダを用意し、最初の票を発行する前に鍵を1回だけ作る
-WORK="$(python3 -B -c "import tempfile; print(tempfile.mkdtemp(prefix='focus-'))")"
-python3 -B -c "import pathlib, secrets, sys; open(pathlib.Path(sys.argv[1]) / 'focus.key', 'x', encoding='ascii').write(secrets.token_hex(32))" "$WORK"
+# 0. リポジトリ外の保管フォルダを指定し、初回だけ鍵と空の観測ファイル（[]）を作る（既存ファイルは上書きしない）
+WORK="${WORK:?set WORK to a persistent folder outside this repo}"
+mkdir -p "$WORK"
+python3 -B -c "import pathlib, secrets, sys; w=pathlib.Path(sys.argv[1]); k=w/'focus.key'; o=w/'observations.json'; k.exists() or open(k,'x',encoding='ascii').write(secrets.token_hex(32)); o.exists() or open(o,'x',encoding='utf-8').write('[]')" "$WORK"
 
-# 1. 初回発行で作業票の一覧を取得する
-python3 -B modules/design_cycle/cycle.py --input docs/design/cartridge.template.json --target v1 --key "$WORK/focus.key" --assign > "$WORK/tasks.json"
-
-# 2. 観測者を起動する前に、先頭票へ running を付与し、既存の観測行を残したまま一時ファイルから原子的に保存する
-python3 -B -c "import json, os, pathlib, sys; w=pathlib.Path(sys.argv[1]); obs=w/'observations.json'; rows=json.loads(obs.read_text(encoding='utf-8')) if obs.exists() else []; t=json.loads((w/'tasks.json').read_text(encoding='utf-8'))[0]; rows.append(dict(t, run=sys.argv[2], state='running', observed=None, match=None, expect=None)); tmp=w/'observations.json.tmp'; tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8'); os.replace(tmp, obs)" "$WORK" run-1
-
-# 3. 観測が終わったら、既存の観測行を残したまま結果行（observed）を追記して原子的に保存する
-python3 -B -c "import json, os, pathlib, sys; w=pathlib.Path(sys.argv[1]); obs=w/'observations.json'; rows=json.loads(obs.read_text(encoding='utf-8')); t=json.loads((w/'tasks.json').read_text(encoding='utf-8'))[0]; rows.append(dict(t, run=sys.argv[2], state='observed', observed=sys.argv[3], match=None, expect=None)); tmp=w/'observations.json.tmp'; tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8'); os.replace(tmp, obs)" "$WORK" run-1 "observed-1"
-
-# 4. 次の票へ進むときや再起動時は --assign --observations で未着手（pending）の票だけを再発行する（着手済み・受領済みの票は出ない）
+# 1. 初回も再起動後も同じコマンドで未着手（pending）の票だけを取得し tasks.json を更新する
 python3 -B modules/design_cycle/cycle.py --input docs/design/cartridge.template.json --target v1 --key "$WORK/focus.key" --assign --observations "$WORK/observations.json" > "$WORK/tasks.json"
+
+# 2. 観測者を起動する前に、先頭票へ一意の run と running を付与し、既存の観測行を残したまま一時ファイルから原子的に保存する
+python3 -B -c "import json, os, pathlib, sys; w=pathlib.Path(sys.argv[1]); obs=w/'observations.json'; rows=json.loads(obs.read_text(encoding='utf-8')); assert not any(r.get('run')==sys.argv[2] for r in rows), 'duplicate run'; t=json.loads((w/'tasks.json').read_text(encoding='utf-8'))[0]; rows.append(dict(t, run=sys.argv[2], state='running', observed=None, match=None, expect=None)); tmp=w/'observations.json.tmp'; tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8'); os.replace(tmp, obs)" "$WORK" run-1
+
+# 3. 観測が終わったら、tasks.json ではなく observations.json 内の該当 run の running 行から票を特定し、observed を追記して原子的に保存する
+python3 -B -c "import json, os, pathlib, sys; w=pathlib.Path(sys.argv[1]); obs=w/'observations.json'; rows=json.loads(obs.read_text(encoding='utf-8')); started=[r for r in rows if r.get('run')==sys.argv[2] and r.get('state')=='running']; assert len(started)==1, 'running row not found'; base={k: started[0][k] for k in ('id','target','definition','tag','action','observe')}; rows.append(dict(base, run=sys.argv[2], state='observed', observed=sys.argv[3], match=None, expect=None)); tmp=w/'observations.json.tmp'; tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8'); os.replace(tmp, obs)" "$WORK" run-1 "observed-1"
 ~~~
 
-- 2件目以降は `run-2` のように実行識別子を変えて手順 2〜4 を繰り返します。手順 4 の出力が `[]` になれば、期待が決まった票はすべて着手済みまたは受領済みです。
+- 2件目以降は同じ `$WORK` を使い、`run-2` のように実行識別子を変えて手順 1→2→観測→3 を繰り返します。手順 1 の出力が `[]` になれば、期待が決まった票はすべて着手済みまたは受領済みです。
+- **止まった位置ごとの戻り先**: (a) 手順 0 の途中で止まった場合は同じ `$WORK` で手順 0 を再実行します（作成済みのファイルは上書きしません）。(b) 手順 1 や手順 2 の `os.replace` の前に止まった場合は、同じ `$WORK` で手順 1 から再開します（`observations.json` は `[]` または直前までの行を保つため、未保存の票が再発行されます）。(c) 手順 2 の `os.replace` の後（実行中）に止まって再開するときは、同じ `$WORK` で手順 1 を実行して未着手の次の票を取り出します。裏で動いていた観測が終わったら、その実行の `run`（例: `run-1`）で手順 3 を実行すれば、起動時の票に正しく紐付きます。
 - **中断した実行や再観測のやり直し方**: 担当が落ちて `running` のまま止まった実行や、不一致で `return_to: "observe"` となった案をやり直すときは、元の観測ファイルの原本を別名で保全したうえで、やり直す行だけを渡す一覧から外して `--assign --observations` で再発行します。元の行を残したまま別の `run` の行を足すと `held`（保留）になります。
 
 - **作業票に正解や手がかりを書かないのは、案件の作成者の責任です。** 道具が保証するのは `expect` の欄がないことだけで、文言は検査しません。現象・操作・観測先・ID・対象版のどこにも正解、言い換え、一部の値がないことを、発行した票を観測者へ渡す前に作成者が確かめます。

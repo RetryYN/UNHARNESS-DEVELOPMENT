@@ -299,7 +299,6 @@ def _emit(line):
 
 
 def summary(rows):
-    non_utf8 = getattr(sys.stdout, "encoding", None) not in (None, "utf-8", "utf8")
     for item in rows["items"]:
         tests, look = item["derived"], item["incident"]
         _emit(f"{item['title']} v{item['revision']}  {item['state']}  " +
@@ -316,7 +315,7 @@ def summary(rows):
             if row.get("hold_reasons"):
                 detail += "　理由: " + ", ".join(row["hold_reasons"])
             if row.get("conflicts"):
-                detail += "　矛盾: " + json.dumps(row["conflicts"], ensure_ascii=non_utf8, sort_keys=True)
+                detail += "　矛盾: " + json.dumps(row["conflicts"], ensure_ascii=False, sort_keys=True)
             _emit("  " + row["step"] + " ← " + row["reason"] + "　" + row["action"] + detail)
         done = [t["execution"] for t in item["focus"]]
         if "ignored" in rows and done:

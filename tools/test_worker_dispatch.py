@@ -927,7 +927,7 @@ class WorkerDispatch(unittest.TestCase):
         dispatch = wd.Dispatch(self.host)
         with dispatch._tx() as (db, host, _):
             job = wd._load(db, host.scope, OP)
-        for fault in ("missing", "text", "observed"):
+        for fault in ("missing", "text", "brief", "observed"):
             with self.subTest(fault=fault):
                 damaged = dict(job)
                 with dispatch._tx() as (db, host, _):
@@ -935,6 +935,8 @@ class WorkerDispatch(unittest.TestCase):
                         del damaged["issued"]
                     elif fault == "text":
                         damaged["issued"] = "bad"
+                    elif fault == "brief":
+                        del damaged["brief"]
                     else:
                         db.execute("INSERT INTO gui_start_checks VALUES (?,?,?)", (host.scope, job["booking"], "bad"))
                     db.execute("UPDATE gui_jobs SET data=? WHERE operation=?", (json.dumps(damaged), OP))

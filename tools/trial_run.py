@@ -23,8 +23,9 @@ if WINDOWS:
     import msvcrt
     KERNEL = ctypes.WinDLL("kernel32", use_last_error=True)
     KERNEL.CreateJobObjectW.restype = HANDLE = ctypes.c_void_p
+    KERNEL.ResumeThread.restype = ctypes.c_uint32
 CONFIRMED = "answered", "quota", "timeout", "unknown", "stopped", "not_started", "held"  # The other is "unsettled".
-STOP, GRACE = 10, 0.2  # Seconds to confirm that all has ended or a file is free, and to wait for an earlier job.
+STOP, GRACE, _GUARD = 10, 0.2, threading.local()  # Confirm timeout, order grace, and per-thread put() guard.
 
 
 def need(done):
@@ -34,8 +35,8 @@ def need(done):
 
 class WindowsTree:
     """The CLI is created inside a job object. The kernel ends the whole job when this process ends."""
-    process = thread = job = ended = proof = None
-    sure = True
+    process = thread = job = ended = None
+    alive, sure = -math.inf, True
 
     def __init__(self):
         rule = (ctypes.c_uint64 * 18)(0, 0, 0x2000)  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION, KILL_ON_JOB_CLOSE
@@ -46,11 +47,10 @@ class WindowsTree:
             self.close()
             raise
 
-    def start(self, cmd, files, cwd, env, gate):
-        """What subprocess.Popen does, which cannot name a job. Only if gate(), its last step before, lets it."""
+    def start(self, cmd, files, cwd, env, gate, resume):
+        """What subprocess.Popen does, which cannot name a job. Only if gate() and resume() allow it."""
         line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
-        if env is not None:
-            env = ctypes.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in env) or "\0")
+        env = None if env is None else ctypes.create_unicode_buffer("".join(f"{k}={env[k]}\0" for k in env) or "\0")
         handles = (HANDLE * 3)(*[msvcrt.get_osfhandle(file.fileno()) for file in files])
         size, info, made = ctypes.c_size_t(), (ctypes.c_uint64 * 14)(), (ctypes.c_uint64 * 3)()
         KERNEL.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
@@ -58,44 +58,47 @@ class WindowsTree:
         need(KERNEL.InitializeProcThreadAttributeList(more, 2, 0, ctypes.byref(size)))
         try:
             for kind, value in (0x20002, handles), (0x2000D, (HANDLE * 1)(self.job.value)):  # HANDLE_LIST, JOB_LIST
-                size = HANDLE(ctypes.sizeof(value))
-                need(KERNEL.UpdateProcThreadAttribute(more, 0, HANDLE(kind), value, size, None, None))
+                need(KERNEL.UpdateProcThreadAttribute(more, 0, HANDLE(kind), value, HANDLE(ctypes.sizeof(value)), None, None))
             info[0], info[7], info[10:13], info[13] = 112, 0x100 << 32, handles, ctypes.addressof(more)
-            for handle in handles:
-                os.set_handle_inheritable(handle, True)
+            [os.set_handle_inheritable(handle, True) for handle in handles]
             if not gate():
                 return
             self.asked = monotonic()
-            # CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT
-            need(KERNEL.CreateProcessW(None, line, None, None, True, 0x08080400, env, cwd, info, made))
+            if not resume(lambda: None):
+                return
+            # CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+            need(KERNEL.CreateProcessW(None, line, None, None, True, 0x08080404, env, cwd, info, made))
+            self.process, self.thread = [HANDLE(handle) if handle else None for handle in made[:2]]
+            made[:2] = 0, 0
+            if not resume(lambda: need(KERNEL.ResumeThread(self.thread) != 0xFFFFFFFF)):
+                self.kill()
+                return self.close()
             self.up = monotonic()
         finally:  # Whatever happened: if there is a CLI, it is ours.
-            self.process, self.thread = [HANDLE(handle) if handle else None for handle in made[:2]]
+            if made[0] or made[1]:
+                self.process, self.thread = [HANDLE(handle) if handle else None for handle in made[:2]]
             KERNEL.DeleteProcThreadAttributeList(more)
 
     def over(self, seconds=0):
-        """Records the earliest monotonic moment when the CLI was seen ended."""
-        if self.ended is None and _winapi.WaitForSingleObject(
-                self.process.value, max(0, math.ceil(seconds * 1000))) == _winapi.WAIT_OBJECT_0:
-            now = monotonic()
-            self.ended = now if self.ended is None else min(self.ended, now)
+        """Records the earliest monotonic end time, or the latest monotonic time known still running."""
+        if self.ended is None:
+            before, ms = monotonic(), max(0, math.ceil(seconds * 1000))
+            ms += seconds > 0 and before + ms / 1000 < before + seconds
+            found = _winapi.WaitForSingleObject(self.process.value, ms)
+            if found == _winapi.WAIT_OBJECT_0:
+                self.ended = monotonic() if self.ended is None else min(self.ended, monotonic())
+            elif found == _winapi.WAIT_TIMEOUT:
+                self.alive = max(self.alive, before + ms / 1000)
         return self.ended is not None
-
-    def code(self):
-        return _winapi.GetExitCodeProcess(self.process.value)
 
     def _ask(self, kind, data):
         need(KERNEL.QueryInformationJobObject(self.job, kind, data, ctypes.sizeof(data), None))
         return data
 
-    def left(self):
-        return self._ask(1, (ctypes.c_uint32 * 12)())[10] > 0  # ActiveProcesses
-
-    def kill(self):
-        KERNEL.TerminateJobObject(self.job, 9)
-
-    def memory(self):
-        return self._ask(9, (ctypes.c_uint64 * 18)())[17]  # PeakJobMemoryUsed
+    def code(self): return _winapi.GetExitCodeProcess(self.process.value)
+    def left(self): return self._ask(1, (ctypes.c_uint32 * 12)())[10] > 0  # ActiveProcesses
+    def kill(self): KERNEL.TerminateJobObject(self.job, 9)
+    def memory(self): return self._ask(9, (ctypes.c_uint64 * 18)())[17]  # PeakJobMemoryUsed
 
     def close(self, *names):
         """To close the job ends what is left in it. False if nobody knows that all is closed. Never raises."""
@@ -134,8 +137,10 @@ def dump(data):
 
 def put(path, data):
     """The whole file or none."""
-    path.with_suffix(".tmp").write_bytes(dump(data))
-    patiently(lambda: os.replace(path.with_suffix(".tmp"), path))
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(dump(data))
+    guard = getattr(_GUARD, "fn", None) or (lambda step: step())
+    patiently(lambda: guard(lambda: os.replace(tmp, path)))
 
 
 def load(path):
@@ -144,8 +149,7 @@ def load(path):
         text = path.read_bytes()
         found = json.loads(text)
         found.pop("check")
-        if dump(found) == text:
-            return found
+        return found if dump(found) == text else {}
     return {}
 
 
@@ -186,9 +190,8 @@ class Trial:
         if type(slots) is not int or slots < 1:
             raise ValueError("wrong number of slots")
         self.folder, self.trial, self.slots = Path(os.path.abspath(folder)), os.urandom(8).hex(), slots
-        self.runs, self.held, self.closed, self.stop = [], set(), False, False
-        self.lost = 0  # Slots of CLIs that may still run although all was tried. They never come back.
-        self.lock = threading.RLock()  # Only for changes in memory: nobody waits while he holds it.
+        self.runs, self.held, self.closed, self.stop, self.lost = [], set(), False, False, 0
+        self.lock, self.stop_lock = threading.RLock(), threading.Lock()  # In-memory only: never held across waits.
         self.family = {family: threading.Lock() for family in rules}  # Held from the last check to the started CLI.
         self.folder.mkdir()  # FileExistsError: a trial is never continued.
         put(self.folder / "trial.json", dict(trial=self.trial))
@@ -202,17 +205,16 @@ class Trial:
                 and not any("\0" in key + env[key] or "=" in key[1:] or not key for key in env or ())):
             raise ValueError("wrong job")
         start_by = float(max(-1e300, min(start_by, 1e300)))  # An int may be too large for a float.
-        names = "id family state evidence error code began ended stopped released memory outputs".split()
         run = SimpleNamespace(
-            row=dict.fromkeys(names) | dict(id=id, family=family), family=family, limit=float(limit), start_by=start_by,
+            row=dict.fromkeys("id family state evidence error code began ended stopped released memory outputs".split())
+            | dict(id=id, family=family), family=family, limit=float(limit), start_by=start_by,
             cmd=cmd, stdin=os.fsdecode(stdin), cwd=None if cwd is None else os.fsdecode(cwd), env=env, tree=None,
             folder=None, stop=False, shut=False, waits=False, slot=False, pending=False,  # Last: its family waits.
             known=threading.Event(), ready=threading.Event(), turn=threading.Event(), future=Future())
         run.future.set_running_or_notify_cancel()
         try:
-            threading.Thread(target=self._work, args=(run,)).start()  # It may take long. Nobody else waits for it.
-            while not run.known.wait(0.05):  # Windows needs a timeout so Ctrl+C wakes it during registration.
-                pass
+            threading.Thread(target=self._work, args=(run,), daemon=True).start()  # Daemon: OS job stops CLIs on exit.
+            while not run.known.wait(0.05): pass  # Windows needs a timeout so Ctrl+C wakes it during registration.
         except BaseException:  # Nobody knows whether the thread has started. If so, it does the rest.
             run.stop = True
             run.turn.set()
@@ -221,26 +223,34 @@ class Trial:
             raise ValueError("closed, or this id was used")
         return run.future
 
-    def __enter__(self):
-        return self
+    def __enter__(self): return self
 
     def _halt(self):
-        self.stop = self.closed = True
-        for run in [*self.runs]:
-            run.turn.set()
+        with self.stop_lock:
+            self.stop = self.closed = True
+
+    def _allow(self, step, run=None, fail=False):
+        with self.stop_lock:
+            if self.stop or (run and run.stop):
+                if fail:
+                    raise InterruptedError
+                return False
+            step()
+            return True
 
     def __exit__(self, kind, *_):
-        """After an exception nothing new starts, and what runs is stopped. Signal handlers are left untouched."""
+        """Normal exit waits for all jobs; on exception/interrupt, stops accepting and returns at once."""
+        if kind is not None or self.stop:
+            return self._halt()
+        self.closed = True  # Without self.lock: _work() checks it after appending.
         try:
-            if self.stop or kind is not None:
-                self._halt()
-            self.closed = True  # Without the lock: an exception could keep it. _work() looks at it after its entry.
-            while wait([run.future for run in [*self.runs]], 0.5).not_done:  # Windows needs a time to see Ctrl+C.
-                pass
-            with suppress(OSError):
-                put(self.folder / "trial.json", dict(trial=self.trial, jobs=sum(bool(run.folder) for run in self.runs)))
-        finally:
+            while not self.stop and wait([run.future for run in [*self.runs]], 0.5).not_done: pass
+            if not self.stop:
+                with suppress(OSError):
+                    put(self.folder / "trial.json", dict(trial=self.trial, jobs=sum(bool(run.folder) for run in self.runs)))
+        except BaseException:
             self._halt()
+            raise
 
     def _refused(self, run):
         """Why it must not start any more."""
@@ -274,10 +284,7 @@ class Trial:
                 if all(other.row["id"] != run.row["id"] for other in self.runs):
                     run.before = self.runs[-1].ready if self.runs else None
                     self.runs.append(run)
-                    if self.closed:  # If not, __exit__() waits for it.
-                        self.runs.pop()
-                    else:
-                        run.folder = self.folder / f"{self.trial}-{len(self.runs)}"
+                    run.folder = None if self.closed and self.runs.pop() else self.folder / f"{self.trial}-{len(self.runs)}"
         finally:
             run.known.set()
         if not run.folder:
@@ -311,17 +318,13 @@ class Trial:
         run.turn.clear()
         self._mark(run, slot=False, pending=False, waits=True)
         run.ready.set()
-        while not run.turn.wait(min(max(run.start_by - monotonic(), 0), 3600)):
+        while not run.turn.wait(min(max(run.start_by - monotonic(), 0), 3600)) or (self.stop or run.stop) and run.waits:
             self._mark(run)
-        if self.stop or run.stop:
-            self._mark(run)
-        if run.row["state"]:
-            return
+        if run.row["state"]: return
         def gate():
             """From here until the CLI is started, `family` keeps a quota of the family from being found."""
             run.locked = family.acquire(blocking=False)
-            if not run.locked:  # One of them is being judged.
-                return False
+            if not run.locked: return False  # One of them is being judged.
             others = [other for other in [*self.runs] if other.family == run.family and other is not run]
             for other in others:
                 if other.slot and other.tree and not other.shut:  # Else it is not started, or all is known.
@@ -335,10 +338,9 @@ class Trial:
         try:
             with open(run.stdin, "rb") as stdin, open(run.folder / "out", "wb") as out, \
                     open(run.folder / "err", "wb") as err:
-                tree.start(run.cmd, (stdin, out, err), run.cwd, run.env, gate)
+                tree.start(run.cmd, (stdin, out, err), run.cwd, run.env, gate, lambda step: self._allow(step, run))
         finally:
-            if run.locked:
-                family.release()
+            if run.locked: family.release()
             if not tree.process:
                 run.tree = None
                 tree.close()
@@ -346,34 +348,25 @@ class Trial:
     def _watch(self, run):
         """Waits for no other job: self.lock is held for no call of the system. Only monotonic() decides limits."""
         tree, row = run.tree, run.row
-        if not tree:
-            return
+        if not tree: return
         row.update(state="unsettled", stopped=False, released=False)
-        if row["error"]:  # It was started, but then something failed.
-            raise ChildProcessError
+        if row["error"]: raise ChildProcessError  # It was started, but then something failed.
         self._mark(run, pending=False)
-        row["began"], late, alive = tree.asked, reached(tree.asked, tree.up, run.start_by), -math.inf
+        row["began"], late, alive, deadline = tree.asked, reached(tree.asked, tree.up, run.start_by), -math.inf, tree.up + run.limit
         while True:
             now, over = monotonic(), tree.over()  # In this order: alive at its limit is late.
-            if over or late is not False or now >= tree.up + run.limit or self.stop or run.stop:
-                alive = alive if over else now
-                break
-            alive = now
-            if over := tree.over(min(tree.up + run.limit - now, 0.1)):
-                break
-        if over:
+            alive = max(alive, getattr(tree, "alive", -math.inf), -math.inf if over else now)
+            if over or late is not False or alive >= deadline or self.stop or run.stop: break
+            rem = deadline - now
+            over = tree.over(math.nextafter(rem, math.inf) if rem <= 0.15 else min(rem - 0.05, 0.1))
+            alive = max(alive, getattr(tree, "alive", -math.inf))
+            if over or alive >= deadline: break
+        if over and alive < deadline:
             self._mark(run, slot=False, pending=True)
-            row["code"] = tree.code()
-            end_lo, end_hi = alive, monotonic() if tree.ended is None else tree.ended
-            if tree.proof is not None:
-                p_lo, p_hi = tree.proof if isinstance(tree.proof, tuple) else (tree.proof, tree.proof)
-                end_lo, end_hi = max(end_lo, p_lo), min(end_hi, p_hi)
-            row["ended"] = end_hi
-        found = {late, reached(end_lo - tree.up, end_hi - tree.asked, run.limit) if over else alive >= tree.up + run.limit}
-        if True not in found and None in found:
-            row["error"] = "deadline could not be confirmed"
-        else:
-            row["state"] = "timeout" if True in found else "unknown" if over else "stopped"
+            row["code"], row["ended"] = tree.code(), monotonic() if tree.ended is None else tree.ended
+        found = {late, True if alive >= deadline else reached(alive - tree.up, row["ended"] - tree.asked, run.limit) if over else False}
+        row.update(dict(error="deadline could not be confirmed") if True not in found and None in found
+                   else dict(state="timeout" if True in found else "unknown" if over else "stopped"))
 
     def _end(self, run):
         """Until all is gone. Only a CLI that may still run keeps its slot."""
@@ -389,8 +382,7 @@ class Trial:
             with suppress(BaseException):
                 sleep(0 if row["stopped"] else 0.02)
         if row["stopped"]:
-            if row["ended"] is None:
-                row["ended"] = monotonic()
+            row["ended"] = monotonic() if row["ended"] is None else row["ended"]
             if run.slot:
                 self._mark(run, slot=False)
         elif run.tree:
@@ -398,8 +390,7 @@ class Trial:
 
     def _judge(self, run):
         """Only the family waits for it. What the output proves is kept apart from how the job ended."""
-        if not run.tree:
-            return
+        if not run.tree: return
         row = run.row
         with self.family[run.family]:
             with suppress(BaseException):
@@ -410,8 +401,7 @@ class Trial:
                 self._mark(run, slot=False)
             run.tree.close()
             row["evidence"], row["outputs"] = judge(self.rules[run.family], row["code"], run.folder)
-            if row["evidence"] == "quota":
-                self.held.add(run.family)
+            if row["evidence"] == "quota": self.held.add(run.family)
         if row["state"] == "unknown":
             row["state"] = {"answer": "answered", "quota": "quota"}.get(row["evidence"], "unknown")
 
@@ -430,13 +420,16 @@ class Trial:
 
     def _record(self, run):
         path, data = run.folder / "end.json", dict(job=run.folder.name) | run.row
+        _GUARD.fn = lambda step: self._allow(step, fail=True)
         try:
             put(path, data)
         except BaseException as exc:
             with suppress(OSError):
-                if patiently(path.read_bytes) == dump(data):  # It is recorded all the same.
+                if not self.stop and patiently(path.read_bytes) == dump(data):  # It is recorded all the same.
                     return
             run.row.update(state="unsettled", error=f"record: {type(exc).__name__}")
+        finally:
+            _GUARD.fn = None
 
 
 def read(folder):

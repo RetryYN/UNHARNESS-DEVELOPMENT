@@ -49,7 +49,8 @@ class WindowsTree:
     def start(self, cmd, files, cwd, env, start_by):
         """What subprocess.Popen does, which cannot name a job."""
         line = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
-        env = env and ctypes.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in env))
+        if env is not None:
+            env = ctypes.create_unicode_buffer("".join(f"{key}={env[key]}\0" for key in env) or "\0")
         handles = (HANDLE * 3)(*[msvcrt.get_osfhandle(file.fileno()) for file in files])
         size, info, made = ctypes.c_size_t(), (ctypes.c_uint64 * 14)(), (ctypes.c_uint64 * 3)()
         KERNEL.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
@@ -83,10 +84,10 @@ class WindowsTree:
         return max(self.asked, self._stamp(0, min) - SLACK), min(self.returned, self._stamp(0, max) + SLACK)
 
     def over(self, seconds=0):
-        if not seconds:
-            self.shift = shift()
-        found = KERNEL.WaitForSingleObject(self.process, math.ceil(seconds * 1000))
+        now, found = shift(), KERNEL.WaitForSingleObject(self.process, math.ceil(seconds * 1000))
         need(found in (0, 258))  # WAIT_TIMEOUT
+        if found:
+            self.shift = now  # From before the end, should the clock be set.
         return not found
 
     def end(self, seen):
@@ -235,7 +236,8 @@ class Trial:
 
     def __exit__(self, kind, *_):
         """After an exception nothing new starts, and what runs is stopped."""
-        self.closed, self.stop = True, kind is not None
+        with self.cond:
+            self.closed, self.stop = True, kind is not None
         try:
             self.pool.shutdown()
         except BaseException:
@@ -262,7 +264,7 @@ class Trial:
                 self.busy.remove(run)
                 with suppress(Exception):
                     run.tree.close()
-        return run.row | {name: name and str(self.folder / run.row[name]) for name in ("out", "err") if run.row[name]}
+        return run.row | {name: str(self.folder / run.row[name]) for name in ("out", "err") if run.row["out"]}
 
     def _free(self, family):
         """No CLI of the family has ended, or is being stopped, without being judged."""
@@ -291,7 +293,8 @@ class Trial:
                         return False
                     tree.start(run.cmd, (stdin, out, err), run.cwd, run.env, run.start_by)
         except Exception as exc:
-            row.update(state="not_started", error="too late" if isinstance(exc, TimeoutError) else type(exc).__name__)
+            late = "stopped" if self.stop else "too late"
+            row.update(state="not_started", error=late if isinstance(exc, TimeoutError) else type(exc).__name__)
         if tree and tree.process:
             run.tree = tree
             self.busy.append(run)
@@ -313,9 +316,11 @@ class Trial:
             if over:
                 row["code"], row["ended"] = tree.end(monotonic())
             if latest >= run.start_by or (row["ended"] or now) >= deadline:
-                row["state"] = "timeout"
+                row.update(state="timeout", error="started too late" if latest >= run.start_by else None)
             elif over:
                 row["state"] = "answered"  # If there is an answer.
+            else:
+                row["error"] = "stopped"
         except Exception as exc:
             row["error"] = type(exc).__name__
         run.closing, until, row["stopped"] = True, monotonic() + STOP, False
@@ -333,10 +338,10 @@ class Trial:
         with suppress(Exception):
             row["memory"] = run.tree.memory()
         try:
-            row["evidence"] = row["stopped"] and judge(
-                self.rules[row["family"]], row["code"], {name: self.folder / row[name] for name in ("out", "err")})
+            files = {name: self.folder / row[name] for name in ("out", "err")}
+            row["evidence"] = judge(self.rules[row["family"]], row["code"], files) if row["stopped"] else None
         except Exception as exc:
-            row.update(state="unknown", error=type(exc).__name__)
+            row["error"] = type(exc).__name__
         if not row["stopped"]:
             row["state"] = "unsettled"
         elif row["evidence"] == "quota":
@@ -357,15 +362,18 @@ def read(folder):
         except (ValueError, KeyError, TypeError, AttributeError):
             whole = False
     trials = {name[:16] for name in names} or {row[0] for row in rows}  # Which trial this folder is of.
+    if rows and rows[0][2] == "trial" and rows[0][0] in trials:
+        trials = {rows[0][0]}
     own = [row for row in rows if {row[0]} == trials]
     whole = whole and len(own) == len(rows) and [row[1] for row in own] == [*range(len(own))]
     received, unsettled = {}, set()
     for id in {row[3] for row in own if row[3] is not None}:
         mine = [row for row in own if row[3] == id]
         end = mine[-1][4]
-        good = [row[2] for row in mine] in (["start", "end"], ["end"]) and end["start"] == (
-            mine[0][1] if len(mine) == 2 else None) and {end["out"], end["err"]} - {None} <= names
-        if good and end["state"] != "unsettled":
+        good = [row[2] for row in mine] in (["start", "end"], ["end"]) and end.get("start") == (
+            mine[0][1] if len(mine) == 2 else None) and (
+            end.get("began") is None or {end.get("out"), end.get("err")} <= names)
+        if good and end.get("state") not in (None, "unsettled"):
             received[id] = end
         else:
             unsettled.add(id)

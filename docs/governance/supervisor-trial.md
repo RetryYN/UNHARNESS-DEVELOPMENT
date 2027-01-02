@@ -86,6 +86,50 @@ permits[operation] = replace(
 
 旧予約に実行 ID があるときは、終了と消費を確認して `record_stop` で保存したチェックポイントと残作業を、既存の後続操作へ引き継ぎます。元の予約をゼロ精算する移管の対象は未着手分です。
 
+## 複数の CLI を並べて動かす
+
+[`tools/trial_run.py`](../../tools/trial_run.py) は、期限に達した CLI だけを子孫ごと止め、他の作業の受領を続ける部品です。Linux（カーネル5.3以降）と64ビット版の Windows 用 Python に対応します。1つのプロセスの中で、作業ごとに1本のスレッドが自分の CLI だけを待ちます。起動してから停止を終えるまで、他の作業と共有するロックやファイルは待ちません。
+
+```python
+from pathlib import Path
+import sys
+import tempfile
+from trial_run import Trial, read
+
+folder = Path(tempfile.mkdtemp()) / "arm-1"  # まだないフォルダ
+say = lambda text: [sys.executable, "-c", f"print({text!r})"]  # CLI の代わり
+# 系列ごとの規則: 種類、出力の別、目印、終了コード（None は問わない）。先に合ったものを採る
+rules = dict.fromkeys(("claude", "codex"), [("quota", "out", "LIMIT", None), ("answer", "out", "DONE", {0})])
+with Trial(folder, rules, slots=2) as trial:
+    jobs = [trial.submit(f"{n}/author", "claude", say("DONE"), limit=600) for n in range(2)]
+    jobs += [trial.submit("2/review", "codex", say("DONE"), limit=600)]  # start_by、stdin、cwd、env も渡せる
+    rows = [job.result() for job in jobs]
+assert read(folder)["complete"]
+```
+
+| `state` | 意味 |
+| --- | --- |
+| `answered` | 期限内に終わり、応答の規則に合った |
+| `timeout` | 期限内に終わらなかったか、`start_by` より前の起動を確かめられなかった。応答していても成功にしない |
+| `quota` | 枠の到達の規則に合った。期限後でもこちらを優先し、以後はその系列の新しい起動だけを止める |
+| `unknown` | 終わったが、どの規則にも合わない。監視の失敗と、例外で `with` を抜けたときの停止も含む |
+| `unsettled` | 子孫が残っていないこと、または記録を確かめられない。出力は根拠にしない |
+| `not_started`、`held` | 起動していない。`held` は系列が枠の到達で止まっている |
+
+- 結果の `began` と `ended` は起動と終了の時刻（`time.monotonic()` の秒）、`code` は CLI が自分で終わったときの終了コード、`out` と `err` は出力の場所です。`stopped` は、見つけられる子孫が残っていないことを確かめたかを示します。`memory` は子孫を含むコミットのピーク（バイト。Linux では空欄）です。CLI が終わった時点で残っている子孫は、猶予なしに止めます。
+- `limit` は起動からの秒数です。`start_by` は起動の直前に確かめ、その時刻以降なら起動しません。確認と起動の間に止まって遅れて始まった CLI は、動けるようになった時点で止めます。
+- 終わったのに判定と記録がまだの CLI があると、同じ系列の次の作業は枠を使わずに待ち、別の系列が先に始まります。この確認と起動の間に終わった場合は、次の作業が始まり得ます。
+- 起動と記録は1件ずつ進むので、記録の書込みが遅いと新しい起動は遅れます。動いている作業の期限と停止は遅れません。
+
+**再開はしません。** フォルダが既にあれば `FileExistsError` になり、中身は変わりません。途中で終わった試行は `python3 -B tools/trial_run.py FOLDER` で読みます。`received` は結果が確定した作業で、状態は行ごとに見ます。`unsettled` は確かめられない作業（実行中も含む）の ID です。行が失われて ID が分からなければ、出力のファイル名を示します。`complete` は、最後まで終わり、行の欠けも別の試行の行もないことを示します。記録全体の削除、一式の置換、矛盾のない偽造は検出できません。
+
+限界:
+
+- **Windows**: 進行役が終わると、CLI と子孫は OS が止めます。進行役の確認が遅れても、OS の記録した終了時刻で期限内の完了を受け取ります。時計の粗さのため、確認が遅れたときに限り、期限前の約0.05秒に終わった作業は `timeout` になり得ます。
+- **Linux**: 終了時刻は進行役が見た時刻です。確認が遅れると、期限内の完了も `timeout` になります。進行役が強制終了されると、CLI と子孫は残り得ます。`grep -lz "^TRIAL_RUN_JOB=試行の乱数-" /proc/[0-9]*/environ` で探せます。乱数は `log.jsonl` の `trial` です。
+- **Linux の子孫の見つけ方**: CLI の環境変数に目印 `TRIAL_RUN_JOB` を1つ足し、この目印か CLI のセッションで探します。目印を消すか変えた上で別のセッションに移った子孫や、別の利用者に替わって移った子孫は見つけられず、`stopped` が真でも残り得ます。
+- サービスや常駐プロセスに起動を依頼した処理は子孫に含みません。CLI の応答に現れ得る文字列は目印にしないでください。
+
 ## 記録を採点する
 
 `python3 -B tools/trial_record.py PLAN.json SOURCES.json` は、実行・入力・CI・査読・合流・受領の原本の記録（時差付き ISO 8601）を `OBSERVATIONS` の形式に変換します。入力の形は[合成例](../../tools/test_trial_record.py)を参照してください。確認できない依頼は `complete` を偽にし、`reasons` に理由コードを残します。`github_offset_us` には、GitHub の時刻から記録側の時刻を引いた差の範囲をマイクロ秒で入れます。試行の前後に GitHub へ書き込み、その直前と直後の手元の時刻で挟んで測ります。GitHub の時刻は秒未満が切り捨てられるため、この差の範囲に1秒を加えた区間として扱います。着手・査読判定・査読期限・受領のどれかがその区間に重なる依頼は、前後を推定せず保留します。最初の着手より前に始まった CI や査読も保留します。採点はこの出力を次の採点器に渡します。

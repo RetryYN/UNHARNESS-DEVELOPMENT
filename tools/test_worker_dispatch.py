@@ -920,17 +920,24 @@ class WorkerDispatch(unittest.TestCase):
         self.edited(lambda c: c["window"].__setitem__(1, until))
         self.crossing(until, wd.Dispatch, "ready")
 
+    def test_status_during_start_before_ack(self):
+        self.check_start_race(False)
+
     def test_status_during_start_after_ack(self):
+        self.check_start_race(True)
+
+    def check_start_race(self, acknowledged):
         self.send()
         dispatch = wd.Dispatch(self.host)
         host = self.supervisor()
         session = dispatch.session(host, "dev")
-        session.ack(session.listen()[0]["seq"])
+        if acknowledged:
+            session.ack(session.listen()[0]["seq"])
         args = self.reply("start", self.ack(), "m-start")
         observe = dispatch.observe
 
         def advance(job, **kwargs):
-            self.assertEqual(job["phase"], "acknowledged")
+            self.assertEqual(job["phase"], "acknowledged" if acknowledged else "offered")
             self.assertTrue(self.ok(*args)["start"])
             return observe(job, **kwargs)
 
@@ -949,11 +956,23 @@ class WorkerDispatch(unittest.TestCase):
             def check(db, job):
                 raise ValueError("stale")
 
+            def broken_peer(db, job):
+                raise ValueError("reconcile development assignment: assignment B-build generation 2: invalid phase")
+
+            why = dispatch.blocked(db, job, broken_peer)
+            self.assertIn("supervisor", why)
+            self.assertIn("B-build generation 2: invalid phase", why)
+            self.assertNotIn("stop the work", why)
             for changed in (dict(generation=2), dict(operation="B-build"), dict(phase="submitted")):
                 latest = dict(job, phase="started") | changed
                 db.execute("UPDATE gui_jobs SET generation=?, data=? WHERE operation=?",
                            (latest["generation"], json.dumps(latest), OP))
                 self.assertIn("restore it", dispatch.blocked(db, job, check))
+
+            db.execute("DROP TRIGGER IF EXISTS gui_delegation_receipt")
+            for raw in (None, "[" * 200000, "1" * 5000):
+                db.execute("UPDATE gui_jobs SET data=? WHERE operation=?", (raw, OP))
+                self.assertIn("cannot verify assignment", dispatch.blocked(db, job, check))
 
     def test_status_missing_assignment_fields_are_local(self):
         self.send()
@@ -980,7 +999,7 @@ class WorkerDispatch(unittest.TestCase):
         self.send()
         dispatch = wd.Dispatch(self.host)
         expected = dispatch.status()[0]
-        for raw in ('{"phase":', "", "[" * 200000, b"\xff"):
+        for raw in ('{"phase":', "", "[" * 200000, b"\xff", None, "1" * 5000):
             with dispatch._tx() as (db, host, _):
                 db.execute("""INSERT OR REPLACE INTO gui_jobs VALUES
                               (?, '0-broken', 1, 'bad-booking', CAST(? AS TEXT))""", (host.scope, raw))

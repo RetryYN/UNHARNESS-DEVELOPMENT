@@ -374,7 +374,7 @@ def receipt_floor(data, job):
     """A receipt is causally no earlier than anything this run has already started, submitted or received."""
     brief, snap = job["brief"], data["live"][job["brief"]["request"]]["snapshot"]
     known = [elapsed(j, k, snap["origin_ms"]) for j in data["_jobs"] for k in ("started", "submitted") if k in j
-             and (j["brief"]["request"], j["brief"]["scope"]) == (brief["request"], brief["scope"])]
+             and (j["brief"]["request"], j["brief"].get("scope")) == (brief["request"], brief["scope"])]
     return max(known + [r[k] for r in snap["attempts"] for k in ("start", "delivered", "received")
                         if r.get(k) is not None])
 
@@ -524,11 +524,18 @@ def current(host, db, *, policy_path=None, catalog=None, design_dir=None, clock=
         require(isinstance(job, dict), f"{label}: invalid assignment")
         brief = job.get("brief")
         require(isinstance(brief, dict), f"{label}: invalid brief")
-        for field in ("request", "scope"):
-            require(text(brief.get(field)), f"{label}: invalid brief.{field}")
-        require(text(job.get("phase")), f"{label}: invalid phase")
+        require(text(brief.get("request")), f"{label}: invalid brief.request")
+        phase = job.get("phase")
+        require(text(phase) and phase in ACTIVE | {"received", "stopped", "expired", "transferred"},
+                f"{label}: invalid phase")
         data["_jobs"].append(job)
         live = data["live"].get(brief["request"])
+        if not text(brief.get("scope")):
+            # Keep the seat occupied, but never attach this record to a guessed run.
+            if live is not None:
+                live.setdefault("invalid_reason", f"{label}: invalid brief.scope")
+                malformed.add(brief["request"])
+            continue
         if live is None or brief["request"] in malformed:
             continue
         snap = live["snapshot"]
@@ -676,7 +683,8 @@ def verdict(data, job, now, *, policy_path=None, catalog=None, design_dir=None):
         return "dead", "request removed"
     # A newer version closes the old one, whatever else is wrong. No other input may come before this.
     snap = live.get("snapshot") if live else None
-    if isinstance(snap, dict) and text(snap.get("run")) and snap["run"] != job["brief"]["scope"]:
+    if (isinstance(snap, dict) and text(snap.get("run")) and text(job["brief"].get("scope"))
+            and snap["run"] != job["brief"]["scope"]):
         return "dead", "superseded by a newer order"
     if not all(found):
         return "held", "restore the request in board, orders and live, or remove it from all of them"
@@ -1033,7 +1041,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
             running = [row["operation"] for row in data["_jobs"] if step in INDEPENDENT
                        and row["operation"] != operation and row.get("process_step") == step
                        and row["phase"] in ACTIVE and "started" in row and row["target"] == job["target"]
-                       and (row["brief"]["request"], row["brief"]["scope"]) == (key, brief["scope"])]
+                       and (row["brief"]["request"], row["brief"].get("scope")) == (key, brief["scope"])]
             require(not running, f"check already started by {', '.join(running)}")
         if task["state"] == "reserved" or "reserved" in live:
             claim = live["reserved"]
@@ -1068,7 +1076,7 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
                                         if r.get("received") is not None), default=0)
             job["process_returns"] = {j["operation"]: live.get("returns", {}).get(j["operation"])
                                       for j in data["_jobs"] if j["phase"] == "received"
-                                      and (j["brief"]["request"], j["brief"]["scope"]) == (key, brief["scope"])}
+                                      and (j["brief"]["request"], j["brief"].get("scope")) == (key, brief["scope"])}
         if not starting and job["phase"] == "confirmed":
             job.update(observed)
             if "origin_ms" in live["snapshot"]:

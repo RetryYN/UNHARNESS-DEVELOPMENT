@@ -255,6 +255,25 @@ class DevelopmentGUI(unittest.TestCase):
     def fail_read(self):
         raise ValueError("input lost")
 
+    def test_unknown_phase_cannot_release_a_running_worker(self):
+        self.reserve()
+        self.g.take("ag", self.task)
+        self.add_task("B", self.repo.base)
+        other = self.move_order("B", self.clone("other"))
+        task = gui.task_for("B-scope", target=self.repo.base)
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            raw, = db.execute("SELECT data FROM gui_jobs WHERE operation='A-scope'").fetchone()
+            job = json.loads(raw)
+            self.assertEqual(job["phase"], "started")
+            job["phase"] = "unknown"
+            db.execute("UPDATE gui_jobs SET data=? WHERE operation='A-scope'", (json.dumps(job),))
+        with self.assertRaisesRegex(ValueError, "A-scope generation 1: invalid phase"):
+            self.g.offer(task, "ag", other)
+        with closing(sqlite3.connect(self.g.path)) as db, db:
+            self.assertIsNone(db.execute("SELECT 1 FROM gui_jobs WHERE operation='B-scope'").fetchone())
+            db.execute("UPDATE gui_jobs SET data=? WHERE operation='A-scope'", (raw,))
+        self.assertEqual(self.g.offer(task, "claude", other)["actor"], "claude")
+
     def test_another_offer_cannot_rebook_the_same_worker(self):
         self.reserve()
         self.add_task("B", self.repo.base)
@@ -2630,12 +2649,28 @@ class DevelopmentGUI(unittest.TestCase):
 
         with closing(sqlite3.connect(self.g.path)) as db:
             good, = db.execute("SELECT data FROM gui_jobs WHERE operation='A-scope'").fetchone()
-        for field in ("brief", "scope", "phase", "wrong-type"):
+        for bad in (None, "", " ", 1, [], "bogus", {}):
+            job = json.loads(good)
+            job["phase"] = bad
+            put(json.dumps(job))
+            with self.subTest(phase=bad):
+                held = {row["operation"]: row["reason"] for row in self.g.host.holds()}
+                self.assertIn("A-scope generation 1: invalid phase", held["B-scope"])
+        for bad in (None, "", " ", 1, [], {}, "missing"):
+            job = json.loads(good)
+            if bad == "missing":
+                del job["brief"]["scope"]
+            else:
+                job["brief"]["scope"] = bad
+            put(json.dumps(job))
+            with self.subTest(scope=bad):
+                self.assertEqual([row for row in self.g.host.holds() if row["operation"] != "A-scope"], [dead])
+        for field in ("brief", "request", "phase", "wrong-type"):
             job = json.loads(good)
             if field == "wrong-type":
                 job["brief"] = []
-            elif field == "scope":
-                del job["brief"]["scope"]
+            elif field == "request":
+                del job["brief"]["request"]
             else:
                 del job[field]
             job["operation"] = "B-scope"
@@ -2644,7 +2679,7 @@ class DevelopmentGUI(unittest.TestCase):
                 held = {row["operation"]: row["reason"] for row in self.g.host.holds()}
                 for op in ("B-scope", "C-scope"):
                     self.assertIn("A-scope generation 1", held[op])
-                    self.assertIn("brief" if field == "wrong-type" else field, held[op])
+                    self.assertIn({"wrong-type": "brief", "request": "brief.request"}.get(field, field), held[op])
         put(good)
         self.assertEqual(self.g.host.holds(), [dead])
         for raw in ("{", b"\xff", json.dumps({k: v for k, v in json.loads(good).items() if k != "brief"})):

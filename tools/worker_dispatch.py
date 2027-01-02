@@ -370,17 +370,18 @@ class Dispatch:
         why = self._precheck(db, job)
         if why:
             return why
+        if job["phase"] in ("offered", "acknowledged"):
+            try:
+                latest = _load(db, self._scope, job["operation"], job["generation"])
+            except ValueError:
+                return "cannot verify assignment: ask the supervisor to restore it or reconcile the generation"
+            if latest.get("phase") == "started":
+                return "already started: run status again"
         try:
             check(db, deepcopy(job))
         except ValueError as exc:
-            if job["phase"] == "acknowledged":
-                try:
-                    latest = _load(db, self._scope, job["operation"], job["generation"])
-                except ValueError:
-                    pass  # A replaced or unreadable assignment is not proof of a start.
-                else:
-                    if latest.get("phase") == "started":
-                        return "already started: run status again"
+            if str(exc).startswith("reconcile development assignment: assignment "):
+                return f"held: ask the supervisor to reconcile the named assignment ({exc})"
             return f"request changed or stopped: restore it, or stop the work with the supervisor ({exc})"
         return None
 

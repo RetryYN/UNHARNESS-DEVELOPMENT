@@ -1399,8 +1399,8 @@ def fire():
 if mode not in ("before_exit", "enter_exit"):
     threading.Thread(target=fire, daemon=True).start()
 if mode == "after_gate":
-    real_cp = trial_run.KERNEL.CreateProcessW
-    gate_hit, cp_done = threading.Event(), threading.Event()
+    real_cp, real_rt = trial_run.KERNEL.CreateProcessW, trial_run.KERNEL.ResumeThread
+    gate_hit, cp_done, resumed_late = threading.Event(), threading.Event(), [0]
     def slow_cp(*args):
         is_late = "late_start_marker" in args[1].value
         if is_late:
@@ -1413,8 +1413,13 @@ if mode == "after_gate":
         finally:
             if is_late:
                 cp_done.set()
+    def spy_rt(h):
+        if gate_hit.is_set():
+            resumed_late[0] += 1
+        return real_rt(h)
     try:
         with mock.patch.object(trial_run.KERNEL, "CreateProcessW", slow_cp), \\
+                mock.patch.object(trial_run.KERNEL, "ResumeThread", spy_rt), \\
                 trial_run.Trial(folder, t.RULES, 2) as trial:
             trial.submit("done", "x", t.python(t.DONE), 60).result()
             fut = trial.submit("late_start", "y", t.python("'late_start_marker'\\n" + t.MARK + t.DONE, wait_mark), 60)
@@ -1422,7 +1427,9 @@ if mode == "after_gate":
             time.sleep(5)
     except KeyboardInterrupt:
         cp_done.wait(2.0)  # Ensure slow_cp actually ran CreateProcessW + CREATE_SUSPENDED abort path.
-        fut.result(2.0)
+        late_row = fut.result(2.0)
+        if resumed_late[0] or late_row["began"] is not None:
+            open(wait_mark, "w").write(f"resumed={{resumed_late[0]}} began={{late_row['began']}}")
         raise
 elif mode == "after_resume":
     real_rt = trial_run.KERNEL.ResumeThread

@@ -213,7 +213,8 @@ class Trial:
         run = SimpleNamespace(
             row=dict.fromkeys(names) | dict(id=id, family=family), family=family, limit=float(limit), start_by=start_by,
             cmd=cmd, stdin=os.fsdecode(stdin), cwd=None if cwd is None else os.fsdecode(cwd), env=env, tree=None,
-            stop=False, claimed=False, closed=False, waits=False, slot=False, pending=False,  # Last: its family waits.
+            stop=False, claimed=False, here=False, closed=False,
+            waits=False, slot=False, pending=False,  # The last one: its family has to wait.
             ready=threading.Event(), turn=threading.Event(), future=Future())
         run.future.set_running_or_notify_cancel()
         try:
@@ -240,8 +241,11 @@ class Trial:
                 with self.lock:
                     self.closed = True
                 for run in self.runs:
-                    if (run.stop or self.stop) and not run.claimed:  # It may have no thread. Here it only is recorded.
-                        self._work(run)
+                    with self.lock:
+                        if (run.stop or self.stop) and not run.claimed:  # It may have no thread.
+                            run.here = run.claimed = True
+                    if run.here and not run.future.done():  # Only to record it. Again if Ctrl+C came.
+                        self._steps(run)
                         if "KeyboardInterrupt" in str(run.row["error"]):
                             raise KeyboardInterrupt
                 wait([run.future for run in self.runs], 0.5)  # Without a time, Windows lets no Ctrl+C through.
@@ -278,11 +282,14 @@ class Trial:
             return run.tree.over(seconds)
 
     def _work(self, run):
-        """Each step is done, whatever happens in the one before. So the Future always gets its result."""
         with self.lock:
             if run.claimed:
                 return
             run.claimed = True
+        self._steps(run)
+
+    def _steps(self, run):
+        """Each one is done, whatever happens in the one before. So the Future always gets its result."""
         try:
             for step in self._begin, self._watch, self._end, self._judge, self._free, self._record:
                 try:
@@ -290,6 +297,7 @@ class Trial:
                 except BaseException as exc:
                     run.row.update(state="unsettled", error=run.row["error"] or type(exc).__name__)
         finally:
+            run.row["state"] = run.row["state"] or "unsettled"
             run.future.set_result(run.row | dict(folder=str(run.folder)))
 
     def _begin(self, run):
@@ -323,23 +331,23 @@ class Trial:
                 return False
             others = [other for other in [*self.runs] if other.family == run.family and other is not run]
             for other in others:
-                if other.slot and other.tree:  # Without a tree it is being started, or nothing more can be known of it.
+                if other.slot and other.tree:  # Otherwise nothing more can be known of it, or it is not started yet.
                     over = self._over(other)
                     with self.lock:
                         if over is not False and other.slot:  # Its own thread has not noticed yet.
                             self._mark(other, slot=over is None, pending=True)
             return not (self._refused(run) or any(other.pending for other in others))
-        tree, family, run.locked = Tree(), self.family[run.family], False
+        run.tree = tree = Tree()  # Before the start, so that no CLI gets lost.
+        family, run.locked = self.family[run.family], False
         try:
             with open(run.stdin, "rb") as stdin, open(run.folder / "out", "wb") as out, \
                     open(run.folder / "err", "wb") as err:
                 tree.start(run.cmd, (stdin, out, err), run.cwd, run.env, gate)
         finally:
-            if tree.process:
-                run.tree = tree
             if run.locked:
                 family.release()
             if not tree.process:
+                run.tree = None
                 tree.close()
 
     def _watch(self, run):

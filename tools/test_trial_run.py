@@ -654,11 +654,10 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
 
     def test_threads_that_do_not_start(self):
         """Never: the end of the trial needs none for the jobs that have none. Ctrl+C may come meanwhile."""
-        real, end = trial_run.put, self.at / "end"
-        for error in None, KeyboardInterrupt:
-            name = "trial" if error else "end"
+        real = trial_run.put
+        for name, error in ("end", None), ("record", KeyboardInterrupt), ("steps", KeyboardInterrupt):
             def put(path, data):
-                if error and data.get("id") == "b":
+                if name == "record" and data.get("id") == "b":
                     raise error
                 real(path, data)
             def start(thread):
@@ -675,12 +674,18 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
                 for id in "bc":
                     with self.assertRaises(RuntimeError):
                         self.submit(trial, id)
+                steps, left = trial._steps, [KeyboardInterrupt] * (name == "steps")
+                def early(run):
+                    if left:
+                        raise left.pop()
+                    steps(run)
+                trial._steps = early
             patch.stop()
             self.assertNotIn(threading.current_thread(), callers)  # There Ctrl+C could cost another job its turn.
             self.assertEqual("stopped" if error else "answered", first.result(0)["state"])
-            self.assertEqual(["unsettled" if error else "not_started", "not_started"],
+            self.assertEqual(["unsettled" if name == "record" else "not_started", "not_started"],
                              [run.future.result(0)["state"] for run in trial.runs[1:]])
-            self.assertEqual(not error, trial_run.read(self.at / name)["complete"])
+            self.assertEqual(name != "record", trial_run.read(self.at / name)["complete"])
 
     def test_others_go_on_while_a_thread_starts(self):
         real = threading.Thread.start

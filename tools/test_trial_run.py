@@ -452,6 +452,7 @@ sys.stderr.flush(); os._exit(int(sys.argv[1]))"""
         code = """
 step, at = sys.argv[1:3]
 sys.path.insert(0, sys.argv[3])
+sys.dont_write_bytecode = True
 import test_trial_run as t
 def stay(now):
     if now == step:

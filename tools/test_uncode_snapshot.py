@@ -334,60 +334,6 @@ class Work(Steps):
             self.assertNotIn("未対応の値", part)
         self.assertNotIn("担当なし", text)
 
-    def seal(self, *rows):
-        """Records of refusals, as a relay that keeps them across a clock change writes them."""
-        with closing(sqlite3.connect(self.g.path)) as db, db:
-            db.execute("DROP TABLE IF EXISTS gui_job_seals")
-            db.execute("""CREATE TABLE gui_job_seals(scope TEXT NOT NULL, operation TEXT NOT NULL,
-                generation INTEGER NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL, min_next INTEGER NOT NULL,
-                PRIMARY KEY(scope,operation,generation,kind,subject))""")
-            db.executemany("INSERT INTO gui_job_seals VALUES(?,?,?,?,?,0)", rows)
-
-    def test_recorded_refusal_outlasts_a_clock_that_went_back(self):
-        unstarted = "prepared", "offered", "acknowledged"
-        for op in (*unstarted, "started", "confirmed"):
-            self.reach(op)
-        scope, ops = self.g.host.scope, (*unstarted, "started", "confirmed")
-        rows = lambda: {r["title"]: r for r in self.snap(self.g)["sessions"]}
-        plain = rows()
-        self.assertEqual([r["next"] for r in plain.values()], [None] * 5)
-        for other in ([], [("other", 1, "start", "expires")], [(scope, 2, "start", "expires")],
-                      [(scope, 1, kind, "expires") for kind in ("live", "peer", "reading")],
-                      [(scope, 1, "start", "unknown")]):
-            with self.subTest(other):
-                self.seal(*((s, op, *rest) for op in ops for s, *rest in other))
-                self.assertEqual(rows(), plain)
-        for subject, ended in (("expires", unstarted), ("worker", ops), ("window", ())):
-            with self.subTest(subject):
-                self.seal(*((scope, op, 1, "start", subject) for op in ops))
-                late = dict(state="reconciling", stop=dict(reason="expired-unsettled", resume=None))
-                changed = late if subject == "expires" else dict(connection="disconnected")
-                self.assertEqual(rows(), {op: {**r, **changed} if op in ended else r for op, r in plain.items()})
-                self.seal((scope, "offered", 1, "start", subject))  # It says nothing about its neighbours.
-                self.assertEqual({k: r for k, r in rows().items() if k != "offered"},
-                                 {k: r for k, r in plain.items() if k != "offered"})
-        self.seal((scope, "offered", 1, "start", "expires"))
-        _, shown, _ = self.page(self.g)
-        self.assertIn("照合中", shown["offered"])
-        self.assertIn("待機中", shown["prepared"])
-        self.seal((scope, "offered", 1, "start", "worker"))
-        _, _, text = self.page(self.g)
-        self.assertEqual((text.count('<dt>接続</dt><dd><span class="badge wait">切断<'),
-                          text.count('<dt>接続</dt><dd><span class="badge idle">接続中<')), (1, 4))
-        with closing(sqlite3.connect(self.g.path)) as db, db:
-            db.execute("DELETE FROM gui_peers WHERE actor='ag'")  # The record of its end is still there.
-        self.assertEqual({op: r["connection"] for op, r in rows().items()},
-                         {op: "disconnected" if op == "offered" else None for op in ops})
-
-    def test_refusal_of_an_earlier_assignment_does_not_count(self):
-        self.offer("one")
-        self.seal(*((self.g.host.scope, "one", 1, "start", subject) for subject in ("expires", "worker")))
-        self.g.offer(gui.task_for("one"), "claude", replace(gui.BRIEF, request="one", remaining="one"),
-                     switch=Transfer(1, "limit", "unused", "rest"))
-        row, = self.snap(self.g)["sessions"]
-        self.assertEqual((row["worker"], row["state"], row["stop"], row["connection"]),
-                         ("claude", "queued", None, "connected"))
-
     def test_switch_shows_only_the_current_assignment(self):
         self.offer("one")
         self.g.offer(gui.task_for("one"), "claude", replace(gui.BRIEF, request="one", remaining="one"),

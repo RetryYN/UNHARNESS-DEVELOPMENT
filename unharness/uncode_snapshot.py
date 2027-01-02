@@ -53,7 +53,7 @@ def _check_times(data, now):
     _expect(not late, "recorded time is later than the clock")
 
 
-def _row(job, project, environment, connected, now, seals):
+def _row(job, project, environment, connected, now):
     phase = job["phase"]
     _expect(phase in (*STATE, "stopped", "expired"), "unknown phase")
     _expect(all(at is None or count(at) for at in _times(job)), "invalid time")
@@ -62,7 +62,7 @@ def _row(job, project, environment, connected, now, seals):
     # Where the relay tells its host to reconcile unfinished work, a normal row would mislead.
     _expect(phase in ("received", "expired") or job.get("successor") or _released(job) or _complete(job),
             "incomplete assignment")
-    late = phase in _UNSTARTED and (not _open(job, now) or "expires" in seals)
+    late = phase in _UNSTARTED and not _open(job, now)
     stop = None
     if phase == "stopped":
         stop = dict(reason=job["stop"]["reason"], resume=_resume(job, now), confirmed=True)
@@ -74,9 +74,8 @@ def _row(job, project, environment, connected, now, seals):
         state="reconciling" if late else STATE.get(phase, phase),
         # The ledger holds neither the order in force nor the newest version, so a verdict could belong to an old one.
         verdict=None, revision=None, acceptance=None if phase == "received" else dict(recorded=False),
-        # The connection that has this assignment. Its recorded end counts even if the clock goes back.
-        connection="disconnected" if "worker" in seals else
-        {True: "connected", False: "disconnected", None: None}[connected(job["actor"], job["epoch"])],
+        # The connection that has this assignment.
+        connection={True: "connected", False: "disconnected", None: None}[connected(job["actor"], job["epoch"])],
         # The ledger itself decides every phase except a run in progress, last seen when it started.
         observed_at=_iso(job["started"] if phase == "started" else now, now),
         question=None, stop=stop, usage=None, origin=None,
@@ -100,15 +99,6 @@ def _unreadable(operation, project, environment):
                          "observed_at", "question", "usage", "origin", "reply_to", "next")))
 
 
-def _seals(db, scope, job):
-    """What ended this assignment for good, even if the clock goes back. Not every ledger records it."""
-    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='gui_job_seals'").fetchone():
-        return ()
-    return {subject for subject, in db.execute("""SELECT subject FROM gui_job_seals
-        WHERE scope=? AND operation=? AND generation=? AND kind='start'""",
-                                               (scope, job["operation"], job["generation"]))}
-
-
 def _read(db, scope, project, environment, now):
     _expect(db.execute("SELECT 1 FROM gui_peers WHERE scope=?", (scope,)).fetchone(),
             "no record for a requested project")
@@ -128,7 +118,7 @@ def _read(db, scope, project, environment, now):
     def row(operation):
         try:
             job = _load(db, scope, operation)  # Only the latest assignment. An earlier one is never shown instead.
-            return _row(job, project, environment, connected, now, _seals(db, scope, job))
+            return _row(job, project, environment, connected, now)
         except DAMAGED:
             return _unreadable(operation if _is_ref(operation) else ascii(operation), project, environment)
 

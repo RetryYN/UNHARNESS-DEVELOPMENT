@@ -205,7 +205,9 @@ class Links(unittest.TestCase):
                         value = read()
                         self.assertEqual((value["mcp"], value.get("target_status"), value.get("reason")),
                                          (result, status, reason))
-            for damage in ("UPDATE gui_peers SET expires='bad' WHERE actor='ag'",
+            for damage in ("UPDATE gui_peers SET epoch='x' WHERE actor='ag'",
+                           "UPDATE gui_peers SET epoch=0 WHERE actor='ag'",
+                           "UPDATE gui_peers SET expires='bad' WHERE actor='ag'",
                            "UPDATE gui_peers SET route=CAST(x'ff' AS TEXT) WHERE actor='ag'", "DROP TABLE gui_peers"):
                 db.execute("SAVEPOINT peer")
                 db.execute(damage)
@@ -216,6 +218,39 @@ class Links(unittest.TestCase):
             db.execute("ALTER TABLE operation_links RENAME COLUMN gui_op TO broken")
         self.assertNotIn("comparison", repos.status(t.project, t.operation))
         self.assertTrue(view.comparison_failed)
+
+    def test_host_diagnosis_is_sticky_and_private(self):
+        from unittest.mock import Mock
+        g, t = self.g, self.a
+        links.register(g.path, "one", 1, "tree1", t)
+        repos = mcp_project.Repositories([dict(db=str(g.path), directory=str(g.path.parent),
+                                              tenant=t.tenant, contract=t.contract, project=t.project, actor=t.actor)])
+        rx = repos.receivers[t.project]
+        baseline = repos.status(t.project, t.operation)
+        def view(ticket, allowed, clock=lambda: g.now):
+            repos.view = links.View(rx, "one", 1, "tree1", ticket, allowed, clock=clock)
+            return repos.view
+        failure = Mock(side_effect=RuntimeError("private"))
+        for v in (view(t, failure), view(t, lambda *a: False)):
+            repos.view = v
+            self.assertEqual(repos.status(t.project, t.operation), baseline)
+            self.assertFalse(v.comparison_failed)
+        failure.assert_called_once()
+        for ticket, clock in ((t, failure), (None, lambda: g.now)):
+            v = view(ticket, lambda *a: True, clock)
+            self.assertEqual(repos.status(t.project, t.operation), baseline)
+            self.assertTrue(v.comparison_failed)
+            self.assertIsNone(v.read(None, object(), "other"))
+            self.assertTrue(v.comparison_failed)
+        v = view(None, lambda *a: True)
+        with self.assertRaises(AttributeError):
+            v.for_gui(None, g.path, t.tenant, t.contract, t.project, "one", g.now)
+        self.assertTrue(v.comparison_failed)
+        with closing(sqlite3.connect(g.path)) as db, db:
+            db.execute("UPDATE operation_links SET ticket='bad'")
+        v = view(t, lambda *a: True)
+        self.assertEqual(repos.status(t.project, t.operation), baseline)
+        self.assertFalse(v.comparison_failed)
 
     def test_expired_assignment_is_not_a_live_connection(self):
         g, t = self.g, self.a
@@ -409,6 +444,7 @@ class Links(unittest.TestCase):
             task = gui.task_for("two")
             run = g.take("claude", task)
             check(second, b, "two", "started", "unprocessed")
+            self.check_board(second, b)
             second.dispatch(b.project, b.operation)
             check(second, b, "two", "started", "pass")
             g.ui["claude"].report("two", 1, run, "done", "proof")
@@ -434,3 +470,39 @@ class Links(unittest.TestCase):
             check(second, b, "two", "received", "pass", target_status="changed")
             manifest.unlink()
             check(second, b, "two", "received", "pass", target_status="unverified")
+
+    def check_board(self, repos, t):
+        import json
+        from pathlib import Path
+        import shutil
+        import subprocess
+        from unittest.mock import patch
+        import uncode_snapshot
+
+        g = self.g
+        images = []
+        for receipt, reason in (({"state":"other"}, "unknown"), ({"state":"finished"}, "finished"),
+                                ({"state":"reconcile"}, "reconcile"), (None, "unreadable")):
+            with (patch.object(links.gui, "_current", side_effect=TypeError),
+                  patch.object(project_manifest, "target", return_value="other"),
+                  patch.object(repos.receivers[t.project], "_receipt", return_value=receipt,
+                                 side_effect=ValueError if receipt is None else None)):
+                image = uncode_snapshot.snapshot(g.path, t.tenant, t.contract, [t.project], "pc",
+                                                 clock=lambda: g.now, view=repos.view)
+                self.assertEqual([r["comparison"] for r in image["sessions"] if "comparison" in r],
+                                 [dict(gui="started", mcp="unverified", same_revision=None,
+                                       connection="unverified", target_status="changed", reason=reason)])
+                images.append(image)
+        root = Path(__file__).resolve().parents[1]
+        if shutil.which("node") and (root / "uncode/board.mjs").exists():
+            subprocess.run(["node", "--input-type=module", "-e", '''
+                import {readBoard, render} from "./uncode/board.mjs";
+                import {readFileSync} from "node:fs";
+                import assert from "node:assert/strict";
+                for (const image of JSON.parse(readFileSync(0, "utf8"))) {
+                  const board = readBoard(image, key => Buffer.from(key).toString("hex"));
+                  assert.equal(board.rows.length, 2);
+                  const html = render(board, {timeZone:"UTC"});
+                  for (const title of ["one","two"]) assert.ok(html.includes(title));
+                }
+            '''], cwd=root, input=json.dumps(images), text=True, check=True, timeout=20)

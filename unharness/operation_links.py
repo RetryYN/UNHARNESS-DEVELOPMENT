@@ -1,4 +1,5 @@
 """Host-only correspondence. Never grants access or changes either operation."""
+from functools import wraps
 import re
 
 import gui_relay as gui
@@ -93,7 +94,14 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
                     if type(peer["expires"]) is not int:
                         detail["connection"] = "unverified"
                 except ValueError:
-                    detail["connection"] = "disconnected"
+                    try:
+                        record = db.execute("SELECT epoch,expires FROM gui_peers WHERE scope=? AND actor=?",
+                                            (scope, job["actor"])).fetchone()
+                        broken = record is not None and (type(record["epoch"]) is not int or record["epoch"] < 1
+                                                         or type(record["expires"]) is not int)
+                        detail["connection"] = "unverified" if broken else "disconnected"
+                    except invalid:
+                        detail["connection"] = "unverified"
                 except invalid:
                     detail["connection"] = "unverified"
     except invalid:
@@ -125,6 +133,17 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
     return dict(gui=phase, mcp=check, same_revision=None, **detail)
 
 
+def _diagnose(method):
+    @wraps(method)
+    def checked(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception:
+            self.comparison_failed = True
+            raise
+    return checked
+
+
 class View:
     """Trusted host adapter for one correspondence. Never constructed from tool input."""
     def __init__(self, receiver, operation, generation, target, ticket, allowed, *, clock=runtime.now_ms):
@@ -133,23 +152,17 @@ class View:
         self.receiver = receiver
         self.args = operation, generation, target, ticket, allowed
 
-    def _observe(self, db, now):
-        try:
-            return observation(db, self.receiver, *self.args, now)
-        except Exception:
-            # Sticky host-only signal. No operation, path or exception text leaves the view.
-            self.comparison_failed = True
-            raise
-
+    @_diagnose
     def read(self, db, receiver, operation):
         if receiver is self.receiver and operation == self.args[3].operation:
-            return self._observe(db, self.clock())
+            return observation(db, self.receiver, *self.args, self.clock())
         return None
 
+    @_diagnose
     def for_gui(self, db, path, tenant, contract, project, operation, now):
         from pathlib import Path
         t = self.args[3]
         if (path == Path(self.receiver.path).resolve() and operation == self.args[0]
                 and (tenant, contract, project) == (t.tenant, t.contract, t.project)):
-            return self._observe(db, now)
+            return observation(db, self.receiver, *self.args, now)
         return None

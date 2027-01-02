@@ -1267,45 +1267,47 @@ with t.creation(after=lambda line: stay("created" * ("mine" in line))), \\
                 self.assertEqual("answered", self.submit(trial, "b").result()["state"])
 
         def test_end_that_the_system_saw(self):
-            """Pre-deadline real completions (single and 9 parallel) survive post-observation delay and wall jumps."""
-            # Real processes finish clearly before limit (~0.25s/0.35s headroom for Windows scheduling),
-            # then a 0.7s post-over() delay pushes monotonic time well past limit alongside wall-clock jumps.
-            until_target = (
-                "time.sleep(max(0, float(sys.argv[1]) - time.monotonic()))\n"
-                "print('DONE', flush=True); os._exit(0)"
-            )
-            for name, over_limit, step, expected in (
-                    ("fwd_near", False, 3, "answered"), ("back_near", False, -3, "answered"),
-                    ("over_limit", True, 3, "timeout")):
-                delayed = [False]
-                def over(tree, call):
+            """Pre-deadline real completions (single and 9 parallel) survive post-observation delay past limit and wall jumps."""
+            real_mono = trial_run.monotonic
+            for name, code, limit, step, expected in (
+                    ("fwd_near", DONE, 30.0, 3, "answered"), ("back_near", DONE, 30.0, -3, "answered"),
+                    ("over_limit", "time.sleep(1.5)\n" + DONE, 0.6, 3, "timeout")):
+                shift = {}
+                def start(tree, call):
+                    tree.owner = threading.current_thread()
+                    return call()
+                def over(tree, call, lim=limit):
                     found = call()
-                    if found and not delayed[0]:
-                        delayed[0] = True
-                        time.sleep(0.7)
+                    me = threading.current_thread()
+                    if found and me is getattr(tree, "owner", None) and me not in shift:
+                        time.sleep(0.15)
+                        shift[me] = lim + 10.0  # Post-observation delay pushes monotonic() well past limit.
                     return found
-                limit = 1.2
-                target = time.monotonic() + (limit + 0.4 if over_limit else limit - 0.25)
-                with self.subTest(name), hooked(over=over), \
+                with self.subTest(name), hooked(start=start, over=over), \
+                        mock.patch.object(trial_run, "monotonic", lambda: real_mono() + shift.get(threading.current_thread(), 0.0)), \
                         mock.patch.object(time, "time", lambda s=step, r=time.time: r() + s):
-                    self.assertEqual(expected, self.one(until_target, target, name=name, limit=limit)["state"])
+                    self.assertEqual(expected, self.one(code, name=name, limit=limit)["state"])
 
             # 9 parallel real processes with post-over delay past limit + wall clock shift (r4 #1 regression).
-            seen_trees = set()
+            shift9, limit9 = {}, 30.0
+            def start_9(tree, call):
+                tree.owner = threading.current_thread()
+                return call()
             def over_9(tree, call):
                 found = call()
-                if found and id(tree) not in seen_trees:
-                    seen_trees.add(id(tree))
-                    time.sleep(0.7)
+                me = threading.current_thread()
+                if found and me is getattr(tree, "owner", None) and me not in shift9:
+                    time.sleep(0.15)
+                    shift9[me] = limit9 + 10.0
                 return found
-            limit9 = 1.8
-            target9 = time.monotonic() + limit9 - 0.35
-            with self.subTest("parallel9"), hooked(over=over_9), \
+            with self.subTest("parallel9"), hooked(start=start_9, over=over_9), \
+                    mock.patch.object(trial_run, "monotonic", lambda: real_mono() + shift9.get(threading.current_thread(), 0.0)), \
                     mock.patch.object(time, "time", lambda r=time.time: r() + 2), \
                     self.trial(9, name="parallel9") as trial:
-                jobs = [self.submit(trial, f"j{n}", "xyz"[n % 3], until_target, target9, limit=limit9) for n in range(9)]
+                jobs = [self.submit(trial, f"j{n}", "xyz"[n % 3], DONE, limit=limit9) for n in range(9)]
                 rows = [job.result(30) for job in jobs]
             self.assertEqual(["answered"] * 9, [row["state"] for row in rows])
+            self.assertEqual(9, len(shift9))
 
         def test_outputs_are_released(self):
             with self.trial(8) as trial:

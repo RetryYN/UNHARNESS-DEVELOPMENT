@@ -42,8 +42,10 @@ def next_step(repo, number, base, head, directory, get=gate.github):
     """One next action for this exact version. Anything unconfirmed is a hold with its reason.
 
     When `verify` completes at least one PR read, no external read runs after `verify`;
-    its final PR read is checked against `seen` (early failures before that PR read fall
-    back to re-reading the PR).
+    its final PR read is checked against `seen` (if `verify` raises `ValueError`—such as
+    invalid JSON—before its first PR read completes, `before_merge` returns a hold/review
+    step and falls back to re-reading the PR; other `UNREADABLE` errors such as HTTP
+    errors or timeouts exit directly to `hold` without re-reading).
     Known limit: `merge_evidence` is a read-only snapshot (a PR head move during the final
     main read, a main advance after it, or a journal change after the final bytes read is
     unobserved), so actual merges still require `--match-head-commit`, a pre-merge base

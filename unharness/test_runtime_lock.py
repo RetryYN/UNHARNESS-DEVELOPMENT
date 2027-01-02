@@ -983,7 +983,7 @@ class RuntimeLocks(unittest.TestCase):
         open_ = self.open
         reader = open_(case.path, isolation_level=None)
         self.addCleanup(reader.close)
-        counts = {"begins": 0, "updates": 0}
+        counts = {"begins": 0, "launches": 0, "live": 0}
 
         class HoldOnCommit(sqlite3.Connection):
             def execute(self, sql, *params):
@@ -991,7 +991,9 @@ class RuntimeLocks(unittest.TestCase):
                 if sql == "BEGIN IMMEDIATE":
                     counts["begins"] += 1
                 if sql.startswith("UPDATE launches SET state='unused'"):
-                    counts["updates"] += 1
+                    counts["launches"] += 1
+                if sql.startswith("UPDATE live SET enabled=0"):
+                    counts["live"] += 1
                     reader.execute("BEGIN")
                     reader.execute("SELECT * FROM launches").fetchall()
                 return result
@@ -1003,7 +1005,7 @@ class RuntimeLocks(unittest.TestCase):
             with patch.object(rt.sqlite3, "connect", connect):
                 self.assertEqual(case.rec.dispatch("op"), {"state": "reconcile"})
             reader.rollback()
-            self.assertEqual(counts, {"begins": 1, "updates": 1})
+            self.assertEqual(counts, {"begins": 1, "launches": 1, "live": 1})
             self.assertEqual(case.rec._deferred, {})
             self.assertEqual(case.launches(), [("op", "claimed", None)])
             with rt.transaction(case.path) as db:

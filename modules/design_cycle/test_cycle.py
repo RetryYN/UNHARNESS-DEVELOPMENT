@@ -51,7 +51,7 @@ class Cycle(unittest.TestCase):
         self.assertEqual({k for lead in leads for k in lead["cases"]}, {"AT-32", "AT-33"})
         focus = [x for x in item["focus"] if x["status"] == "precedent"]
         self.assertEqual([x["tag"] for x in focus], [lead["id"] for lead in leads])
-        self.assertTrue(all(x["execution"] == "pending" and not x["expect"] and x["back"] == "spec"
+        self.assertTrue(all(x["execution"] == "undecided" and not x["expect"] and x["back"] == "spec"
                             for x in focus))
 
     def test_precedents_do_not_enable_unselected_phases(self):
@@ -156,7 +156,10 @@ class Cycle(unittest.TestCase):
             self.assertEqual(list(rows["errors"]), [str(bad)])
             item, = rows["items"]
             self.assertEqual(item["derived"]["total"], 69)
-            self.assertTrue(any(t["back"] == "spec" and not t["expect"] for t in item["focus"]))
+            self.assertTrue(any(t["back"] == "spec" and not t["expect"] and t["execution"] == "undecided"
+                                for t in item["focus"]))
+            self.assertTrue(all(t["execution"] == ("pending" if t["expect"] else "undecided")
+                                for t in item["focus"]))
             self.assertEqual(cycle.collect(inputs=[TEMPLATE])["items"], [item])
 
     def test_cli_template_roundtrip_and_html_escaping(self):

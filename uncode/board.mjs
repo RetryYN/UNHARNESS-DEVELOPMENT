@@ -133,9 +133,22 @@ function readRow(raw, now, staleAfter, keyFor, extra, viewer) {
     const lost = Object.hasOwn(r.comparison, "connection");
     const keys = ["gui", "mcp", "same_revision"];
     if (lost) keys.push("connection");
+    for (const key of ["target_status","reason"]) if (Object.hasOwn(r.comparison,key)) keys.push(key);
     const c = fields(r.comparison, keys, "comparison");
-    if (lost) requireValue(c.connection === "disconnected", "invalid comparison connection");
-    if (lost && r.connection == null) notes.push("担当の接続を確認できません");
+    if (lost) requireValue(["disconnected","unverified"].includes(c.connection), "invalid comparison connection");
+    if (c.connection === "unverified") notes.push("担当の接続記録を確認できません");
+    if (Object.hasOwn(c,"target_status")) {
+      requireValue(["changed","unverified"].includes(c.target_status), "invalid target status");
+      notes.push(c.target_status === "changed" ? "検査対象の版が変わりました。検査は旧版の記録です" :
+        "現在の版を読み取れません。検査は記録時の結果です");
+    }
+    if (Object.hasOwn(c,"reason")) {
+      const reasons = {finished:"終了値から合否を判定できません", reconcile:"受理記録の照合が必要です",
+        unreadable:"受理記録を読み取れません", unknown:"検査の状態が不明です"};
+      requireValue(typeof c.reason === "string" && Object.hasOwn(reasons,c.reason), "invalid comparison reason");
+      notes.push(reasons[c.reason]);
+    }
+    if (c.connection === "disconnected" && r.connection == null) notes.push("担当の接続を確認できません");
     requireValue(c.same_revision === null, "version correspondence is not verified");
     const description = `GUI の段階 ${text(c.gui, "gui")} ／ MCP の検査 ${text(c.mcp, "mcp")}。版の一致は未確認です。`;
     if (!lost && ["prepared","offered","acknowledged","started","submitted","confirmed","received"].includes(c.gui)

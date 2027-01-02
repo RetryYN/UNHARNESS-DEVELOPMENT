@@ -1,4 +1,5 @@
 """Host-only correspondence. Never grants access or changes either operation."""
+from functools import wraps
 import re
 
 import gui_relay as gui
@@ -89,17 +90,32 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
                 phase = "expired-unsettled"
             if job["phase"] in (*gui._UNSTARTED, *gui._RUNNING):
                 try:
-                    gui._current(db, scope, gui.Peer(job["actor"], job["epoch"]), now)
+                    peer = gui._current(db, scope, gui.Peer(job["actor"], job["epoch"]), now)
+                    if type(peer["expires"]) is not int:
+                        detail["connection"] = "unverified"
                 except ValueError:
-                    detail["connection"] = "disconnected"
+                    try:
+                        record = db.execute("SELECT epoch,expires FROM gui_peers WHERE scope=? AND actor=?",
+                                            (scope, job["actor"])).fetchone()
+                        broken = record is not None and (type(record["epoch"]) is not int or record["epoch"] < 1
+                                                         or type(record["expires"]) is not int)
+                        detail["connection"] = "unverified" if broken else "disconnected"
+                    except invalid:
+                        detail["connection"] = "unverified"
+                except invalid:
+                    detail["connection"] = "unverified"
     except invalid:
         phase = "invalid_assignment"
     try:
         if not runtime.available_task(db, key, expected=ticket):
             check = "invalid_ticket"
-        elif manifest.target(receiver.directory) != ticket.target:
-            check = "target_changed"
         else:
+            try:
+                current = manifest.target(receiver.directory)
+            except invalid:
+                current = None
+            if current != ticket.target:
+                detail["target_status"] = "changed" if current else "unverified"
             receipt = receiver._receipt(db, ticket.operation)
             if receipt is None:
                 check = "unprocessed"
@@ -109,23 +125,40 @@ def observation(db, receiver, operation, generation, target, ticket, allowed, no
                 check = receipt["state"]
             else:
                 check = "unverified"
+                state = receipt.get("state")
+                detail["reason"] = state if state in ("finished", "reconcile") else "unknown"
     except invalid:
         check = "unverified"
+        detail["reason"] = "unreadable"
     return dict(gui=phase, mcp=check, same_revision=None, **detail)
+
+
+def _diagnose(method):
+    @wraps(method)
+    def checked(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception:
+            self.comparison_failed = True
+            raise
+    return checked
 
 
 class View:
     """Trusted host adapter for one correspondence. Never constructed from tool input."""
     def __init__(self, receiver, operation, generation, target, ticket, allowed, *, clock=runtime.now_ms):
         self.clock = clock
+        self.comparison_failed = False
         self.receiver = receiver
         self.args = operation, generation, target, ticket, allowed
 
+    @_diagnose
     def read(self, db, receiver, operation):
         if receiver is self.receiver and operation == self.args[3].operation:
-            return observation(db, receiver, *self.args, self.clock())
+            return observation(db, self.receiver, *self.args, self.clock())
         return None
 
+    @_diagnose
     def for_gui(self, db, path, tenant, contract, project, operation, now):
         from pathlib import Path
         t = self.args[3]

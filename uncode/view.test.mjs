@@ -501,3 +501,23 @@ const write = fs.writeFileSync, link = fs.linkSync;\n${code}\nsyncBuiltinESMExpo
   assert.deepEqual(files(), ["alias.html", "late.html", "old.html", "page.html"]);
   assert.equal(run(join(dir, "new.html")).status, 0);
 });
+
+test("the board accepts the optional host diagnostics without losing neighbouring rows", () => {
+  const s = sample();
+  const c = s.sessions[1].comparison = {gui:"received",mcp:"pass",same_revision:null};
+  const count = readBoard(s).rows.length;
+  c.target_status = "changed";
+  assert.match(page(s),/検査は旧版/);
+  c.target_status = "unverified";
+  assert.match(page(s),/現在の版を読み取れません/);
+  c.connection = "unverified";
+  assert.match(page(s),/接続記録を確認できません/);
+  c.mcp = "unverified";
+  for (const [reason,label] of [["unknown","検査の状態が不明"],["finished","終了値"],["reconcile","受理記録の照合"],["unreadable","受理記録を読み取れません"]]) {
+    c.reason = reason;
+    assert.ok(page(s).includes(label));
+    assert.equal(readBoard(s).rows.length,count);
+  }
+  c.reason = "other";
+  assert.throws(() => page(s));
+});

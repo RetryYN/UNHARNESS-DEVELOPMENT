@@ -1023,6 +1023,9 @@ def prepare(host, operation, now, *, starting, offers=None, source=None, policy_
             job.setdefault("clone_root", str(order["root"]))
         if starting and job["phase"] == "acknowledged":
             if step not in INDEPENDENT:
+                # A status reader may hold an acknowledgement from before another caller started.
+                require(active and active["phase"] == "acknowledged" and active["generation"] == job["generation"],
+                        "changed assignment during start preparation")
                 job.update(clone)
                 if step == "build" and "output_base" in live:
                     job["output_base"] = live["output_base"]

@@ -17,7 +17,7 @@ python3 -B tools/check_vmodel_docs.py
 git diff -- docs REQUIREMENTS.md ACCEPTANCE.md
 ```
 
-[要件表](../../REQUIREMENTS.md)、[受入表](../../ACCEPTANCE.md)、[互換用の一覧](changes.json)の生成部分は、機能定義から更新します。文書の対応関係がそろっても、実装が要件を満たしたとは限りません。
+[要件表](../../REQUIREMENTS.md)、[受入表](../../ACCEPTANCE.md)、[互換用の一覧](changes.json)、[機能一覧](index.md)、[対応記録](../vmodel/traceability.yaml)の 5 ファイルに加え、差分がある場合は `docs/vmodel/` 内の表・逆引き列（`L1-requirements.md`・`L2-screen-list.md`・`L3-functional-requirements.md`・`L4-function.md`・`L9-system-test-design.md`・`L11-trace-uat.md`・`L12-acceptance-test-design.md`・`L14-operational-test-design.md`・`research.md` の `<!-- generated:feature-findings -->` ブロック）も機能定義から更新します。文書の対応関係がそろっても、実装が要件を満たしたとは限りません。
 
 ## 外した場合の影響を調べる
 

@@ -32,6 +32,21 @@
 - `nothing-left` は、この回だけのラベルが付いたコンテナを消し、そのコンテナもプロセスも残っていないこと。確認できなければ不合格。ほかのコンテナには触れない。**作ったファイルとイメージは消さず、VM の廃棄に任せる。**
 - `number` は記録だけ。時間は秒、大きさは GB（1024³）。取得の前に、Docker のデータの置き場に30 GB、結果ファイルの置き場に1 GB の空きがなければ止める。取得中と取得後に Docker 側が4 GB を切っても止める。測れないときも `not-measured` で止める。
 
+## 空きを作る段と、30 GB の根拠
+
+1回目は、最初の空きが27.6 GB で、取得の前に止まった。そこで、使い捨ての VM に最初からある道具のうち、この測定に使わない次の2つだけを、測定の前に消す。github-hosted の runner でなければ何も消さない。
+
+| 消すフォルダ | 中身 | 根拠（公式の runner-images） |
+|---|---|---|
+| `C:\Program Files (x86)\Android\android-sdk` | Android SDK。NDK 3版、platform 約20版、エミュレーター | [一覧](https://github.com/actions/runner-images/blob/main/images/windows/Windows2025-Readme.md)と[導入スクリプト](https://github.com/actions/runner-images/blob/main/images/windows/scripts/build/Install-AndroidSDK.ps1) |
+| `C:\ghcup` | Haskell のコンパイラー（GHC） | 同じ一覧と[導入スクリプト](https://github.com/actions/runner-images/blob/main/images/windows/scripts/build/Install-Haskell.ps1) |
+
+公式の記載に大きさはない。前後の空きを `number` に、結果を `reference-removed-...`（`removed`・`not-found`・`not-removed`・`timeout`）に記録する。消せなくても続け、空きの条件で判断する。
+
+30 GB は下げない。レイヤーは圧縮で6.2 GB。展開後は約15.1 GB と見積もる（各レイヤーの gzip の末尾にある大きさは4 GB ごとに同じ値になるため、先頭150 MB の圧縮率に最も近い候補を選んだ。全体を展開した実測ではない）。両方が同時に残れば約21.3 GB で、止める線の4 GB を足すと約25.3 GB。残りは見積りの誤差と展開の作業分の余裕とする。
+
+時間の上限は、照合2分、空き作り5分、測定28分（うち取得18分）、片付け4分の計39分で、ジョブの40分に収める。
+
 ## 結果と次の動き
 
 | 結果 | 次 |
@@ -41,3 +56,5 @@
 | 127.0.0.1 が使えない | 段Aへ進まず、方式を見直す |
 | 容量不足、イメージの非互換 | runner かイメージを見直す |
 | 対照や記録の不足 | 検査を直し、1回だけやり直す |
+
+「1回だけ」は検査の不具合の場合の規則で、容量の見直しによるやり直しは別に数える。

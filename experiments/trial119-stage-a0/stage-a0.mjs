@@ -1,8 +1,8 @@
 // Issue #119, experiment 2, stage A0: can a Windows container without a network hold the later test? No product is involved.
-// --measure writes each result to a file as it goes; --finish always cleans up and prints one line per item.
+// --make-room removes two unused tools of the runner's image. --measure writes each result to a file as it goes; --finish always cleans up and prints one line per item.
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, renameSync, statfsSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statfsSync, writeFileSync } from 'node:fs'
 import { dirname, isAbsolute } from 'node:path'
 import { createInterface } from 'node:readline'
 import { PROBE } from './probe.mjs'
@@ -14,6 +14,8 @@ const ITEMS = ['docker-ready', 'disk-space', 'image-ready', 'container-start', '
   'tcp-443-blocked', 'no-network-interface', 'udp-53', 'tcp-445', 'icmp', 'runner-folders-hidden', 'runner-variables-hidden', 'runner-processes-hidden', 'docker-pipe-closed',
   'result-copied', 'forced-stop', 'nothing-left', 'runner-connected']
 const OPTIONAL = ['udp-53', 'tcp-445', 'icmp'] // No answer proves nothing, so these may stay unmeasured. An answer still fails.
+const REMOVE = { android: 'C:\\Program Files (x86)\\Android\\android-sdk', haskell: 'C:\\ghcup' } // The only folders that are ever removed.
+const REFERENCES = ['reference-dns-name', ...Object.keys(REMOVE).map((name) => `reference-removed-${name}`)]
 const GB = 2 ** 30
 const LABEL = 'trial119-a0'
 const TRIAL = randomUUID().slice(0, 8)
@@ -67,6 +69,7 @@ const state = { results: {}, numbers: {} }
 function save() {
   try { writeFileSync(`${stateFile}.new`, JSON.stringify(state)); renameSync(`${stateFile}.new`, stateFile) } catch { throw new Error('state-not-written') }
 }
+const load = () => Object.assign(state, JSON.parse(readFileSync(stateFile, 'utf8')))
 const set = (item, word, reason) => { state.results[item] = [word, reason]; save() }
 const number = (name, value) => { state.numbers[name] = Math.round(value * 10) / 10; save() }
 /** Nothing that Docker prints is shown. A failure carries no text. */
@@ -89,6 +92,22 @@ function room(folder) {
   throw new Error('not-measured')
 }
 
+/** Removes the fixed folders, within four and a half minutes together. A failure is recorded; the free space decides later. */
+async function makeRoom() {
+  const end = Date.now() + 270_000
+  try {
+    number('free-before-removal-gb', room('C:\\'))
+    for (const [name, path] of Object.entries(REMOVE)) {
+      const found = existsSync(path)
+      // rd removes a link itself and does not follow it. The prefix allows long paths.
+      const late = found && await new Promise((resolve) => execFile(`${process.env.SystemRoot}\\System32\\cmd.exe`, ['/d', '/c', `rd /s /q "\\\\?\\${path}"`],
+        { timeout: Math.max(1, end - Date.now()), windowsHide: true, windowsVerbatimArguments: true }, (error) => resolve(error?.killed === true)))
+      set(`reference-removed-${name}`, '参考', !found ? 'not-found' : !existsSync(path) ? 'removed' : late ? 'timeout' : 'not-removed')
+    }
+    number('free-after-removal-gb', room('C:\\'))
+  } catch { console.log('STAGE-A0 make-room failed') }
+}
+
 /** Pulls the image, and gives up when the disk runs low or the time is over. */
 async function pull(free) {
   const begun = Date.now()
@@ -97,7 +116,7 @@ async function pull(free) {
   const child = spawn('docker', ['pull', IMAGE], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true })
   const give = (why) => { given ??= why; child.kill() }
   const low = () => { try { return free() < 4 ? 'disk-low' : null } catch { return 'not-measured' } }
-  const watch = setInterval(() => { const why = low(); if (why) give(why); else if (Date.now() - begun > 22 * 60_000) give('timeout') }, 5000)
+  const watch = setInterval(() => { const why = low(); if (why) give(why); else if (Date.now() - begun > 18 * 60_000) give('timeout') }, 5000)
   const exit = new Promise((resolve) => child.on('error', () => resolve(-1)).on('close', resolve))
   createInterface({ input: child.stdout }).on('line', (line) => { if (line.includes('Download complete')) downloaded = Date.now() })
   const code = await exit
@@ -111,6 +130,7 @@ async function pull(free) {
 async function measure() {
   let item = 'docker-ready'
   try {
+    try { load() } catch {} // Nothing is there when no room was made.
     save()
     const data = await docker(60, 'info', '--format', '{{.DockerRootDir}}|{{.OSType}}')
     const [folder, type] = data.split('|')
@@ -200,18 +220,19 @@ async function clean() {
   return [NO, 'process']
 }
 async function finish() {
-  try { Object.assign(state, JSON.parse(readFileSync(stateFile, 'utf8'))) } catch { console.log('STAGE-A0 state unreadable') }
+  try { load() } catch { console.log('STAGE-A0 state unreadable') }
   state.results['nothing-left'] = await clean().catch(() => [UNKNOWN, 'failed'])
   const online = await fetch('https://github.com/', { method: 'HEAD', signal: AbortSignal.timeout(20_000) }).then(({ ok }) => ok, () => false)
   state.results['runner-connected'] = online ? [YES, 'later-step-ran'] : [NO, 'no-answer']
   for (const [name, value] of Object.entries(state.numbers)) console.log(`STAGE-A0 number ${name} ${value}`)
-  for (const item of [...ITEMS, 'reference-dns-name']) console.log(`STAGE-A0 ${item} ${(state.results[item] ?? [NOT_RUN, 'not-reached']).join(' ')}`)
+  for (const item of [...ITEMS, ...REFERENCES]) console.log(`STAGE-A0 ${item} ${(state.results[item] ?? [NOT_RUN, 'not-reached']).join(' ')}`)
   const pass = ITEMS.every((item) => state.results[item]?.[0] === YES || (OPTIONAL.includes(item) && state.results[item]?.[0] === UNMEASURED))
   console.log(`STAGE-A0 all ${pass ? '合格' : '不合格'}`)
   process.exitCode = pass ? 0 : 1
 }
 
 const allowed = process.env.RUNNER_ENVIRONMENT === 'github-hosted'
-if (process.argv[2] === '--measure' && allowed) { await measure(); process.exit() }
+if (process.argv[2] === '--make-room' && allowed) await makeRoom()
+else if (process.argv[2] === '--measure' && allowed) { await measure(); process.exit() }
 else if (process.argv[2] === '--finish' && allowed) await finish()
 else if (process.argv[1]?.endsWith('stage-a0.mjs')) { console.log('STAGE-A0 all 未実施 not-allowed'); process.exitCode = 2 }

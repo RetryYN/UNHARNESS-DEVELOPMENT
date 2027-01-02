@@ -35,11 +35,17 @@ jobs:
           fail() { echo "STAGE-A0 all 不合格 $1"; exit 1; }
           { git init -q . && git config core.autocrlf false && git fetch -q --depth 1 "$SOURCE" "$SHA" && git checkout -q --detach FETCH_HEAD; } 2>/dev/null || fail fetch-failed
           sha256sum --check --status 2>/dev/null <<'END' || fail hash-mismatch
-          c3fe26fc20e24594402afddec0969264c28176bbb6c1ebfa4ce92f78af85d8fe *experiments/trial119-stage-a0/stage-a0.mjs
+          2976314efb48e3462d94e02ad8074bedc063a546cacbed524e41920496e1378e *experiments/trial119-stage-a0/stage-a0.mjs
           15523cf1ab0577c83e6a9a1d0872d8a11eb69abc42fb71c5f255452512cd8b28 *experiments/trial119-stage-a0/probe.mjs
           END
+      # Removes two unused tools of the disposable machine. Whatever happens here, the free space is checked next.
+      - name: Make room
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: cmd
+        run: node experiments/trial119-stage-a0/stage-a0.mjs --make-room
       - name: Measure
-        timeout-minutes: 32
+        timeout-minutes: 28
         shell: cmd
         run: node experiments/trial119-stage-a0/stage-a0.mjs --measure
       # Runs in every case, also when the step above ran out of time.

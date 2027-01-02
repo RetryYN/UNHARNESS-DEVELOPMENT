@@ -71,24 +71,7 @@ CI が起動しない場合には、起動条件、権限、利用制限を個�
 ## 独立した開発環境を再現する
 
 1. 読み取り専用の入力と空の作業先を用意し、入力の版、由来、権利表記を記録します。対象に関係のない履歴や接続先を持ち込みません。
-2. 設定・CLI・生成物・配布先を[棚卸し](tools/inventory.py)と[接続先の検査](tools/destinations.py)で確認します。先に[展開処理](tools/snapshot.py)で未作成かつ入力ツリー外のパスへ展開します（既存の空ディレクトリや入力内はエラー）。例は合成用です。
-
-   Git Bash / Linux（`python3` が無ければ `python`。[最初の実行](README.md#最初の実行)参照）:
-   ```sh
-   python3 -V >/dev/null 2>&1 && PY=python3 || PY=python
-   "$PY" -B tools/snapshot.py --repo . --sha "$(git rev-parse HEAD)" --out ../unharness-snapshot
-   "$PY" -B tools/inventory.py --root ../unharness-snapshot
-   "$PY" -B tools/destinations.py --root ../unharness-snapshot
-   ```
-
-   PowerShell 5.1（`--sha` 引用符なし）:
-   ```powershell
-   python -B tools/snapshot.py --repo . --sha (git rev-parse HEAD).Trim() --out ../unharness-snapshot
-   python -B tools/inventory.py --root ../unharness-snapshot
-   python -B tools/destinations.py --root ../unharness-snapshot
-   ```
-
-   両検査（`review`・`blocked`）は正常出力でも終了コード 1 を返すため、一括実行せず個別に確認します。
+2. 設定、CLI、生成物、配布先を[棚卸し](tools/inventory.py)と[接続先の検査](tools/destinations.py)で確認します。収録している移行先・移行元の設定例と固定値は合成用です。
 3. [部品の比較](experiments/compatibility/)と[組み合わせ試験](experiments/pack/)で、初回導入、更新中断、復旧、別案件への影響を確かめます。
 4. 対象版と依存を固定して全回帰と独立受入を行い、複数リポジトリでの検査と MCP 単体の経路をそれぞれ確認します。
 5. 空の環境で、既存の作業先に接続せず開発を再開できるかを確かめます。復旧手順や未解決事項の移管を確認しても、元の環境の廃止や削除は別の判断です。

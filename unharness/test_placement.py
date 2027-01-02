@@ -858,3 +858,36 @@ class Placement(unittest.TestCase):
         self.assertEqual(result["route"], driver.key())
         self.assertEqual(self.db.balance(quota, start+2).available, 2500)
         self.assertEqual(self.db.balance(alt, start+2).available, 5800)
+
+    def test_place_commit_busy_with_reader_lock_rolls_back_without_retry(self):
+        from unittest.mock import Mock, patch
+        import placement as pl
+        import runtime as rt
+
+        open_ = sqlite3.connect
+        reader = open_(self.path, isolation_level=None)
+        self.addCleanup(reader.close)
+        real_place_in = pl.place_in
+
+        def place_in_then_hold_reader(*args, **kwargs):
+            result = real_place_in(*args, **kwargs)
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM placements").fetchall()
+            return result
+
+        def connect(path, **kwargs):
+            return open_(path, **{**kwargs, "timeout": 0.025})
+
+        calls = Mock(side_effect=place_in_then_hold_reader)
+        with (patch.object(pl, "place_in", calls),
+              patch.object(rt.sqlite3, "connect", connect)):
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                self.book(TASK, option())
+        self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+        calls.assert_called_once()
+        reader.rollback()
+        with transaction(self.path) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM placements").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM portions").fetchone()[0], 0)
+        self.assertEqual(self.db.balance(WEEK, 11).unreflected, 0)
+        self.assertEqual(self.book(TASK, option())["state"], "reserved")

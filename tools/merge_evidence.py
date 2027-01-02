@@ -193,13 +193,34 @@ def verify(repo, number, directory, read=github):
                 and pr["base"]["ref"] == "main" and pr["mergeable"] is True, "PR is not ready")
         return records.version(pr["base"]["sha"], pr["head"]["sha"], pr["merge_commit_sha"])
 
+    def main_head():
+        try:
+            ref = get("git/ref/heads/main")
+            require(isinstance(ref, dict), "cannot read main head")
+            if "ref" in ref:
+                require(ref["ref"] == "refs/heads/main", "cannot read main head")
+            obj = ref.get("object")
+            require(isinstance(obj, dict), "cannot read main head")
+            if "type" in obj:
+                require(obj["type"] == "commit", "cannot read main head")
+            sha = obj.get("sha")
+            require(isinstance(sha, str) and bool(re.fullmatch(r"[0-9a-f]{40}", sha)),
+                    "cannot read main head")
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            raise ValueError("cannot read main head") from None
+        return sha
+
     base, head, merge = target()
+    main_before = main_head()
+    require(main_before == base, "main advanced; update PR base")
     merged = get(f"commits/{merge}")
     require([p["sha"] for p in merged["parents"]] == [base, head], "merge parents changed")
     tree = merged["commit"]["tree"]["sha"]
     records.version(base, head, tree)
     require(get(f"compare/{base}...{head}")["behind_by"] == 0, "branch behind main")
     jobs = check_actions(get, number, base, head, repo)
+    main_after = main_head()
+    require(main_after == main_before, "main moved during verification")
     require(target() == (base, head, merge), "PR moved during verification")
     require((directory / f"{number}.jsonl").is_file(), "no review journal")
     records.verify_journal_markdown(directory, number, current=(base, head, tree))

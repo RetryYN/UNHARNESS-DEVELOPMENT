@@ -23,7 +23,8 @@ class Gate(unittest.TestCase):
         self.pr = {"base": {"ref": "main", "sha": BASE}, "head": {"sha": HEAD}, "number": 1,
                    "state": "open", "draft": False, "merged": False, "mergeable": True, "merge_commit_sha": MERGE}
         self.checks = []
-        self.api = {"pulls/1": self.pr, f"compare/{BASE}...{HEAD}": {"behind_by": 0},
+        self.api = {"pulls/1": self.pr, "git/ref/heads/main": {"object": {"sha": BASE}},
+                    f"compare/{BASE}...{HEAD}": {"behind_by": 0},
                     f"commits/{MERGE}": {"parents": [{"sha": BASE}, {"sha": HEAD}], "commit": {"tree": {"sha": TREE}}},
                     f"commits/{HEAD}/check-runs?filter=latest&per_page=100": {"total_count": 2, "check_runs": self.checks}}
         self.pr["base"]["repo"] = dict(full_name=REPO)
@@ -372,6 +373,137 @@ class Gate(unittest.TestCase):
             gate.check_review(fake_evidence, REPO, 1, datetime.fromisoformat(row["at"]), current=(BASE, HEAD, TREE))
         self.assertIs(type(ctx.exception), ValueError)
         self.assertRegex(str(ctx.exception), "unhashed review markdown")
+
+    def test_stale_pr_base_after_main_advances_holds(self):
+        # Synthetic #262: PR base, merge_commit parents, compare behind_by=0, Actions and journal all match BASE.
+        self.api["git/ref/heads/main"] = {"object": {"sha": "e" * 40}}
+        with self.assertRaisesRegex(ValueError, "^main advanced; update PR base$"):
+            self.check(self.writers, self.approval)
+        with TemporaryDirectory() as tmp:
+            self.directory = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "^main advanced; update PR base$"):
+                self.check()
+
+    def test_main_moved_during_verification_holds(self):
+        for also_move_pr in (False, True):
+            with self.subTest(also_move_pr=also_move_pr), TemporaryDirectory() as tmp:
+                self.setUp()
+                self.directory = Path(tmp)
+
+                def move(url):
+                    if url.endswith("actions/runs/2"):
+                        self.api["git/ref/heads/main"] = {"object": {"sha": "e" * 40}}
+                        if also_move_pr:
+                            self.pr["merge_commit_sha"] = "f" * 40
+
+                with self.assertRaisesRegex(ValueError, "^main moved during verification$"):
+                    self.check(self.writers, self.approval, before_read=move)
+
+    def test_unreadable_main_head_holds(self):
+        import subprocess
+        bad_responses = (
+            None, [], {}, {"object": None}, {"object": {}},
+            {"object": {"sha": "short"}},
+            {"object": {"sha": BASE.upper()}},
+            {"ref": "refs/heads/other", "object": {"sha": BASE}},
+            {"object": {"sha": BASE, "type": "tag"}},
+        )
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+
+        def check_bad(read):
+            with self.assertRaises(ValueError) as ctx:
+                gate.verify(REPO, 1, self.directory, read)
+            self.assertIs(type(ctx.exception), ValueError)
+            self.assertEqual(str(ctx.exception), "cannot read main head")
+
+        del self.api["git/ref/heads/main"]
+        check_bad(lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])
+        for exc in (OSError("offline"), subprocess.CalledProcessError(1, ["gh"])):
+            with self.subTest(exc=type(exc).__name__):
+                def fail(url, exc=exc):
+                    if url.endswith("git/ref/heads/main"):
+                        raise exc
+                    return self.api[url.removeprefix(f"repos/{REPO}/")]
+                check_bad(fail)
+        for bad in bad_responses:
+            with self.subTest(bad=bad):
+                self.api["git/ref/heads/main"] = bad
+                check_bad(lambda url: self.api[url.removeprefix(f"repos/{REPO}/")])
+
+        # Second read failure (after check_actions) must also report cannot read main head.
+        for second in ("delete", "corrupt"):
+            with self.subTest(second=second):
+                self.api["git/ref/heads/main"] = {"object": {"sha": BASE}}
+
+                def break_second(url, second=second):
+                    if url.endswith("actions/runs/2"):
+                        if second == "delete":
+                            del self.api["git/ref/heads/main"]
+                        else:
+                            self.api["git/ref/heads/main"] = {"object": {"sha": "bad"}}
+                    return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+                check_bad(break_second)
+
+        # CLI main() must propagate the specific reason.
+        out, err = StringIO(), StringIO()
+        orig_verify = gate.verify
+
+        def cli_read(url):
+            if url.endswith("git/ref/heads/main"):
+                raise subprocess.CalledProcessError(1, ["gh"])
+            return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+        with patch("sys.argv", ["merge_evidence.py", REPO, "1", str(self.directory)]), \
+                patch.object(gate, "verify", side_effect=lambda r, n, d: orig_verify(r, n, d, cli_read)), \
+                redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(gate.main(), 1)
+        self.assertEqual(err.getvalue().strip(), "hold: cannot read main head")
+
+    def test_non_main_base_pr_holds_without_reading_main(self):
+        self.pr["base"]["ref"] = "release"
+        urls = []
+
+        def read(url):
+            urls.append(url)
+            return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+        with self.assertRaisesRegex(ValueError, "^PR is not ready$"):
+            gate.verify(REPO, 1, self.directory, read)
+        self.assertNotIn(f"repos/{REPO}/git/ref/heads/main", urls)
+
+    def test_happy_path_output_and_call_count_add_only_two_main_reads(self):
+        urls = []
+
+        def read(url):
+            urls.append(url)
+            return self.api[url.removeprefix(f"repos/{REPO}/")]
+
+        records.append(self.directory, 1, self.writers)
+        records.append(self.directory, 1, self.approval)
+        result = gate.verify(REPO, 1, self.directory, read)
+        self.assertEqual(result, dict(repository=REPO, pr=1, base=BASE,
+                         head=HEAD, tree=TREE, jobs={"design": 1, "regression": 2}))
+        main_url = f"repos/{REPO}/git/ref/heads/main"
+        expected = [
+            f"repos/{REPO}/pulls/1",
+            main_url,
+            f"repos/{REPO}/commits/{MERGE}",
+            f"repos/{REPO}/compare/{BASE}...{HEAD}",
+            f"repos/{REPO}/actions/runs?event=pull_request&head_sha={HEAD}&per_page=100",
+            f"repos/{REPO}/commits/{HEAD}/check-runs?filter=latest&per_page=100",
+            f"repos/{REPO}/actions/runs/1",
+            f"repos/{REPO}/actions/runs/1/attempts/1/jobs?per_page=100",
+            f"repos/{REPO}/actions/runs/2",
+            f"repos/{REPO}/actions/runs/2/attempts/1/jobs?per_page=100",
+            f"repos/{REPO}/actions/runs?event=pull_request&head_sha={HEAD}&per_page=100",
+            main_url,
+            f"repos/{REPO}/pulls/1",
+        ]
+        self.assertEqual(urls, expected)
 
 
 if __name__ == "__main__":

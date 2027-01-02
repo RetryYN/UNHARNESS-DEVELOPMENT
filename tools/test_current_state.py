@@ -156,7 +156,7 @@ class Render(unittest.TestCase):
                    ])
         text = render(intake(pulls=[row]))
         self.assertIn(
-            "| #7 | 個別候補 | 合格なし | passed 2 | claude: independent_review（対象SHA付きの合格と未解決0件）"
+            "| #7 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review（対象SHA付きの合格と未解決0件）"
             "<br>進行役: 確認する<br>検査担当: a\\|b &lt;x> &#64;y（再確認） |",
             text,
         )
@@ -177,12 +177,37 @@ class Render(unittest.TestCase):
         ordered = issue_intake.order(snap, pol, rep, contains=lambda a, b: False)
         combined = render(dict(status="ok", integration=ordered, timing=dict(report_ms=1798862460000)))
         self.assertIn(
-            "| #262 | 個別候補 | 合格なし | passed 2 | 独立査読者: 現行版の独立査読を完了"
-            "<br>claude: independent_review（対象SHA付きの合格と未解決0件） |",
+            "| #262 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review（対象SHA付きの合格と未解決0件） |",
             combined,
         )
+        self.assertNotIn("独立査読者", combined)
         self.assertNotIn("検査担当", combined)
         self.assertNotIn("指摘を解消", combined)
+
+    def test_distinct_actions_kept_and_markdown_filename_escaped(self):
+        row = dict(
+            number=9,
+            kind="candidate",
+            ready=False,
+            review="missing",
+            ci={"passed": 2},
+            next=[
+                dict(who="検査担当", do="Linux で検査を再実行", resume="検査に\n成功"),
+                dict(who="検査担当", do="Windows で検査を再実行", resume="検査に 成功"),
+                dict(who="統合担当", do="基準との競合を解消 app/__core__.py | a\nb [link](https://example.com)", resume="再照合"),
+            ],
+        )
+        text = render(intake(pulls=[row]))
+        self.assertIn(
+            "検査担当: Linux で検査を再実行（検査に 成功）<br>検査担当: Windows で検査を再実行（検査に 成功）",
+            text,
+        )
+        self.assertIn(
+            "統合担当: 基準との競合を解消 app/\\_\\_core\\_\\_.py \\| a b \\[link\\](https://example.com)（再照合）",
+            text,
+        )
+        table_line = next(line for line in text.splitlines() if line.startswith("| #9 |"))
+        self.assertEqual(len(table_line.split(" | ")), 5)
 
 
 if __name__ == "__main__":

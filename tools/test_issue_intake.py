@@ -1337,6 +1337,124 @@ class Integration(unittest.TestCase):
             dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件"),
         ])
 
+    def test_valid_reject_with_failed_ci_shows_rejection_and_check_failure(self):
+        for report_next in (
+            [
+                dict(who="codex", do="未解決の指摘 1件を修正または反証", resume="指摘した側が現行版を再判定"),
+                dict(who="codex", do="失敗した試験を修正", resume="現行版で全IDが成功"),
+                dict(who="anthropic・gemini", do="現行版を独立に判定", resume="対象SHA付きの合格と未解決0件"),
+            ],
+            [],
+        ):
+            with self.subTest(has_next=bool(report_next)):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(
+                        state="pass",
+                        writers_complete=True,
+                        unresolved=[dict(severity="High", text="bug")],
+                        records=[dict(state="valid", result="reject", head=HEAD)],
+                    ),
+                    checks=[dict(state="failed", ci=dict(state="failed"))],
+                    next=report_next,
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["review"], "reject")
+                if report_next:
+                    self.assertEqual(row["next"], report_next)
+                else:
+                    self.assertEqual(row["next"], [
+                        dict(who="作成側", resume="差戻し・未解決の指摘を解消し現行版で再査読に合格"),
+                        dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"),
+                    ])
+
+    def test_unreviewed_report_deduplicates_generic_reviewer(self):
+        specific = dict(who="anthropic・gemini", do="現行版を独立に判定", resume="対象SHA付きの合格と未解決0件")
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            next=[specific],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual(row["next"], [specific])
+
+    def test_distinct_actions_and_draft_dedup_and_partial_checks(self):
+        self.record.update(
+            ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            next=[
+                dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
+                dict(who="検査担当", do="Windows で検査を再実行", resume="検査に成功"),
+            ],
+        )
+        row = self.result()["pulls"][0]
+        self.assertEqual(row["next"], [
+            dict(who="独立査読者", resume="現行版の独立査読を完了"),
+            dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
+            dict(who="検査担当", do="Windows で検査を再実行", resume="検査に成功"),
+        ])
+
+        for partial in (
+            dict(checks=[dict(name="design", state="passed", ci=dict(state="passed"))]),
+            dict(checks=[dict(suite="design", state="passed", ci=dict(state="passed"))]),
+            dict(checks=[dict(state="passed", ci=dict(state="passed"))], checks_complete=False),
+            dict(checks=[dict(state="passed", ci=dict(state="passed"))], missing_checks=["regression"]),
+            dict(checks=[dict(suite="design", state="passed", ci=dict(state="passed"))],
+                 required_checks=["design", "regression"]),
+        ):
+            with self.subTest(partial=partial):
+                self.setUp()
+                self.record.update(
+                    ready=False,
+                    review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+                    **partial,
+                )
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertIn(dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認"), row["next"])
+                self.assertIn(dict(who="独立査読者", resume="現行版の独立査読を完了"), row["next"])
+
+        self.setUp()
+        self.snapshot["pulls"][0]["draft"] = True
+        self.record.update(
+            draft=True,
+            ready=False,
+            next=[dict(who="作成側", do="下書きを確認", resume="Draftを解除し再照合")],
+        )
+        row = self.result()["pulls"][0]
+        self.assertFalse(row["ready"])
+        self.assertEqual(row["next"], [dict(who="作成側", do="下書きを確認", resume="Draftを解除し再照合")])
+
+    def test_check_state_ci_state_partial_failure_and_tree_format(self):
+        for ci_state in ("passed", "not_in_workflow", "not_triggered", "wrong_environment"):
+            with self.subTest(allowed_ci_state=ci_state):
+                self.setUp()
+                self.record.update(checks=[dict(state="passed", ci=dict(state=ci_state))])
+                row = self.result()["pulls"][0]
+                self.assertTrue(row["ready"])
+                self.assertNotIn("検査担当", str(row["next"]))
+
+        for label, updates in (
+            ("row_failed_ci_passed", dict(checks=[dict(state="failed", ci=dict(state="passed"))])),
+            ("row_passed_ci_failed", dict(checks=[dict(state="passed", ci=dict(state="failed"))])),
+            ("one_of_two_failed", dict(checks=[
+                dict(name="design", state="passed", ci=dict(state="passed")),
+                dict(name="regression", state="failed", ci=dict(state="failed")),
+            ])),
+            ("tree_39", dict(tree="c" * 39)),
+            ("tree_41", dict(tree="c" * 41)),
+            ("tree_upper", dict(tree="C" * 40)),
+        ):
+            with self.subTest(case=label):
+                self.setUp()
+                self.record.update(ready=False, **updates)
+                row = self.result()["pulls"][0]
+                self.assertFalse(row["ready"])
+                self.assertEqual(row["next"], [dict(who="検査担当", resume="現行の基準・対象・予定ツリーで独立検査の判定を確認")])
+
 
 if __name__ == "__main__":
     unittest.main()

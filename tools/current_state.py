@@ -31,7 +31,8 @@ PASSING = {"passed", "not_in_workflow", "not_triggered", "wrong_environment"}
 
 def cell(value):
     text = " ".join(str(value).split()) if value not in (None, "", "未確認") else UNKNOWN
-    return text.replace("\\", "\\\\").replace("&", "&amp;").replace("<", "&lt;").replace("|", "\\|").replace("@", "&#64;")
+    text = text.replace("\\", "\\\\").replace("&", "&amp;").replace("<", "&lt;").replace("@", "&#64;")
+    return re.sub(r"([|_*`\[\]~])", r"\\\1", text)
 
 
 def moment(ms):
@@ -50,7 +51,7 @@ def ready(row, complete):
 
 
 def format_waits(items):
-    by_key = {}
+    order, actions = [], {}
     for w in items or ():
         if not isinstance(w, dict):
             continue
@@ -60,10 +61,16 @@ def format_waits(items):
         if action == resume:
             action = None
         key = (who, resume)
-        if key not in by_key or (action and by_key[key] is None):
-            by_key[key] = action
+        if key not in actions:
+            order.append(key)
+            actions[key] = []
+        if action is None:
+            if not actions[key]:
+                actions[key].append(None)
+        elif action not in actions[key]:
+            actions[key] = [a for a in actions[key] if a is not None] + [action]
     return [f"{who}: {action}（{resume}）" if action else f"{who}: {resume}"
-            for (who, resume), action in by_key.items()]
+            for key in order for who, resume in (key,) for action in actions[key]]
 
 
 def line(row, complete):

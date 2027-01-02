@@ -72,37 +72,54 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
   let detail = false, revoked = false, run, changed = false, last;
   let observed, timer;
   const trip = tripFor === undefined ? null : root.querySelector("#trip");
-  let comparing = false;
+  let comparing = false, tripExpiry;
+  const page = container.ownerDocument ?? document;
+  function resumeTrip() {
+    if (dialog.open && observed && !revoked) showTrip();
+  }
+  if (trip) {
+    page.addEventListener?.("visibilitychange", resumeTrip);
+    page.defaultView?.addEventListener("pageshow", resumeTrip);
+  }
   function showTrip() {
-    if (!trip) return Infinity;
+    if (!trip) return;
+    clearTimeout(tripExpiry);
     trip.hidden = false;
     const snapshot = observed;
     const display = text => {
       if (snapshot === observed && trip.textContent !== text) trip.textContent = text;
     };
+    if (page.hidden) {
+      display("実行と版を確認できません");
+      return;
+    }
     if (changed) {
       display("実行が切り替わったため照合を保留しています");
-      return Infinity;
+      return;
     }
     let message = "実行と版を確認できません";
-    if (comparing) { display(message); return Infinity; }
+    if (comparing) { display(message); return; }
     comparing = true;
     try {
-      if (typeof run !== "string" || !run.trim() || !validStamp()) return Infinity;
+      if (typeof run !== "string" || !run.trim() || !validStamp()) return;
       const binding = Object.freeze({...key,runId:run,updatedAt:observed.updatedAt});
-      const result = tripFor(binding);
-      if (result instanceof Promise) { result.catch(() => {}); return Infinity; }
+      const result = tripFor(binding, "before_departure");
+      if (typeof result?.then === "function") { Promise.resolve(result).catch(() => {}); return; }
       const {checkedAt,expiresAt,outcome,revisionChecked} = result;
       const now = Date.now();
       if (!Object.keys(binding).every(k => result[k] === binding[k]) || revisionChecked !== true ||
           !Number.isSafeInteger(checkedAt) || !Number.isSafeInteger(expiresAt) ||
           checkedAt < observed.stamp || checkedAt > now || now >= expiresAt ||
-          now - checkedAt > staleSeconds * 1000) return Infinity;
-      if (outcome === "same") message = "選択中の実行と版は元画面と同じです";
-      else if (outcome === "changed") message = "実行または版が変わりました";
-      return Math.min(expiresAt - now, checkedAt + staleSeconds * 1000 + 1 - now);
+          now - checkedAt > staleSeconds * 1000) return;
+      if (outcome === "same") message = "選択中の実行と版は離れる前の元画面と同じです";
+      else if (outcome === "changed") message = "離れる前の元画面から実行または版が変わりました";
+      // Expiry invalidates this result only. Never poll a short-lived host record.
+      if (snapshot === observed && dialog.open) {
+        const delay = Math.min(expiresAt - now, checkedAt + staleSeconds * 1000 + 1 - now);
+        tripExpiry = setTimeout(() => display("実行と版を確認できません"), delay);
+      }
     } catch {
-      return Infinity;
+      return;
     } finally {
       comparing = false;
       display(message);
@@ -200,11 +217,13 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
   };
   root.querySelector("nav button").onclick = () => {
     clearTimeout(timer);
+    clearTimeout(tripExpiry);
     dialog.close();
   };
   dialog.onclose = () => {
     if (dialog.open) return;
     clearTimeout(timer);
+    clearTimeout(tripExpiry);
     choose(false);
   };
   function choose(open, focus = false) {
@@ -249,9 +268,14 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
   };
   function revoke() {
     revoked = true;
+    if (trip) {
+      page.removeEventListener?.("visibilitychange", resumeTrip);
+      page.defaultView?.removeEventListener("pageshow", resumeTrip);
+    }
     unwatch?.();
     setReply(null);
     clearTimeout(timer);
+    clearTimeout(tripExpiry);
     observed = undefined;
     if (trip) { trip.hidden = true; trip.textContent = ""; }
     content.replaceChildren();
@@ -262,6 +286,7 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
   function update(shells, live, temporary = false) {
     if (revoked) return;
     clearTimeout(timer);
+    clearTimeout(tripExpiry);
     observed = undefined;
     launch.hidden = false;
     if (!live || !shells.some(s => matchesTarget(key, s))) {
@@ -298,6 +323,7 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
   }
   function refresh(rebind = false) {
     clearTimeout(timer);
+    clearTimeout(tripExpiry);
     if (!observed || revoked) return;
     // A question can change independently of the shell cursor. Recheck on entry
     // and expiry, but never dispatch a stale click to a replacement question.
@@ -318,7 +344,8 @@ export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) 
     const untilValid = editor && observed.stamp > Date.parse(board.now)
       ? observed.stamp - Date.parse(board.now) : Infinity;
     const snapshot = observed;
-    const wake = Math.min(warning,expiry,untilValid,showTrip());
+    showTrip();
+    const wake = Math.min(warning,expiry,untilValid);
     if (snapshot !== observed) return;
     if (dialog.open && Number.isFinite(wake))
       timer = setTimeout(() => { if (dialog.open) refresh(true); }, Math.min(wake,2147483647));

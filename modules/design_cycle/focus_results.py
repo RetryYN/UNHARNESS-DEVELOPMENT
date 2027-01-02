@@ -36,50 +36,15 @@ def seal(pack, test, key):
     return hmac.digest(key, raw.encode(), "sha256").hex()
 
 
-def assignments(items, target, packs, key):
-    """Only tests with a fixed expectation can be observed. An undecided one goes back to the requirement."""
+def _all_assignments(items, target, packs, key):
     require(text(target), "results: expected a target")
     return [dict(id=t["id"], target=target, definition=seal(packs[item["id"]], t, key), tag=t["tag"],
                  action=t["action"], observe=t["observe"]) for item in items for t in item["focus"] if t["expect"]]
 
 
-def sound(row, task):
-    """A row about a current test repeats its assignment and reports one possible stage."""
-    fields = row.keys()
-    routed = (fields == ROW | {"return_to"} and row.get("match") is False
-              and row["return_to"] in ("implementation", "design", "observe", "unknown"))
-    return ((fields == ROW or routed) and task.items() <= row.items() and text(row["run"])
-            and (row["state"] == "running" and row["observed"] is None and row["match"] is None
-                 or row["state"] == "observed" and isinstance(row["observed"], str) and row["observed"].strip()
-                 and not re.search(r"[\ud800-\udfff]", row["observed"])
-                 and type(row["match"]) in (bool, type(None)))
-            and (row["expect"] is None if row["match"] is None else text(row["expect"])))
-
-
-def status(rows):
-    """One run may report its start, its observation and the judgment. Anything else needs reconciliation."""
-    if not rows:
-        return "pending"
-    done = [row for row in rows if row["state"] == "observed"]
-    verdicts = {row["match"] for row in done} - {None}
-    if len({row["run"] for row in rows}) > 1 or len({row["observed"] for row in done}) > 1 or len(verdicts) > 1:
-        return "held"
-    routes = {row["return_to"] for row in done if row.get("return_to") and row["return_to"] != "unknown"}
-    if len(routes) > 1:
-        return "held"
-    if not done:
-        return "running"
-    return {True: "matched", False: "mismatch"}[verdicts.pop()] if verdicts else "observed"
-
-
-def settle(items, rows, target, packs, key):
-    """Set execution of every proposed test, carry open ones to the next step and count what was not used.
-
-    Only a row that names another target or another definition is left out. Every other defect refuses the input,
-    because the row may be the one that contradicts the rest.
-    """
+def _collect_rows(items, rows, target, task_list):
     require(isinstance(rows, list), "results: expected rows")
-    tasks = {task["definition"]: task for task in assignments(items, target, packs, key)}
+    tasks = {task["definition"]: task for task in task_list}
     expect = {t["id"]: t["expect"] for item in items for t in item["focus"]}
     found, ignored = {}, {}
     for n, row in enumerate(rows, 1):
@@ -102,6 +67,74 @@ def settle(items, rows, target, packs, key):
             found.setdefault(row["id"], []).append(row)
         if reason:
             ignored.setdefault(reason, set()).add(content)  # A resent row is the same row.
+    return found, ignored
+
+
+def assignments(items, target, packs, key, *, rows=None):
+    """Only tests with a fixed expectation can be observed. An undecided one goes back to the requirement."""
+    task_list = _all_assignments(items, target, packs, key)
+    if rows is None:
+        return task_list
+    found, _ = _collect_rows(items, rows, target, task_list)
+    return [task for task in task_list if status(found.get(task["id"], [])) == "pending"]
+
+
+def sound(row, task):
+    """A row about a current test repeats its assignment and reports one possible stage."""
+    fields = row.keys()
+    routed = (fields == ROW | {"return_to"} and row.get("match") is False
+              and row["return_to"] in ("implementation", "design", "observe", "unknown"))
+    return ((fields == ROW or routed) and task.items() <= row.items() and text(row["run"])
+            and (row["state"] == "running" and row["observed"] is None and row["match"] is None
+                 or row["state"] == "observed" and isinstance(row["observed"], str) and row["observed"].strip()
+                 and not re.search(r"[\ud800-\udfff]", row["observed"])
+                 and type(row["match"]) in (bool, type(None)))
+            and (row["expect"] is None if row["match"] is None else text(row["expect"])))
+
+
+def hold_details(rows):
+    """Return sorted hold reasons and conflicting values for contradictory rows."""
+    done = [row for row in rows if row["state"] == "observed"]
+    runs = sorted({row["run"] for row in rows})
+    observed = sorted({row["observed"] for row in done})
+    verdicts = sorted({row["match"] for row in done} - {None})
+    routes = sorted({row["return_to"] for row in done if row.get("return_to") and row["return_to"] != "unknown"})
+    reasons, conflicts = [], {}
+    for condition, reason, key, values in (
+        (len(runs) > 1, "conflicting-runs", "runs", runs),
+        (len(observed) > 1, "conflicting-observations", "observed", observed),
+        (len(verdicts) > 1, "conflicting-verdicts", "verdicts", verdicts),
+        (len(routes) > 1, "conflicting-return-to", "return_to", routes),
+    ):
+        if condition:
+            reasons.append(reason)
+            conflicts[key] = values
+    return sorted(reasons), conflicts
+
+
+def status(rows):
+    """One run may report its start, its observation and the judgment. Anything else needs reconciliation."""
+    if not rows:
+        return "pending"
+    reasons, _ = hold_details(rows)
+    if reasons:
+        return "held"
+    done = [row for row in rows if row["state"] == "observed"]
+    if not done:
+        return "running"
+    verdicts = {row["match"] for row in done} - {None}
+    return {True: "matched", False: "mismatch"}[verdicts.pop()] if verdicts else "observed"
+
+
+def settle(items, rows, target, packs, key):
+    """Set execution of every proposed test, carry open ones to the next step and count what was not used.
+
+    Only a row that names another target or another definition is left out. Every other defect refuses the input,
+    because the row may be the one that contradicts the rest.
+    """
+    require(isinstance(rows, list), "results: expected rows")
+    task_list = assignments(items, target, packs, key)
+    found, ignored = _collect_rows(items, rows, target, task_list)
     for item in items:
         for t in item["focus"]:
             t["execution"] = status(found.get(t["id"], [])) if t["expect"] else "undecided"
@@ -114,6 +147,9 @@ def settle(items, rows, target, packs, key):
                                   if r.get("return_to", "unknown") != "unknown"), "unknown")
                     row = judgments[0]
                     entry.update(step=route, run=row["run"], observed=row["observed"], expect=t["expect"])
+                elif t["execution"] == "held":
+                    reasons, conflicts = hold_details(found[t["id"]])
+                    entry.update(hold_reasons=reasons, conflicts=conflicts, expect=t["expect"])
                 item["feedback"].append(entry)
         # A matched test leaves nothing to do, so its proposal is no longer carried either.
         done = tuple(t["id"] + " " for t in item["focus"] if t["execution"] == "matched")

@@ -394,7 +394,7 @@ class FocusResults(unittest.TestCase):
             done = command(*bound, "--observations", path)
             self.assertEqual(done.returncode, 1)
             self.assertIn("使わなかった結果 other-target 1件", done.stdout)
-            for args in ([*bound, "--assign", "--observations", path], [*bound, "--assign", "--json"],
+            for args in ([*bound, "--assign", "--json"],
                          [*bound, "--assign", "--html", new], bound, bound[:4], bound[:2] + bound[4:],
                          [*bound[:4], "--assign"], [*bound[:2], *bound[4:], "--observations", path]):
                 done = command(*args)
@@ -504,7 +504,7 @@ console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
                         probe={"status": "unverified", "limits": "隔離試験は未実施です。", "observed": {}})
             for t in item["focus"]:
                 self.assertEqual(list(t), ["id", "tag", "status", "action", "expect", "observe", "back", "execution"])
-                self.assertEqual(t["execution"], "pending")
+                self.assertEqual(t["execution"], "pending" if t["expect"] else "undecided")
                 if t["back"] != "observe":
                     reason = "事例からの追加観点" if t["expect"] else "期待未決"
                     item["feedback"].append(dict(step=t["back"], reason=t["id"] + " " + reason, action=t["action"]))
@@ -525,6 +525,79 @@ console.log(JSON.stringify(all(box).filter(n=>n.tag==='details').map(text)))
         self.assertEqual((done.returncode, done.stderr, len(done.stdout.splitlines())), (0, "", 7))
         self.assertEqual(done.stdout.splitlines()[-1],
                          "この判定は選択したモデルの範囲です。重点試験案、製品の受入、配備は未実施です。")
+
+    def test_proposal_only_distinguishes_undecided_from_pending(self):
+        self.assertTrue(any(t["execution"] == "undecided" and not t["expect"] for t in self.item["focus"]))
+        self.assertTrue(any(t["execution"] == "pending" and t["expect"] for t in self.item["focus"]))
+        self.assertTrue(all(t["execution"] == ("pending" if t["expect"] else "undecided")
+                            for t in self.item["focus"]))
+
+    def test_held_feedback_carries_sorted_reasons_conflicts_and_expect(self):
+        cases = [
+            ("runs", [self.row(state="running", run="run-2"), self.row(state="running", run="run-1")],
+             ["conflicting-runs"], {"runs": ["run-1", "run-2"]}),
+            ("observations", [self.row(observed="B"), self.row(observed="A")],
+             ["conflicting-observations"], {"observed": ["A", "B"]}),
+            ("verdicts", [self.row(match=True), self.row(match=False)],
+             ["conflicting-verdicts"], {"verdicts": [False, True]}),
+            ("return-to", [self.row(match=False, return_to="implementation"),
+                           self.row(match=False, return_to="design")],
+             ["conflicting-return-to"], {"return_to": ["design", "implementation"]}),
+            ("combined", [self.row(run="run-2", observed="B", match=False, return_to="observe"),
+                          self.row(run="run-1", observed="A", match=True),
+                          self.row(run="run-2", observed="B", match=False, return_to="design")],
+             ["conflicting-observations", "conflicting-return-to", "conflicting-runs", "conflicting-verdicts"],
+             {"runs": ["run-1", "run-2"], "observed": ["A", "B"], "verdicts": [False, True],
+              "return_to": ["design", "observe"]}),
+        ]
+        expected_expect = self.item["focus"][0]["expect"]
+        for name, rows, expected_reasons, expected_conflicts in cases:
+            with self.subTest(name):
+                for order in (rows, rows[::-1]):
+                    item = self.settle(*order)
+                    self.assertEqual((item["focus"][0]["execution"], item["state"]), ("held", "incomplete"))
+                    entry, = [r for r in item["feedback"] if r["reason"] == self.tasks[0]["id"] + " held"]
+                    self.assertEqual(entry["step"], "observe")
+                    self.assertEqual(entry["hold_reasons"], expected_reasons)
+                    self.assertEqual(entry["conflicts"], expected_conflicts)
+                    self.assertEqual(entry["expect"], expected_expect)
+        # summary() still works with held feedback entries.
+        item = self.settle(self.row(match=False, return_to="design"),
+                           self.row(match=False, return_to="implementation"))
+        with mock.patch("sys.stdout"):
+            cycle.summary({"items": [item], "errors": {}, "ignored": {}})
+
+    def test_assignments_with_rows_reissues_only_pending_without_leaking_answers(self):
+        # Cover running, observed, matched, mismatch, held, changed-expectation, other-target, other-test.
+        self.assertGreaterEqual(len(self.tasks), 4)
+        rows = [
+            self.row(0, state="running"),
+            self.row(1, state="observed"),
+            self.row(2, match=True),
+            self.row(3, match=False, return_to="design"),
+        ]
+        remaining = focus_results.assignments(self.items, TARGET, self.packs, KEY, rows=rows)
+        self.assertEqual(remaining, [])
+        # Keep index 3 pending; index 0 running, index 1 held, index 2 changed-expectation (still observed).
+        rows_partial = [
+            self.row(0, state="running"),
+            self.row(1, match=False, return_to="design"),
+            self.row(1, match=False, return_to="implementation"),
+            self.row(2, match=True, expect="以前の期待"),
+            self.row(3, match=True, target="b" * 40),  # other-target: ignored -> index 3 remains pending
+            dict(target=TARGET, definition="0" * 64),  # other-test: ignored
+        ]
+        remaining = focus_results.assignments(self.items, TARGET, self.packs, KEY, rows=rows_partial)
+        self.assertEqual([t["id"] for t in remaining], [self.tasks[3]["id"]])
+        self.assertEqual(remaining[0].keys(), {"id", "target", "definition", "tag", "action", "observe"})
+        for forbidden in ("expect", "return_to", "back", "observed", "match"):
+            self.assertNotIn(forbidden, remaining[0])
+        # Malformed row is refused with row number.
+        with self.assertRaisesRegex(ValueError, "results: malformed row 2$"):
+            focus_results.assignments(self.items, TARGET, self.packs, KEY,
+                                      rows=[self.row(0, state="running"), self.row(1, run="")])
+        with self.assertRaisesRegex(ValueError, "results: expected rows"):
+            focus_results.assignments(self.items, TARGET, self.packs, KEY, rows={})
 
 
 class Command(unittest.TestCase):
@@ -619,6 +692,93 @@ class Command(unittest.TestCase):
             self.assertEqual((done.returncode, item["state"]), (2, "incomplete"))
             self.assertEqual({t["execution"] for t in item["focus"]}, {"undecided"})
             self.assertIn("spec", [row["step"] for row in item["feedback"]])
+
+    def test_lifecycle_restart_reissue_conflict_and_version_change(self):
+        with TemporaryDirectory() as tmp:
+            key = key_file(tmp)
+            obs = Path(tmp) / "observations.json"
+            view = Path(tmp) / "report.html"
+            # 1. Proposal-only distinguishes undecided from pending (--json and --html).
+            proposal = command("--input", TEMPLATE, "--json", "--html", view)
+            self.assertEqual(proposal.returncode, 0, proposal.stderr)
+            proposed_item, = json.loads(proposal.stdout)["items"]
+            self.assertTrue(all(t["execution"] == ("pending" if t["expect"] else "undecided")
+                                for t in proposed_item["focus"]))
+            self.assertIn('"execution": "undecided"', view.read_text(encoding="utf-8"))
+            expect = {t["id"]: t["expect"] for t in proposed_item["focus"] if t["expect"]}
+
+            # 2. Initial --assign issues all decided tasks without leaking answers.
+            v1 = ["--input", TEMPLATE, "--target", "v1-commit", "--key", key]
+            first_assign = command(*v1, "--assign")
+            self.assertEqual(first_assign.returncode, 0, first_assign.stderr)
+            tasks = json.loads(first_assign.stdout)
+            self.assertEqual([t["id"] for t in tasks], list(expect))
+            for task in tasks:
+                self.assertEqual(task.keys(), {"id", "target", "definition", "tag", "action", "observe"})
+                self.assertNotIn(expect[task["id"]], json.dumps(task, ensure_ascii=False))
+
+            # 3. Restart during running: --assign --observations does not reissue running tasks.
+            running0 = dict(tasks[0], run="r1", state="running", observed=None, match=None, expect=None)
+            obs.write_text(json.dumps([running0]), encoding="utf-8")
+            reissued = command(*v1, "--assign", "--observations", obs)
+            self.assertEqual(reissued.returncode, 0, reissued.stderr)
+            self.assertEqual([t["id"] for t in json.loads(reissued.stdout)], [t["id"] for t in tasks[1:]])
+
+            # 4. Resent matched row counts once and stays excluded from reissue.
+            matched0 = dict(tasks[0], run="r1", state="observed", observed="ok", match=True, expect=expect[tasks[0]["id"]])
+            obs.write_text(json.dumps([running0, matched0, matched0]), encoding="utf-8")
+            reissued = command(*v1, "--assign", "--observations", obs)
+            self.assertEqual(reissued.returncode, 0, reissued.stderr)
+            self.assertEqual([t["id"] for t in json.loads(reissued.stdout)], [t["id"] for t in tasks[1:]])
+
+            # 5. Partial failure (malformed row) refuses both --assign --observations and --observations.
+            obs.write_text(json.dumps([matched0, dict(tasks[1], run="", state="running", observed=None, match=None, expect=None)]),
+                           encoding="utf-8")
+            for extra in (["--assign", "--observations", obs], ["--observations", obs, "--json"]):
+                failed = command(*v1, *extra)
+                self.assertEqual((failed.returncode, failed.stdout), (2, ""))
+                self.assertIn("results: malformed row 2", failed.stderr)
+
+            # 6. Conflicting return_to becomes held with hold_reasons & conflicts and is not reissued.
+            mm1_a = dict(tasks[1], run="r2", state="observed", observed="ng", match=False,
+                         expect=expect[tasks[1]["id"]], return_to="design")
+            mm1_b = mm1_a | {"return_to": "implementation"}
+            obs.write_text(json.dumps([matched0, mm1_a, mm1_b]), encoding="utf-8")
+            held_report = command(*v1, "--observations", obs, "--json")
+            self.assertEqual(held_report.returncode, 2, held_report.stderr)
+            held_item, = json.loads(held_report.stdout)["items"]
+            held_entry, = [f for f in held_item["feedback"] if f["reason"] == tasks[1]["id"] + " held"]
+            self.assertEqual(held_entry["hold_reasons"], ["conflicting-return-to"])
+            self.assertEqual(held_entry["conflicts"], {"return_to": ["design", "implementation"]})
+            self.assertEqual(held_entry["expect"], expect[tasks[1]["id"]])
+            reissued = command(*v1, "--assign", "--observations", obs)
+            self.assertEqual([t["id"] for t in json.loads(reissued.stdout)], [t["id"] for t in tasks[2:]])
+
+            # 7. Target version change: old rows are other-target, all tasks are issued for v2.
+            v2 = ["--input", TEMPLATE, "--target", "v2-commit", "--key", key]
+            v2_assign = command(*v2, "--assign", "--observations", obs)
+            self.assertEqual(v2_assign.returncode, 0, v2_assign.stderr)
+            v2_tasks = json.loads(v2_assign.stdout)
+            self.assertEqual([t["id"] for t in v2_tasks], list(expect))
+            v2_settle = command(*v2, "--observations", obs, "--json")
+            v2_report = json.loads(v2_settle.stdout)
+            self.assertEqual(v2_report["ignored"], {"other-target": 3})
+            self.assertEqual({t["execution"] for t in v2_report["items"][0]["focus"]}, {"pending", "undecided"})
+
+            # 8. All decided matched -> empty reissue []; pending never counts as pass.
+            cms_v1 = ["--pack", "cms", "--target", "v1-commit", "--key", key]
+            cms_tasks = json.loads(command(*cms_v1, "--assign").stdout)
+            cms_expect = {t["id"]: t["expect"] for t in json.loads(command("--pack", "cms", "--json").stdout)["items"][0]["focus"]}
+            cms_rows = [dict(t, run="r", state="observed", observed="ok", match=True, expect=cms_expect[t["id"]])
+                        for t in cms_tasks]
+            obs.write_text(json.dumps(cms_rows[:-1]), encoding="utf-8")
+            partial = command(*cms_v1, "--observations", obs, "--json")
+            self.assertEqual((partial.returncode, json.loads(partial.stdout)["items"][0]["state"]), (2, "incomplete"))
+            obs.write_text(json.dumps(cms_rows), encoding="utf-8")
+            complete = command(*cms_v1, "--observations", obs, "--json")
+            self.assertEqual((complete.returncode, json.loads(complete.stdout)["items"][0]["state"]), (0, "checked"))
+            empty_reissue = command(*cms_v1, "--assign", "--observations", obs)
+            self.assertEqual((empty_reissue.returncode, json.loads(empty_reissue.stdout)), (0, []))
 
 
 if __name__ == "__main__":

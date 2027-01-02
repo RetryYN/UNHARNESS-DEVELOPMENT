@@ -135,7 +135,7 @@ def focus_tests(result, cfg):
         back = "spec" if not expect else "design" if status == "uncovered" else "observe"
         focus.append(dict(id=f"{result['id']}/v{result['revision']}/focus-{len(focus)+1:02d}",
                           tag=tag, status=status, action=action, expect=expect, observe=observe,
-                          back=back, execution="pending"))
+                          back=back, execution="pending" if expect else "undecided"))
     lookup = result["incident"]
     if lookup:
         rows = lookup["forward"] + lookup["reverse"]
@@ -334,8 +334,8 @@ def main():
     parser.add_argument("--json", action="store_true", help="including all derived inputs, expectations and results")
     parser.add_argument("--html", type=Path, help="create an offline report at a new path")
     args = parser.parse_args()
-    if args.assign and (args.observations or args.json or args.html):
-        parser.error("--assign prints only assignments. Run --observations, --json or --html separately")
+    if args.assign and (args.json or args.html):
+        parser.error("--assign prints only assignments. Run --json or --html separately")
     focused = bool(args.assign or args.observations)
     if any((value is not None) != focused for value in (args.target, args.key)):
         parser.error("--assign and --observations need --target and --key, which have no other use")
@@ -347,7 +347,8 @@ def main():
         try:
             key = focus_results.read_key(args.key)
             if args.assign:
-                tasks = focus_results.assignments(rows["items"], args.target, packs, key)
+                supplied = read(args.observations) if args.observations is not None else None
+                tasks = focus_results.assignments(rows["items"], args.target, packs, key, rows=supplied)
                 print(json.dumps(tasks, ensure_ascii=False))
                 report_errors(rows)
                 return 2 if rows["errors"] else 0

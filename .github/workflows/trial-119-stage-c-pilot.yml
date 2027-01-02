@@ -1,0 +1,75 @@
+name: trial-119 stage C pilot (do not merge)
+on:
+  pull_request:
+    types: [opened]
+    branches: [main]
+    paths:
+      - '.github/workflows/trial-119-stage-c-pilot.yml'
+
+permissions: {}
+
+jobs:
+  stage-c:
+    # The commit in the title only prevents an accidental run of another commit. It proves no approval.
+    if: >-
+      github.repository == 'RetryYN/UNHARNESS-DEVELOPMENT' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main' &&
+      github.head_ref == 'trial-119-stage-c-pilot' &&
+      contains(github.event.pull_request.title, github.event.pull_request.head.sha) &&
+      github.event.pull_request.draft == true &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 60 # The steps: 2 + 4 + 50 + 3.
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - pilot-t3-1-1-orcad-main
+    env:
+      JOB: ${{ matrix.job }}
+    steps:
+      # Anonymous fetch of the reviewed commit: no token is used or stored.
+      - name: Fetch and compare the scripts
+        id: compare
+        timeout-minutes: 2
+        shell: bash
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          fail() { echo "STAGE-C $JOB all 不合格 $1"; exit 1; }
+          { git init -q . && git config core.autocrlf false && git fetch -q --depth 1 "$SOURCE" "$SHA" && git checkout -q --detach FETCH_HEAD; } 2>/dev/null || fail fetch-failed
+          sha256sum --check --status 2>/dev/null <<'END' || fail hash-mismatch
+          13cb4cbaf71e9bf9e9292e6cc80f5ac939604d747698d3c4921e42c77dc1121a *experiments/trial119-stage-c/stage-c.mjs
+          ec6d38287e859ed9339bb92c27459ef88b09be40d4549741c7868e043cb041e5 *experiments/trial119-stage-c/stage-a.mjs
+          efbe140d733d5287ddd0d0abadff298fb0a4d0a12ee5c7483569443170a61be1 *experiments/trial119-stage-c/probe.mjs
+          0f0d3f3c9f8df5bc86d06ebed74c8d9e941598fa4b61bd0fd5fd7ae9a2892995 *experiments/trial119-stage-c/inside.mjs
+          306d016e5877a96e26f0caaa5097fc7e47eb9757452ea41ba0e63af93908d794 *experiments/trial119-stage-c/stand-in.mjs
+          33a035ae3da9c037d9f629b19dae99d5b6eb23e789b4b63b923614fc3164b5e2 *experiments/trial119-stage-c/details.mjs
+          6f257d97dbcd4b1ad5fc4b1ef29a492cd3fb78fa6c2070721affe6564f8b1f68 *experiments/trial119-stage-c/received.mjs
+          7b319dd4b0ae656bd611380c3a4eb2ee3f67dced330d3a4e5e9013e4479370c6 *experiments/trial119-stage-c/rules.mjs
+          609813952bc12c803c9dfc56520a526fc7cd350c38f968a9c59706f9bffaaef2 *experiments/trial119-stage-c/rules.json
+          daf8fcdb671bd0691b885b4594b5140022943e4455a287f9059744420454a9a8 *experiments/trial119-stage-c/plan.md
+          055dfc8f0c2b365add5351658a7e564e9cde602805054a22267d6fd87975f3da *experiments/trial119-stage-c/known.mjs
+          81c10ac2a002fa8d836ba5a29c0df9ed3ed351969616b684ff2e054447452d99 *experiments/trial119-stage-c/journal.mjs
+          d944fa7f60099a6aaae95442e275a948473930e376e5457d6b3d2cfe63dc25ab *experiments/trial119-stage-c/meter.cs
+          dd8a216a2455f17c8ec6f03f11780555ebf103e1cd97555ef09e22c578c12b61 *experiments/trial119-stage-c/measure.mjs
+          e357232b183fcd2a3aa890d57f3eedf4b8a2a805d3a202387692ac46442c7277 *experiments/trial119-stage-c/judge.mjs
+          END
+      # Removes two unused tools of the disposable machine. Whatever happens here, the free space is checked next.
+      - name: Make room
+        continue-on-error: true
+        timeout-minutes: 4
+        shell: cmd
+        run: node experiments/trial119-stage-c/stage-c.mjs --room %JOB%
+      - name: Measure
+        timeout-minutes: 50
+        shell: cmd
+        run: node experiments/trial119-stage-c/stage-c.mjs --measure %JOB%
+      # Runs in every case, also when the step above ran out of time.
+      - name: Clean up and report
+        if: always() && steps.compare.outcome == 'success'
+        timeout-minutes: 3
+        shell: cmd
+        run: node experiments/trial119-stage-c/stage-c.mjs --finish %JOB%

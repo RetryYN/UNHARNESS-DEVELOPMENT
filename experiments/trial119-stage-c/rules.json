@@ -1,0 +1,14 @@
+{
+  "planSha256": "daf8fcdb671bd0691b885b4594b5140022943e4455a287f9059744420454a9a8",
+  "plan": "Issue #119 experiment 2, stage C, version 7. Every number below is from that plan. A change needs a new version of both.",
+  "loads": { "single": { "parents": 1, "children": 1 }, "three": { "parents": 1, "children": 3 }, "nine": { "parents": 3, "children": 9 } },
+  "seconds": { "base": 30, "warm": 180, "idle": 180, "load": 300, "steadyAfter": 15, "steady": 150, "tail": 120, "left": 30 },
+  "child": { "seconds": 210, "textEveryMs": 250, "textLength": 80, "texts": 840, "blankEvery": 10, "toolEverySeconds": 15, "tools": 14, "toolSeconds": 5, "toolOutputs": 3, "toolOutputLength": 2048 },
+  "collection": { "lostPart": 0.05, "gapMs": 3000, "clockMs": 1000 },
+  "product": { "startSeconds": 60, "spreadSeconds": 45, "freeBytes": 1073741824, "diskBytes": 3221225472 },
+  "latenessMs": 250,
+  "unseen": { "most": 20, "apart": 10 },
+  "width": { "cores": 0.01, "unseen": 5 },
+  "judge": { "ratio": 1.2, "cores": 0.05, "bytes": 50000000, "pairs": 4, "leastPairs": 3, "idleLeastPairs": 9, "idleMayMiss": 1, "retakes": 1 },
+  "pilot": { "part": 0.05, "cpuSeconds": 0.1, "freeBytes": 2147483648, "diskBytes": 5368709120, "minutes": 55, "knownCpu": 12, "knownParts": 11, "partSeconds": 0.05, "knownBytes": 285000000 }
+}

@@ -29,7 +29,7 @@ python3 -B -m unittest discover -s experiments/diagnostic_models -p 'test_*.py'
 このディレクトリで次を実行します。
 
 ~~~sh
-python -B -c "from flow_evidence import rerun, reconcile; rows = rerun(); print({k: (v, rows[k]['origin'], rows[k]['unverified']) for k, v in reconcile(rows).items()})"
+python -B -c "import json; from flow_evidence import rerun, reconcile; rows = rerun(); print(json.dumps({k: (v, rows[k]['origin'], rows[k]['unverified']) for k, v in reconcile(rows).items()}))"
 ~~~
 
 各記録に対象、合成例の版、入力条件、旧資料の由来、機能ごとの観測を残します。AT-43 は全候補では両方の増強だけが廃棄ゼロ、単独案では未達です。AT-44 は欠測と矛盾を実際に与えた診断の回帰だけです。表の未実施範囲は残ります。

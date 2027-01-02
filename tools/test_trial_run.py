@@ -263,7 +263,7 @@ def change(tree, found):
         def slow_write(runs, sql, *values):
             if sql.startswith("INSERT"):
                 step("booking", values[0])
-            else:
+            if sql.startswith("UPDATE"):
                 step("result", next(row["id"] for row in runs.rows.values() if row["n"] == values[-1]))
             return write(runs, sql, *values)
         def slow_start(cmd, **options):
@@ -365,6 +365,18 @@ t.os.replace = damage"""):
             found = self.runs.run([self.job("full", ["say", "quota"]), self.job("other", ["say", "answer"], family="y"),
                                    self.job("same", ["say", "answer"])], 3)
         self.assertEqual([row["state"] for row in found.values()], ["quota", "answered", "held"])
+
+    def test_end_that_is_seen_during_a_booking_holds_its_family(self):
+        write = trial_run.Runs._write
+        def slow(runs, sql, *values):
+            if sql.startswith("INSERT") and values[0] == "same":
+                self.wait_for(lambda: list(self.at.glob("0001.*.json")))
+            return write(runs, sql, *values)
+        with mock.patch.object(trial_run.Runs, "_write", slow):
+            found = self.runs.run([self.job("full", ["say", "quota"]), self.job("same", ["say", "answer"]),
+                                   self.job("other", ["say", "answer"], family="y")], 2)
+        self.assertEqual([row["state"] for row in found.values()], ["quota", "held", "answered"])
+        self.assertEqual([found[id]["n"] for id in found], [1, None, 2])  # The booking was taken back.
 
     def test_unconfirmed_output_is_no_evidence_of_a_used_up_quota(self):
         with self.faulty("t.STOP = 0.3\nchange = lambda tree, found: (0, True) if tree.stopping else found"):

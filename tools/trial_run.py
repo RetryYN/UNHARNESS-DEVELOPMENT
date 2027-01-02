@@ -2,8 +2,7 @@
 
 Each CLI has a host: a process that starts it, keeps its time, stops it, judges its output and writes one result.
 The recorder books IDs, starts hosts and takes results. However late it is, no limit, stop or result changes.
-Example, states and fields: docs/governance/supervisor-trial.md. `trial_run.py RECORD.sqlite` lists what is not
-settled.
+Example, states and fields: docs/governance/supervisor-trial.md. `trial_run.py RECORD.sqlite` lists unconfirmed IDs.
 """
 from contextlib import closing, suppress
 import ctypes
@@ -183,13 +182,12 @@ def opened(record):
         db.execute("PRAGMA locking_mode=EXCLUSIVE")  # Kept until the connection is closed.
         db.execute("BEGIN EXCLUSIVE")
         tables = [r[0] for r in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")]
-        if tables != [SCHEMA, "CREATE TABLE sqlite_sequence(name,seq)"]:
-            raise sqlite3.DatabaseError("not a record of trial_run")
         # Rows are never deleted, and SQLite keeps the last number apart from them.
         numbers = {*db.execute("SELECT count(*) FROM runs UNION ALL SELECT coalesce(max(n), 0) FROM runs UNION ALL "
                                "SELECT coalesce(max(seq), 0) FROM sqlite_sequence")}
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or len(numbers) != 1:
-            raise sqlite3.DatabaseError("damaged record")
+        if (tables != [SCHEMA, "CREATE TABLE sqlite_sequence(name,seq)"] or len(numbers) != 1
+                or db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]):
+            raise sqlite3.DatabaseError("damaged, or not a record of trial_run")
         db.execute("COMMIT")
         db.row_factory = sqlite3.Row
         return db
@@ -199,7 +197,6 @@ def opened(record):
 
 
 def unsettled(record):
-    """IDs that were started and whose end is not confirmed."""
     with closing(opened(record)) as db:
         return [r[0] for r in db.execute("SELECT id FROM runs WHERE state IS NULL OR state='unsettled' ORDER BY n")]
 
@@ -233,11 +230,10 @@ class Runs:
         self.record, self.folder = Path(record).resolve(), os.path.abspath(folder)
         os.listdir(self.folder)  # Raises if no result could be written there.
         self.db = opened(record)
-        self.place, self.broken, self.calls = self._place(), None, queue.SimpleQueue()
-        self.active, self.batches = [], []
-        # What counts from now on. Without a state: its recorder died.
+        self.place, self.calls = self._place(), queue.SimpleQueue()
+        self.broken, self.active, self.batches = None, [], []
         self.rows = {row["id"]: dict(row) | dict(state=row["state"] or "unsettled")
-                     for row in self.db.execute("SELECT * FROM runs")}
+                     for row in self.db.execute("SELECT * FROM runs")}  # What counts from now on.
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
@@ -267,8 +263,7 @@ class Runs:
         return {job.id: batch.found[job.id] for job in jobs}
 
     def _place(self):
-        found = os.stat(self.record)
-        return found.st_ino, found.st_size
+        return os.stat(self.record).st_ino, os.stat(self.record).st_size
 
     def _write(self, sql, *values):
         """After a failure nothing else starts."""
@@ -292,7 +287,6 @@ class Runs:
                     call()
                 for run in list(self.active):
                     self._receive(run)
-                # One start at most: what has ended in the meantime is received before the next one.
                 started = any(self._next(batch) for batch in list(self.batches))
         finally:
             for run in self.active:
@@ -303,14 +297,19 @@ class Runs:
                 run.host.kill()
             self.db.close()
 
+    def _ending(self, family):
+        """True if the end of one of its CLIs was seen and is not recorded yet."""
+        return any(os.path.exists(run.result + end) for run in self.active if run.job.family == family
+                   for end in (".tmp", ""))
+
     def _next(self, batch):
-        """True if it has started a job."""
+        """Start one job at most, and tell if so: what has ended by then is received before the next start."""
         for job in list(batch.waiting):
-            row, family = self.rows.get(job.id), [run for run in self.active if run.job.family == job.family]
+            row = self.rows.get(job.id)
             if row and row["state"]:
                 batch.found[job.id] = dict(row)
-            elif row or any(os.path.exists(run.result + end) for run in family for end in (".tmp", "")):
-                continue  # It is running, or the end of another CLI of its family was seen and is not judged yet.
+            elif row or self._ending(job.family):
+                continue  # It is running, or it may have to be held.
             elif self.broken or any((r["family"], r["state"]) == (job.family, "quota") for r in self.rows.values()):
                 batch.found[job.id] = BLANK | dict(
                     id=job.id, family=job.family, state="held", error=self.broken or "quota")
@@ -326,13 +325,15 @@ class Runs:
         return False
 
     def _start(self, batch, job):
-        """If it cannot be booked, the record is broken: the job still waits and is held next."""
         row = BLANK | dict(id=job.id, family=job.family, started=time.time())
         with suppress(Exception):
+            self._write("BEGIN IMMEDIATE")
             row["n"] = self._write("INSERT INTO runs(id, family, started) VALUES(?,?,?)",
                                    row["id"], row["family"], row["started"])
-        if self.broken:
-            return
+            ending = self._ending(job.family)  # Booking may have taken long.
+            self._write("ROLLBACK" if ending else "COMMIT")
+        if self.broken or ending:
+            return  # The job still waits.
         self.rows[job.id] = row  # On disk before the process exists. A crash from here on leaves the ID unsettled.
         batch.waiting.remove(job)
         path = f"{self.folder}/{row['n']:04}."

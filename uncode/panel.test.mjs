@@ -169,7 +169,7 @@ test("scope survives reordering and never falls back to another shell", () => {
   assert.equal(project(key, [row,row]), null);
 });
 
-function asking(t, patch) {
+function asking(t, patch, tripFor) {
   t.mock.timers.enable({apis:["Date","setTimeout"], now:Date.parse(row.updatedAt)});
   const grant = {...key, runId:"secret", contract:"local", actor:"owner", owner:"owner", device:"one",
     generation:1, authorized:true, expiresAt:Date.now()+60000, open:true, kind:"user_input",
@@ -181,7 +181,7 @@ function asking(t, patch) {
       const {environmentId, input:{threadId,requestId,commandId}} = command;
       return {environmentId,threadId,requestId,commandId,accepted:true};
     }});
-  const f = fixture(t,{replies});
+  const f = fixture(t,{replies,tripFor});
   f.panel.update([row],true);
   f.elements["#launch"].onclick();
   f.select();
@@ -253,4 +253,51 @@ test("a question that is blank or not text is refused by both sides and leaves t
     // Only the question may carry outer spaces. The names of the work stay strict.
     assert.throws(() => board({title:typeof blank === "string" ? blank+" x" : blank}),/title: expected text/);
   }
+});
+
+test("only a fresh host comparison of this run and revision can attest a return", t => {
+  const now = Date.parse(row.updatedAt);
+  t.mock.timers.enable({apis:["Date","setTimeout"], now});
+  let override = {}, reads = 0;
+  const {panel,elements,content} = fixture(t,{tripFor:b => {
+    reads++;
+    if (override === null) throw Error("private");
+    return {...b,checkedAt:now,expiresAt:now+100,revisionChecked:true,outcome:"same",...override};
+  }});
+  panel.update([row],true);
+  elements["#launch"].onclick();
+  const trip = elements["#trip"];
+  assert.equal(trip.textContent,"実行と版は同じです");
+  assert.doesNotMatch(content.innerHTML,/secret/);
+  t.mock.timers.tick(100);
+  assert.equal(trip.textContent,"実行と版を確認できません");
+  for (const bad of [null,{runId:"other"},{projectId:"other"},{environmentId:"other"},{threadId:"other"},
+    {updatedAt:"old"},{revisionChecked:1},{checkedAt:now+101},{checkedAt:now-60001},{expiresAt:"later"},{outcome:true}]) {
+    override = bad && {expiresAt:now+200,...bad};
+    panel.update([row],true);
+    assert.equal(trip.textContent,"実行と版を確認できません");
+  }
+  override = {outcome:"changed",expiresAt:now+200};
+  panel.update([row],true);
+  assert.equal(trip.textContent,"実行または版が変わりました");
+  const before = reads;
+  panel.update([],false);
+  assert.equal(trip.textContent,"");
+  panel.update([{...row,projectId:"other"}],true);
+  assert.equal(reads,before);
+  panel.revoke();
+});
+
+test("trip updates and reconnect do not submit or erase the current draft", t => {
+  let outcome = "same";
+  const f = asking(t,{},b => ({...b,outcome,revisionChecked:true,checkedAt:Date.now(),expiresAt:Date.now()+500}));
+  f.elements.textarea.value = "draft";
+  f.panel.update([],false);
+  outcome = "changed";
+  f.panel.update([row],true);
+  f.select();
+  assert.equal(f.elements["#trip"].textContent,"実行または版が変わりました");
+  assert.equal(f.elements.textarea.value,"draft");
+  assert.deepEqual(f.sent,[]);
+  f.panel.revoke();
 });

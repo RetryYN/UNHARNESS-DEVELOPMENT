@@ -39,7 +39,7 @@ function boardFor(key, {stamp, state, question = null}) {
     }]}, keyFor);
 }
 
-export function mountPanel(container, target, {replies, stopFor} = {}) {
+export function mountPanel(container, target, {replies, stopFor, tripFor} = {}) {
   const key = Object.freeze({...target});
   const host = document.createElement("div");
   container.append(host);
@@ -60,6 +60,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     #reply button:disabled{cursor:default}
   </style><button id="launch" type="button" hidden>UNCODE</button>
   <dialog aria-label="UNCODE"><nav>UNCODE<button type="button">T3 に戻る</button></nav>
+  ${tripFor === undefined ? "" : '<p id="trip" role="status" hidden></p>'}
   <p id="notice" role="status" hidden></p>
   ${replies ? `<section id="reply" hidden><label><span id="prompt"></span>
     <textarea rows="2" autocomplete="off"></textarea></label>
@@ -70,6 +71,28 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
   const content = root.querySelector("#content"), notice = root.querySelector("#notice");
   let detail = false, revoked = false, run, changed = false, last;
   let observed, timer;
+  const trip = tripFor === undefined ? null : root.querySelector("#trip");
+  function showTrip() {
+    if (!trip) return Infinity;
+    trip.hidden = false;
+    trip.textContent = "実行と版を確認できません";
+    if (typeof run !== "string" || !run.trim() || !validStamp()) return Infinity;
+    try {
+      const binding = Object.freeze({...key,runId:run,updatedAt:observed.updatedAt});
+      const result = tripFor(binding);
+      const {checkedAt,expiresAt,outcome,revisionChecked} = result;
+      const now = Date.now();
+      if (!Object.keys(binding).every(k => result[k] === binding[k]) || revisionChecked !== true ||
+          !Number.isSafeInteger(checkedAt) || !Number.isSafeInteger(expiresAt) ||
+          checkedAt < observed.stamp || checkedAt > now || now >= expiresAt ||
+          now - checkedAt > staleSeconds * 1000) return Infinity;
+      if (outcome === "same") trip.textContent = "実行と版は同じです";
+      else if (outcome === "changed") trip.textContent = "実行または版が変わりました";
+      return Math.min(expiresAt - now, checkedAt + staleSeconds * 1000 + 1 - now);
+    } catch {
+      return Infinity;
+    }
+  }
   const editor = replies && root.querySelector("#reply");
   const input = editor && root.querySelector("textarea"), send = editor && root.querySelector("#send");
   const reason = root.querySelector("#replyReason");
@@ -206,6 +229,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     setReply(null);
     clearTimeout(timer);
     observed = undefined;
+    if (trip) { trip.hidden = true; trip.textContent = ""; }
     content.replaceChildren();
     reason.hidden = true;
     dialog.close();
@@ -215,6 +239,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     if (revoked) return;
     clearTimeout(timer);
     observed = undefined;
+    if (trip) { trip.hidden = true; trip.textContent = ""; }
     launch.hidden = false;
     if (!live || !shells.some(s => matchesTarget(key, s))) {
       setReply(null, !live || temporary);
@@ -241,6 +266,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
       detail = false;
       dialog.scrollTop = 0;
     }
+    if (trip) observed.updatedAt = shell.updatedAt;
     run = next;
     notice.hidden = !changed;
     notice.textContent = changed ? "実行が切り替わりました。現在の作業を選び直してください。" : "";
@@ -267,7 +293,7 @@ export function mountPanel(container, target, {replies, stopFor} = {}) {
     const expiry = expiresAt == null ? Infinity : Math.max(0,expiresAt - Date.now());
     const untilValid = editor && observed.stamp > Date.parse(board.now)
       ? observed.stamp - Date.parse(board.now) : Infinity;
-    const wake = Math.min(warning,expiry,untilValid);
+    const wake = Math.min(warning,expiry,untilValid,showTrip());
     if (dialog.open && Number.isFinite(wake))
       timer = setTimeout(() => { if (dialog.open) refresh(true); }, Math.min(wake,2147483647));
     const signature = JSON.stringify(board.rows);

@@ -27,7 +27,7 @@ import next_work
 
 TARGET = "1" * 40
 LEASE = 50  # 予約の長さ。進まない状態が続いたら、この2倍だけ時計を進めて切れさせる
-PATIENCE = 30  # 同時実行の試験で、ロックの取得を取り直す上限（秒）
+PATIENCE = 30  # 同時実行の合成試験で、ロックの偏りによるフレークを防ぐ試験専用の取り直し上限（秒）。本番の待機上限（3秒）は unharness/test_runtime_lock.py で直接検証する
 
 
 def board_of(paths, workers, needs):
@@ -627,7 +627,11 @@ class Together(unittest.TestCase):
                 self.assertFalse(world.rows("SELECT task FROM leases WHERE state='pending'"))
 
     def test_threads_on_one_file(self):
-        """2つの指揮担当の12手を、実際に同時に動かす。"""
+        """2つの指揮担当の12手を、実際に同時に動かす。
+
+        patient(PATIENCE) は12スレッド集中時の不変条件検証でロック偏りによるフレークを防ぐ試験専用の補助であり、
+        本番の3秒待機上限超過時の挙動保証ではない（本番上限は unharness/test_runtime_lock.py で直接検証する）。
+        """
         with tempfile.TemporaryDirectory() as tmp:
             paths = {f"J{i}": f"p{i % 15}" + "/sub" * (i // 15) for i in range(20)}
             world = World(Path(tmp) / "ledger.db", paths, [f"w{i}" for i in range(12)], 9)

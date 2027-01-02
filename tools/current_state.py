@@ -29,9 +29,23 @@ REVIEWS = {"pass": "合格", "reject": "差戻し", "rejected": "差戻し", "wi
 PASSING = {"passed", "not_in_workflow", "not_triggered", "wrong_environment"}
 
 
+URL = re.compile(r"(?<![A-Za-z0-9_])(?:https?://|www\.)\S+", re.IGNORECASE)
+
+
+def _escape_md(text):
+    return re.sub(r"([|_*`\[\]~])", r"\\\1", text)
+
+
 def cell(value):
     text = " ".join(str(value).split()) if value not in (None, "", "未確認") else UNKNOWN
-    return text.replace("\\", "\\\\").replace("&", "&amp;").replace("<", "&lt;").replace("|", "\\|").replace("@", "&#64;")
+    text = text.replace("\\", "\\\\").replace("&", "&amp;").replace("<", "&lt;").replace("@", "&#64;")
+    parts, pos = [], 0
+    for match in URL.finditer(text):
+        parts.append(_escape_md(text[pos:match.start()]))
+        parts.append(match.group(0).replace("|", "\\|"))
+        pos = match.end()
+    parts.append(_escape_md(text[pos:]))
+    return "".join(parts)
 
 
 def moment(ms):
@@ -49,6 +63,13 @@ def ready(row, complete):
             and isinstance(ci, dict) and bool(ci) and ci.keys() <= PASSING)
 
 
+def format_wait(w):
+    who, resume = cell(w.get("who")), cell(w.get("resume"))
+    do = w.get("do")
+    action = cell(do) if isinstance(do, str) and do.strip() else None
+    return f"{who}: {action} / {resume}" if action and action != resume else f"{who}: {resume}"
+
+
 def line(row, complete):
     kind = KINDS.get(row.get("kind"), UNKNOWN)
     review = REVIEWS.get(row.get("review"), UNKNOWN)
@@ -63,7 +84,7 @@ def line(row, complete):
         kind += f"（合流可、{moment(row.get('ready_since_ms'))} から）"
     elif row.get("ready") is True:
         kind += f"（合流可否は{UNKNOWN}）"
-    waits = dict.fromkeys(f"{cell(w.get('who'))}: {cell(w.get('resume'))}" for w in row.get("next") or ())
+    waits = [format_wait(w) for w in row.get("next") or () if isinstance(w, dict)]
     return f"| #{cell(row.get('number'))} | {kind} | {review} | {ci} | {'<br>'.join(waits) or UNKNOWN} |"
 
 

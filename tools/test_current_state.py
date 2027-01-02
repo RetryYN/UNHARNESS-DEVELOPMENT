@@ -26,7 +26,7 @@ class Render(unittest.TestCase):
     def test_each_pull_request_shows_who_is_next(self):
         text = render(intake())
         self.assertIn("Open PR 2件、うち合流可 1件", text)
-        self.assertIn("| #7 | 個別候補 | 不明 | 不明 | 独立査読者: a\\|b &lt;!-- x --> &#64;y |", text)
+        self.assertIn("| #7 | 個別候補 | 不明 | 不明 | 独立査読者: a\\|b &lt;!-- x --> &#64;y<br>独立査読者: a\\|b &lt;!-- x --> &#64;y |", text)
         self.assertIn("| #8 | 個別候補（合流可、1970-01-01 09:00 JST から） | 合格 | passed 2 | 統合担当: c |", text)
         self.assertIn("取得 不明", text)
 
@@ -144,6 +144,133 @@ class Render(unittest.TestCase):
             self.assertIn("no current state slot", held.stderr)
             paths[1].write_text("{}", encoding="utf-8")
             self.assertEqual(subprocess.run(run, capture_output=True).returncode, 2)
+
+    def test_wait_rendering_preserves_do_and_deduplicates_in_intake(self):
+        import issue_intake
+        row = dict(number=7, kind="candidate", ready=False, review="missing", ci={"passed": 2},
+                   next=[
+                       dict(who="claude", resume="対象SHA付きの合格と未解決0件"),
+                       dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件"),
+                       dict(who="進行役", do="確認する", resume="確認する"),
+                       dict(who="検査担当", do="a|b <x> @y", resume="再確認"),
+                   ])
+        text = render(intake(pulls=[row]))
+        self.assertIn(
+            "| #7 | 個別候補 | 合格なし | passed 2 | claude: 対象SHA付きの合格と未解決0件"
+            "<br>claude: independent\\_review / 対象SHA付きの合格と未解決0件"
+            "<br>進行役: 確認する<br>検査担当: a\\|b &lt;x> &#64;y / 再確認 |",
+            text,
+        )
+
+        b_sha, h_sha, t_sha = "a" * 40, "b" * 40, "c" * 40
+        repo = "RetryYN/UNHARNESS-DEVELOPMENT"
+        snap = dict(repo=repo, base=b_sha, pulls=[dict(
+            number=262, head=h_sha, draft=False, branch="feat/x", target="main",
+            owner=repo, updated="2027-01-02T04:00:00Z")])
+        pol = dict(repo=repo, rules=[dict(number=262, kind="candidate", head=h_sha)])
+        rep = dict(taken_at="2027-01-02T04:01:00Z", base=b_sha, pulls=[dict(
+            pr=262, state="OPEN", base=b_sha, head=h_sha, draft=False, tree=t_sha, ready=False,
+            review=dict(state="missing", records=[], writers_complete=True, unresolved=[]),
+            checks=[dict(name="design", state="passed", ci=dict(state="passed")),
+                    dict(name="regression", state="passed", ci=dict(state="passed"))],
+            next=[
+                dict(who="claude", do="independent_review", resume="対象SHA付きの合格と未解決0件", kind="review"),
+                dict(who="検査担当", do="Linux で検査を再実行", resume="検査に成功"),
+                dict(who="検査担当", do="Linux\nで検査を再実行", resume="検査に成功\n"),
+            ],
+        )])
+        ordered = issue_intake.order(snap, pol, rep, contains=lambda a, b: False)
+        self.assertEqual(len(ordered["pulls"][0]["next"]), 2)
+        combined = render(dict(status="ok", integration=ordered, timing=dict(report_ms=1798862460000)))
+        self.assertIn(
+            "| #262 | 個別候補 | 合格なし | passed 2 | claude: independent\\_review / 対象SHA付きの合格と未解決0件"
+            "<br>検査担当: Linux で検査を再実行 / 検査に成功 |",
+            combined,
+        )
+        self.assertNotIn("独立査読者", combined)
+        self.assertNotIn("指摘を解消", combined)
+
+    def test_distinct_actions_kept_and_markdown_escaped_except_urls(self):
+        row = dict(
+            number=9,
+            kind="candidate",
+            ready=False,
+            review="missing",
+            ci={"passed": 2},
+            next=[
+                dict(who="検査担当", do="Linux で検査を再実行", resume="検査に\n成功"),
+                dict(who="検査担当", do="Windows で検査を再実行", resume="検査に 成功"),
+                dict(
+                    who="統合担当",
+                    do="基準との競合を解消 app/__core__.py *em* `code` ~tilde~ | a\nb [link](https://example.com/a_b)",
+                    resume="https://example.com/app/__core__.py",
+                ),
+            ],
+        )
+        text = render(intake(pulls=[row]))
+        self.assertIn(
+            "検査担当: Linux で検査を再実行 / 検査に 成功<br>検査担当: Windows で検査を再実行 / 検査に 成功",
+            text,
+        )
+        self.assertIn(
+            "統合担当: 基準との競合を解消 app/\\_\\_core\\_\\_.py \\*em\\* \\`code\\` \\~tilde\\~ \\| a b "
+            "\\[link\\](https://example.com/a_b) / https://example.com/app/__core__.py",
+            text,
+        )
+        table_line = next(line for line in text.splitlines() if line.startswith("| #9 |"))
+        self.assertEqual(len(table_line.split(" | ")), 5)
+
+    def test_url_schemes_pipe_in_url_and_invalid_wait_fields(self):
+        row = dict(
+            number=10,
+            kind="candidate",
+            ready=False,
+            review="missing",
+            ci={"passed": 2},
+            next=[
+                "bad",
+                dict(who="A", do="   ", resume="http://example.com/a_b"),
+                dict(who="B", do=123, resume="https://example.com/a~b*c"),
+                dict(who="C", do="確認", resume="https://example.com/a|b"),
+            ],
+        )
+        text = render(intake(pulls=[row]))
+        self.assertIn(
+            "A: http://example.com/a_b<br>B: https://example.com/a~b*c<br>C: 確認 / https://example.com/a\\|b",
+            text,
+        )
+        table_line = next(line for line in text.splitlines() if line.startswith("| #10 |"))
+        self.assertEqual(len(table_line.split(" | ")), 5)
+
+    def test_no_render_dedup_and_extended_url_preservation(self):
+        row = dict(
+            number=11,
+            kind="candidate",
+            ready=False,
+            review="missing",
+            ci={"passed": 2},
+            next=[
+                dict(who="進行役", do="確認", resume="未確認"),
+                dict(who="進行役", do="確認", resume="不明"),
+                dict(who="担当", do="https://example.com/artifact", resume="確認完了"),
+                dict(who="担当", resume="https://example.com/f_(x)__r__.py"),
+                dict(who="担当", resume="HTTPS://example.com/app/__core__.py"),
+                dict(who="担当", resume="https://example.com/a[0]_b.py"),
+                dict(who="担当", resume="www.example.com/a_b"),
+                dict(who="担当", resume="my_www.foo_bar"),
+            ],
+        )
+        text = render(intake(pulls=[row]))
+        self.assertIn("進行役: 確認 / 不明<br>進行役: 確認 / 不明", text)
+        self.assertIn("担当: https://example.com/artifact / 確認完了", text)
+        self.assertIn("担当: https://example.com/f_(x)__r__.py", text)
+        self.assertIn("担当: HTTPS://example.com/app/__core__.py", text)
+        self.assertIn("担当: https://example.com/a[0]_b.py", text)
+        self.assertIn("担当: www.example.com/a_b", text)
+        self.assertIn("担当: my\\_www.foo\\_bar", text)
+        self.assertNotIn("（", next(line for line in text.splitlines() if line.startswith("| #11 |")).split(" | ")[4])
+        table_line = next(line for line in text.splitlines() if line.startswith("| #11 |"))
+        self.assertEqual(len(table_line.split(" | ")), 5)
 
 
 if __name__ == "__main__":

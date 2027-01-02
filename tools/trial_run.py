@@ -1,26 +1,18 @@
 """Run the CLIs of a trial side by side. One that reaches its time limit ends alone.
 
-    create(RECORD.sqlite)  # Once. Runs() only opens a record that exists.
-    with closing(Runs(RECORD.sqlite, OUTPUT_FOLDER,
-                      {"x": [("quota", "err", "limit reached", {1}), ("answer", "out", "DONE", {0})]})) as runs:
-        runs.run([dict(id="a", family="x", cmd=[...], limit=1200), ...], slots=3)
-
-The rules of a family tell what its output means: evidence, file, text in it, and exit codes (None: any). The
-first that fits counts. The code is None if the CLI itself did not end before its limit.
-States in the record: answered (its end was seen before the limit), timeout (evidence tells if it had answered),
-quota, unknown (no evidence, or error tells what could not be observed), not_started, and unsettled (the end of
-all its processes, or its record, was not confirmed). No state yet: running, or the recorder died.
-held is not recorded: not started, because of error. An ID in the record is never started again.
-began and ended are seconds of time.monotonic(). memory is the peak of committed bytes of its processes (Windows).
-`trial_run.py RECORD.sqlite` lists what is not settled. It is refused while a Runs has the record.
+Each CLI has a host: a process that starts it, keeps its time, stops it, judges its output and writes one result.
+The recorder books IDs, starts hosts and takes results. However late it is, no limit, stop or result changes.
+Example, states and fields: docs/governance/supervisor-trial.md. `trial_run.py RECORD.sqlite` lists what is not
+settled.
 """
 from contextlib import closing, suppress
 import ctypes
+import hashlib
 import json
 import os
 from pathlib import Path
 import queue
-import select
+import secrets
 import signal
 import sqlite3
 import subprocess
@@ -30,155 +22,151 @@ import time
 from types import SimpleNamespace
 
 WINDOWS = sys.platform == "win32"  # 64-bit Python: sizes and places in its structures are fixed below.
-TICK = 0.02  # Seconds between two looks at everything.
+TICK = 0.02  # Seconds between two looks.
 GRACE = 2  # Seconds for children to end by themselves after the CLI.
 STOP = 10  # Seconds to confirm that everything has ended.
-COLUMNS = ("code", "evidence", "late", "left", "rest", "error", "began", "ended", "memory", "state")
-BLANK = dict.fromkeys(("n", "id", "family", "started", *COLUMNS, "released"))
+MARGIN = 30  # More seconds for a host to start, judge and write before it is given up.
+# Not the launcher of a virtual environment: the host must be the process that is started here.
+HOST = [getattr(sys, "_base_executable", None) or sys.executable, "-I", "-S", "-B", os.path.abspath(__file__), "--host"]
+RESULT = ("code", "evidence", "error", "began", "ended", "memory", "state")
+BLANK = dict.fromkeys(("n", "id", "family", "started", *RESULT))
 
 
-class Lost(Exception):
-    """It is no longer known which processes are left."""
+class WindowsTree:
+    """The CLI and its descendants in a job. The host is in an outer one: when it ends, the kernel ends them all."""
+    def __init__(self):
+        self.k = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.k.CreateJobObjectW.restype = ctypes.c_void_p
+        self._job(-1)  # The host itself. Only its end closes this handle.
 
+    def _job(self, process):
+        job, process = ctypes.c_void_p(self.k.CreateJobObjectW(None, None)), ctypes.c_void_p(process)
+        rule = (ctypes.c_uint64 * 18)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        rule[2] = 0x2000  # KILL_ON_JOB_CLOSE
+        if not (self.k.SetInformationJobObject(job, 9, rule, ctypes.sizeof(rule))
+                and self.k.AssignProcessToJobObject(job, process)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return job
 
-class Tree:
-    """host() in its own process, the CLI that it starts and all descendants. Nothing here waits for them.
-
-    The host starts the CLI only when told to: on Windows after it was put into a Job Object. If the recorder dies
-    before, nothing starts. If it dies later, the closed job ends everything, or on Linux the host does.
-    """
-    def __init__(self, cmd, files, cwd=None, env=None):
-        self.said, self.text, self.stopping, self.job = [None, None, None], b"", False, None
-        # Not the launcher of a virtual environment: it would start the host outside of the job.
-        python = getattr(sys, "_base_executable", None) or sys.executable
-        self.host = subprocess.Popen(
-            [python, "-I", "-S", "-B", os.path.abspath(__file__), "--host", str(os.getpid()), *files, *cmd],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, cwd=cwd, env=env,
-            creationflags=8 if WINDOWS else 0, start_new_session=True)  # 8: DETACHED_PROCESS
-        try:
-            os.set_blocking(self.host.stdout.fileno(), False)
-            if WINDOWS:
-                self.k = ctypes.WinDLL("kernel32", use_last_error=True)
-                self.k.CreateJobObjectW.restype = ctypes.c_void_p
-                self.job = ctypes.c_void_p(self.k.CreateJobObjectW(None, None))
-                rule = (ctypes.c_uint64 * 18)()  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
-                rule[2] = 0x2000  # KILL_ON_JOB_CLOSE
-                if not (self.k.SetInformationJobObject(self.job, 9, rule, ctypes.sizeof(rule)) and
-                        self.k.AssignProcessToJobObject(self.job, ctypes.c_void_p(int(self.host._handle)))):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            self.host.stdin.write(b"g")
-        except BaseException:
-            self.close()
-            raise
+    def start(self, cmd, **options):
+        """It does not run before it is in its job. After a failure it ends with the host."""
+        self.cli = subprocess.Popen(cmd, creationflags=0x08000004, **options)  # CREATE_NO_WINDOW | CREATE_SUSPENDED
+        self.job = self._job(int(self.cli._handle))
+        if ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(int(self.cli._handle))) < 0:
+            raise OSError("not resumed")
 
     def _ask(self, kind, data):
         if not self.k.QueryInformationJobObject(self.job, kind, data, ctypes.sizeof(data), None):
-            raise Lost
+            raise ctypes.WinError(ctypes.get_last_error())
         return data
 
-    def look(self, stop):
-        """Exit code of the CLI or why it did not start, its living descendants before a stop, and all that lives now.
-        None: not known."""
-        if stop and not self.stopping:
-            self.stopping = True
-            with suppress(OSError):
-                self.host.stdin.write(b"k")
-        if WINDOWS:
-            if stop:
-                self.k.TerminateJobObject(self.job, 9)
-            active = self._ask(1, (ctypes.c_uint32 * 12)())[10]  # JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
-        ended = self.host.poll() is not None  # Asked before its last words are read.
-        with suppress(BlockingIOError):
-            while part := os.read(self.host.stdout.fileno(), 4096):
-                self.text += part
-        *lines, self.text = self.text.split(b"\n")
-        for line in lines:
-            self.said = json.loads(line)
-        code, left, rest = self.said
-        if ended and (code is None and not stop if WINDOWS else rest != 0):
-            raise Lost
-        if WINDOWS:
-            rest = active - (not ended and not stop)
-            self.said = [code, left if stop else max(0, rest - (code is None)), rest]
-        return self.said
+    def look(self):
+        """Exit code of the CLI, and whether any process is left."""
+        code = self.cli.poll()
+        return code, code is None or self._ask(1, (ctypes.c_uint32 * 12)())[10] > 0  # ActiveProcesses
+
+    def kill(self):
+        self.k.TerminateJobObject(self.job, 9)
 
     def memory(self):
-        return self._ask(9, (ctypes.c_uint64 * 18)())[17] if WINDOWS else None  # PeakJobMemoryUsed
-
-    def close(self):
-        if self.job:
-            self.k.CloseHandle(self.job)
-        self.host.stdin.close()
-        self.host.stdout.close()
+        return self._ask(9, (ctypes.c_uint64 * 18)())[17]  # PeakJobMemoryUsed
 
 
-def host(parent, stdin, out, err, *cmd):
-    """Signals go only to own children that were not waited for: such a PID cannot be reused."""
-    def say(words):
-        with suppress(OSError):  # The recorder has gone.
-            os.write(1, json.dumps(words).encode() + b"\n")
-    if os.read(0, 1) != b"g":
-        return
-    try:
-        if os.getppid() != int(parent):
-            raise OSError("not started by the recorder itself")
-        if not WINDOWS and ctypes.CDLL(None).prctl(36, *map(ctypes.c_ulong, (1, 0, 0, 0))):  # PR_SET_CHILD_SUBREAPER
-            raise OSError("no subreaper")
-        with open(stdin, "rb") as i, open(out, "xb") as o, open(err, "xb") as e:
-            cli = subprocess.Popen(cmd, stdin=i, stdout=o, stderr=e, start_new_session=True,
-                                   creationflags=0x08000000 if WINDOWS else 0)  # CREATE_NO_WINDOW
-    except Exception as exc:
-        return say([type(exc).__name__, 0, 0])
-    if WINDOWS:  # The recorder counts and stops.
-        return say([cli.wait(), None, None])
-    code = left = said = until = None
+class LinuxTree:
+    """Every orphan becomes a child of the host. Signals go only to own children that were not waited for: such a
+    PID cannot be reused. If the host dies, the kernel ends the CLI, but not what the CLI has started."""
+    def __init__(self):
+        self.libc, self.code = ctypes.CDLL(None, use_errno=True), None
+        if self.libc.prctl(36, 1):  # PR_SET_CHILD_SUBREAPER
+            raise OSError(ctypes.get_errno(), "no subreaper")
 
-    def reap():
-        """False once no descendant exists: an orphan always becomes a child of this process."""
-        nonlocal code
+    def start(self, cmd, **options):
+        host = os.getpid()
+        def follow():
+            if self.libc.prctl(1, signal.SIGKILL) or os.getppid() != host:  # PR_SET_PDEATHSIG
+                raise OSError("the host has gone")
+        self.cli = subprocess.Popen(cmd, start_new_session=True, preexec_fn=follow, **options)
+
+    def look(self):
         try:
             while (found := os.waitpid(-1, os.WNOHANG))[0]:
-                if found[0] == cli.pid and code is None:
-                    code = os.waitstatus_to_exitcode(found[1])
-            return True
+                if found[0] == self.cli.pid and self.code is None:
+                    self.code = os.waitstatus_to_exitcode(found[1])
+            return self.code, True
         except ChildProcessError:
-            return False
+            return self.code, False
 
-    def parents():
+    def kill(self):
         for path in Path("/proc").glob("[0-9]*/stat"):
-            try:
-                fields = path.read_text(errors="replace").rpartition(")")[2].split()
-            except (OSError, ValueError):
-                continue  # It has just ended.
-            if fields[0] not in "ZX" or int(fields[17]) > 1:  # The main thread may end before the others.
-                yield int(path.parent.name), int(fields[1])
+            with suppress(OSError, IndexError):  # It has just ended, or may not be stopped and is seen again.
+                if int(path.read_text(errors="replace").rpartition(")")[2].split()[1]) == os.getpid():
+                    os.kill(int(path.parent.name), signal.SIGKILL)
 
-    while True:
-        if until is None and select.select([0], [], [], TICK)[0]:  # "k", or the recorder has gone.
-            os.read(0, 1)
-            until = time.monotonic() + STOP
-        alive = reap()
-        if code is not None or until:
-            known, family = list(parents()), {os.getpid()}
-            while more := {pid for pid, parent in known if parent in family} - family:
-                family |= more
-            rest = max(1, len(family) - 1) if alive else 0
-            left = max(0, rest - (code is None)) if until is None or left is None else left
-            if said != (said := [code, left, rest]):
-                say(said)
-        if not alive or until and time.monotonic() >= until:
-            return
-        if until:
-            for pid, parent in parents():
-                if parent == os.getpid():
-                    with suppress(PermissionError):  # Then it stays and is reported.
-                        os.kill(pid, signal.SIGKILL)
-            time.sleep(0.01)
+
+def settle(tree, job, row, files, draft, gone):
+    """From the started CLI to its final row. If anything could not be seen once, its output is no evidence."""
+    limit, until, stopping, code, alive = row["began"] + job["limit"], None, None, None, True
+    while alive and not (stopping and time.monotonic() >= stopping + STOP):
+        try:
+            if stopping:
+                tree.kill()
+            code, alive = tree.look()
+        except Exception as exc:
+            row["error"] = type(exc).__name__
+        now = time.monotonic()  # After the look: an end seen in time was in time.
+        if until is None and (code is not None or now >= limit or row["error"]):
+            row.update(code=code, ended=now, state="timeout" if now >= limit else "unknown")
+            with suppress(OSError):
+                draft.touch()
+            until = min(now + GRACE, limit)
+        if not stopping and (row["error"] or gone.is_set() or until is not None and now >= until):
+            stopping = now
+        elif alive:
+            time.sleep(TICK)
+    with suppress(Exception):  # It is only a measurement.
+        row["memory"] = tree.memory() if WINDOWS else None
+    if alive:
+        row["state"] = "unsettled"
+    elif not row["error"]:
+        for evidence, source, text, codes in job["rules"]:
+            files[source].seek(0)  # Only now the output is final.
+            if (codes is None or row["code"] in codes) and text.encode() in files[source].read():
+                row["evidence"] = evidence
+                if evidence == "quota" or row["state"] == "unknown":  # A late answer stays a timeout.
+                    row["state"] = "quota" if evidence == "quota" else "answered"
+                break
+
+
+def host():
+    """Nothing starts before the whole order has come. The end of its input means that the recorder has gone."""
+    job = json.loads(sys.stdin.buffer.readline())  # Raises if it is not whole.
+    row, gone = dict.fromkeys(RESULT) | dict(state="not_started"), threading.Event()
+    threading.Thread(target=lambda: (os.read(0, 1), gone.set()), daemon=True).start()
+    draft = Path(job["result"] + ".tmp")  # It exists from the end of the CLI on.
+    try:
+        if dict(os.environ) != job["ambient"]:  # Otherwise Windows keeps the spelling of the names.
+            os.environ.clear()
+            os.environ.update(job["ambient"])
+        tree = WindowsTree() if WINDOWS else LinuxTree()
+        with open(job["stdin"], "rb") as i, open(job["out"], "x+b") as o, open(job["err"], "x+b") as e:
+            row["began"] = time.monotonic()
+            tree.start(job["cmd"], stdin=i, stdout=o, stderr=e, cwd=job["cwd"], env=job["env"])
+            settle(tree, job, row, dict(out=o, err=e), draft, gone)
+    except Exception as exc:  # Once the CLI runs, only reading its output can fail here.
+        row["error"] = type(exc).__name__
+    if gone.is_set():
+        return draft.unlink(missing_ok=True)
+    body = json.dumps(row).encode()
+    for _ in range(500):
+        with suppress(PermissionError):  # Windows: a virus scanner may have it open.
+            draft.write_bytes(hashlib.sha256(body).hexdigest().encode() + body)
+            return os.replace(draft, job["result"])
+        time.sleep(TICK)
 
 
 SCHEMA = """CREATE TABLE runs(n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, family TEXT NOT NULL,
-    started REAL NOT NULL, code, evidence CHECK(evidence IN ('answer', 'quota')), late, left, rest, error, began, ended,
-    memory, state CHECK(state IN ('answered', 'timeout', 'quota', 'unknown', 'not_started', 'unsettled')), released)"""
+    started REAL NOT NULL, code, evidence CHECK(evidence IN ('answer', 'quota')), error, began, ended, memory,
+    state CHECK(state IN ('answered', 'timeout', 'quota', 'unknown', 'not_started', 'unsettled')))"""
 
 
 def create(record):
@@ -194,15 +182,14 @@ def opened(record):
     try:
         db.execute("PRAGMA locking_mode=EXCLUSIVE")  # Kept until the connection is closed.
         db.execute("BEGIN EXCLUSIVE")
-        if [r[0] for r in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")] != [
-                SCHEMA, "CREATE TABLE sqlite_sequence(name,seq)"]:
+        tables = [r[0] for r in db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")]
+        if tables != [SCHEMA, "CREATE TABLE sqlite_sequence(name,seq)"]:
             raise sqlite3.DatabaseError("not a record of trial_run")
-        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            raise sqlite3.DatabaseError("damaged record")
         # Rows are never deleted, and SQLite keeps the last number apart from them.
-        if len({*db.execute("SELECT count(*) FROM runs UNION ALL SELECT coalesce(max(n), 0) FROM runs UNION ALL "
-                            "SELECT coalesce(max(seq), 0) FROM sqlite_sequence")}) != 1:
-            raise sqlite3.DatabaseError("rows are missing")
+        numbers = {*db.execute("SELECT count(*) FROM runs UNION ALL SELECT coalesce(max(n), 0) FROM runs UNION ALL "
+                               "SELECT coalesce(max(seq), 0) FROM sqlite_sequence")}
+        if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)] or len(numbers) != 1:
+            raise sqlite3.DatabaseError("damaged record")
         db.execute("COMMIT")
         db.row_factory = sqlite3.Row
         return db
@@ -217,30 +204,40 @@ def unsettled(record):
         return [r[0] for r in db.execute("SELECT id FROM runs WHERE state IS NULL OR state='unsettled' ORDER BY n")]
 
 
-def rule(evidence, source, text, codes):
-    if not (evidence in ("answer", "quota") and source in ("out", "err") and isinstance(text, str) and text and (
-            codes is None or isinstance(codes, (set, frozenset, list, tuple)) and codes
-            and all(code is None or type(code) is int for code in codes))):
+def checked_rule(evidence, source, text, codes):
+    """A copy. Nothing that could hang or fail later is accepted, such as a function."""
+    codes = None if codes is None else [*codes]
+    if not (evidence in ("answer", "quota") and source in ("out", "err") and isinstance(text, str) and text.encode()
+            and codes != [] and all(code is None or type(code) is int for code in codes or ())):
         raise ValueError("wrong rule")
-    return evidence, source, text.encode(), codes
+    return evidence, source, text, codes
+
+
+def checked_job(rules, id, family, cmd, limit, stdin=os.devnull, cwd=None, env=None):
+    """A copy for the host. Nothing of the caller is used later."""
+    cmd = [] if isinstance(cmd, (str, bytes)) else [os.fsdecode(part) for part in cmd]
+    if not (isinstance(id, str) and id.isprintable() and isinstance(family, str) and family in rules and cmd
+            and type(limit) in (int, float) and 0 < limit < float("inf")):
+        raise ValueError("wrong job")
+    order = dict(rules=rules[family], cmd=cmd, limit=float(limit), stdin=os.path.abspath(os.fsdecode(stdin)),
+                 cwd=None if cwd is None else os.fsdecode(cwd), ambient=dict(os.environ),
+                 env=None if env is None else {os.fsdecode(name): os.fsdecode(env[name]) for name in env})
+    return SimpleNamespace(id=id, family=family, limit=float(limit), order=order, here=os.getcwd())
 
 
 class Runs:
-    """One thread looks at all CLIs, then records what has ended, then starts what may start. It alone uses the
-    record and the processes. Other threads hand over jobs and wait. Use it with contextlib.closing().
-    release: families whose quota the caller knows to be back. The record keeps when this was said."""
-    def __init__(self, record, folder, rules, release=()):
-        try:
-            self.rules = {family: [rule(*values) for values in found] for family, found in rules.items()}
-        except (TypeError, AttributeError) as exc:
-            raise ValueError("wrong rules") from exc
+    """One thread takes the results of all hosts that have ended, records them, then starts the next one. It alone
+    uses the record. Other threads hand over jobs and wait. Use it with contextlib.closing()."""
+    def __init__(self, record, folder, rules):
+        self.rules = {family: [checked_rule(*values) for values in found] for family, found in rules.items()}
         self.record, self.folder = Path(record).resolve(), os.path.abspath(folder)
+        os.listdir(self.folder)  # Raises if no result could be written there.
         self.db = opened(record)
-        self.place, self.broken, self.calls, self.active, self.batches = self._place(), None, queue.SimpleQueue(), [], []
-        for family in release:
-            self._write("UPDATE runs SET released=? WHERE family=? AND state='quota' AND released IS NULL",
-                        time.time(), family)
-        self.rows = {row["id"]: dict(row) for row in self.db.execute("SELECT * FROM runs")}  # What counts from now on.
+        self.place, self.broken, self.calls = self._place(), None, queue.SimpleQueue()
+        self.active, self.batches = [], []
+        # What counts from now on. Without a state: its recorder died.
+        self.rows = {row["id"]: dict(row) | dict(state=row["state"] or "unsettled")
+                     for row in self.db.execute("SELECT * FROM runs")}
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
 
@@ -254,13 +251,11 @@ class Runs:
         return self.run([job], 1)[job["id"]]
 
     def run(self, jobs, slots):
-        """Give each free slot the next job that may start. Whatever happens to one job, the others go on."""
-        needed = {"id", "family", "cmd", "limit"}
-        if not (type(slots) is int and slots > 0 and len({job["id"] for job in jobs}) == len(jobs) and all(
-                needed <= job.keys() <= needed | {"stdin", "cwd", "env"} and job["family"] in self.rules
-                and isinstance(job["id"], str) and job["id"].isprintable() and job["cmd"]
-                and 0 <= job["limit"] < float("inf") for job in jobs)):
-            raise ValueError("wrong number of slots, duplicate id, wrong field or family without rules")
+        """Give each free slot the next job that may start. Whatever happens to one job, the others go on.
+        An ID that is running already is not started again: its only result is waited for and returned."""
+        jobs = [checked_job(self.rules, **job) for job in jobs]
+        if not (type(slots) is int and slots > 0 and len({job.id for job in jobs}) == len(jobs)):
+            raise ValueError("wrong number of slots or duplicate id")
         batch = SimpleNamespace(waiting=list(jobs), slots=slots, found={}, done=threading.Event())
         self.calls.put(lambda: self.batches.append(batch))
         try:
@@ -269,7 +264,7 @@ class Runs:
                     raise RuntimeError("closed")
         finally:
             self.calls.put(batch.waiting.clear)  # After an interruption nothing new starts.
-        return {job["id"]: batch.found[job["id"]] for job in jobs}
+        return {job.id: batch.found[job.id] for job in jobs}
 
     def _place(self):
         found = os.stat(self.record)
@@ -288,106 +283,110 @@ class Runs:
             raise
 
     def _loop(self):
+        started = False
         try:
             while True:
                 with suppress(queue.Empty):
-                    if not (call := self.calls.get(timeout=TICK if self.active else None)):
+                    if not (call := self.calls.get(not started, TICK if self.active else None)):
                         return
                     call()
                 for run in list(self.active):
-                    self._look(run)
-                for batch in list(self.batches):
-                    self._fill(batch)
+                    self._receive(run)
+                # One start at most: what has ended in the meantime is received before the next one.
+                started = any(self._next(batch) for batch in list(self.batches))
         finally:
             for run in self.active:
-                run.tree.close()
+                run.over.set()
+            for run in self.active:
+                with suppress(subprocess.TimeoutExpired):
+                    run.host.wait(STOP)
+                run.host.kill()
             self.db.close()
 
-    def _look(self, run):
-        row, code, left, rest = run.row, None, None, None
-        try:
-            code, left, rest = run.tree.look(run.stop is not None)
-            if isinstance(code, str):
-                row.update(error=code, state="not_started")
-        except Exception as exc:  # What could not be seen once is never counted as an answer.
-            row.update(error=row["error"] or type(exc).__name__, state=row["state"] or "unknown")
-        now = time.monotonic()  # After the look: an end seen in time was in time.
-        if run.stop is None:
-            late = now - row["began"] >= run.limit
-            if row["ended"] is None and (code is not None or late or row["error"]):
-                row.update(code=None if row["error"] else code, ended=now,
-                           late=None if row["error"] and not late else int(late))
-                run.until = now if late else min(now + GRACE, row["began"] + run.limit)
-            if row["ended"] is not None and (left == 0 or now >= run.until or row["error"]):
-                row["left"], run.stop = left, now + STOP
-        elif rest == 0 or now >= run.stop:
-            row.update(rest=rest, left=left if row["left"] is None else row["left"])
-            self._settle(run)
-
-    def _settle(self, run):
-        row, evidence = run.row, None
-        self.active.remove(run)
-        try:
-            row["memory"] = run.tree.memory()
-            run.tree.close()
-            if row["rest"] == 0 and not row["state"]:  # Only now the output is final.
-                evidence = next((evidence for evidence, source, text, codes in self.rules[row["family"]] if (
-                    codes is None or row["code"] in codes) and text in Path(
-                        f"{self.folder}/{row['n']:04}.{source}").read_bytes()), None)
-        except Exception as exc:
-            row.update(error=row["error"] or type(exc).__name__, state=row["state"] or "unknown")
-        row.update(evidence=evidence, state="unsettled" if row["rest"] != 0 else row["state"] or (
-            "quota" if evidence == "quota" else "timeout" if row["late"] else "answered" if evidence else "unknown"))
-        self._finish(run.batch, row)
-
-    def _finish(self, batch, row):
-        try:
-            self._write(f"UPDATE runs SET {','.join(c + '=?' for c in COLUMNS)} WHERE n=?",
-                        *(row[c] for c in COLUMNS), row["n"])
-        except Exception:
-            row.update(state="unsettled", error=self.broken)
-        batch.found[row["id"]] = dict(row)
-
-    def _fill(self, batch):
+    def _next(self, batch):
+        """True if it has started a job."""
         for job in list(batch.waiting):
-            id, family = job["id"], job["family"]
-            if sum(run.batch is batch for run in self.active) >= batch.slots:
-                break
-            if id in self.rows:
-                batch.found[id] = dict(self.rows[id])
-            elif any(run.row["family"] == family and run.row["ended"] is not None for run in self.active):
-                continue  # It waits until the end that was seen is in the record.
-            elif self.broken or any(r["family"] == family and r["state"] == "quota" and not r["released"]
-                                    for r in self.rows.values()):
-                batch.found[id] = BLANK | dict(id=id, family=family, state="held", error=self.broken or "quota")
+            row, family = self.rows.get(job.id), [run for run in self.active if run.job.family == job.family]
+            if row and row["state"]:
+                batch.found[job.id] = dict(row)
+            elif row or any(os.path.exists(run.result + end) for run in family for end in (".tmp", "")):
+                continue  # It is running, or the end of another CLI of its family was seen and is not judged yet.
+            elif self.broken or any((r["family"], r["state"]) == (job.family, "quota") for r in self.rows.values()):
+                batch.found[job.id] = BLANK | dict(
+                    id=job.id, family=job.family, state="held", error=self.broken or "quota")
+            elif sum(run.batch is batch for run in self.active) < batch.slots:
+                self._start(batch, job)
+                return True
             else:
-                self._start(batch, **job)
+                continue
             batch.waiting.remove(job)
         if not batch.waiting and not any(run.batch is batch for run in self.active):
             self.batches.remove(batch)
             batch.done.set()
+        return False
 
-    def _start(self, batch, id, family, cmd, limit, stdin=os.devnull, **options):
-        row = BLANK | dict(id=id, family=family, started=time.time())
-        try:
-            row["n"] = self._write("INSERT INTO runs(id, family, started) VALUES(?,?,?)", id, family, row["started"])
-        except Exception:
-            batch.found[id] = row | dict(state="held", error=self.broken)
+    def _start(self, batch, job):
+        """If it cannot be booked, the record is broken: the job still waits and is held next."""
+        row = BLANK | dict(id=job.id, family=job.family, started=time.time())
+        with suppress(Exception):
+            row["n"] = self._write("INSERT INTO runs(id, family, started) VALUES(?,?,?)",
+                                   row["id"], row["family"], row["started"])
+        if self.broken:
             return
-        self.rows[id] = row  # On disk before the process exists. A crash from here on leaves the ID unsettled.
-        row["began"] = time.monotonic()
+        self.rows[job.id] = row  # On disk before the process exists. A crash from here on leaves the ID unsettled.
+        batch.waiting.remove(job)
+        path = f"{self.folder}/{row['n']:04}."
+        run = SimpleNamespace(job=job, row=row, batch=batch, result=f"{path}{secrets.token_hex(8)}.json",
+                              until=None, over=threading.Event())
         try:
-            files = [os.path.abspath(stdin), *(f"{self.folder}/{row['n']:04}.{end}" for end in ("out", "err"))]
-            tree = Tree([str(c) for c in cmd], files, **options)
-        except Exception as exc:  # The last step tells the host to go on. So nothing has started.
-            row.update(state="not_started", error=type(exc).__name__)
-            return self._finish(batch, row)
-        self.active.append(SimpleNamespace(row=row, batch=batch, tree=tree, limit=limit, until=None, stop=None))
+            run.host = subprocess.Popen(
+                HOST, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+                cwd=job.here, start_new_session=True, creationflags=8 if WINDOWS else 0)  # DETACHED_PROCESS
+        except Exception as exc:
+            return self._finish(run, state="not_started", error=type(exc).__name__)
+        run.began = time.monotonic()
+        self.active.append(run)
+        order = json.dumps(job.order | dict(out=path + "out", err=path + "err", result=run.result)).encode() + b"\n"
+        def feed(left):
+            with suppress(OSError), run.host.stdin as pipe:
+                while left:
+                    left = left[pipe.write(left):]
+                run.over.wait()
+        # Apart from the loop: a host that hangs does not read, and a pipe holds little.
+        threading.Thread(target=feed, args=(order,), daemon=True).start()
+
+    def _receive(self, run):
+        alive, now = run.host.poll() is None, time.monotonic()
+        if alive and now >= run.began + run.job.limit:  # Counted from here on: the recorder may have been away.
+            run.until = run.until or now + GRACE + STOP + MARGIN
+        if alive and (run.until is None or now < run.until):
+            return
+        found = dict(state="unsettled", error="no result of its host")
+        if alive:
+            run.host.kill()  # Then the kernel stops the CLI.
+        else:
+            with suppress(OSError, ValueError):
+                text = Path(run.result).read_bytes()
+                if hashlib.sha256(text[64:]).hexdigest().encode() == text[:64]:
+                    found = json.loads(text[64:])
+        run.over.set()
+        self.active.remove(run)
+        self._finish(run, **found)
+
+    def _finish(self, run, **found):
+        row = run.row
+        row.update(found)
+        try:
+            self._write(f"UPDATE runs SET {','.join(c + '=?' for c in RESULT)} WHERE n=?",
+                        *(row[c] for c in RESULT), row["n"])
+        except Exception:
+            row.update(state="unsettled", error=self.broken)
+        run.batch.found[row["id"]] = dict(row)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--host"]:
-        host(*sys.argv[2:])
+    if sys.argv[1:] == ["--host"]:
+        host()
     elif len(sys.argv) == 2:
         print(json.dumps(unsettled(sys.argv[1]), ensure_ascii=False))
     else:

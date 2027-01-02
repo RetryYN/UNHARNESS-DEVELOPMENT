@@ -894,15 +894,18 @@ class StartedAt(unittest.TestCase):
                 ("started_at", decision(started_at=bad, at="2020-01-02T00:00:00Z")),
                 ("at", decision(started_at="2020-01-01T00:00:00Z", at=bad)),
             ):
-                with self.subTest(field=field, bad=bad):
-                    self.assertPlainValueError(f"invalid {field}", lambda: append(self.root, 86, row))
-                    self.assertFalse((self.root / "86.jsonl").exists())
+                with self.subTest(field=field, bad=bad), TemporaryDirectory() as folder:
+                    d = Path(folder)
+                    self.assertPlainValueError(f"invalid {field}", lambda: append(d, 86, row))
+                    self.assertFalse((d / "86.jsonl").exists())
                     self.assertIsNone(review_records.duration_seconds(row))
 
         no_at = decision(started_at="2020-01-01T00:00:00Z")
         del no_at["at"]
-        self.assertPlainValueError("missing at", lambda: append(self.root, 86, no_at))
-        self.assertFalse((self.root / "86.jsonl").exists())
+        with TemporaryDirectory() as folder:
+            d = Path(folder)
+            self.assertPlainValueError("missing at", lambda: append(d, 86, no_at))
+            self.assertFalse((d / "86.jsonl").exists())
         self.assertIsNone(review_records.duration_seconds(no_at))
         for non_dict in (None, "str", [], 123):
             self.assertIsNone(review_records.duration_seconds(non_dict))
@@ -914,6 +917,8 @@ class StartedAt(unittest.TestCase):
             ("2020-01-01T08:50:00+09:00", "2020-01-01T00:00:01Z", 601.0),
             ("2020-01-01T01:00:00+01:00", "2020-01-01T00:05:00-00:00", 300.0),
             ("2020-01-01T00:00:00-00:00", "2020-01-01T00:00:00Z", 0.0),
+            ("2020-01-01T23:59:00+23:59", "2020-01-01T00:00:00Z", 0.0),
+            ("0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z", 315537897599.0),
         ):
             with self.subTest(started=started, at=at):
                 row = decision(started_at=started, at=at)
@@ -928,10 +933,11 @@ class StartedAt(unittest.TestCase):
             ("2020-01-01T09:00:02+09:00", "2020-01-01T00:00:01Z"),
             ("2020-01-01T01:00:01+01:00", "2020-01-01T00:00:00-00:00"),
         ):
-            with self.subTest(reverse=(started, at)):
+            with self.subTest(reverse=(started, at)), TemporaryDirectory() as folder:
+                d = Path(folder)
                 row = decision(started_at=started, at=at)
-                self.assertPlainValueError("started_at after at", lambda: append(self.root, 86, row))
-                self.assertFalse((self.root / "86.jsonl").exists())
+                self.assertPlainValueError("started_at after at", lambda: append(d, 86, row))
+                self.assertFalse((d / "86.jsonl").exists())
                 self.assertIsNone(review_records.duration_seconds(row))
 
     def test_omitted_started_at_keeps_legacy_at_compatibility(self):
@@ -958,19 +964,24 @@ class StartedAt(unittest.TestCase):
             component="notes/comp-1", composition="notes/compo-1",
             expires="2020-01-10T00:00:00Z",
         )
-        # Current passing row itself carries invalid started_at / fractional at, plus bad check/old rows.
-        for label, pass_changes in (
-            ("invalid_started_at_on_current_pass", dict(at="2020-01-01T00:00:10Z", started_at=True)),
-            ("fractional_at_with_started_at_on_current_pass",
-             dict(at="2020-01-01T00:00:10.500000Z", started_at="2020-01-01T00:00:09Z")),
-            ("valid_started_at_on_current_pass",
-             dict(at="2020-01-01T00:00:10Z", started_at="2020-01-01T00:00:00Z")),
+        # Current passing row itself carries invalid/reversed started_at or fractional at, or writers has invalid started_at.
+        for label, w_changes, pass_changes, expect_pass_dur in (
+            ("invalid_started_at_on_current_pass", {}, dict(at="2020-01-01T00:00:10Z", started_at=True), None),
+            ("reversed_started_at_on_current_pass", {},
+             dict(at="2020-01-01T00:00:10Z", started_at="2020-01-01T00:00:11Z"), None),
+            ("fractional_at_with_started_at_on_current_pass", {},
+             dict(at="2020-01-01T00:00:10.500000Z", started_at="2020-01-01T00:00:09Z"), None),
+            ("invalid_started_at_on_writers_only", dict(started_at=True), dict(at="2020-01-01T00:00:10Z"), None),
+            ("valid_started_at_on_current_pass", {},
+             dict(at="2020-01-01T00:00:10Z", started_at="2020-01-01T00:00:00Z"), 10.0),
         ):
             with self.subTest(label=label), TemporaryDirectory() as folder:
                 d = Path(folder)
+                w_row = dict(writers_row, **w_changes)
+                p_row = decision(1, **base_pass, **pass_changes)
                 rows = [
-                    writers_row,
-                    decision(1, **base_pass, **pass_changes),
+                    w_row,
+                    p_row,
                     decision(2, kind="check", at="2020-01-01T00:00:12Z", started_at="2020-01-01T24:00:00Z"),
                     decision(3, version=OLD86, at="2020-01-01T00:00:02Z", repository="owner/repo",
                              started_at="2020-01-01T00:00:05Z"),
@@ -983,6 +994,8 @@ class StartedAt(unittest.TestCase):
                 self.assertEqual(authors, {"codex"})
                 by_id = {v["id"]: v for v in verdicts}
                 self.assertTrue(by_id["1"]["verified"])
+                self.assertEqual(review_records.duration_seconds(p_row), expect_pass_dur)
+                self.assertIsNone(review_records.duration_seconds(w_row))
                 self.assertIsNone(review_records.duration_seconds(rows[2]))
                 self.assertIsNone(review_records.duration_seconds(rows[3]))
 

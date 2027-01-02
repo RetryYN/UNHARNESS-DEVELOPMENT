@@ -40,7 +40,7 @@ python -B experiments/independent/pr_check.py --snapshot OUT/snapshot.json --evi
 - 撤回は別ID、後の時刻、`"withdraws":"writers-1"` の行を追記する（`families` と `complete` は不要）。撤回時刻までのその `head` の宣言はすべて使わないので、訂正は後の時刻で宣言し直す。
 
 - id はPR内の固定識別子。at は発行者の判定時刻。kind は github（GitHub Review）、external（外部査読の転記）、check（機械検査）。source は個別の原判定を確認できる参照先。最新コメントへのリンクだけでは verified を true にしない。
-- `started_at` は任意の査読開始時刻で、これを書く行では `started_at` と `at` の両方に厳格形式（`YYYY-MM-DDTHH:MM:SS` に `Z` または `±HH:MM` を付けた形式。秒未満・秒単位の時差なし、`-00:00` は UTC として受理）が必須であり、不正な形式・表現範囲外・`at` より後の開始時刻は `append` で拒否する。`started_at` の無い行の `at` は従来どおりで、省略しても有効。合否判定や独立判定には使わず、読取り時は両方がこの形式かつ前後関係が正しいときだけ所要時間を算出し、欠落や不正値は不明として扱い合否照合に影響させない。
+- `started_at` は任意の査読開始時刻で、これを書く行では `started_at` と `at` の両方に厳格形式（`YYYY-MM-DDTHH:MM:SS` に `Z` または `±HH:MM` を付けた形式。秒未満・秒単位の時差なし、`-00:00` は UTC として受理）が必須であり、不正な形式・表現範囲外・`at` より後の開始時刻は `append` で拒否する。省略できるのは `started_at` だけであり、`started_at` の無い行でも `at` は従来どおり照合に必要（`at` の形式も従来どおり）。合否判定や独立判定には使わず、読取り時は両方がこの形式かつ前後関係が正しいときだけ所要時間を算出し、欠落や不正値は不明として扱い合否照合に影響させない。
 - `pr_flow.py record` は `started_at` に未対応のため、開始時刻を記録するときは `review_records.py append` を使う。
 
 ```json

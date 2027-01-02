@@ -3,6 +3,7 @@ from contextlib import closing, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -293,14 +294,20 @@ class Recovery(unittest.TestCase):
     def change(self, n, second, **values):
         self.rows.setdefault(n, issue(n)).update(values, updated_at=f"2026-12-28T02:00:{second:02}Z")
 
-    def patrol(self, fail=None, cut=(), served=None, no_pulls=False, state=None, report=None, during=None):
-        """fail and cut name the capture whose Issue pages break off with an error or end early."""
+    def patrol(self, fail=None, cut=(), served=None, no_pulls=False, state=None, report=None, during=None,
+               answer=None):
+        """fail and cut name the capture whose Issue pages break off with an error or end early.
+
+        answer(path) may raise, or replace one response with bytes."""
         rows, turns = served or self.rows, []
 
         def gh(argv, **options):
             path = argv[-1]
             if during and not turns:
                 during()
+            replaced = answer and answer(path)
+            if replaced:
+                return SimpleNamespace(stdout=replaced)
             if "/git/ref/" in path:
                 data = {"object": {"sha": BASE}}
             elif "/pulls?" in path:
@@ -333,6 +340,119 @@ class Recovery(unittest.TestCase):
             for row in result["detected"]:
                 self.known[str(row["number"])] = {k: row[k] for k in ("url", "state", "updated", "digest")}
         return code, result
+
+    ISSUES, PULLS = "/issues?state=all&sort=created&direction=asc", "/pulls?"
+
+    def reasons(self, answer):
+        """The reasons of a failed scan, for the Issues and for the pulls. Nothing else may have moved."""
+        code, result = self.patrol(answer=answer)
+        self.assertEqual(code, 1)
+        for private in ("SECRET", "Traceback"):
+            self.assertNotIn(private, self.output)
+        if "issues" not in result["snapshot"]:
+            self.assertEqual(result["status"], feed.UNKNOWN)
+            self.assertFalse({"checkpoint", "detected", "watch_args", "receipt"} & result.keys())
+        return result.get("reason"), result["integration"].get("reason")
+
+    def test_reason_names_the_cause_and_the_next_step(self):
+        def failed(stderr, code=1):
+            return subprocess.CalledProcessError(code, ["gh", "SECRET"], output=b"SECRET",
+                                                 stderr=stderr + b" D:\\SECRET")
+        full, last = [self.rows[n] for n in range(1, 101)], self.rows[101]
+        both, issues = (self.ISSUES, self.PULLS), (self.ISSUES,)
+        causes = [
+            (failed(b"gh: Bad credentials (HTTP 401)"), "認証", "gh auth status"),
+            (failed(b"To get started with GitHub CLI, please run:  gh auth login", 4), "認証", "gh auth status"),
+            (failed(b"gh: API rate limit exceeded for user ID 1. (HTTP 403)"), "回数制限", "時間をおいて"),
+            (failed(b"gh: Too Many Requests (HTTP 429)"), "回数制限", "時間をおいて"),
+            (failed(b"gh: Not Found (HTTP 404)"), "読めない", "権限"),
+            (failed(b"gh: Resource not accessible by integration (HTTP 403)"), "読めない", "権限"),
+            (failed(b"error connecting to api.github.com"), "通信", "照会し直す"),
+            (failed(b'Get "https://api.github.com/x": net/http: TLS handshake timeout'), "通信", "照会し直す"),
+            (failed(b"gh: Server Error (HTTP 502)"), "通信", "照会し直す"),
+            (subprocess.TimeoutExpired(["gh", "SECRET"], 120, stderr=b"SECRET"), "期限", "照会し直す"),
+            (FileNotFoundError(2, "SECRET", "D:\\SECRET\\gh.exe"), "起動できない", "導入"),
+            (b"<html>SECRET</html>", "予定外の応答", "gh api"),
+            (b'{"message": "SECRET"}', "予定外の応答", "gh api"),
+            (json.dumps([full[:99], [last]]).encode(), "途中のページ", "照会し直す"),
+            # No guess where the cause cannot be told.
+            (failed(b"something new"), "原因不明（CalledProcessError）", ""),
+            (RecursionError("SECRET"), "原因不明（RecursionError）", ""),
+        ]
+        issue_only = [  # Such a pull is held as one row, not as a failed scan.
+            (b'[[{"title": "SECRET"}]]', "予定外の応答", "gh api"),
+            (json.dumps([full, [full[0], last]]).encode(), "重複", "照会し直す"),
+        ]
+        for fault, cause, step, places in [(*c, both) for c in causes] + [(*c, issues) for c in issue_only]:
+            for part, place in enumerate(places):
+                with self.subTest(fault=str(fault)[:60], place=place):
+                    def answer(path):
+                        if place in path:
+                            if isinstance(fault, Exception):
+                                raise fault
+                            return fault
+                    found = self.reasons(answer)
+                    self.assertIn(cause, found[part])
+                    self.assertIn(step, found[part])
+                    self.assertIsNone(found[1 - part])  # The other list was read.
+
+    def test_reason_of_a_missing_tail_page(self):
+        for cut in ((0,), (1,), (0, 1)):
+            with self.subTest(cut=cut):
+                code, result = self.patrol(cut=cut)
+                self.assertEqual(code, 1)
+                self.assertIn("末尾", result["reason"])
+                self.assertIn("照会し直す", result["reason"])
+
+    def test_reason_of_a_change_during_the_scan(self):
+        def pull(second, draft=False):
+            stamp = f"2026-12-28T03:00:{second:02}Z"
+            self.rows[102] = dict(issue(102), pull_request={}, updated_at=stamp,
+                                  html_url=f"https://github.com/{REPO}/pull/102")
+            return json.dumps([[dict(number=102, state="open", html_url=self.rows[102]["html_url"], draft=draft,
+                                     updated_at=stamp, base={"ref": "main"},
+                                     head={"sha": HEAD, "ref": "topic", "repo": {"full_name": REPO}})]]).encode()
+
+        def scan(change):
+            """The second capture starts with the second reading of the Issue list."""
+            turns, served = [], [pull(1)]
+
+            def answer(path):
+                if self.ISSUES in path:
+                    turns.append(path)
+                    if len(turns) == 2:
+                        served[0] = change() or served[0]
+                return served[0] if self.PULLS in path else None
+            return self.reasons(answer)
+        changed = "照会中に一覧か本線が変わった。照会し直す"
+        self.assertEqual(scan(lambda: self.change(1, 9, body="edited")), (changed, None))
+        self.assertEqual(scan(lambda: pull(2)), (changed, changed))
+        self.assertEqual(scan(lambda: pull(1, draft=True)), (None, changed))
+
+    def test_normal_scan_gives_no_reason(self):
+        code, result = self.patrol()
+        self.assertEqual((code, result["status"]), (0, "ok"))
+        self.assertEqual(list(result), ["snapshot", "status", "gaps", "disappeared", "invalid_issues", "unknown_gaps",
+                                        "detected", "watch_args", "checkpoint", "integration", "timing", "gh_calls",
+                                        "api_pages"])
+        self.assertEqual(list(result["snapshot"]), ["repo", "issues", "last", "gaps", "invalid_issues", "closed_pulls",
+                                                    "base", "pulls", "invalid_pulls", "missing_pulls"])
+        self.assertNotIn('"reason"', self.output)
+        self.assertEqual((result["gh_calls"], result["api_pages"]), (8, 10))
+
+    def test_output_saved_under_cp932_can_be_read_back(self):
+        env = dict(os.environ, PYTHONIOENCODING="cp932", PYTHONUTF8="0")
+
+        def replay(*extra):
+            return subprocess.run([sys.executable, "-B", str(ROOT/"tools/issue_intake.py"), str(EXAMPLE),
+                                   "--snapshot", str(EXAMPLE), *extra], capture_output=True, cwd=ROOT, env=env)
+        first = replay()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.saved.write_bytes(first.stdout)
+        self.assertIn("進行役", self.saved.read_text(encoding="utf-8"))
+        again = replay("--previous", str(self.saved))
+        self.assertEqual(again.returncode, 0, again.stdout)
+        self.assertEqual(json.loads(again.stdout)["detected"], [])
 
     def events(self, **faults):
         code, result = self.patrol(**faults)

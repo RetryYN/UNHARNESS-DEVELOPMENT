@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 
 from design_views import read, require
@@ -16,6 +17,51 @@ from instruction_watch import INVALID, SOURCE, exact_instant, floor_instant, ins
 UNKNOWN = "未確認"
 MAIN = "main"
 SHA = re.compile("[0-9a-f]{40}")
+CHANGED = "repository changed during scan"
+SHAPE = "予定外の応答を受け取った。gh api の応答を直接確かめる"
+# What a failed scan may print. An error outside this list shows its type only, never its text.
+CAUSES = {
+    "gh auth": "gh の認証に失敗した。gh auth status で認証を確かめる",
+    "gh rate": "GitHub の回数制限に達した。時間をおいて照会し直す",
+    "gh access": "gh で対象を読めない。リポジトリ名と gh の権限を確かめる",
+    "gh network": "GitHub との通信に失敗した。接続と GitHub の稼働状況を確かめて照会し直す",
+    "gh timeout": "gh の応答が期限内に返らなかった。接続を確かめて照会し直す",
+    "gh start": "gh を起動できない。gh の導入と PATH を確かめる",
+    "pages": SHAPE, "base": SHAPE, "excessive gaps": SHAPE,
+    "partial page": "途中のページの行が足りない。照会し直す",
+    "incomplete tail": "一覧の末尾が最新の番号と合わない（末尾ページの不足か照会中の追加）。照会し直す",
+    "missing or repeated number": "一覧の番号に不正か重複がある。照会し直す",
+    CHANGED: "照会中に一覧か本線が変わった。照会し直す",
+}
+
+
+def explain(error):
+    return CAUSES.get(str(error), f"原因不明（{type(error).__name__}）")
+
+
+def response_cause(error):
+    """While a response is read, a missing field or a wrong type means an unexpected shape."""
+    return SHAPE if isinstance(error, (KeyError, TypeError, AttributeError)) else explain(error)
+
+
+def gh_failure(error):
+    """Name a failed gh call from its exit code and message. None when they do not tell."""
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "gh timeout"
+    if isinstance(error, OSError):
+        return "gh start"
+    text = (error.stderr or b"").decode("utf-8", "replace").lower()
+    found = re.search(r"\(http (\d{3})\)", text)
+    http = found[1] if found else ""
+    if http == "429" or "rate limit" in text:
+        return "gh rate"
+    if http == "401" or error.returncode == 4:  # gh exits 4 when it has no login.
+        return "gh auth"
+    if http in ("403", "404"):
+        return "gh access"
+    if http.startswith("5") or "error connecting to" in text or 'get "https://' in text:
+        return "gh network"
+    return None
 
 
 def pages(raw):
@@ -63,14 +109,15 @@ def issue_page(repo, get):
                 invalid_issues=sorted(invalid), opened=opened, closed_pulls=sorted(closed))
 
 
-def capture(repo, get, partial=False):
-    """Let independently verified pulls survive an incomplete Issue scan and vice versa."""
+def capture(repo, get, partial, why):
+    """Let independently verified pulls survive an incomplete Issue scan and vice versa. why keeps the first causes."""
     result = dict(repo=repo)
     try:
         result.update(issue_page(repo, get))
-    except INVALID:
+    except INVALID as error:
         if not partial:
             raise
+        why.setdefault("issues", response_cause(error))
     try:
         prefix = f"repos/{repo}/"
         base = get(prefix + "git/ref/heads/" + MAIN, False)["object"]["sha"]
@@ -89,25 +136,31 @@ def capture(repo, get, partial=False):
             except INVALID:
                 rows.append(dict(number=n))
         result.update(base=base, pulls=rows, invalid_pulls=errors)
-    except INVALID:
+    except INVALID as error:
         if not partial:
             raise
+        why.setdefault("pulls", response_cause(error))
     return result
 
 
-def collect(repo, get, partial=False):
+def collect(repo, get, partial=False, why=None):
+    """A partial scan leaves out a list it could not confirm, and puts the cause into why."""
+    why = {} if why is None else why
     require(SOURCE.fullmatch(f"https://github.com/{repo}/issues/1"), "repository")
-    first, second = capture(repo, get, partial), capture(repo, get, partial)
+    first, second = capture(repo, get, partial, why), capture(repo, get, partial, why)
     if not partial:
-        require(first == second, "repository changed during scan")
+        require(first == second, CHANGED)
     issue_fields = ("issues", "last", "gaps", "invalid_issues", "closed_pulls")
     if any(first.get(k) != second.get(k) for k in issue_fields):
+        why.setdefault("issues", CAUSES[CHANGED])
         for key in issue_fields:
             first.pop(key, None)
     if any(first.get(k) != second.get(k) for k in ("base", "pulls", "invalid_pulls")):
+        why.setdefault("pulls", CAUSES[CHANGED])
         first.pop("pulls", None)
     opened = first.pop("opened", None)
     if opened != second.get("opened"):
+        why.setdefault("issues", CAUSES[CHANGED])
         first.pop("issues", None)
         first.pop("closed_pulls", None)
         opened = None
@@ -609,13 +662,23 @@ def main():
         return
     calls = requests = 0
     position = seen = None
+    why = {}
 
     def get(path, paginate):
         nonlocal calls, requests
         calls += 1
         options = ["--paginate", "--slurp"] if paginate else []
-        data = json.loads(subprocess.run(["gh", "api", *options, path], capture_output=True,
-                                         timeout=120, check=True).stdout)
+        try:
+            raw = subprocess.run(["gh", "api", *options, path], capture_output=True, timeout=120, check=True).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            cause = gh_failure(error)
+            if cause is None:
+                raise
+            raise ValueError(cause) from error
+        try:
+            data = json.loads(raw)
+        except ValueError as error:
+            raise ValueError("pages") from error
         requests += len(data) if paginate else 1
         return data
 
@@ -627,10 +690,10 @@ def main():
                 seen = position.unused()
             except (*INVALID, sqlite3.Error):
                 pass  # load() reports it after the scan. Until then no unused output counts as seen.
-        snapshot = read(args.snapshot)["snapshot"] if args.snapshot else collect(policy["repo"], get, partial=True)
+        snapshot = read(args.snapshot)["snapshot"] if args.snapshot else collect(policy["repo"], get, True, why)
         result = dict(snapshot=snapshot)
     except INVALID as error:
-        print(json.dumps(dict(status=UNKNOWN, reason=type(error).__name__, gh_calls=calls), ensure_ascii=False))
+        print(json.dumps(dict(status=UNKNOWN, reason=explain(error), gh_calls=calls), ensure_ascii=False))
         raise SystemExit(1)
     prior, report, before = {}, {}, None
     try:
@@ -644,12 +707,12 @@ def main():
             previous = prior["checkpoint"] if args.previous or before else {}
             result.update(intake(snapshot, previous, policy.get("known_gaps")))
     except (*INVALID, sqlite3.Error) as error:
-        result.update(status=UNKNOWN, reason=type(error).__name__)
+        result.update(status=UNKNOWN, reason=why.get("issues") or explain(error))
     try:
         report = read(args.report) if args.report else {}
         result["integration"] = order(snapshot, policy, report)
     except INVALID as error:
-        result["integration"] = dict(status=UNKNOWN, reason=type(error).__name__)
+        result["integration"] = dict(status=UNKNOWN, reason=why.get("pulls") or explain(error))
     try:
         now = None if args.snapshot or result["status"] != "ok" else time.time_ns() // 1_000_000
         result["timing"] = timing(snapshot["repo"], result["integration"], report, prior.get("timing") if args.previous or position else {}, now)
@@ -668,4 +731,5 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")  # --previous reads UTF-8, whatever the console uses.
     main()
